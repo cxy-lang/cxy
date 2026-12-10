@@ -1,6 +1,9 @@
 # cxy-cxy
 
-A selfhosted cxy complier
+A self-hosted Cxy compiler, designed as an IDE-first platform shared by
+`cxy build`, the language server and other tools.
+
+Design: [docs/design.md](docs/design.md)
 
 ## Building
 
