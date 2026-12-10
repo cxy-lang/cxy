@@ -1,0 +1,459 @@
+module ir_types
+
+// Closed, interned IR type system (P7, design §5.6 / ir-migration-design §5.5).
+// All generics, aliases, and references are flattened to C-shaped types.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Hasher64 } from "../base/hash.cxy"
+
+pub type IrTypeId = u32
+pub const NO_IR_TYPE: IrTypeId = 0xFFFFFFFF.u32
+
+pub enum IrTypeTag : u8 {
+    Void,
+    Bool,
+    Char,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    F32,
+    F64,
+    Pointer,
+    Array,
+    Struct,
+    UntaggedUnion,
+    Func,
+    Enum,
+    Opaque
+}
+
+pub enum IrTypeCategory : u8 {
+    None,
+    Class,
+    Reference,
+    Struct,
+    Tuple,
+    Union,
+    Optional,
+    Slice,
+    Array,
+    Result,
+    Closure,
+    Enum,
+    Exception,
+    String
+}
+
+pub struct IrField {
+    name: String = String("")
+    typeId: IrTypeId = NO_IR_TYPE
+    index: u32 = 0
+}
+
+pub struct IrEnumOption {
+    name: String = String("")
+    value: i64 = 0
+}
+
+pub struct IrTypeData {
+    tag: IrTypeTag = IrTypeTag.Void
+    category: IrTypeCategory = IrTypeCategory.None
+    name: String = String("")
+    cHeader: String = String("")
+    isExtern: bool = false
+    isPacked: bool = false
+    noCopy: bool = false
+    inner: IrTypeId = NO_IR_TYPE          // Pointer pointee / Array elem / Func ret / Enum base
+    arrayLen: u64 = 0
+    fields: Vector[IrField] = Vector[IrField]()
+    params: Vector[IrTypeId] = Vector[IrTypeId]()
+    isVariadic: bool = false
+    enumOptions: Vector[IrEnumOption] = Vector[IrEnumOption]()
+    // Synthesized RAII hooks (IrFuncId indices, 0xFFFFFFFF if none)
+    dtorFunc: u32 = 0xFFFFFFFF.u32
+    copyFunc: u32 = 0xFFFFFFFF.u32
+    deinitFunc: u32 = 0xFFFFFFFF.u32
+    hasVtable: bool = false
+    vtableType: IrTypeId = NO_IR_TYPE
+    vtableGlobal: u32 = 0xFFFFFFFF.u32
+}
+
+struct IrTypeKey {
+    tag: IrTypeTag = IrTypeTag.Void
+    category: IrTypeCategory = IrTypeCategory.None
+    inner: IrTypeId = NO_IR_TYPE
+    count: u64 = 0
+    isVariadic: bool = false
+    name: String = String("")
+    elems: Vector[IrTypeId] = Vector[IrTypeId]()
+
+    const func `==`(other: &const This): bool {
+        if tag != other.tag || category != other.category ||
+           inner != other.inner || count != other.count ||
+           isVariadic != other.isVariadic || name != other.name ||
+           elems.size() != other.elems.size() {
+            return false
+        }
+        var i = 0.u64
+        while i < elems.size() {
+            if elems.[<i32>i] != other.elems.[<i32>i] { return false }
+            i += 1
+        }
+        return true
+    }
+
+    const func `hash`(): HashCode {
+        var h = Hasher64{}
+        h.writeByte(<u8>tag)
+        h.writeByte(<u8>category)
+        h.writeU32(inner)
+        h.writeU64(count)
+        h.writeBool(isVariadic)
+        h.writeStr(name.view())
+        h.writeU64(elems.size())
+        for (const el, _: elems) { h.writeU32(el) }
+        return <HashCode>h.finish()
+    }
+}
+
+pub class IrTypeTable {
+    _types = Vector[IrTypeData]();
+    _byKey = HashMap[IrTypeKey, IrTypeId]();
+    _byName = HashMap[String, IrTypeId]();
+
+    tVoid: IrTypeId = NO_IR_TYPE;
+    tBool: IrTypeId = NO_IR_TYPE;
+    tChar: IrTypeId = NO_IR_TYPE;
+    tI8: IrTypeId = NO_IR_TYPE;
+    tI16: IrTypeId = NO_IR_TYPE;
+    tI32: IrTypeId = NO_IR_TYPE;
+    tI64: IrTypeId = NO_IR_TYPE;
+    tI128: IrTypeId = NO_IR_TYPE;
+    tU8: IrTypeId = NO_IR_TYPE;
+    tU16: IrTypeId = NO_IR_TYPE;
+    tU32: IrTypeId = NO_IR_TYPE;
+    tU64: IrTypeId = NO_IR_TYPE;
+    tU128: IrTypeId = NO_IR_TYPE;
+    tF32: IrTypeId = NO_IR_TYPE;
+    tF64: IrTypeId = NO_IR_TYPE;
+    tVoidPtr: IrTypeId = NO_IR_TYPE;
+    tCString: IrTypeId = NO_IR_TYPE;
+
+    func `init`() {
+        tVoid = prim(IrTypeTag.Void)
+        tBool = prim(IrTypeTag.Bool)
+        tChar = prim(IrTypeTag.Char)
+        tI8 = prim(IrTypeTag.I8)
+        tI16 = prim(IrTypeTag.I16)
+        tI32 = prim(IrTypeTag.I32)
+        tI64 = prim(IrTypeTag.I64)
+        tI128 = prim(IrTypeTag.I128)
+        tU8 = prim(IrTypeTag.U8)
+        tU16 = prim(IrTypeTag.U16)
+        tU32 = prim(IrTypeTag.U32)
+        tU64 = prim(IrTypeTag.U64)
+        tU128 = prim(IrTypeTag.U128)
+        tF32 = prim(IrTypeTag.F32)
+        tF64 = prim(IrTypeTag.F64)
+        tVoidPtr = pointer(tVoid)
+        tCString = pointer(tChar)
+    }
+
+    @private
+    func internRaw(key: IrTypeKey, data: IrTypeData): IrTypeId {
+        var found = _byKey.[key]
+        if found { return *found }
+        var id = <IrTypeId>_types.size()
+        _types.push(&&data)
+        _byKey.insert(&&key, id)
+        return id
+    }
+
+    const func get(id: IrTypeId): &const IrTypeData {
+        return &_types.[<i32>id]
+    }
+
+    func getMut(id: IrTypeId): &IrTypeData {
+        return &_types.[<i32>id]
+    }
+
+    @inline const func size(): u64 => _types.size()
+
+    func prim(tag: IrTypeTag): IrTypeId {
+        return internRaw(IrTypeKey{tag: tag}, IrTypeData{tag: tag})
+    }
+
+    func pointer(pointee: IrTypeId, cat: IrTypeCategory = IrTypeCategory.None): IrTypeId {
+        return internRaw(
+            IrTypeKey{tag: IrTypeTag.Pointer, category: cat, inner: pointee},
+            IrTypeData{tag: IrTypeTag.Pointer, category: cat, inner: pointee}
+        )
+    }
+
+    func array(elem: IrTypeId, len: u64, name: strview = strview("")): IrTypeId {
+        return internRaw(
+            IrTypeKey{tag: IrTypeTag.Array, inner: elem, count: len},
+            IrTypeData{tag: IrTypeTag.Array, category: IrTypeCategory.Array, inner: elem, arrayLen: len, name: String(name)}
+        )
+    }
+
+    func funcType(params: Vector[IrTypeId], ret: IrTypeId, isVariadic: bool = false): IrTypeId {
+        var copyParams = Vector[IrTypeId]()
+        for (const p, _: params) { copyParams.push(p) }
+        return internRaw(
+            IrTypeKey{tag: IrTypeTag.Func, inner: ret, isVariadic: isVariadic, elems: &&copyParams},
+            IrTypeData{tag: IrTypeTag.Func, inner: ret, params: &&params, isVariadic: isVariadic}
+        )
+    }
+
+    func declareAggregate(
+        tag: IrTypeTag,
+        cat: IrTypeCategory,
+        name: strview,
+        isExtern: bool = false,
+        isPacked: bool = false,
+        noCopy: bool = false
+    ): IrTypeId {
+        var keyName = String(name)
+        var existing = _byName.[keyName]
+        if existing { return *existing }
+        var id = <IrTypeId>_types.size()
+        _types.push(IrTypeData{
+            tag: tag,
+            category: cat,
+            name: String(name),
+            isExtern: isExtern,
+            isPacked: isPacked,
+            noCopy: noCopy
+        })
+        _byName.insert(&&keyName, id)
+        return id
+    }
+
+    func setFields(id: IrTypeId, fields: Vector[IrField]): void {
+        _types.[<i32>id].fields = &&fields
+    }
+
+    func internStruct(
+        cat: IrTypeCategory,
+        name: strview,
+        fields: Vector[IrField],
+        isExtern: bool = false,
+        isPacked: bool = false,
+        noCopy: bool = false
+    ): IrTypeId {
+        var keyName = String(name)
+        if !keyName.empty() {
+            var existing = _byName.[keyName]
+            if existing { return *existing }
+        }
+        var elems = Vector[IrTypeId]()
+        for (const f, _: fields) { elems.push(f.typeId) }
+        var id = internRaw(
+            IrTypeKey{tag: IrTypeTag.Struct, category: cat, name: String(name), elems: &&elems},
+            IrTypeData{
+                tag: IrTypeTag.Struct,
+                category: cat,
+                name: String(name),
+                isExtern: isExtern,
+                isPacked: isPacked,
+                noCopy: noCopy,
+                fields: &&fields
+            }
+        )
+        if !keyName.empty() { _byName.insert(&&keyName, id) }
+        return id
+    }
+
+    func internUnion(name: strview, fields: Vector[IrField], isExtern: bool = false): IrTypeId {
+        var keyName = String(name)
+        if !keyName.empty() {
+            var existing = _byName.[keyName]
+            if existing { return *existing }
+        }
+        var elems = Vector[IrTypeId]()
+        for (const f, _: fields) { elems.push(f.typeId) }
+        var id = internRaw(
+            IrTypeKey{tag: IrTypeTag.UntaggedUnion, name: String(name), elems: &&elems},
+            IrTypeData{
+                tag: IrTypeTag.UntaggedUnion,
+                name: String(name),
+                isExtern: isExtern,
+                fields: &&fields
+            }
+        )
+        if !keyName.empty() { _byName.insert(&&keyName, id) }
+        return id
+    }
+
+    func internEnum(
+        name: strview,
+        baseType: IrTypeId,
+        options: Vector[IrEnumOption],
+        isExtern: bool = false
+    ): IrTypeId {
+        var keyName = String(name)
+        if !keyName.empty() {
+            var existing = _byName.[keyName]
+            if existing { return *existing }
+        }
+        var id = <IrTypeId>_types.size()
+        _types.push(IrTypeData{
+            tag: IrTypeTag.Enum,
+            category: IrTypeCategory.Enum,
+            name: String(name),
+            isExtern: isExtern,
+            inner: baseType,
+            enumOptions: &&options
+        })
+        if !keyName.empty() { _byName.insert(&&keyName, id) }
+        return id
+    }
+
+    func internOpaque(name: strview, isExtern: bool = true): IrTypeId {
+        var keyName = String(name)
+        var existing = _byName.[keyName]
+        if existing { return *existing }
+        var id = <IrTypeId>_types.size()
+        _types.push(IrTypeData{tag: IrTypeTag.Opaque, name: String(name), isExtern: isExtern})
+        _byName.insert(&&keyName, id)
+        return id
+    }
+
+    const func isSignedInt(id: IrTypeId): bool {
+        var t = get(id).tag
+        return t == IrTypeTag.I8 || t == IrTypeTag.I16 || t == IrTypeTag.I32 ||
+               t == IrTypeTag.I64 || t == IrTypeTag.I128
+    }
+
+    const func isUnsignedInt(id: IrTypeId): bool {
+        var t = get(id).tag
+        return t == IrTypeTag.U8 || t == IrTypeTag.U16 || t == IrTypeTag.U32 ||
+               t == IrTypeTag.U64 || t == IrTypeTag.U128
+    }
+
+    const func isInt(id: IrTypeId): bool => isSignedInt(id) || isUnsignedInt(id)
+
+    const func isFloat(id: IrTypeId): bool {
+        var t = get(id).tag
+        return t == IrTypeTag.F32 || t == IrTypeTag.F64
+    }
+
+    const func isNumeric(id: IrTypeId): bool {
+        var t = get(id).tag
+        return isInt(id) || isFloat(id) || t == IrTypeTag.Char || t == IrTypeTag.Bool || t == IrTypeTag.Enum
+    }
+
+    const func isClassHandle(id: IrTypeId): bool {
+        var d = get(id)
+        return d.tag == IrTypeTag.Pointer && d.category == IrTypeCategory.Class
+    }
+
+    const func isDestructible(id: IrTypeId, depth: u32 = 0): bool {
+        if id == NO_IR_TYPE || depth >= 16 { return false }
+        var d = get(id)
+        if d.tag == IrTypeTag.Pointer && d.category == IrTypeCategory.Class { return true }
+        if d.tag == IrTypeTag.Array { return isDestructible(d.inner, depth + 1) }
+        if d.tag != IrTypeTag.Struct { return false }
+        if d.isExtern { return false }
+        if d.dtorFunc != 0xFFFFFFFF.u32 || d.deinitFunc != 0xFFFFFFFF.u32 { return true }
+        for (const f, _: d.fields) {
+            if isDestructible(f.typeId, depth + 1) { return true }
+        }
+        return false
+    }
+
+    const func formatType(id: IrTypeId): String {
+        if id == NO_IR_TYPE { return String("<none>") }
+        var d = get(id)
+        switch (d.tag) {
+            case IrTypeTag.Void => return String("void")
+            case IrTypeTag.Bool => return String("bool")
+            case IrTypeTag.Char => return String("char")
+            case IrTypeTag.I8 => return String("i8")
+            case IrTypeTag.I16 => return String("i16")
+            case IrTypeTag.I32 => return String("i32")
+            case IrTypeTag.I64 => return String("i64")
+            case IrTypeTag.I128 => return String("i128")
+            case IrTypeTag.U8 => return String("u8")
+            case IrTypeTag.U16 => return String("u16")
+            case IrTypeTag.U32 => return String("u32")
+            case IrTypeTag.U64 => return String("u64")
+            case IrTypeTag.U128 => return String("u128")
+            case IrTypeTag.F32 => return String("f32")
+            case IrTypeTag.F64 => return String("f64")
+            case IrTypeTag.Pointer => {
+                var s = String("*")
+                var innerStr = formatType(d.inner)
+                s << innerStr.view()
+                return &&s
+            }
+            case IrTypeTag.Array => {
+                var s = String("[")
+                var innerStr = formatType(d.inner)
+                s << innerStr.view() << ", " << d.arrayLen << "]"
+                return &&s
+            }
+            case IrTypeTag.Struct, IrTypeTag.UntaggedUnion, IrTypeTag.Enum, IrTypeTag.Opaque => {
+                return String(d.name.view())
+            }
+            case IrTypeTag.Func => {
+                var s = String("func(")
+                var i = 0.u64
+                while i < d.params.size() {
+                    if i > 0 { s << ", " }
+                    var pStr = formatType(d.params.[<i32>i])
+                    s << pStr.view()
+                    i += 1
+                }
+                if d.isVariadic {
+                    if !d.params.empty() { s << ", " }
+                    s << "..."
+                }
+                s << ") -> "
+                var retStr = formatType(d.inner)
+                s << retStr.view()
+                return &&s
+            }
+        }
+        return String("<?>")
+    }
+}
+
+// ====================================================================== tests
+
+test "IrTypeTable interns primitives, pointers, structs, and tracks destructibility" {
+    var tt = IrTypeTable()
+    ok!(tt.pointer(tt.tI32) == tt.pointer(tt.tI32))
+    ok!(tt.pointer(tt.tI32) != tt.pointer(tt.tI64))
+
+    var fs = Vector[IrField]()
+    fs.push(IrField{name: String("x"), typeId: tt.tI32, index: 0})
+    fs.push(IrField{name: String("y"), typeId: tt.tI32, index: 1})
+    var s1 = tt.internStruct(IrTypeCategory.Struct, strview("Point"), &&fs)
+
+    var fs2 = Vector[IrField]()
+    fs2.push(IrField{name: String("x"), typeId: tt.tI32, index: 0})
+    fs2.push(IrField{name: String("y"), typeId: tt.tI32, index: 1})
+    var s2 = tt.internStruct(IrTypeCategory.Struct, strview("Point"), &&fs2)
+    ok!(s1 == s2)
+    ok!(!tt.isDestructible(s1))
+
+    var clsBody = tt.declareAggregate(IrTypeTag.Struct, IrTypeCategory.Class, strview("Box"))
+    var clsPtr = tt.pointer(clsBody, IrTypeCategory.Class)
+    ok!(tt.isDestructible(clsPtr))
+
+    var wrapFields = Vector[IrField]()
+    wrapFields.push(IrField{name: String("box"), typeId: clsPtr, index: 0})
+    var wrap = tt.internStruct(IrTypeCategory.Struct, strview("Holder"), &&wrapFields)
+    ok!(tt.isDestructible(wrap))
+    ok!(tt.formatType(clsPtr) == "*Box")
+}

@@ -1,0 +1,628 @@
+module ir
+
+// Cxy Intermediate Representation (P7, design §5.6 / ir-migration-design §5).
+// Three-address C-shaped IR over basic blocks and named mutable locals.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeTable } from "./types.cxy"
+
+pub type IrExprId = u32
+pub type IrVarId = u32
+pub type IrBlockId = u32
+pub type IrFuncId = u32
+pub type IrGlobalId = u32
+
+pub const NO_IR_ID: u32 = 0xFFFFFFFF.u32
+
+pub enum IrUnaryOp : u8 {
+    Neg,
+    Pos,
+    LNot,
+    BNot,
+    PreInc,
+    PreDec,
+    PostInc,
+    PostDec
+}
+
+pub enum IrBinaryOp : u8 {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Shl,
+    Shr,
+    BAnd,
+    BOr,
+    BXor,
+    Eq,
+    Neq,
+    Lt,
+    Leq,
+    Gt,
+    Geq,
+    LAnd,
+    LOr
+}
+
+pub enum IrExprTag : u8 {
+    NullConst,
+    BoolConst,
+    CharConst,
+    IntConst,
+    UIntConst,
+    FloatConst,
+    StringConst,
+    ArrayConst,
+    StructConst,
+    VarRef,
+    GlobalRef,
+    FuncRef,
+    Member,
+    Index,
+    Cast,
+    Unary,
+    Binary,
+    Call,
+    AddrOf,
+    Deref,
+    Malloc,
+    Alloca,
+    Sizeof,
+    Copy,
+    Move
+}
+
+pub struct IrExpr {
+    tag: IrExprTag = IrExprTag.NullConst
+    typeId: IrTypeId = NO_IR_TYPE
+    boolVal: bool = false
+    intVal: i64 = 0
+    uintVal: u64 = 0
+    floatVal: f64 = 0.0
+    strVal: String = String("")
+    varId: IrVarId = NO_IR_ID
+    globalId: IrGlobalId = NO_IR_ID
+    funcId: IrFuncId = NO_IR_ID
+    lhs: IrExprId = NO_IR_ID
+    rhs: IrExprId = NO_IR_ID
+    memberIdx: u32 = 0
+    memberName: String = String("")
+    uop: IrUnaryOp = IrUnaryOp.Neg
+    bop: IrBinaryOp = IrBinaryOp.Add
+    args: Vector[IrExprId] = Vector[IrExprId]()
+    elemType: IrTypeId = NO_IR_TYPE
+}
+
+pub enum IrStmtTag : u8 {
+    VarDecl,
+    Assign,
+    Eval,
+    Drop,
+    Zeromem,
+    ScopeEnter,
+    ScopeExit,
+    Branch,
+    BranchIf,
+    Switch,
+    Return,
+    Unreachable,
+    InlineAsm
+}
+
+pub struct IrSwitchCase {
+    value: i64 = 0
+    target: IrBlockId = NO_IR_ID
+}
+
+pub struct IrStmt {
+    tag: IrStmtTag = IrStmtTag.Unreachable
+    varId: IrVarId = NO_IR_ID
+    lhs: IrExprId = NO_IR_ID
+    rhs: IrExprId = NO_IR_ID
+    scopeId: u32 = 0
+    target: IrBlockId = NO_IR_ID
+    falseTarget: IrBlockId = NO_IR_ID
+    cond: IrExprId = NO_IR_ID
+    flagVar: IrVarId = NO_IR_ID
+    cases: Vector[IrSwitchCase] = Vector[IrSwitchCase]()
+    retVal: IrExprId = NO_IR_ID
+    asmText: String = String("")
+    isVolatile: bool = false
+
+    const func copyStmt(): IrStmt {
+        var cs = Vector[IrSwitchCase]()
+        for (const c, _: cases) { cs.push(IrSwitchCase{value: c.value, target: c.target}) }
+        return IrStmt{
+            tag: tag,
+            varId: varId,
+            lhs: lhs,
+            rhs: rhs,
+            scopeId: scopeId,
+            target: target,
+            falseTarget: falseTarget,
+            cond: cond,
+            flagVar: flagVar,
+            cases: &&cs,
+            retVal: retVal,
+            asmText: String(asmText.view()),
+            isVolatile: isVolatile
+        }
+    }
+}
+
+pub struct IrVar {
+    id: IrVarId = NO_IR_ID
+    name: String = String("")
+    typeId: IrTypeId = NO_IR_TYPE
+    scopeId: u32 = 0
+    isParam: bool = false
+    isTemp: bool = false
+    isDropFlag: bool = false
+    isRefParam: bool = false
+}
+
+pub struct IrBasicBlock {
+    id: IrBlockId = NO_IR_ID
+    name: String = String("")
+    stmts: Vector[IrStmt] = Vector[IrStmt]()
+}
+
+pub class IrFunction {
+    id: IrFuncId = NO_IR_ID;
+    name: String = String("");
+    retType: IrTypeId = NO_IR_TYPE;
+    paramCount: u32 = 0;
+    isExtern: bool = false;
+    isVariadic: bool = false;
+    isNoReturn: bool = false;
+    isGlue: bool = false;
+    cHeader: String = String("");
+
+    vars = Vector[IrVar]();
+    exprs = Vector[IrExpr]();
+    blocks = Vector[IrBasicBlock]();
+    entryBlock: IrBlockId = 0;
+    exitBlock: IrBlockId = NO_IR_ID;
+    nextScopeId: u32 = 0;
+    tempCounter: u32 = 0;
+
+    func `init`(id: IrFuncId, name: strview, retType: IrTypeId) {
+        this.id = id
+        this.name = String(name)
+        this.retType = retType
+    }
+
+    func addParam(name: strview, typeId: IrTypeId, isRef: bool = false): IrVarId {
+        var vid = <IrVarId>vars.size()
+        vars.push(IrVar{
+            id: vid,
+            name: String(name),
+            typeId: typeId,
+            scopeId: 0,
+            isParam: true,
+            isRefParam: isRef
+        })
+        paramCount += 1
+        return vid
+    }
+
+    func addLocal(name: strview, typeId: IrTypeId, scopeId: u32, isTemp: bool = false, isDropFlag: bool = false): IrVarId {
+        var vid = <IrVarId>vars.size()
+        vars.push(IrVar{
+            id: vid,
+            name: String(name),
+            typeId: typeId,
+            scopeId: scopeId,
+            isTemp: isTemp,
+            isDropFlag: isDropFlag
+        })
+        return vid
+    }
+
+    func freshTemp(typeId: IrTypeId, scopeId: u32): IrVarId {
+        var n = tempCounter
+        tempCounter += 1
+        var nm = f"__t{n}"
+        return addLocal(nm.view(), typeId, scopeId, true, false)
+    }
+
+    func addBlock(name: strview): IrBlockId {
+        var bid = <IrBlockId>blocks.size()
+        blocks.push(IrBasicBlock{id: bid, name: String(name)})
+        return bid
+    }
+
+    func emitExpr(e: IrExpr): IrExprId {
+        var eid = <IrExprId>exprs.size()
+        exprs.push(&&e)
+        return eid
+    }
+
+    func emitStmt(bb: IrBlockId, st: IrStmt): void {
+        blocks.[<i32>bb].stmts.push(&&st)
+    }
+
+    const func blockHasTerminator(bb: IrBlockId): bool {
+        var b = &blocks.[<i32>bb]
+        if b.stmts.empty() { return false }
+        var tag = b.stmts.[<i32>(b.stmts.size() - 1)].tag
+        return tag == IrStmtTag.Branch || tag == IrStmtTag.BranchIf ||
+               tag == IrStmtTag.Switch || tag == IrStmtTag.Return ||
+               tag == IrStmtTag.Unreachable
+    }
+}
+
+pub struct IrGlobalVar {
+    id: IrGlobalId = NO_IR_ID
+    name: String = String("")
+    typeId: IrTypeId = NO_IR_TYPE
+    initExpr: IrExprId = NO_IR_ID
+    isConst: bool = false
+    isExtern: bool = false
+    isThreadLocal: bool = false
+    cHeader: String = String("")
+}
+
+pub class IrModule {
+    name: String = null
+    types = IrTypeTable();
+    cHeaders = Vector[String]();
+    nativeSources = Vector[String]();
+    linkLibs = Vector[String]();
+    globals = Vector[IrGlobalVar]();
+    globalExprs = Vector[IrExpr]();
+    funcs = Vector[IrFunction]();
+    entryFunc: IrFuncId = NO_IR_ID;
+    testFuncs = Vector[IrFuncId]();
+
+    _cHeadersSeen = HashMap[String, bool]();
+    _funcByName = HashMap[String, IrFuncId]();
+    _globalByName = HashMap[String, IrGlobalId]();
+
+    func `init`(name: strview = strview("app")) {
+        this.name = name as String
+    }
+
+    func addCHeader(path: strview): void {
+        if path.empty() { return }
+        var s = String(path)
+        if !_cHeadersSeen.[s] {
+            _cHeadersSeen.insert(String(path), true)
+            cHeaders.push(&&s)
+        }
+    }
+
+    func addFunction(name: strview, retType: IrTypeId): IrFuncId {
+        var fid = <IrFuncId>funcs.size()
+        var fn = IrFunction(fid, name, retType)
+        _funcByName.insert(String(name), fid)
+        funcs.push(fn)
+        return fid
+    }
+
+    const func findFunction(name: strview): IrFuncId? {
+        var found = _funcByName.[String(name)]
+        if found { return *found }
+        return null
+    }
+
+    func getFunction(id: IrFuncId): IrFunction {
+        return @copy funcs.[<i32>id]
+    }
+
+    func addGlobal(g: IrGlobalVar): IrGlobalId {
+        var gid = <IrGlobalId>globals.size()
+        var gMut = &&g
+        gMut.id = gid
+        _globalByName.insert(String(gMut.name.view()), gid)
+        globals.push(&&gMut)
+        return gid
+    }
+
+    const func findGlobal(name: strview): IrGlobalId? {
+        var found = _globalByName.[String(name)]
+        if found { return *found }
+        return null
+    }
+
+    func emitGlobalExpr(e: IrExpr): IrExprId {
+        var eid = <IrExprId>globalExprs.size()
+        globalExprs.push(&&e)
+        return eid
+    }
+
+    const func dump(): String {
+        var out = String()
+        for (const g, _: globals) {
+            out << (g.isExtern ? "extern " : (g.isConst ? "const " : "global "))
+            out << g.name.view() << ": "
+            var tyStr = types.formatType(g.typeId)
+            out << tyStr.view()
+            if g.initExpr != NO_IR_ID {
+                out << " = "
+                var emptyVars = Vector[IrVar]()
+                dumpExpr(&out, &globalExprs, &emptyVars, g.initExpr)
+            }
+            out << "\n"
+        }
+        for (const fn, _: funcs) {
+            out << (fn.isExtern ? "extern func " : "func ") << fn.name.view() << "("
+            var pi = 0.u32
+            while pi < fn.paramCount {
+                if pi > 0 { out << ", " }
+                var p = &fn.vars.[<i32>pi]
+                out << p.name.view() << ": "
+                var pTy = types.formatType(p.typeId)
+                out << pTy.view()
+                pi += 1
+            }
+            if fn.isVariadic {
+                if fn.paramCount > 0 { out << ", " }
+                out << "..."
+            }
+            out << "): "
+            var rTy = types.formatType(fn.retType)
+            out << rTy.view()
+            if fn.isExtern {
+                out << "\n"
+                continue
+            }
+            out << " {\n"
+            for (const bb, _: fn.blocks) {
+                out << bb.name.view() << ":\n"
+                for (const st, _: bb.stmts) {
+                    out << "  "
+                    dumpStmt(&out, &fn, &st)
+                    out << "\n"
+                }
+            }
+            out << "}\n"
+        }
+        return &&out
+    }
+
+    @private
+    const func dumpStmt(out: &String, fn: &const IrFunction, st: &const IrStmt): void {
+        switch (st.tag) {
+            case IrStmtTag.VarDecl => {
+                var v = &fn.vars.[<i32>st.varId]
+                var ty = types.formatType(v.typeId)
+                out << "var " << v.name.view() << ": " << ty.view()
+            }
+            case IrStmtTag.Assign => {
+                dumpExpr(out, &fn.exprs, &fn.vars, st.lhs)
+                out << " = "
+                dumpExpr(out, &fn.exprs, &fn.vars, st.rhs)
+            }
+            case IrStmtTag.Eval => {
+                dumpExpr(out, &fn.exprs, &fn.vars, st.lhs)
+            }
+            case IrStmtTag.Drop => {
+                out << "drop " << fn.vars.[<i32>st.varId].name.view()
+                if st.flagVar != NO_IR_ID {
+                    out << " if " << fn.vars.[<i32>st.flagVar].name.view()
+                }
+            }
+            case IrStmtTag.Zeromem => {
+                out << "zeromem " << fn.vars.[<i32>st.varId].name.view()
+            }
+            case IrStmtTag.ScopeEnter => { out << "scope.enter " << st.scopeId }
+            case IrStmtTag.ScopeExit => { out << "scope.exit " << st.scopeId }
+            case IrStmtTag.Branch => {
+                out << "goto " << fn.blocks.[<i32>st.target].name.view()
+            }
+            case IrStmtTag.BranchIf => {
+                out << "if "
+                dumpExpr(out, &fn.exprs, &fn.vars, st.cond)
+                out << " goto " << fn.blocks.[<i32>st.target].name.view()
+                out << " else goto " << fn.blocks.[<i32>st.falseTarget].name.view()
+            }
+            case IrStmtTag.Switch => {
+                out << "switch "
+                dumpExpr(out, &fn.exprs, &fn.vars, st.cond)
+                out << " { "
+                for (const c, _: st.cases) {
+                    out << c.value << " -> " << fn.blocks.[<i32>c.target].name.view() << ", "
+                }
+                out << "else -> " << fn.blocks.[<i32>st.target].name.view() << " }"
+            }
+            case IrStmtTag.Return => {
+                out << "return"
+                if st.retVal != NO_IR_ID {
+                    out << " "
+                    dumpExpr(out, &fn.exprs, &fn.vars, st.retVal)
+                }
+            }
+            case IrStmtTag.Unreachable => { out << "unreachable" }
+            case IrStmtTag.InlineAsm => { out << "asm \"" << st.asmText.view() << "\"" }
+        }
+    }
+
+    @private
+    const func dumpExpr(out: &String, exprs: &const Vector[IrExpr], vars: &const Vector[IrVar], id: IrExprId): void {
+        if id == NO_IR_ID || <u64>id >= exprs.size() { out << "<none>"; return }
+        var e = &exprs.[<i32>id]
+        switch (e.tag) {
+            case IrExprTag.NullConst => out << "null"
+            case IrExprTag.BoolConst => out << (e.boolVal ? "true" : "false")
+            case IrExprTag.CharConst => out << "'" << <char><u8>e.uintVal << "'"
+            case IrExprTag.IntConst => out << e.intVal
+            case IrExprTag.UIntConst => out << e.uintVal
+            case IrExprTag.FloatConst => out << e.floatVal
+            case IrExprTag.StringConst => out << "\"" << e.strVal.view() << "\""
+            case IrExprTag.ArrayConst => {
+                out << "["
+                var i = 0.u64
+                while i < e.args.size() {
+                    if i > 0 { out << ", " }
+                    dumpExpr(out, exprs, vars, e.args.[<i32>i])
+                    i += 1
+                }
+                out << "]"
+            }
+            case IrExprTag.StructConst => {
+                var ty = types.formatType(e.typeId)
+                out << ty.view() << "{"
+                var i = 0.u64
+                while i < e.args.size() {
+                    if i > 0 { out << ", " }
+                    dumpExpr(out, exprs, vars, e.args.[<i32>i])
+                    i += 1
+                }
+                out << "}"
+            }
+            case IrExprTag.VarRef => {
+                if <u64>e.varId < vars.size() { out << vars.[<i32>e.varId].name.view() }
+                else { out << "v" << e.varId }
+            }
+            case IrExprTag.GlobalRef => out << globals.[<i32>e.globalId].name.view()
+            case IrExprTag.FuncRef => out << funcs.[<i32>e.funcId].name.view()
+            case IrExprTag.Member => {
+                dumpExpr(out, exprs, vars, e.lhs)
+                out << "." << e.memberName.view()
+            }
+            case IrExprTag.Index => {
+                dumpExpr(out, exprs, vars, e.lhs)
+                out << "["
+                dumpExpr(out, exprs, vars, e.rhs)
+                out << "]"
+            }
+            case IrExprTag.Cast => {
+                var ty = types.formatType(e.typeId)
+                out << "("
+                dumpExpr(out, exprs, vars, e.lhs)
+                out << " as " << ty.view() << ")"
+            }
+            case IrExprTag.Unary => {
+                out << unaryOpStr(e.uop)
+                dumpExpr(out, exprs, vars, e.lhs)
+            }
+            case IrExprTag.Binary => {
+                dumpExpr(out, exprs, vars, e.lhs)
+                out << " " << binaryOpStr(e.bop) << " "
+                dumpExpr(out, exprs, vars, e.rhs)
+            }
+            case IrExprTag.Call => {
+                dumpExpr(out, exprs, vars, e.lhs)
+                out << "("
+                var i = 0.u64
+                while i < e.args.size() {
+                    if i > 0 { out << ", " }
+                    dumpExpr(out, exprs, vars, e.args.[<i32>i])
+                    i += 1
+                }
+                out << ")"
+            }
+            case IrExprTag.AddrOf => {
+                out << "&"
+                dumpExpr(out, exprs, vars, e.lhs)
+            }
+            case IrExprTag.Deref => {
+                out << "*"
+                dumpExpr(out, exprs, vars, e.lhs)
+            }
+            case IrExprTag.Malloc => {
+                var ty = types.formatType(e.elemType)
+                out << "malloc(" << ty.view() << ")"
+            }
+            case IrExprTag.Alloca => {
+                var ty = types.formatType(e.elemType)
+                out << "alloca(" << ty.view() << ")"
+            }
+            case IrExprTag.Sizeof => {
+                var ty = types.formatType(e.elemType)
+                out << "sizeof(" << ty.view() << ")"
+            }
+            case IrExprTag.Copy => {
+                out << "copy "
+                dumpExpr(out, exprs, vars, e.lhs)
+            }
+            case IrExprTag.Move => {
+                out << "&&"
+                dumpExpr(out, exprs, vars, e.lhs)
+            }
+        }
+    }
+}
+
+func unaryOpStr(op: IrUnaryOp): strview {
+    switch (op) {
+        case IrUnaryOp.Neg => return strview("-")
+        case IrUnaryOp.Pos => return strview("+")
+        case IrUnaryOp.LNot => return strview("!")
+        case IrUnaryOp.BNot => return strview("~")
+        case IrUnaryOp.PreInc => return strview("++")
+        case IrUnaryOp.PreDec => return strview("--")
+        case IrUnaryOp.PostInc => return strview("post++")
+        case IrUnaryOp.PostDec => return strview("post--")
+    }
+    return strview("?")
+}
+
+func binaryOpStr(op: IrBinaryOp): strview {
+    switch (op) {
+        case IrBinaryOp.Add => return strview("+")
+        case IrBinaryOp.Sub => return strview("-")
+        case IrBinaryOp.Mul => return strview("*")
+        case IrBinaryOp.Div => return strview("/")
+        case IrBinaryOp.Mod => return strview("%")
+        case IrBinaryOp.Shl => return strview("<<")
+        case IrBinaryOp.Shr => return strview(">>")
+        case IrBinaryOp.BAnd => return strview("&")
+        case IrBinaryOp.BOr => return strview("|")
+        case IrBinaryOp.BXor => return strview("^")
+        case IrBinaryOp.Eq => return strview("==")
+        case IrBinaryOp.Neq => return strview("!=")
+        case IrBinaryOp.Lt => return strview("<")
+        case IrBinaryOp.Leq => return strview("<=")
+        case IrBinaryOp.Gt => return strview(">")
+        case IrBinaryOp.Geq => return strview(">=")
+        case IrBinaryOp.LAnd => return strview("&&")
+        case IrBinaryOp.LOr => return strview("||")
+    }
+    return strview("?")
+}
+
+// ====================================================================== tests
+
+test "IrModule constructs basic blocks, locals, branches, and dumps readable IR" {
+    var mod = IrModule(strview("demo"))
+    var fid = mod.addFunction(strview("add_one"), mod.types.tI32)
+    var fn = mod.getFunction(fid)
+    var p = fn.addParam(strview("x"), mod.types.tI32)
+    var entry = fn.addBlock(strview("entry"))
+    var exitBB = fn.addBlock(strview("exit"))
+    fn.entryBlock = entry
+    fn.exitBlock = exitBB
+
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: 0})
+    var resVar = fn.addLocal(strview("res"), mod.types.tI32, 0)
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.VarDecl, varId: resVar, scopeId: 0})
+    var resRef = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: mod.types.tI32, varId: resVar})
+    var pRef = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: mod.types.tI32, varId: p})
+    var one = fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tI32, intVal: 1})
+    var sum = fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: mod.types.tI32, bop: IrBinaryOp.Add, lhs: pRef, rhs: one})
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Assign, lhs: resRef, rhs: sum})
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Branch, target: exitBB})
+
+    fn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: 0})
+    var retRef = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: mod.types.tI32, varId: resVar})
+    fn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.Return, retVal: retRef})
+
+    var dumped = mod.dump()
+    var expected = strview("""func add_one(x: i32): i32 {
+entry:
+  scope.enter 0
+  var res: i32
+  res = x + 1
+  goto exit
+exit:
+  scope.exit 0
+  return res
+}
+""")
+    ok!(dumped.view() == expected)
+}

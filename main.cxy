@@ -1,17 +1,21 @@
 // cxy-cxy developer CLI (P1-P5): syntax, queries, type-checking, and LSP server.
 
-import { readAll } from "stdlib/os.cxy"
+import { readAll, execvp } from "stdlib/os.cxy"
 import "stdlib/coro.cxy"
 import { Vector } from "stdlib/vector.cxy"
 import { RootCommand, Command, Flag, PositionalArg } from "stdlib/args.cxy"
+import "unistd.h" as unistd
 import { Diagnostics } from "./src/base/diagnostics.cxy"
 import { LineIndex, LineCol } from "./src/base/text.cxy"
 import { Token, tokenize } from "./src/syntax/lexer.cxy"
 import { parse } from "./src/syntax/grammar.cxy"
 import { SyntaxTree } from "./src/syntax/tree.cxy"
 import { CompilerDb } from "./src/engine/db.cxy"
+import { joinPath } from "./src/engine/vfs.cxy"
 import { gotoDefinition } from "./src/sema/resolve.cxy"
 import { LspServer } from "./src/ide/lsp.cxy"
+import { lowerProgram } from "./src/ir/lower.cxy"
+import { CEmitter, compileCToBinary } from "./src/codegen/c.cxy"
 
 func dumpTokens(path: string): !i32 {
     var text = readAll(path)
@@ -299,6 +303,78 @@ func checkTypesCmd(filesArg: &const Vector[strview], stdlibDir: strview): !i32 {
     return totalErrors == 0 ? 0 : 1
 }
 
+func dumpIrCmd(path: strview, stdlibDir: strview): !i32 {
+    var db = CompilerDb()
+    if !stdlibDir.empty() { db.setStdlibDir(stdlibDir) }
+    var fid = db.openFile(path)
+    var diags = db.checkFile(fid)
+    if !diags.empty() {
+        var tree = db.parse(fid)
+        var lines = LineIndex(tree.text())
+        var d = 0.i32
+        while <u64>d < diags.size() {
+            println(path, ":", lines.lineCol(diags.[d].span.start), ": ", diags.[d])
+            d += 1
+        }
+        return 1
+    }
+    var mod = lowerProgram(db, fid)
+    print(mod.dump())
+    return 0
+}
+
+func emitCCmd(path: strview, stdlibDir: strview): !i32 {
+    var db = CompilerDb()
+    if !stdlibDir.empty() { db.setStdlibDir(stdlibDir) }
+    var fid = db.openFile(path)
+    var diags = db.checkFile(fid)
+    if !diags.empty() { return 1 }
+    var mod = lowerProgram(db, fid)
+    var rtDir = stdlibDir.empty() ? String("../cxy/src/cxy/runtime") : joinPath(stdlibDir, strview("runtime"))
+    var emitter = CEmitter(mod, rtDir.view())
+    print(emitter.emit())
+    return 0
+}
+
+func buildCmd(path: strview, outputPath: strview, stdlibDir: strview): !i32 {
+    var db = CompilerDb()
+    if !stdlibDir.empty() { db.setStdlibDir(stdlibDir) }
+    var fid = db.openFile(path)
+    var diags = db.checkFile(fid)
+    if !diags.empty() {
+        var tree = db.parse(fid)
+        var lines = LineIndex(tree.text())
+        var d = 0.i32
+        while <u64>d < diags.size() {
+            println(path, ":", lines.lineCol(diags.[d].span.start), ": ", diags.[d])
+            d += 1
+        }
+        return 1
+    }
+    var mod = lowerProgram(db, fid)
+    var rtDir = stdlibDir.empty() ? String("../cxy/src/cxy/runtime") : joinPath(stdlibDir, strview("runtime"))
+    var emitter = CEmitter(mod, rtDir.view())
+    var cSrc = emitter.emit()
+    var cPath = f"{outputPath}.c"
+    compileCToBinary(cSrc.view(), cPath.view(), outputPath, &mod.linkLibs)
+    return 0
+}
+
+func runCmd(path: strview, stdlibDir: strview): !i32 {
+    var binPath = strview("/tmp/cxy_run_bin")
+    var cPath = strview("/tmp/cxy_run_bin.c")
+    var rc = buildCmd(path, binPath, stdlibDir)
+    if rc != 0 { return rc }
+    var argv: [string, 2] = ["/tmp/cxy_run_bin", null]
+    var proc = execvp("/tmp/cxy_run_bin", slice!(argv, 2))
+    var out = proc.stdout().readAsync() catch String("")
+    print(out)
+    var exitCode = proc.wait()
+    unistd.unlink("/tmp/cxy_run_bin" !: ^const char)
+    unistd.unlink("/tmp/cxy_run_bin.c" !: ^const char)
+    return exitCode
+}
+
 func main(args: [string]): i32 {
     var root = RootCommand("cxy-cxy", "Self-hosted Cxy compiler developer CLI")
 
@@ -407,6 +483,53 @@ func main(args: [string]): i32 {
         return srv.runStdio()
     })
     root.addCommand(&&lspCmd) catch discard
+
+    var dumpIrCmdObj = Command("dump-ir", "Lower a Cxy file and print IR")
+    dumpIrCmdObj.addArg(PositionalArg("file", "Input Cxy source file", true)) catch discard
+    dumpIrCmdObj.setAction((cmd: &Command): i32 => {
+        var stdDir = cmd.flagValues.getString("stdlib".s)
+        return dumpIrCmd(@copy cmd.args.[0], stdDir) catch {
+            println("error: ", ex!.what())
+            1
+        }
+    })
+    root.addCommand(&&dumpIrCmdObj) catch discard
+
+    var emitCCmdObj = Command("emit-c", "Lower a Cxy file and print generated C")
+    emitCCmdObj.addArg(PositionalArg("file", "Input Cxy source file", true)) catch discard
+    emitCCmdObj.setAction((cmd: &Command): i32 => {
+        var stdDir = cmd.flagValues.getString("stdlib".s)
+        return emitCCmd(@copy cmd.args.[0], stdDir) catch {
+            println("error: ", ex!.what())
+            1
+        }
+    })
+    root.addCommand(&&emitCCmdObj) catch discard
+
+    var buildCmdObj = Command("build", "Compile a Cxy file to a native binary")
+    var outFlag = Flag("output", 'o', "Output binary path", "a.out".s)
+    buildCmdObj.addFlag(&&outFlag) catch discard
+    buildCmdObj.addArg(PositionalArg("file", "Input Cxy source file", true)) catch discard
+    buildCmdObj.setAction((cmd: &Command): i32 => {
+        var stdDir = cmd.flagValues.getString("stdlib".s)
+        var outPath = cmd.flagValues.getString("output".s)
+        return buildCmd(@copy cmd.args.[0], outPath, stdDir) catch {
+            println("error: ", ex!.what())
+            1
+        }
+    })
+    root.addCommand(&&buildCmdObj) catch discard
+
+    var runCmdObj = Command("run", "Compile and execute a Cxy file")
+    runCmdObj.addArg(PositionalArg("file", "Input Cxy source file", true)) catch discard
+    runCmdObj.setAction((cmd: &Command): i32 => {
+        var stdDir = cmd.flagValues.getString("stdlib".s)
+        return runCmd(@copy cmd.args.[0], stdDir) catch {
+            println("error: ", ex!.what())
+            1
+        }
+    })
+    root.addCommand(&&runCmdObj) catch discard
 
     var restStrings = Vector[string]()
     var idx = 1.u64
