@@ -1,0 +1,2246 @@
+module grammar
+
+// Cxy grammar over the event parser. Ported from stage0 `parser.c` (function names
+// match where possible) with the same lookahead decisions, but:
+//   - parse-time work (imports, plugins, `##if`, test skipping) is never done,
+//     everything is kept in the tree
+//   - errors never abort: missing pieces are reported and parsing continues
+//   - `##if` and a `## name: T` define are told apart by lookahead, not by position
+
+import { Vector } from "stdlib/vector.cxy"
+import { Diagnostics } from "../base/diagnostics.cxy"
+import { SyntaxKind, isPrimitiveType } from "./kinds.cxy"
+import { Token, tokenize } from "./lexer.cxy"
+import { Parser, buildTree } from "./parser.cxy"
+import { SyntaxTree } from "./tree.cxy"
+
+const NONE: u32 = 0xFFFFFFFF.u32
+const MAX_PREC: i32 = 15
+
+// Lex, parse and build the tree of one file
+pub func parse(text: String): SyntaxTree {
+    var diags = Diagnostics()
+    var tokens = tokenize(text.view(), diags)
+    var p = Parser(text.view(), tokens, diags)
+    sourceFile(p)
+    return buildTree(&&text, p, diags)
+}
+
+// Parses `text` as a single expression (tests and tools)
+pub func parseExpressionText(text: String): SyntaxTree {
+    var diags = Diagnostics()
+    var tokens = tokenize(text.view(), diags)
+    var p = Parser(text.view(), tokens, diags)
+    var m = p.start()
+    expression(p, true)
+    while !p.atEof() {
+        p.errorAndBump(String("unexpected token after expression"))
+    }
+    p.complete(m, SyntaxKind.SourceFile)
+    return buildTree(&&text, p, diags)
+}
+
+// ====================================================================== helpers
+
+// Where items are parsed: decides which item starts and comptime bodies are valid
+enum Ctx : u8 {
+    TopLevel,
+    Member,
+    InterfaceMember,
+    Case,
+    MatchCase,
+    TestBody
+}
+
+func atClosing(p: Parser): bool {
+    switch (p.current()) {
+        case SyntaxKind.RBrace, SyntaxKind.RParen, SyntaxKind.RBracket,
+             SyntaxKind.Semicolon, SyntaxKind.Eof => return true
+        ... => return false
+    }
+    return false
+}
+
+// `name` or a missing-name error
+func name(p: Parser): bool {
+    return p.expect(SyntaxKind.Ident)
+}
+
+// Comma separated `item`s until `close` (not consumed); trailing comma allowed
+func commaList(p: Parser, close: SyntaxKind, item: func(p: Parser) -> u32): void {
+    while !p.at(close) && !p.atEof() {
+        var before = p.position()
+        item(p)
+        if !p.eat(SyntaxKind.Comma) {
+            break
+        }
+        p.ensureProgress(before)
+    }
+}
+
+func isAssignOp(k: SyntaxKind): bool {
+    switch (k) {
+        case SyntaxKind.Assign, SyntaxKind.PlusEqual, SyntaxKind.MinusEqual,
+             SyntaxKind.MultEqual, SyntaxKind.DivEqual, SyntaxKind.ModEqual,
+             SyntaxKind.BAndEqual, SyntaxKind.BOrEqual, SyntaxKind.BXorEqual,
+             SyntaxKind.ShlEqual, SyntaxKind.ShrEqual => return true
+        ... => return false
+    }
+    return false
+}
+
+// stage0 operator.h precedences: smaller binds tighter; -1 = not binary
+func binaryPrec(k: SyntaxKind): i32 {
+    switch (k) {
+        case SyntaxKind.Mult, SyntaxKind.Div, SyntaxKind.Mod => return 2
+        case SyntaxKind.Plus, SyntaxKind.Minus => return 3
+        case SyntaxKind.Shl, SyntaxKind.Shr => return 4
+        case SyntaxKind.Greater, SyntaxKind.Less,
+             SyntaxKind.GreaterEqual, SyntaxKind.LessEqual => return 5
+        case SyntaxKind.Equal, SyntaxKind.NotEqual, SyntaxKind.KwIs => return 6
+        case SyntaxKind.BAnd => return 7
+        case SyntaxKind.BXor => return 8
+        case SyntaxKind.BOr => return 9
+        case SyntaxKind.LAnd => return 11
+        case SyntaxKind.LOr => return 12
+        case SyntaxKind.KwCatch, SyntaxKind.Coalesce => return 13
+        case SyntaxKind.DotDot => return 14
+        ... => return -1
+    }
+    return -1
+}
+
+func isPrefixOp(k: SyntaxKind): bool {
+    switch (k) {
+        case SyntaxKind.MinusMinus, SyntaxKind.PlusPlus, SyntaxKind.Minus,
+             SyntaxKind.Plus, SyntaxKind.Mult, SyntaxKind.LNot, SyntaxKind.BNot,
+             SyntaxKind.BAnd, SyntaxKind.LAnd, SyntaxKind.Elipsis,
+             SyntaxKind.KwAwait, SyntaxKind.KwDelete, SyntaxKind.KwPtrof => return true
+        ... => return false
+    }
+    return false
+}
+
+// stage0 isEndOfStmt
+func isEndOfStmt(p: Parser): bool {
+    switch (p.current()) {
+        case SyntaxKind.Eof, SyntaxKind.Semicolon, SyntaxKind.KwAsync,
+             SyntaxKind.KwVar, SyntaxKind.KwWhile, SyntaxKind.KwFor,
+             SyntaxKind.LBrace, SyntaxKind.RBrace, SyntaxKind.KwConst,
+             SyntaxKind.KwIf, SyntaxKind.KwElse, SyntaxKind.KwSwitch,
+             SyntaxKind.KwMatch, SyntaxKind.KwBreak, SyntaxKind.KwContinue,
+             SyntaxKind.KwDefer, SyntaxKind.KwReturn, SyntaxKind.KwDelete,
+             SyntaxKind.KwRaise => return true
+        case SyntaxKind.Hash => {
+            var n = p.nth(1)
+            return n == SyntaxKind.KwIf || n == SyntaxKind.KwFor || n == SyntaxKind.KwVar
+        }
+        ... => return false
+    }
+    return false
+}
+
+// stage0 isConditionContinuation: `(a) + b {` keeps parsing after the parens
+func isConditionContinuation(p: Parser): bool {
+    switch (p.current()) {
+        case SyntaxKind.Dot, SyntaxKind.OptionalDot, SyntaxKind.BAndDot,
+             SyntaxKind.DotLBracket, SyntaxKind.KwAs, SyntaxKind.BangColon,
+             SyntaxKind.Question, SyntaxKind.Equal, SyntaxKind.NotEqual,
+             SyntaxKind.Less, SyntaxKind.LessEqual, SyntaxKind.Greater,
+             SyntaxKind.GreaterEqual, SyntaxKind.LAnd, SyntaxKind.LOr,
+             SyntaxKind.Plus, SyntaxKind.Minus, SyntaxKind.Div, SyntaxKind.Mod,
+             SyntaxKind.Shl, SyntaxKind.Shr, SyntaxKind.BOr, SyntaxKind.BXor,
+             SyntaxKind.KwIs => return true
+        case SyntaxKind.LNot => return p.nthAt(1, SyntaxKind.KwAs)
+        ... => return false
+    }
+    return false
+}
+
+func isLiteralToken(k: SyntaxKind): bool {
+    switch (k) {
+        case SyntaxKind.KwNull, SyntaxKind.KwTrue, SyntaxKind.KwFalse,
+             SyntaxKind.CharLiteral, SyntaxKind.IntLiteral,
+             SyntaxKind.FloatLiteral, SyntaxKind.StringLiteral => return true
+        ... => return false
+    }
+    return false
+}
+
+// ====================================================================== attributes
+
+// (`@` (`[` attr, ... `]` | attr))*
+func attributes(p: Parser): u32 {
+    var m = p.start()
+    while p.at(SyntaxKind.At) {
+        var before = p.position()
+        p.bump()
+        if p.eat(SyntaxKind.LBracket) {
+            commaList(p, SyntaxKind.RBracket, attribute)
+            p.expect(SyntaxKind.RBracket)
+        } else {
+            attribute(p)
+        }
+        p.ensureProgress(before)
+    }
+    return p.complete(m, SyntaxKind.AttributeList)
+}
+
+// name[::action] | name(args)
+func attribute(p: Parser): u32 {
+    var m = p.start()
+    name(p)
+    if p.eat(SyntaxKind.DColon) {
+        name(p)
+        return p.complete(m, SyntaxKind.Attribute)
+    }
+    if p.at(SyntaxKind.LParen) {
+        var args = p.start()
+        p.bump()
+        var isKvp = p.at(SyntaxKind.Ident)
+        while !p.at(SyntaxKind.RParen) && !p.atEof() {
+            var before = p.position()
+            var arg = p.start()
+            var needValue = true
+            if isKvp {
+                name(p)
+                needValue = p.eat(SyntaxKind.Colon)
+            }
+            if needValue {
+                attributeValue(p)
+            }
+            p.complete(arg, SyntaxKind.AttributeArg)
+            p.eat(SyntaxKind.Comma)
+            p.ensureProgress(before)
+        }
+        p.expect(SyntaxKind.RParen)
+        p.complete(args, SyntaxKind.AttributeArgList)
+    }
+    return p.complete(m, SyntaxKind.Attribute)
+}
+
+func attributeValue(p: Parser): void {
+    var k = p.current()
+    if k == SyntaxKind.KwTrue || k == SyntaxKind.KwFalse || k == SyntaxKind.CharLiteral ||
+       k == SyntaxKind.IntLiteral || k == SyntaxKind.FloatLiteral || k == SyntaxKind.StringLiteral {
+        literal(p)
+        return
+    }
+    if (k == SyntaxKind.Plus || k == SyntaxKind.Minus) &&
+       (p.nthAt(1, SyntaxKind.IntLiteral) || p.nthAt(1, SyntaxKind.FloatLiteral)) {
+        var m = p.start()
+        p.bump()
+        literal(p)
+        p.complete(m, SyntaxKind.PrefixExpr)
+        return
+    }
+    p.error(String("expected a string/float/int/char/bool literal"))
+}
+
+// ====================================================================== types
+
+// T (`|` T)*
+func parseType(p: Parser): u32 {
+    var m = p.start()
+    var first = typeImpl(p, true)
+    if !p.at(SyntaxKind.BOr) {
+        p.abandon(m)
+        return first
+    }
+    while p.eat(SyntaxKind.BOr) {
+        var before = p.position()
+        typeImpl(p, true)
+        p.ensureProgress(before)
+    }
+    return p.complete(m, SyntaxKind.UnionType)
+}
+
+func typeImpl(p: Parser, allowOptional: bool): u32 {
+    var m = p.start()
+    var isConst = p.eat(SyntaxKind.KwConst)
+    var k = p.current()
+    var inner = NONE
+    if isPrimitiveType(k) {
+        var t = p.start()
+        p.bump()
+        inner = p.complete(t, SyntaxKind.PrimitiveType)
+    } else {
+        switch (k) {
+            case SyntaxKind.Ident, SyntaxKind.KwThisClass => inner = path(p, false, SyntaxKind.PathType)
+            case SyntaxKind.KwModule => {
+                var t = p.start()
+                p.bump()
+                p.expect(SyntaxKind.Dot)
+                path(p, false, SyntaxKind.PathType)
+                inner = p.complete(t, SyntaxKind.PathType)
+            }
+            case SyntaxKind.LParen => inner = tupleType(p)
+            case SyntaxKind.LBracket => inner = arrayType(p)
+            case SyntaxKind.KwAsync, SyntaxKind.KwFunc => inner = funcType(p)
+            case SyntaxKind.BXor => inner = wrapType(p, SyntaxKind.PointerType)
+            case SyntaxKind.BAnd => {
+                var t = p.start()
+                p.bump()
+                p.eat(SyntaxKind.KwConst)
+                typeImpl(p, false)
+                inner = p.complete(t, SyntaxKind.ReferenceType)
+            }
+            case SyntaxKind.LNot => {
+                inner = wrapType(p, SyntaxKind.ResultType)
+                return finishTypeImpl(p, m, isConst, inner, false)
+            }
+            case SyntaxKind.KwVoid, SyntaxKind.KwString, SyntaxKind.KwAuto => {
+                var t = p.start()
+                p.bump()
+                inner = p.complete(t, SyntaxKind.PrimitiveType)
+            }
+            case SyntaxKind.AtWeak => inner = wrapType(p, SyntaxKind.WeakType)
+            case SyntaxKind.Substitute => inner = substitute(p)
+            case SyntaxKind.Quote => inner = xformType(p)
+            ... => {
+                p.abandon(m)
+                p.error(f"expected a type, got '{k}'")
+                return NONE
+            }
+        }
+    }
+    return finishTypeImpl(p, m, isConst, inner, allowOptional)
+}
+
+func finishTypeImpl(p: Parser, m: u32, isConst: bool, inner: u32, allowOptional: bool): u32 {
+    var result = inner
+    if isConst {
+        result = p.complete(m, SyntaxKind.ConstType)
+    } else {
+        p.abandon(m)
+    }
+    if allowOptional && p.at(SyntaxKind.Question) && result != NONE {
+        var o = p.precede(result)
+        p.bump()
+        result = p.complete(o, SyntaxKind.OptionalType)
+    }
+    return result
+}
+
+// `^T`, `!T`, `@weak T`
+func wrapType(p: Parser, kind: SyntaxKind): u32 {
+    var m = p.start()
+    p.bump()
+    typeImpl(p, false)
+    return p.complete(m, kind)
+}
+
+func tupleTypeElement(p: Parser): u32 {
+    if p.at(SyntaxKind.Elipsis) {
+        var m = p.start()
+        p.bump()
+        parseType(p)
+        return p.complete(m, SyntaxKind.SpreadExpr)
+    }
+    return parseType(p)
+}
+
+func tupleType(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    commaList(p, SyntaxKind.RParen, tupleTypeElement)
+    p.expect(SyntaxKind.RParen)
+    return p.complete(m, SyntaxKind.TupleType)
+}
+
+// [T] | [T, N]
+func arrayType(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    parseType(p)
+    if p.eat(SyntaxKind.Comma) {
+        expression(p, false)
+    }
+    p.expect(SyntaxKind.RBracket)
+    return p.complete(m, SyntaxKind.ArrayType)
+}
+
+// [async] func[G](params) -> R
+func funcType(p: Parser): u32 {
+    var m = p.start()
+    p.eat(SyntaxKind.KwAsync)
+    p.expect(SyntaxKind.KwFunc)
+    if p.at(SyntaxKind.LBracket) {
+        genericParams(p, true)
+    }
+    var params = p.start()
+    p.expect(SyntaxKind.LParen)
+    commaList(p, SyntaxKind.RParen, funcTypeParam)
+    p.expect(SyntaxKind.RParen)
+    p.complete(params, SyntaxKind.ParamList)
+    p.expect(SyntaxKind.ThinArrow)
+    retType(p)
+    return p.complete(m, SyntaxKind.FuncType)
+}
+
+func funcTypeParam(p: Parser): u32 {
+    var m = p.start()
+    if p.at(SyntaxKind.At) {
+        attributes(p)
+    }
+    p.eat(SyntaxKind.Elipsis)
+    if p.at(SyntaxKind.Ident) && p.nthAt(1, SyntaxKind.Colon) {
+        p.bump()
+        p.bump()
+    }
+    p.eat(SyntaxKind.KwConst)
+    parseType(p)
+    if p.eat(SyntaxKind.Assign) {
+        expression(p, true)
+    }
+    return p.complete(m, SyntaxKind.Param)
+}
+
+// [!]T
+func retType(p: Parser): u32 {
+    var m = p.start()
+    p.eat(SyntaxKind.LNot)
+    parseType(p)
+    return p.complete(m, SyntaxKind.RetType)
+}
+
+// `[ [...]Name[: Constraint | ...][= Default], ... ]`
+func genericParams(p: Parser, isFunc: bool): u32 {
+    var m = p.start()
+    p.bump()
+    while !p.at(SyntaxKind.RBracket) && !p.atEof() {
+        var before = p.position()
+        var g = p.start()
+        if !isFunc {
+            p.eat(SyntaxKind.Elipsis)
+        }
+        name(p)
+        if p.eat(SyntaxKind.Colon) {
+            path(p, false, SyntaxKind.PathType)
+            while p.eat(SyntaxKind.BOr) {
+                path(p, false, SyntaxKind.PathType)
+            }
+        }
+        if p.eat(SyntaxKind.Assign) {
+            path(p, false, SyntaxKind.PathType)
+        }
+        p.complete(g, SyntaxKind.GenericParam)
+        if !p.eat(SyntaxKind.Comma) {
+            break
+        }
+        p.ensureProgress(before)
+    }
+    p.expect(SyntaxKind.RBracket)
+    return p.complete(m, SyntaxKind.GenericParamList)
+}
+
+// `#T as t[, u] => X[, cond]#`  (stage0 xFormType)
+func xformType(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    parseType(p)
+    p.expect(SyntaxKind.KwAs)
+    name(p)
+    if p.eat(SyntaxKind.Comma) {
+        name(p)
+    }
+    p.expect(SyntaxKind.FatArrow)
+    parseType(p)
+    if p.eat(SyntaxKind.Comma) {
+        expression(p, false)
+    }
+    p.expect(SyntaxKind.Quote)
+    return p.complete(m, SyntaxKind.XformType)
+}
+
+// ====================================================================== paths
+
+// a[G].b[G]... ; `one` stops after the first segment.
+// `ident!` is a macro call everywhere, types included (stage0 parsePath)
+func path(p: Parser, one: bool, kind: SyntaxKind): u32 {
+    if p.at(SyntaxKind.Ident) && p.nthAt(1, SyntaxKind.LNot) && !p.nthAt(2, SyntaxKind.KwAs) {
+        var callee = p.start()
+        var seg = p.start()
+        p.bump()
+        p.complete(seg, SyntaxKind.PathSegment)
+        var c = p.complete(callee, SyntaxKind.PathExpr)
+        var m = p.precede(c)
+        p.bump()
+        macroArgs(p)
+        return p.complete(m, SyntaxKind.MacroCallExpr)
+    }
+    var m = p.start()
+    while true {
+        var seg = p.start()
+        var k = p.current()
+        if k == SyntaxKind.Ident || k == SyntaxKind.KwThis ||
+           k == SyntaxKind.KwThisClass || k == SyntaxKind.KwSuper {
+            p.bump()
+        } else {
+            p.error(String("expected an identifier or the keywords 'this' / 'super'"))
+        }
+        if p.at(SyntaxKind.LBracket) {
+            genericArgs(p)
+        }
+        p.complete(seg, SyntaxKind.PathSegment)
+        if one || !p.at(SyntaxKind.Dot) || !p.nthAt(1, SyntaxKind.Ident) {
+            break
+        }
+        p.bump()
+    }
+    return p.complete(m, kind)
+}
+
+func genericArg(p: Parser): u32 {
+    var m = p.start()
+    var spread = p.eat(SyntaxKind.Elipsis)
+    var k = p.current()
+    if k == SyntaxKind.IntLiteral || k == SyntaxKind.FloatLiteral || k == SyntaxKind.StringLiteral {
+        literal(p)
+    } else {
+        parseType(p)
+    }
+    if spread {
+        return p.complete(m, SyntaxKind.SpreadExpr)
+    }
+    p.abandon(m)
+    return NONE
+}
+
+func genericArgs(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    commaList(p, SyntaxKind.RBracket, genericArg)
+    p.expect(SyntaxKind.RBracket)
+    return p.complete(m, SyntaxKind.GenericArgList)
+}
+
+// ====================================================================== expressions
+
+// [attrs] ternary   (stage0 expression)
+func expression(p: Parser, allowStructs: bool): u32 {
+    if p.at(SyntaxKind.At) && p.nthAt(1, SyntaxKind.KwAsync) {
+        return asyncTask(p)
+    }
+    if p.at(SyntaxKind.At) {
+        var m = p.start()
+        attributes(p)
+        ternary(p, allowStructs)
+        return p.complete(m, SyntaxKind.AttributedExpr)
+    }
+    return ternary(p, allowStructs)
+}
+
+func ternary(p: Parser, allowStructs: bool): u32 {
+    var cond = assign(p, allowStructs)
+    return ternaryFrom(p, cond, allowStructs)
+}
+
+func ternaryFrom(p: Parser, cond: u32, allowStructs: bool): u32 {
+    if !p.at(SyntaxKind.Question) || cond == NONE {
+        return cond
+    }
+    var m = p.precede(cond)
+    p.bump()
+    if !p.eat(SyntaxKind.Colon) {
+        ternary(p, allowStructs)
+        p.expect(SyntaxKind.Colon)
+    }
+    ternary(p, allowStructs)
+    return p.complete(m, SyntaxKind.TernaryExpr)
+}
+
+func assign(p: Parser, allowStructs: bool): u32 {
+    var lhs = castExpr(p, allowStructs)
+    if isAssignOp(p.current()) && lhs != NONE {
+        var m = p.precede(lhs)
+        p.bump()
+        ternary(p, allowStructs)
+        return p.complete(m, SyntaxKind.AssignExpr)
+    }
+    return binary(p, lhs, MAX_PREC, allowStructs)
+}
+
+func binary(p: Parser, lhsIn: u32, prec: i32, allowStructs: bool): u32 {
+    var lhs = lhsIn
+    if lhs == NONE {
+        lhs = castExpr(p, allowStructs)
+    }
+    while !p.atEof() && lhs != NONE {
+        var k = p.current()
+        // `- func` starts a private member function, not a subtraction
+        if k == SyntaxKind.Minus && p.nthAt(1, SyntaxKind.KwFunc) {
+            break
+        }
+        var next = binaryPrec(k)
+        if next < 0 || next >= prec {
+            break
+        }
+        var m = p.precede(lhs)
+        p.bump()
+        if k == SyntaxKind.KwCatch {
+            if p.eat(SyntaxKind.KwAs) {
+                name(p)
+            }
+            if p.at(SyntaxKind.KwDiscard) {
+                p.bump()
+            } else if p.at(SyntaxKind.LBrace) {
+                block(p)
+            } else {
+                binary(p, NONE, next, allowStructs)
+            }
+            lhs = p.complete(m, SyntaxKind.CatchExpr)
+            continue
+        }
+        if !(k == SyntaxKind.DotDot && p.at(SyntaxKind.RBracket)) {
+            var rightPrec = next
+            if k == SyntaxKind.Coalesce {
+                rightPrec = next + 1
+            }
+            binary(p, NONE, rightPrec, allowStructs)
+        }
+        lhs = p.complete(m, SyntaxKind.BinaryExpr)
+    }
+    return lhs
+}
+
+func castExpr(p: Parser, allowStructs: bool): u32 {
+    return castFrom(p, prefix(p, allowStructs))
+}
+
+func castFrom(p: Parser, operand: u32): u32 {
+    var lhs = operand
+    while lhs != NONE {
+        var k = p.current()
+        if k == SyntaxKind.KwAs {
+            var m = p.precede(lhs)
+            p.bump()
+            parseType(p)
+            lhs = p.complete(m, SyntaxKind.CastExpr)
+        } else if k == SyntaxKind.LNot && p.nthAt(1, SyntaxKind.KwAs) {
+            var m = p.precede(lhs)
+            p.bump()
+            p.bump()
+            parseType(p)
+            lhs = p.complete(m, SyntaxKind.CastExpr)
+        } else if k == SyntaxKind.BangColon {
+            var m = p.precede(lhs)
+            p.bump()
+            parseType(p)
+            lhs = p.complete(m, SyntaxKind.TypedExpr)
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+func prefix(p: Parser, allowStructs: bool): u32 {
+    var k = p.current()
+    if k == SyntaxKind.Dot && p.nthAt(1, SyntaxKind.Ident) {
+        var m = p.start()
+        p.bump()
+        p.bump()
+        return postfixFrom(p, p.complete(m, SyntaxKind.ImplicitMemberExpr))
+    }
+    if k == SyntaxKind.KwDefined {
+        var m = p.start()
+        p.bump()
+        if p.eat(SyntaxKind.LParen) {
+            name(p)
+            p.expect(SyntaxKind.RParen)
+        } else {
+            name(p)
+        }
+        return p.complete(m, SyntaxKind.DefinedExpr)
+    }
+    if k == SyntaxKind.Colon {
+        var m = p.start()
+        p.bump()
+        name(p)
+        return p.complete(m, SyntaxKind.SymbolExpr)
+    }
+    if k == SyntaxKind.KwLaunch {
+        return launchExpr(p)
+    }
+    if k == SyntaxKind.AtCopy {
+        var m = p.start()
+        p.bump()
+        prefix(p, allowStructs)
+        return p.complete(m, SyntaxKind.CopyExpr)
+    }
+    if isPrefixOp(k) {
+        var m = p.start()
+        p.bump()
+        prefix(p, allowStructs)
+        return p.complete(m, SyntaxKind.PrefixExpr)
+    }
+    return postfixFrom(p, primary(p, allowStructs))
+}
+
+func postfixFrom(p: Parser, operand: u32): u32 {
+    var lhs = operand
+    while lhs != NONE {
+        var k = p.current()
+        switch (k) {
+            case SyntaxKind.PlusPlus, SyntaxKind.MinusMinus => {
+                var m = p.precede(lhs)
+                p.bump()
+                return p.complete(m, SyntaxKind.PostfixExpr)
+            }
+            case SyntaxKind.Dot, SyntaxKind.OptionalDot, SyntaxKind.BAndDot => lhs = member(p, lhs)
+            case SyntaxKind.DotLBracket => lhs = indexExpr(p, lhs)
+            case SyntaxKind.LNot => {
+                // `!as` is a bit cast, handled at the cast level
+                if p.nthAt(1, SyntaxKind.KwAs) {
+                    return lhs
+                }
+                var m = p.precede(lhs)
+                p.bump()
+                macroArgs(p)
+                lhs = p.complete(m, SyntaxKind.MacroCallExpr)
+            }
+            case SyntaxKind.LParen => {
+                var m = p.precede(lhs)
+                argList(p)
+                lhs = p.complete(m, SyntaxKind.CallExpr)
+            }
+            case SyntaxKind.DColon => {
+                var m = p.precede(lhs)
+                p.bump()
+                name(p)
+                if p.eat(SyntaxKind.LNot) || p.at(SyntaxKind.LParen) || p.at(SyntaxKind.LBrace) {
+                    macroArgs(p)
+                }
+                lhs = p.complete(m, SyntaxKind.PluginActionExpr)
+            }
+            ... => return lhs
+        }
+    }
+    return lhs
+}
+
+// `.x`, `?.x`, `&.x`, `.0`, `.#x`, `.\`attr`, `.#{e}`
+func member(p: Parser, operand: u32): u32 {
+    var m = p.precede(operand)
+    p.bump()
+    p.eat(SyntaxKind.Hash)
+    if p.eat(SyntaxKind.Quote) {
+        name(p)
+    } else if p.at(SyntaxKind.IntLiteral) {
+        p.bump()
+        if p.at(SyntaxKind.Quote) {
+            p.bump()
+            parseType(p)
+        }
+    } else if p.at(SyntaxKind.Substitute) {
+        substitute(p)
+    } else {
+        path(p, true, SyntaxKind.PathExpr)
+    }
+    return p.complete(m, SyntaxKind.MemberExpr)
+}
+
+// `.[i]`, `.[a..b]`, `.[..b]`, `.[a..]`
+func indexExpr(p: Parser, operand: u32): u32 {
+    var m = p.precede(operand)
+    p.bump()
+    if p.at(SyntaxKind.DotDot) {
+        var r = p.start()
+        p.bump()
+        if !p.at(SyntaxKind.RBracket) {
+            expression(p, false)
+        }
+        p.complete(r, SyntaxKind.RangeExpr)
+    } else {
+        expression(p, false)
+    }
+    p.expect(SyntaxKind.RBracket)
+    return p.complete(m, SyntaxKind.IndexExpr)
+}
+
+func callArg(p: Parser): u32 {
+    if p.at(SyntaxKind.Elipsis) {
+        var m = p.start()
+        p.bump()
+        expression(p, true)
+        return p.complete(m, SyntaxKind.SpreadExpr)
+    }
+    return expression(p, true)
+}
+
+func argList(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    commaList(p, SyntaxKind.RParen, callArg)
+    p.expect(SyntaxKind.RParen)
+    return p.complete(m, SyntaxKind.ArgList)
+}
+
+func expressionWithStructs(p: Parser): u32 => expression(p, true)
+
+// `(args)` then an optional `{ block }` argument
+func macroArgs(p: Parser): void {
+    if p.at(SyntaxKind.LParen) {
+        var m = p.start()
+        p.bump()
+        commaList(p, SyntaxKind.RParen, expressionWithStructs)
+        p.expect(SyntaxKind.RParen)
+        p.complete(m, SyntaxKind.ArgList)
+    }
+    if p.at(SyntaxKind.LBrace) {
+        block(p)
+    }
+}
+
+// Literal, then `.suffix` and/or `\`Type`
+func literal(p: Parser): u32 {
+    var k = p.current()
+    var m = p.start()
+    p.bump()
+    var lit = p.complete(m, SyntaxKind.Literal)
+    if p.at(SyntaxKind.Dot) && (isPrimitiveType(p.nth(1)) || p.nthAt(1, SyntaxKind.Ident)) {
+        var s = p.precede(lit)
+        p.bump()
+        p.bump()
+        lit = p.complete(s, SyntaxKind.SuffixExpr)
+    }
+    if p.at(SyntaxKind.Quote) && k != SyntaxKind.KwNull && k != SyntaxKind.KwTrue &&
+       k != SyntaxKind.KwFalse && k != SyntaxKind.StringLiteral {
+        var t = p.precede(lit)
+        p.bump()
+        parseType(p)
+        lit = p.complete(t, SyntaxKind.TypedExpr)
+    }
+    return lit
+}
+
+func fstring(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    while !p.at(SyntaxKind.FStringEnd) && !p.atEof() {
+        var before = p.position()
+        if p.at(SyntaxKind.FStringText) {
+            p.bump()
+        } else if p.eat(SyntaxKind.FStringExprOpen) {
+            expression(p, false)
+            p.expect(SyntaxKind.FStringExprClose)
+        } else {
+            break
+        }
+        p.ensureProgress(before)
+    }
+    p.expect(SyntaxKind.FStringEnd)
+    return p.complete(m, SyntaxKind.FStringExpr)
+}
+
+// stage0 maybeClosure: `(` starts a closure, not a group
+func maybeClosure(p: Parser): bool {
+    return (p.nthAt(1, SyntaxKind.At) && p.nthAt(2, SyntaxKind.Ident)) ||
+           (p.nthAt(1, SyntaxKind.Elipsis) && p.nthAt(2, SyntaxKind.Ident) && p.nthAt(2, SyntaxKind.Colon)) ||
+           (p.nthAt(1, SyntaxKind.Ident) && p.nthAt(2, SyntaxKind.Colon)) ||
+           (p.nthAt(1, SyntaxKind.RParen) &&
+            (p.nthAt(2, SyntaxKind.Colon) || p.nthAt(2, SyntaxKind.FatArrow)))
+}
+
+// `{}` or `{ x: ...`
+func maybeAnonymousStruct(p: Parser): bool {
+    return (p.nthAt(1, SyntaxKind.Ident) && p.nthAt(2, SyntaxKind.Colon)) ||
+           p.nthAt(1, SyntaxKind.RBrace)
+}
+
+func primary(p: Parser, allowStructs: bool): u32 {
+    var k = p.current()
+    if isLiteralToken(k) {
+        return literal(p)
+    }
+    switch (k) {
+        case SyntaxKind.KwIterator => return iteratorExpr(p)
+        case SyntaxKind.FStringStart => return fstring(p)
+        case SyntaxKind.LParen => {
+            if maybeClosure(p) {
+                return closure(p, NONE)
+            }
+            return parenExpr(p)
+        }
+        case SyntaxKind.LBrace => {
+            if maybeAnonymousStruct(p) {
+                return structExpr(p, NONE)
+            }
+            return block(p)
+        }
+        case SyntaxKind.LBracket => {
+            var m = p.start()
+            p.bump()
+            commaList(p, SyntaxKind.RBracket, expressionWithStructs)
+            p.expect(SyntaxKind.RBracket)
+            return p.complete(m, SyntaxKind.ArrayExpr)
+        }
+        case SyntaxKind.Hash => {
+            var m = p.start()
+            while p.eat(SyntaxKind.Hash) {}
+            if p.at(SyntaxKind.Ident) {
+                path(p, false, SyntaxKind.PathExpr)
+            } else {
+                parseType(p)
+            }
+            return p.complete(m, SyntaxKind.TypeinfoExpr)
+        }
+        case SyntaxKind.Substitute => return substitute(p)
+        case SyntaxKind.Quote => return xformExpr(p, allowStructs)
+        case SyntaxKind.Ident, SyntaxKind.KwThis, SyntaxKind.KwThisClass, SyntaxKind.KwSuper => {
+            var pathM = path(p, false, SyntaxKind.PathExpr)
+            if allowStructs && p.at(SyntaxKind.LBrace) {
+                return structExpr(p, pathM)
+            }
+            return pathM
+        }
+        case SyntaxKind.KwModule => {
+            var m = p.start()
+            p.bump()
+            p.expect(SyntaxKind.Dot)
+            primary(p, allowStructs)
+            return p.complete(m, SyntaxKind.ModulePathExpr)
+        }
+        case SyntaxKind.Less => {
+            // `<T>e` binds like a prefix operator
+            var m = p.start()
+            p.bump()
+            parseType(p)
+            p.expect(SyntaxKind.Greater)
+            prefix(p, false)
+            return p.complete(m, SyntaxKind.CastExpr)
+        }
+        case SyntaxKind.KwRange => {
+            var m = p.start()
+            p.bump()
+            p.expect(SyntaxKind.LParen)
+            commaList(p, SyntaxKind.RParen, expressionWithoutStructs)
+            p.expect(SyntaxKind.RParen)
+            return p.complete(m, SyntaxKind.RangeExpr)
+        }
+        case SyntaxKind.KwAsync => {
+            var m = p.start()
+            p.bump()
+            p.eat(SyntaxKind.StringLiteral)
+            statement(p, true)
+            return p.complete(m, SyntaxKind.AsyncExpr)
+        }
+        case SyntaxKind.At => {
+            if p.nthAt(1, SyntaxKind.KwAsync) {
+                return asyncTask(p)
+            }
+        }
+        case SyntaxKind.BOr => return closure(p, captureList(p))
+        ... => {}
+    }
+    p.error(f"expected an expression, got '{k}'")
+    if !atClosing(p) {
+        p.errorAndBump(String("unexpected token in expression"))
+    }
+    return NONE
+}
+
+func expressionWithoutStructs(p: Parser): u32 => expression(p, false)
+
+// `(e)` group or `(a, ...b)` tuple
+func parenExpr(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    var spread = p.at(SyntaxKind.Elipsis)
+    callArg(p)
+    if !spread && p.eat(SyntaxKind.RParen) {
+        return p.complete(m, SyntaxKind.ParenExpr)
+    }
+    while p.eat(SyntaxKind.Comma) {
+        if p.at(SyntaxKind.RParen) {
+            break
+        }
+        var before = p.position()
+        callArg(p)
+        p.ensureProgress(before)
+    }
+    p.expect(SyntaxKind.RParen)
+    return p.complete(m, SyntaxKind.TupleExpr)
+}
+
+func fieldInit(p: Parser): u32 {
+    var m = p.start()
+    name(p)
+    p.expect(SyntaxKind.Colon)
+    expression(p, true)
+    return p.complete(m, SyntaxKind.FieldInit)
+}
+
+// `Path { a: x, ... }` or `{ a: x }`
+func structExpr(p: Parser, lhs: u32): u32 {
+    var m = NONE
+    if lhs != NONE {
+        m = p.precede(lhs)
+    } else {
+        m = p.start()
+    }
+    p.expect(SyntaxKind.LBrace)
+    commaList(p, SyntaxKind.RBrace, fieldInit)
+    p.expect(SyntaxKind.RBrace)
+    return p.complete(m, SyntaxKind.StructExpr)
+}
+
+// `#{ e }`
+func substitute(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    ternary(p, true)
+    p.expect(SyntaxKind.RBrace)
+    return p.complete(m, SyntaxKind.SubstituteExpr)
+}
+
+// `\`[( | [] x in e => f[, cond][) | ]]\``
+func xformExpr(p: Parser, allowStructs: bool): u32 {
+    var m = p.start()
+    p.bump()
+    var close = SyntaxKind.Eof
+    if p.eat(SyntaxKind.LParen) {
+        close = SyntaxKind.RParen
+    } else if p.eat(SyntaxKind.LBracket) {
+        close = SyntaxKind.RBracket
+    }
+    name(p)
+    p.expect(SyntaxKind.KwIn)
+    expression(p, allowStructs)
+    p.expect(SyntaxKind.FatArrow)
+    expression(p, allowStructs)
+    if p.eat(SyntaxKind.Comma) {
+        expression(p, false)
+    }
+    if close != SyntaxKind.Eof {
+        p.expect(close)
+    }
+    p.expect(SyntaxKind.Quote)
+    return p.complete(m, SyntaxKind.XformExpr)
+}
+
+// `|a, &b, &&c, &&|`
+func captureList(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    while !p.at(SyntaxKind.BOr) && !p.atEof() {
+        var before = p.position()
+        var c = p.start()
+        if (p.at(SyntaxKind.LAnd) || p.at(SyntaxKind.BAnd)) &&
+           (p.nthAt(1, SyntaxKind.BOr) || p.nthAt(1, SyntaxKind.Comma)) {
+            p.bump()
+        } else {
+            if !p.eat(SyntaxKind.LAnd) {
+                p.eat(SyntaxKind.BAnd)
+            }
+            name(p)
+        }
+        p.complete(c, SyntaxKind.Capture)
+        p.eat(SyntaxKind.Comma)
+        p.ensureProgress(before)
+    }
+    p.expect(SyntaxKind.BOr)
+    return p.complete(m, SyntaxKind.CaptureList)
+}
+
+// [captures] [async] (params)[: R] => body
+func closure(p: Parser, captures: u32): u32 {
+    var m = NONE
+    if captures != NONE {
+        m = p.precede(captures)
+    } else {
+        m = p.start()
+    }
+    p.eat(SyntaxKind.KwAsync)
+    paramList(p)
+    if p.eat(SyntaxKind.Colon) {
+        retType(p)
+    }
+    p.expect(SyntaxKind.FatArrow)
+    if p.at(SyntaxKind.LBrace) {
+        block(p)
+    } else {
+        expression(p, true)
+    }
+    return p.complete(m, SyntaxKind.ClosureExpr)
+}
+
+// launch ["name"] [|captures|] [(] body [)]
+func launchExpr(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    p.eat(SyntaxKind.StringLiteral)
+    if p.at(SyntaxKind.BOr) {
+        captureList(p)
+    }
+    var callStyle = p.eat(SyntaxKind.LParen)
+    if p.at(SyntaxKind.LBrace) {
+        block(p)
+    } else {
+        expression(p, true)
+    }
+    if callStyle {
+        p.expect(SyntaxKind.RParen)
+    }
+    return p.complete(m, SyntaxKind.LaunchExpr)
+}
+
+// @async ["name"] call
+func asyncTask(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    p.bump()
+    p.eat(SyntaxKind.StringLiteral)
+    expression(p, true)
+    return p.complete(m, SyntaxKind.AsyncTaskExpr)
+}
+
+func iteratorArg(p: Parser): u32 {
+    var m = p.start()
+    expression(p, true)
+    if p.eat(SyntaxKind.Colon) {
+        name(p)
+    }
+    return p.complete(m, SyntaxKind.FieldInit)
+}
+
+// iterator[T](args) { `()` => next, `!!` => truthy }
+func iteratorExpr(p: Parser): u32 {
+    var m = p.start()
+    p.bump()
+    p.expect(SyntaxKind.LBracket)
+    parseType(p)
+    p.expect(SyntaxKind.RBracket)
+    if p.at(SyntaxKind.LParen) {
+        var args = p.start()
+        p.bump()
+        commaList(p, SyntaxKind.RParen, iteratorArg)
+        p.expect(SyntaxKind.RParen)
+        p.complete(args, SyntaxKind.ArgList)
+    }
+    p.expect(SyntaxKind.LBrace)
+    while !p.at(SyntaxKind.RBrace) && !p.atEof() {
+        var before = p.position()
+        var im = p.start()
+        p.expect(SyntaxKind.Quote)
+        if p.eat(SyntaxKind.LParen) {
+            p.expect(SyntaxKind.RParen)
+        } else {
+            p.expect(SyntaxKind.LNot)
+            p.expect(SyntaxKind.LNot)
+        }
+        p.expect(SyntaxKind.Quote)
+        p.expect(SyntaxKind.FatArrow)
+        if p.at(SyntaxKind.LBrace) {
+            block(p)
+        } else {
+            expression(p, true)
+        }
+        p.complete(im, SyntaxKind.IteratorMethod)
+        p.eat(SyntaxKind.Comma)
+        p.ensureProgress(before)
+    }
+    p.expect(SyntaxKind.RBrace)
+    return p.complete(m, SyntaxKind.IteratorExpr)
+}
+
+// ====================================================================== statements
+
+func block(p: Parser): u32 {
+    var m = p.start()
+    p.eat(SyntaxKind.KwUnsafe)
+    p.expect(SyntaxKind.LBrace)
+    while !p.at(SyntaxKind.RBrace) && !p.atEof() {
+        var before = p.position()
+        statement(p, false)
+        p.eat(SyntaxKind.Semicolon)
+        p.ensureProgress(before)
+    }
+    p.expect(SyntaxKind.RBrace)
+    return p.complete(m, SyntaxKind.BlockStmt)
+}
+
+func statement(p: Parser, exprOnly: bool): u32 {
+    var m = p.start()
+    var hasPrefix = false
+    if p.at(SyntaxKind.At) && !p.nthAt(1, SyntaxKind.KwAsync) {
+        attributes(p)
+        hasPrefix = true
+    }
+    if p.eat(SyntaxKind.Hash) {
+        hasPrefix = true
+    }
+
+    var kind = SyntaxKind.ExprStmt
+    switch (p.current()) {
+        case SyntaxKind.KwIf => kind = ifStmt(p)
+        case SyntaxKind.KwFor => kind = forStmt(p)
+        case SyntaxKind.KwSwitch => kind = switchStmt(p)
+        case SyntaxKind.KwMatch => kind = matchStmt(p)
+        case SyntaxKind.KwWhile => kind = whileStmt(p)
+        case SyntaxKind.KwDefer => {
+            p.bump()
+            var isBlock = p.at(SyntaxKind.LBrace)
+            expression(p, true)
+            if !isBlock {
+                p.eat(SyntaxKind.Semicolon)
+            }
+            kind = SyntaxKind.DeferStmt
+        }
+        case SyntaxKind.KwReturn => {
+            p.bump()
+            if !isEndOfStmt(p) {
+                expression(p, true)
+            }
+            p.eat(SyntaxKind.Semicolon)
+            kind = SyntaxKind.ReturnStmt
+        }
+        case SyntaxKind.KwYield => {
+            p.bump()
+            expression(p, true)
+            p.eat(SyntaxKind.Semicolon)
+            kind = SyntaxKind.YieldStmt
+        }
+        case SyntaxKind.KwBreak, SyntaxKind.KwContinue => {
+            if p.at(SyntaxKind.KwBreak) {
+                kind = SyntaxKind.BreakStmt
+            } else {
+                kind = SyntaxKind.ContinueStmt
+            }
+            p.bump()
+            p.eat(SyntaxKind.Semicolon)
+        }
+        case SyntaxKind.KwVar, SyntaxKind.KwConst => kind = variable(p, false, false)
+        case SyntaxKind.KwFunc => kind = funcDecl(p, false, false)
+        case SyntaxKind.LBrace => {
+            // a block statement is the block itself
+            if !hasPrefix {
+                p.abandon(m)
+                return block(p)
+            }
+            block(p)
+            kind = SyntaxKind.ExprStmt
+        }
+        case SyntaxKind.KwAsm => kind = asmStmt(p)
+        case SyntaxKind.KwRaise => {
+            p.bump()
+            if !isEndOfStmt(p) {
+                expression(p, false)
+            } else {
+                p.eat(SyntaxKind.Semicolon)
+            }
+            kind = SyntaxKind.RaiseStmt
+        }
+        case SyntaxKind.Colon => {
+            // `:name args...` macro statement
+            p.bump()
+            name(p)
+            while p.at(SyntaxKind.LBrace) || !isEndOfStmt(p) {
+                var before = p.position()
+                var wasBlock = p.at(SyntaxKind.LBrace)
+                expression(p, true)
+                if wasBlock {
+                    break
+                }
+                p.ensureProgress(before)
+            }
+            kind = SyntaxKind.MacroSdlStmt
+        }
+        ... => {
+            expression(p, true)
+            p.eat(SyntaxKind.Semicolon)
+        }
+    }
+    if exprOnly && kind == SyntaxKind.ExprStmt && !hasPrefix {
+        p.abandon(m)
+        return NONE
+    }
+    return p.complete(m, kind)
+}
+
+// `(var x = e)`, `(e)` possibly continued, `var x = e`, or `e`
+func condition(p: Parser): bool {
+    if p.at(SyntaxKind.LParen) {
+        if p.nthAt(1, SyntaxKind.KwConst) || p.nthAt(1, SyntaxKind.KwVar) {
+            p.bump()
+            variable(p, true, false)
+            p.expect(SyntaxKind.RParen)
+            return true
+        }
+        var m = p.start()
+        p.bump()
+        expression(p, true)
+        p.expect(SyntaxKind.RParen)
+        var group = p.complete(m, SyntaxKind.ParenExpr)
+        if isConditionContinuation(p) {
+            var e = postfixFrom(p, group)
+            e = castFrom(p, e)
+            e = binary(p, e, MAX_PREC, false)
+            ternaryFrom(p, e, false)
+            return false
+        }
+        return true
+    }
+    if p.at(SyntaxKind.KwConst) || p.at(SyntaxKind.KwVar) {
+        variable(p, true, false)
+        return false
+    }
+    expression(p, false)
+    return false
+}
+
+func ifStmt(p: Parser): SyntaxKind {
+    p.bump()
+    var hasParen = condition(p)
+    if !hasParen && !p.at(SyntaxKind.LBrace) {
+        p.error(String("if statement without parentheses requires braces around body"))
+    }
+    statement(p, false)
+    if p.eat(SyntaxKind.KwElse) {
+        statement(p, false)
+    }
+    return SyntaxKind.IfStmt
+}
+
+func forStmt(p: Parser): SyntaxKind {
+    p.bump()
+    var hasParen = p.eat(SyntaxKind.LParen)
+    var v = p.start()
+    if !p.eat(SyntaxKind.KwConst) {
+        p.eat(SyntaxKind.KwVar)
+    }
+    name(p)
+    while p.eat(SyntaxKind.Comma) {
+        name(p)
+    }
+    p.complete(v, SyntaxKind.ForBinding)
+    if !p.eat(SyntaxKind.Colon) && !p.eat(SyntaxKind.KwIn) {
+        p.error(String("for statement requires colon/in after variable declaration"))
+    }
+    expression(p, false)
+    if p.eat(SyntaxKind.Comma) {
+        expression(p, hasParen)
+    }
+    if hasParen {
+        p.expect(SyntaxKind.RParen)
+    }
+    if !p.eat(SyntaxKind.Semicolon) {
+        if !hasParen && !p.at(SyntaxKind.LBrace) {
+            p.error(String("for statement without parentheses requires braces around body"))
+        }
+        statement(p, false)
+    }
+    return SyntaxKind.ForStmt
+}
+
+func whileStmt(p: Parser): SyntaxKind {
+    p.bump()
+    if p.at(SyntaxKind.LBrace) {
+        statement(p, false)
+        return SyntaxKind.WhileStmt
+    }
+    var hasParen = condition(p)
+    if !hasParen && !p.at(SyntaxKind.Semicolon) && !p.at(SyntaxKind.LBrace) {
+        p.error(String("while statement without parentheses requires braces around body"))
+    }
+    if !p.eat(SyntaxKind.Semicolon) {
+        statement(p, false)
+    }
+    return SyntaxKind.WhileStmt
+}
+
+func switchStmt(p: Parser): SyntaxKind {
+    p.bump()
+    var hasParen = p.eat(SyntaxKind.LParen)
+    expression(p, hasParen)
+    if hasParen {
+        p.expect(SyntaxKind.RParen)
+    }
+    caseBody(p, Ctx.Case)
+    return SyntaxKind.SwitchStmt
+}
+
+func matchStmt(p: Parser): SyntaxKind {
+    p.bump()
+    var hasParen = p.eat(SyntaxKind.LParen)
+    expression(p, false)
+    if hasParen {
+        p.expect(SyntaxKind.RParen)
+    }
+    caseBody(p, Ctx.MatchCase)
+    return SyntaxKind.MatchStmt
+}
+
+func caseBody(p: Parser, ctx: Ctx): void {
+    p.expect(SyntaxKind.LBrace)
+    while !p.at(SyntaxKind.RBrace) && !p.atEof() {
+        var before = p.position()
+        item(p, ctx)
+        p.ensureProgress(before)
+    }
+    p.expect(SyntaxKind.RBrace)
+}
+
+// switch: [case] e | default | ... ; match: [case] T [as x] | else | ...
+func caseClause(p: Parser, isMatch: bool): u32 {
+    var m = p.start()
+    var isDefault = p.at(SyntaxKind.Elipsis) ||
+                    (isMatch && p.at(SyntaxKind.KwElse)) ||
+                    (!isMatch && p.at(SyntaxKind.KwDefault))
+    if isDefault {
+        p.bump()
+    } else {
+        p.eat(SyntaxKind.KwCase)
+        if isMatch {
+            parseType(p)
+            if !p.at(SyntaxKind.Comma) && p.eat(SyntaxKind.KwAs) {
+                name(p)
+            }
+        } else {
+            expression(p, false)
+        }
+    }
+    if !p.eat(SyntaxKind.Comma) {
+        if !(isMatch && p.at(SyntaxKind.LBrace)) {
+            p.expect(SyntaxKind.FatArrow)
+        }
+        if !p.at(SyntaxKind.KwCase) && !p.at(SyntaxKind.RBrace) {
+            statement(p, false)
+        }
+    }
+    return p.complete(m, SyntaxKind.CaseClause)
+}
+
+func asmOperand(p: Parser): u32 {
+    var m = p.start()
+    p.expect(SyntaxKind.StringLiteral)
+    p.expect(SyntaxKind.LParen)
+    expression(p, false)
+    p.expect(SyntaxKind.RParen)
+    return p.complete(m, SyntaxKind.AsmOperand)
+}
+
+func asmString(p: Parser): u32 {
+    p.expect(SyntaxKind.StringLiteral)
+    return NONE
+}
+
+// asm("..." : outs : ins : clobbers : flags)
+func asmStmt(p: Parser): SyntaxKind {
+    p.bump()
+    p.expect(SyntaxKind.LParen)
+    p.expect(SyntaxKind.StringLiteral)
+    var section = 0
+    while section < 4 && p.eat(SyntaxKind.Colon) {
+        while !p.at(SyntaxKind.Colon) && !p.at(SyntaxKind.RParen) && !p.atEof() {
+            var before = p.position()
+            if section < 2 {
+                asmOperand(p)
+            } else {
+                asmString(p)
+            }
+            if !p.eat(SyntaxKind.Comma) {
+                break
+            }
+            p.ensureProgress(before)
+        }
+        section += 1
+    }
+    p.expect(SyntaxKind.RParen)
+    return SyntaxKind.AsmStmt
+}
+
+// ====================================================================== declarations
+
+func varName(p: Parser): u32 {
+    if p.at(SyntaxKind.Substitute) {
+        return substitute(p)
+    }
+    name(p)
+    return NONE
+}
+
+// var/const names [: T] [= e] [;]   (stage0 variable)
+func variable(p: Parser, isExpression: bool, isExtern: bool): SyntaxKind {
+    var isConst = p.at(SyntaxKind.KwConst)
+    p.bump()
+    var names = p.start()
+    varName(p)
+    while p.eat(SyntaxKind.Comma) {
+        varName(p)
+    }
+    p.complete(names, SyntaxKind.VarNameList)
+    if !isExpression && p.eat(SyntaxKind.Colon) {
+        parseType(p)
+    }
+    if !isExtern {
+        if isConst {
+            p.expect(SyntaxKind.Assign)
+            expression(p, true)
+        } else if p.eat(SyntaxKind.Assign) || isExpression {
+            expression(p, true)
+        }
+    }
+    if !isExpression {
+        p.eat(SyntaxKind.Semicolon)
+    }
+    return SyntaxKind.VarDecl
+}
+
+func param(p: Parser): u32 {
+    var m = p.start()
+    if p.at(SyntaxKind.At) {
+        attributes(p)
+    }
+    p.eat(SyntaxKind.Elipsis)
+    name(p)
+    p.expect(SyntaxKind.Colon)
+    p.eat(SyntaxKind.KwConst)
+    parseType(p)
+    if p.eat(SyntaxKind.Assign) {
+        expression(p, true)
+    }
+    return p.complete(m, SyntaxKind.Param)
+}
+
+func paramList(p: Parser): u32 {
+    var m = p.start()
+    p.expect(SyntaxKind.LParen)
+    commaList(p, SyntaxKind.RParen, param)
+    p.expect(SyntaxKind.RParen)
+    return p.complete(m, SyntaxKind.ParamList)
+}
+
+// `\`+\``, `\`[]=\``, `\`()\``, `\`init\``, `\`!!\`` ...
+func operatorName(p: Parser): void {
+    var m = p.start()
+    p.bump()
+    var count = 0
+    while !p.at(SyntaxKind.Quote) && !atClosing(p) && count < 4 {
+        p.bump()
+        count += 1
+    }
+    // `()` and `[]` close with a paren/bracket that atClosing stops at
+    if p.at(SyntaxKind.RParen) || p.at(SyntaxKind.RBracket) {
+        p.bump()
+        p.eat(SyntaxKind.Assign)
+    }
+    p.expect(SyntaxKind.Quote)
+    p.complete(m, SyntaxKind.OperatorName)
+}
+
+// [async] func name|`op`[G](params)[: R] (=> e | { } | none)
+func funcDecl(p: Parser, isMember: bool, bodyOptional: bool): SyntaxKind {
+    p.eat(SyntaxKind.KwAsync)
+    p.expect(SyntaxKind.KwFunc)
+    if isMember && p.at(SyntaxKind.Quote) {
+        operatorName(p)
+    } else {
+        name(p)
+    }
+    if p.at(SyntaxKind.LBracket) {
+        genericParams(p, true)
+    }
+    paramList(p)
+    if p.eat(SyntaxKind.Colon) {
+        retType(p)
+    }
+    if p.eat(SyntaxKind.FatArrow) {
+        expression(p, true)
+        p.eat(SyntaxKind.Semicolon)
+    } else if p.at(SyntaxKind.LBrace) {
+        block(p)
+    } else if !bodyOptional {
+        p.error(String("expected a function body"))
+    } else {
+        p.eat(SyntaxKind.Semicolon)
+    }
+    return SyntaxKind.FuncDecl
+}
+
+func fieldDecl(p: Parser): SyntaxKind {
+    name(p)
+    if p.at(SyntaxKind.Colon) && p.nthAt(1, SyntaxKind.IntLiteral) {
+        p.bump()
+        p.bump()
+    }
+    var hasType = false
+    if p.eat(SyntaxKind.Colon) {
+        parseType(p)
+        hasType = true
+    }
+    if !hasType || p.at(SyntaxKind.Assign) {
+        p.expect(SyntaxKind.Assign)
+        expression(p, true)
+    }
+    p.eat(SyntaxKind.Semicolon)
+    return SyntaxKind.FieldDecl
+}
+
+// struct/class/iterator Name[G][: Base][: I, ...] { members }
+func classOrStructDecl(p: Parser, isExtern: bool): SyntaxKind {
+    var isClass = p.at(SyntaxKind.KwClass)
+    var kind = SyntaxKind.StructDecl
+    if isClass {
+        kind = SyntaxKind.ClassDecl
+    }
+    p.bump()
+    name(p)
+    if !isExtern {
+        if p.at(SyntaxKind.LBracket) {
+            genericParams(p, false)
+        }
+        if p.at(SyntaxKind.Colon) {
+            var inh = p.start()
+            p.bump()
+            if !isClass || !p.at(SyntaxKind.Colon) {
+                parseType(p)
+            }
+            if isClass && p.eat(SyntaxKind.Colon) {
+                parseType(p)
+                while p.eat(SyntaxKind.Comma) {
+                    parseType(p)
+                }
+            }
+            p.complete(inh, SyntaxKind.InheritanceList)
+        }
+    }
+    if !isExtern || p.at(SyntaxKind.LBrace) {
+        memberList(p, Ctx.Member)
+    }
+    return kind
+}
+
+func memberList(p: Parser, ctx: Ctx): u32 {
+    var m = p.start()
+    p.expect(SyntaxKind.LBrace)
+    while p.at(SyntaxKind.Quote) {
+        var a = p.start()
+        p.bump()
+        name(p)
+        p.expect(SyntaxKind.Assign)
+        expression(p, false)
+        p.eat(SyntaxKind.Semicolon)
+        p.complete(a, SyntaxKind.Annotation)
+    }
+    while !p.at(SyntaxKind.RBrace) && !p.atEof() {
+        var before = p.position()
+        item(p, ctx)
+        p.ensureProgress(before)
+    }
+    p.expect(SyntaxKind.RBrace)
+    return p.complete(m, SyntaxKind.MemberList)
+}
+
+func interfaceDecl(p: Parser): SyntaxKind {
+    p.bump()
+    name(p)
+    if p.at(SyntaxKind.LBracket) {
+        genericParams(p, false)
+    }
+    memberList(p, Ctx.InterfaceMember)
+    return SyntaxKind.InterfaceDecl
+}
+
+func enumOption(p: Parser): u32 {
+    var m = p.start()
+    if p.at(SyntaxKind.At) {
+        attributes(p)
+    }
+    name(p)
+    if p.eat(SyntaxKind.Assign) {
+        expression(p, false)
+    }
+    return p.complete(m, SyntaxKind.EnumOption)
+}
+
+func enumDecl(p: Parser): SyntaxKind {
+    p.bump()
+    name(p)
+    if p.eat(SyntaxKind.Colon) {
+        parseType(p)
+    }
+    var m = p.start()
+    p.expect(SyntaxKind.LBrace)
+    commaList(p, SyntaxKind.RBrace, enumOption)
+    p.expect(SyntaxKind.RBrace)
+    p.complete(m, SyntaxKind.MemberList)
+    return SyntaxKind.EnumDecl
+}
+
+func typeAlias(p: Parser, isExtern: bool): SyntaxKind {
+    p.bump()
+    name(p)
+    if !isExtern && p.eat(SyntaxKind.Assign) {
+        parseType(p)
+    }
+    p.eat(SyntaxKind.Semicolon)
+    return SyntaxKind.TypeAlias
+}
+
+// macro name[(params)] (= e | ( stmts ) | stmt)
+func macroDecl(p: Parser): SyntaxKind {
+    p.bump()
+    name(p)
+    if p.at(SyntaxKind.LParen) {
+        var params = p.start()
+        p.bump()
+        while !p.at(SyntaxKind.RParen) && !p.atEof() {
+            var before = p.position()
+            var mp = p.start()
+            var variadic = p.eat(SyntaxKind.Elipsis)
+            name(p)
+            p.complete(mp, SyntaxKind.MacroParam)
+            if !p.eat(SyntaxKind.Comma) || variadic {
+                break
+            }
+            p.ensureProgress(before)
+        }
+        p.expect(SyntaxKind.RParen)
+        p.complete(params, SyntaxKind.MacroParamList)
+    }
+    if p.eat(SyntaxKind.Assign) {
+        expression(p, true)
+    } else if p.at(SyntaxKind.LParen) {
+        var b = p.start()
+        p.bump()
+        while !p.at(SyntaxKind.RParen) && !p.atEof() {
+            var before = p.position()
+            statement(p, false)
+            p.ensureProgress(before)
+        }
+        p.expect(SyntaxKind.RParen)
+        p.complete(b, SyntaxKind.BlockStmt)
+    } else {
+        statement(p, false)
+    }
+    return SyntaxKind.MacroDecl
+}
+
+// test "name" { } | test :name { } | test { declarations }
+func testDecl(p: Parser): SyntaxKind {
+    p.bump()
+    if p.at(SyntaxKind.LBrace) {
+        memberList(p, Ctx.TestBody)
+        return SyntaxKind.TestDecl
+    }
+    if p.eat(SyntaxKind.Colon) {
+        name(p)
+    } else {
+        p.expect(SyntaxKind.StringLiteral)
+    }
+    block(p)
+    return SyntaxKind.TestDecl
+}
+
+func exceptionDecl(p: Parser): SyntaxKind {
+    p.bump()
+    name(p)
+    if p.at(SyntaxKind.LParen) {
+        paramList(p)
+    }
+    if p.eat(SyntaxKind.FatArrow) {
+        expression(p, true)
+    } else {
+        block(p)
+    }
+    return SyntaxKind.ExceptionDecl
+}
+
+// ## [pub] (name | (a => b, ...)) : T [as name]
+func defineDecl(p: Parser): SyntaxKind {
+    p.bump()
+    p.eat(SyntaxKind.KwPub)
+    if p.eat(SyntaxKind.LParen) {
+        while !p.at(SyntaxKind.RParen) && !p.atEof() {
+            var before = p.position()
+            var d = p.start()
+            name(p)
+            if p.eat(SyntaxKind.FatArrow) {
+                name(p)
+            }
+            p.complete(d, SyntaxKind.DefineName)
+            if !p.eat(SyntaxKind.Comma) {
+                break
+            }
+            p.ensureProgress(before)
+        }
+        p.expect(SyntaxKind.RParen)
+    } else {
+        name(p)
+    }
+    p.expect(SyntaxKind.Colon)
+    parseType(p)
+    if p.eat(SyntaxKind.KwAs) {
+        name(p)
+    }
+    return SyntaxKind.DefineDecl
+}
+
+// import [test] ({a [as b], ...} | a) from "path" | import "path" [as x] | import plugin "p" as x
+func importDecl(p: Parser): SyntaxKind {
+    p.bump()
+    if p.eat(SyntaxKind.KwPlugin) {
+        p.expect(SyntaxKind.StringLiteral)
+        p.expect(SyntaxKind.KwAs)
+        name(p)
+        return SyntaxKind.ImportDecl
+    }
+    p.eat(SyntaxKind.KwTest)
+    var hasEntities = false
+    if p.at(SyntaxKind.Ident) {
+        var list = p.start()
+        importEntity(p)
+        p.complete(list, SyntaxKind.ImportEntityList)
+        hasEntities = true
+    } else if p.at(SyntaxKind.LBrace) {
+        var list = p.start()
+        p.bump()
+        commaList(p, SyntaxKind.RBrace, importEntity)
+        p.expect(SyntaxKind.RBrace)
+        p.complete(list, SyntaxKind.ImportEntityList)
+        hasEntities = true
+    }
+    if hasEntities {
+        p.expect(SyntaxKind.KwFrom)
+    }
+    p.expect(SyntaxKind.StringLiteral)
+    if !hasEntities && p.eat(SyntaxKind.KwAs) {
+        name(p)
+    }
+    return SyntaxKind.ImportDecl
+}
+
+func importEntity(p: Parser): u32 {
+    var m = p.start()
+    name(p)
+    if p.eat(SyntaxKind.KwAs) {
+        name(p)
+    }
+    return p.complete(m, SyntaxKind.ImportEntity)
+}
+
+// cDefine/cInclude/cSources after `@`
+func cCodeDecl(p: Parser): SyntaxKind {
+    p.bump()
+    p.expect(SyntaxKind.LParen)
+    while !p.at(SyntaxKind.RParen) && !p.atEof() {
+        var before = p.position()
+        p.expect(SyntaxKind.StringLiteral)
+        if !p.eat(SyntaxKind.Comma) {
+            break
+        }
+        p.ensureProgress(before)
+    }
+    p.expect(SyntaxKind.RParen)
+    return SyntaxKind.CCodeDecl
+}
+
+// ##if (cond) { items } [else ##if ... | else { items }]
+func conditionalItems(p: Parser): SyntaxKind {
+    p.bump()
+    p.expect(SyntaxKind.KwIf)
+    p.expect(SyntaxKind.LParen)
+    expression(p, false)
+    p.expect(SyntaxKind.RParen)
+    memberList(p, Ctx.TopLevel)
+    if p.eat(SyntaxKind.KwElse) {
+        if p.at(SyntaxKind.Define) {
+            var m = p.start()
+            p.complete(m, conditionalItems(p))
+        } else {
+            memberList(p, Ctx.TopLevel)
+        }
+    }
+    return SyntaxKind.ConditionalImports
+}
+
+// ====================================================================== items
+
+// One item of `ctx`, with comptime `#if/#for/#while/#const` around it
+func item(p: Parser, ctx: Ctx): void {
+    if p.at(SyntaxKind.Hash) {
+        var k = p.nth(1)
+        if k == SyntaxKind.KwIf || k == SyntaxKind.KwWhile || k == SyntaxKind.KwFor ||
+           k == SyntaxKind.KwConst {
+            comptimeItem(p, ctx)
+            return
+        }
+    }
+    switch (ctx) {
+        case Ctx.TopLevel, Ctx.TestBody => declaration(p, ctx)
+        case Ctx.Member => classMember(p)
+        case Ctx.InterfaceMember => interfaceMember(p)
+        case Ctx.Case => caseClause(p, false)
+        case Ctx.MatchCase => caseClause(p, true)
+    }
+}
+
+func comptimeBlock(p: Parser, ctx: Ctx): u32 {
+    var m = p.start()
+    p.expect(SyntaxKind.LBrace)
+    while !p.at(SyntaxKind.RBrace) && !p.atEof() {
+        var before = p.position()
+        item(p, ctx)
+        p.ensureProgress(before)
+    }
+    p.expect(SyntaxKind.RBrace)
+    return p.complete(m, SyntaxKind.ComptimeBlock)
+}
+
+func comptimeCondition(p: Parser): void {
+    p.expect(SyntaxKind.LParen)
+    if p.at(SyntaxKind.KwConst) || p.at(SyntaxKind.KwVar) {
+        variable(p, true, false)
+    } else {
+        expression(p, true)
+    }
+    p.expect(SyntaxKind.RParen)
+}
+
+func comptimeItem(p: Parser, ctx: Ctx): u32 {
+    var m = p.start()
+    p.bump()
+    var k = p.current()
+    if k == SyntaxKind.KwIf {
+        p.bump()
+        comptimeCondition(p)
+        comptimeBlock(p, ctx)
+        if p.eat(SyntaxKind.KwElse) {
+            if p.at(SyntaxKind.LBrace) {
+                comptimeBlock(p, ctx)
+            } else if p.at(SyntaxKind.Hash) {
+                comptimeItem(p, ctx)
+            } else {
+                p.error(String("expected '{' or '#if' after comptime else"))
+            }
+        }
+        return p.complete(m, SyntaxKind.ComptimeIf)
+    }
+    if k == SyntaxKind.KwWhile {
+        p.bump()
+        comptimeCondition(p)
+        comptimeBlock(p, ctx)
+        return p.complete(m, SyntaxKind.ComptimeWhile)
+    }
+    if k == SyntaxKind.KwFor {
+        p.bump()
+        p.expect(SyntaxKind.LParen)
+        var v = p.start()
+        if !p.eat(SyntaxKind.KwConst) {
+            p.eat(SyntaxKind.KwVar)
+        }
+        name(p)
+        p.complete(v, SyntaxKind.ForBinding)
+        p.expect(SyntaxKind.Colon)
+        expression(p, true)
+        if p.eat(SyntaxKind.Comma) {
+            expression(p, false)
+        }
+        p.expect(SyntaxKind.RParen)
+        comptimeBlock(p, ctx)
+        return p.complete(m, SyntaxKind.ComptimeFor)
+    }
+    variable(p, true, false)
+    return p.complete(m, SyntaxKind.VarDecl)
+}
+
+func isDeclarationStart(p: Parser): bool {
+    switch (p.current()) {
+        case SyntaxKind.At, SyntaxKind.KwPub, SyntaxKind.KwExtern, SyntaxKind.KwStruct,
+             SyntaxKind.KwClass, SyntaxKind.KwIterator, SyntaxKind.KwInterface,
+             SyntaxKind.KwEnum, SyntaxKind.KwType, SyntaxKind.KwVar, SyntaxKind.KwConst,
+             SyntaxKind.KwFunc, SyntaxKind.KwAsync, SyntaxKind.Define, SyntaxKind.KwMacro,
+             SyntaxKind.KwTest, SyntaxKind.KwException, SyntaxKind.KwImport,
+             SyntaxKind.KwExport, SyntaxKind.KwCBuild, SyntaxKind.Hash => return true
+        ... => return false
+    }
+    return false
+}
+
+func declaration(p: Parser, ctx: Ctx): void {
+    var m = p.start()
+    var k = p.current()
+
+    if k == SyntaxKind.KwImport || k == SyntaxKind.KwExport {
+        p.complete(m, importDecl(p))
+        return
+    }
+    if k == SyntaxKind.Define && p.nthAt(1, SyntaxKind.KwIf) {
+        p.complete(m, conditionalItems(p))
+        return
+    }
+    if k == SyntaxKind.KwCBuild || (k == SyntaxKind.At && p.nthAt(1, SyntaxKind.KwCBuild)) {
+        // [@]__cc[:choice] "item"
+        p.eat(SyntaxKind.At)
+        p.bump()
+        if p.eat(SyntaxKind.Colon) {
+            name(p)
+        }
+        p.expect(SyntaxKind.StringLiteral)
+        p.complete(m, SyntaxKind.CBuildDecl)
+        return
+    }
+    if k == SyntaxKind.At && (p.nthAt(1, SyntaxKind.KwCDefine) ||
+                              p.nthAt(1, SyntaxKind.KwCInclude) ||
+                              p.nthAt(1, SyntaxKind.KwCSources)) {
+        p.bump()
+        p.complete(m, cCodeDecl(p))
+        return
+    }
+
+    if p.at(SyntaxKind.At) {
+        attributes(p)
+    }
+    p.eat(SyntaxKind.KwPub)
+    var isExtern = false
+    if p.at(SyntaxKind.KwExtern) {
+        var n = p.nth(1)
+        if n == SyntaxKind.KwType || n == SyntaxKind.KwVar || n == SyntaxKind.KwConst ||
+           n == SyntaxKind.KwFunc || n == SyntaxKind.KwStruct {
+            p.bump()
+            isExtern = true
+        }
+    }
+
+    var kind = SyntaxKind.ErrorNode
+    switch (p.current()) {
+        case SyntaxKind.KwStruct, SyntaxKind.KwClass, SyntaxKind.KwIterator =>
+            kind = classOrStructDecl(p, isExtern)
+        case SyntaxKind.KwInterface => kind = interfaceDecl(p)
+        case SyntaxKind.KwEnum => kind = enumDecl(p)
+        case SyntaxKind.KwType => kind = typeAlias(p, isExtern)
+        case SyntaxKind.KwVar, SyntaxKind.KwConst => kind = variable(p, false, isExtern)
+        case SyntaxKind.KwFunc, SyntaxKind.KwAsync => kind = funcDecl(p, false, isExtern)
+        case SyntaxKind.Define => kind = defineDecl(p)
+        case SyntaxKind.KwMacro => kind = macroDecl(p)
+        case SyntaxKind.KwTest => kind = testDecl(p)
+        case SyntaxKind.KwException => kind = exceptionDecl(p)
+        ... => {
+            p.error(f"expected a declaration, got '{p.current()}'")
+            // skip to the next declaration start (stage0 synchronize)
+            if !atClosing(p) || p.at(SyntaxKind.Semicolon) {
+                p.bump()
+            }
+            while !p.atEof() && !isDeclarationStart(p) && !p.at(SyntaxKind.RBrace) {
+                if p.eat(SyntaxKind.Semicolon) {
+                    break
+                }
+                p.bump()
+            }
+        }
+    }
+    p.complete(m, kind)
+}
+
+func classMember(p: Parser): void {
+    var m = p.start()
+    // `@comptime { ... }`
+    if p.at(SyntaxKind.At) && p.nthAt(1, SyntaxKind.Ident) && p.nthText(1) == strview("comptime") &&
+       p.nthAt(2, SyntaxKind.LBrace) {
+        p.bump()
+        p.bump()
+        block(p)
+        p.complete(m, SyntaxKind.ComptimeBlockMember)
+        return
+    }
+    if p.at(SyntaxKind.At) {
+        attributes(p)
+    }
+    p.eat(SyntaxKind.Minus)
+    p.eat(SyntaxKind.KwVirtual)
+    p.eat(SyntaxKind.KwConst)
+
+    var kind = SyntaxKind.ErrorNode
+    switch (p.current()) {
+        case SyntaxKind.Ident => {
+            var n = p.nth(1)
+            if n == SyntaxKind.LNot || n == SyntaxKind.Dot || n == SyntaxKind.DColon {
+                // `name!(...)`, `a.b!(...)`, `p::action(...)`
+                var e = path(p, false, SyntaxKind.PathExpr)
+                postfixFrom(p, e)
+                p.eat(SyntaxKind.Semicolon)
+                kind = SyntaxKind.ExprMember
+            } else {
+                kind = fieldDecl(p)
+            }
+        }
+        case SyntaxKind.KwFunc, SyntaxKind.KwAsync => kind = funcDecl(p, true, true)
+        case SyntaxKind.KwMacro => kind = macroDecl(p)
+        case SyntaxKind.KwType => kind = typeAlias(p, false)
+        case SyntaxKind.KwStruct => kind = classOrStructDecl(p, false)
+        ... => {
+            p.error(f"expected a struct member, got '{p.current()}'")
+            if !atClosing(p) {
+                p.bump()
+            }
+        }
+    }
+    p.complete(m, kind)
+}
+
+func interfaceMember(p: Parser): void {
+    var m = p.start()
+    if p.at(SyntaxKind.At) {
+        attributes(p)
+    }
+    p.eat(SyntaxKind.Minus)
+    p.eat(SyntaxKind.KwConst)
+    if p.at(SyntaxKind.KwFunc) || p.at(SyntaxKind.KwAsync) {
+        p.complete(m, funcDecl(p, true, true))
+        return
+    }
+    p.error(f"expected an interface member, got '{p.current()}'")
+    if !atClosing(p) {
+        p.bump()
+    }
+    p.complete(m, SyntaxKind.ErrorNode)
+}
+
+func sourceFile(p: Parser): void {
+    var m = p.start()
+    if p.at(SyntaxKind.KwModule) || p.at(SyntaxKind.KwPackage) {
+        var d = p.start()
+        p.bump()
+        name(p)
+        p.complete(d, SyntaxKind.ModuleDecl)
+    }
+    while !p.atEof() {
+        var before = p.position()
+        item(p, Ctx.TopLevel)
+        if p.at(SyntaxKind.RBrace) && p.position() == before {
+            p.errorAndBump(String("unmatched '}'"))
+        }
+        p.ensureProgress(before)
+    }
+    p.complete(m, SyntaxKind.SourceFile)
+}
+
+// ====================================================================== tests
+
+func sexpOf(src: string): String {
+    var tree = parse(String(src))
+    var out = tree.sexp()
+    var diags = tree.diagnostics()
+    var i = 0.i32
+    while <u64>i < diags.size() {
+        out << "\n  " << diags.[i]
+        i += 1
+    }
+    return &&out
+}
+
+func exprSexp(src: string): String {
+    var tree = parseExpressionText(String(src))
+    var out = tree.sexp()
+    var diags = tree.diagnostics()
+    var i = 0.i32
+    while <u64>i < diags.size() {
+        out << "\n  " << diags.[i]
+        i += 1
+    }
+    return &&out
+}
+
+func check(actual: String, expected: string): bool {
+    if actual.view() != strview(expected) {
+        println("expected: ", expected)
+        println("  actual: ", actual)
+        return false
+    }
+    return true
+}
+
+test "empty and module" {
+    ok!(check(sexpOf(""), "(SourceFile)"))
+    ok!(check(sexpOf("module foo\n"), "(SourceFile (ModuleDecl))"))
+}
+
+test "imports" {
+    ok!(check(sexpOf("import { A, B as C } from \"x.cxy\"\nimport \"stdio.h\" as io\n"),
+        "(SourceFile (ImportDecl (ImportEntityList (ImportEntity) (ImportEntity))) (ImportDecl))"))
+}
+
+test "binary precedence and associativity" {
+    ok!(check(exprSexp("a + b * c"),
+        "(SourceFile (BinaryExpr (PathExpr (PathSegment)) (BinaryExpr (PathExpr (PathSegment)) (PathExpr (PathSegment)))))"))
+    ok!(check(exprSexp("a - b - c"),
+        "(SourceFile (BinaryExpr (BinaryExpr (PathExpr (PathSegment)) (PathExpr (PathSegment))) (PathExpr (PathSegment))))"))
+    ok!(check(exprSexp("x = a ?? b ?? c"),
+        "(SourceFile (AssignExpr (PathExpr (PathSegment)) (BinaryExpr (PathExpr (PathSegment)) (BinaryExpr (PathExpr (PathSegment)) (PathExpr (PathSegment))))))"))
+}
+
+test "postfix chains" {
+    ok!(check(exprSexp("a.b(1).[2]?.c"),
+        "(SourceFile (MemberExpr (IndexExpr (CallExpr (PathExpr (PathSegment) (PathSegment)) (ArgList (Literal))) (Literal)) (PathExpr (PathSegment))))"))
+    ok!(check(exprSexp("assert!(x)"),
+        "(SourceFile (MacroCallExpr (PathExpr (PathSegment)) (ArgList (PathExpr (PathSegment)))))"))
+    ok!(check(exprSexp("t.0.1"),
+        "(SourceFile (MemberExpr (MemberExpr (PathExpr (PathSegment)))))"))
+}
+
+test "literals with suffixes and casts" {
+    ok!(check(exprSexp("10.u32 as i64"),
+        "(SourceFile (CastExpr (SuffixExpr (Literal)) (PrimitiveType)))"))
+    ok!(check(exprSexp("<u8>x + 1"),
+        "(SourceFile (BinaryExpr (CastExpr (PrimitiveType) (PathExpr (PathSegment))) (Literal)))"))
+    ok!(check(exprSexp("f\"a{x}b\""), "(SourceFile (FStringExpr (PathExpr (PathSegment))))"))
+}
+
+test "generics, structs and closures" {
+    ok!(check(exprSexp("Vector[i32]()"),
+        "(SourceFile (CallExpr (PathExpr (PathSegment (GenericArgList (PrimitiveType)))) (ArgList)))"))
+    ok!(check(exprSexp("Point{x: 1, y: 2}"),
+        "(SourceFile (StructExpr (PathExpr (PathSegment)) (FieldInit (Literal)) (FieldInit (Literal))))"))
+    ok!(check(exprSexp("(a: i32) => a"),
+        "(SourceFile (ClosureExpr (ParamList (Param (PrimitiveType))) (PathExpr (PathSegment))))"))
+    ok!(check(exprSexp("foo() catch discard"),
+        "(SourceFile (CatchExpr (CallExpr (PathExpr (PathSegment)) (ArgList))))"))
+}
+
+test "functions and statements" {
+    ok!(check(sexpOf("func f(a: i32): !u64 { if a > 0 { return 1 } else return 2 }"),
+        "(SourceFile (FuncDecl (ParamList (Param (PrimitiveType))) (RetType (PrimitiveType)) (BlockStmt (IfStmt (BinaryExpr (PathExpr (PathSegment)) (Literal)) (BlockStmt (ReturnStmt (Literal))) (ReturnStmt (Literal))))))"))
+    ok!(check(sexpOf("func g() { for (const x, i: xs) println(x); while i < 3 { i += 1 } }"),
+        "(SourceFile (FuncDecl (ParamList) (BlockStmt (ForStmt (ForBinding) (PathExpr (PathSegment)) (ExprStmt (CallExpr (PathExpr (PathSegment)) (ArgList (PathExpr (PathSegment)))))) (WhileStmt (BinaryExpr (PathExpr (PathSegment)) (Literal)) (BlockStmt (ExprStmt (AssignExpr (PathExpr (PathSegment)) (Literal))))))))"))
+}
+
+test "structs, classes and enums" {
+    // `= 0;` : without it `0 - _y` is a subtraction, as in stage0 (stage0-bugs #1)
+    ok!(check(sexpOf("pub struct P[T] { x: T = 0;\n - _y: i32;\n func `==`(o: This) => x == o.x }"),
+        "(SourceFile (StructDecl (GenericParamList (GenericParam)) (MemberList (FieldDecl (PathType (PathSegment)) (Literal)) (FieldDecl (PrimitiveType)) (FuncDecl (OperatorName) (ParamList (Param (PathType (PathSegment)))) (BinaryExpr (PathExpr (PathSegment)) (PathExpr (PathSegment) (PathSegment)))))))"))
+    ok!(check(sexpOf("struct Q { x: i32 = 0\n - _y: i32 }"),
+        "(SourceFile (StructDecl (MemberList (FieldDecl (PrimitiveType) (BinaryExpr (Literal) (PathExpr (PathSegment)))) (ErrorNode) (ErrorNode))))\n  error 27..28: expected a struct member, got ':'\n  error 29..32: expected a struct member, got 'i32'"))
+    ok!(check(sexpOf("enum E : u8 { @str(\"a\") A, B = 2, }"),
+        "(SourceFile (EnumDecl (PrimitiveType) (MemberList (EnumOption (AttributeList (Attribute (AttributeArgList (AttributeArg (Literal)))))) (EnumOption (Literal)))))"))
+}
+
+test "comptime items" {
+    ok!(check(sexpOf("struct S { #if (defined X) { a: i32 } else { b: i32 } }"),
+        "(SourceFile (StructDecl (MemberList (ComptimeIf (DefinedExpr) (ComptimeBlock (FieldDecl (PrimitiveType))) (ComptimeBlock (FieldDecl (PrimitiveType)))))))"))
+}
+
+test "errors are recovered" {
+    var tree = parse(String("func f( { }\nfunc g() {}\n"))
+    ok!(tree.diagnostics().size() > 0)
+    // g still parses as a function
+    ok!(check(tree.sexp(),
+        "(SourceFile (FuncDecl (ParamList (Param)) (BlockStmt)) (FuncDecl (ParamList) (BlockStmt)))"))
+}
+
+test "trees are lossless" {
+    var src = String("// c\nmodule m /* x */\nfunc f( {\n  var a = 1 +\n}\n")
+    var tree = parse(String(src.view()))
+    ok!(tree.text() == src.view())
+    var rebuilt = String()
+    var i = 0.u32
+    while i < tree.size() {
+        if tree.isToken(i) {
+            rebuilt << tree.textOf(i)
+        }
+        i += 1
+    }
+    ok!(rebuilt.view() == src.view())
+    ok!(tree.span(0).end == <u32>src.size())
+}

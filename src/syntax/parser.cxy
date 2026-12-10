@@ -1,0 +1,218 @@
+module parser
+
+// Event-based parser core (rust-analyzer style). Grammar functions call `start`,
+// `bump`, `complete`, ... and never build nodes; `buildTree` turns the events into
+// a SyntaxTree afterwards. The parser never fails: errors become diagnostics and
+// ErrorNode nodes, and every loop must make progress (see `ensureProgress`).
+
+import { Vector } from "stdlib/vector.cxy"
+import { TextRange, textRange } from "../base/text.cxy"
+import { Diagnostics } from "../base/diagnostics.cxy"
+import { SyntaxKind, isTrivia } from "./kinds.cxy"
+import { Token } from "./lexer.cxy"
+import { SyntaxTree, TreeBuilder } from "./tree.cxy"
+
+pub enum EventTag : u8 {
+    Start,
+    Finish,
+    Token,
+    Tombstone
+}
+
+pub struct Event {
+    tag: EventTag = EventTag.Tombstone
+    kind: SyntaxKind = SyntaxKind.Tombstone
+    // index of the Start event that wraps this one (set by `precede`); 0 = none
+    forwardParent: u32 = 0
+}
+
+// Marker / CompletedMarker: index of a Start event
+const NO_MARKER: u32 = 0xFFFFFFFF.u32
+const MAX_STEPS: u32 = 10000000.u32
+
+pub class Parser {
+    - _src: strview;
+    - _tokens: Vector[Token];
+    - _diags: Diagnostics;
+    - _pos: u32 = 0;
+    - _steps: u32 = 0;
+    - _sig = Vector[u32]();          // indices of significant tokens, ends with Eof
+    - _events = Vector[Event]();
+
+    func `init`(src: strview, tokens: Vector[Token], diags: Diagnostics) {
+        _src = src
+        _tokens = tokens
+        _diags = diags
+        var i = 0.u32
+        while <u64>i < _tokens.size() {
+            if !isTrivia(_tokens.[<i32>i].kind) {
+                _sig.push(i)
+            }
+            i += 1
+        }
+    }
+
+    @inline const func position() => _pos
+    @inline const func events() => _events
+    @inline const func tokens() => _tokens
+
+    // ------------------------------------------------------------------ lookahead
+
+    func nth(n: u32): SyntaxKind {
+        _steps += 1
+        if _steps > MAX_STEPS {
+            panic!("parser made no progress")
+        }
+        var at = _pos + n
+        if <u64>at >= _sig.size() {
+            return SyntaxKind.Eof
+        }
+        return _tokens.[<i32>_sig.[<i32>at]].kind
+    }
+
+    @inline func current(): SyntaxKind => nth(0)
+    @inline func at(kind: SyntaxKind): bool => nth(0) == kind
+    @inline func nthAt(n: u32, kind: SyntaxKind): bool => nth(n) == kind
+    @inline func atEof(): bool => nth(0) == SyntaxKind.Eof
+
+    // Text of the n-th significant token ahead
+    const func nthText(n: u32): strview {
+        var at = _pos + n
+        if <u64>at >= _sig.size() {
+            return strview("")
+        }
+        var tok = _tokens.[<i32>_sig.[<i32>at]]
+        return _src.substr(tok.start, <i64>tok.len)
+    }
+
+    // True when the n-th token ends exactly where the next one starts (no trivia)
+    const func isJoined(n: u32): bool {
+        var at = _pos + n
+        if <u64>(at + 1) >= _sig.size() {
+            return false
+        }
+        return _tokens.[<i32>_sig.[<i32>at]].end() == _tokens.[<i32>_sig.[<i32>(at + 1)]].start
+    }
+
+    // ------------------------------------------------------------------ consuming
+
+    func bump(): void {
+        if atEof() {
+            return
+        }
+        _events.push(Event{tag: EventTag.Token, kind: current()})
+        _pos += 1
+        _steps = 0
+    }
+
+    func eat(kind: SyntaxKind): bool {
+        if !at(kind) {
+            return false
+        }
+        bump()
+        return true
+    }
+
+    // Reports a missing token without consuming anything
+    func expect(kind: SyntaxKind): bool {
+        if eat(kind) {
+            return true
+        }
+        error(f"expected '{kind}', got '{current()}'")
+        return false
+    }
+
+    // Wraps the current token in an ErrorNode (consumes it unless at Eof)
+    func errorAndBump(message: String): void {
+        var m = start()
+        error(&&message)
+        bump()
+        complete(m, SyntaxKind.ErrorNode)
+    }
+
+    func error(message: String): void {
+        var at = _pos
+        if <u64>at >= _sig.size() {
+            at = <u32>(_sig.size() - 1)
+        }
+        var tok = _tokens.[<i32>_sig.[<i32>at]]
+        _diags.error(tok.span(), &&message)
+    }
+
+    // Guarantees progress in loops: consume one token if nothing moved since `before`
+    func ensureProgress(before: u32): void {
+        if _pos == before && !atEof() {
+            errorAndBump(f"unexpected '{current()}'")
+        }
+    }
+
+    // ------------------------------------------------------------------ markers
+
+    func start(): u32 {
+        var m = <u32>_events.size()
+        _events.push(Event{tag: EventTag.Start, kind: SyntaxKind.Tombstone})
+        return m
+    }
+
+    func complete(m: u32, kind: SyntaxKind): u32 {
+        var e = _events.[<i32>m]
+        _events.[<i32>m] = Event{tag: EventTag.Start, kind: kind, forwardParent: e.forwardParent}
+        _events.push(Event{tag: EventTag.Finish, kind: kind})
+        return m
+    }
+
+    func abandon(m: u32): void {
+        if <u64>m + 1 == _events.size() {
+            _events.pop()
+        } else {
+            _events.[<i32>m] = Event{tag: EventTag.Tombstone}
+        }
+    }
+
+    // A new node that will wrap the completed node `cm`
+    func precede(cm: u32): u32 {
+        var m = start()
+        var e = _events.[<i32>cm]
+        _events.[<i32>cm] = Event{tag: e.tag, kind: e.kind, forwardParent: m}
+        return m
+    }
+}
+
+// Replays the events into a tree; consumes the parser's events
+pub func buildTree(text: String, p: Parser, diags: Diagnostics): SyntaxTree {
+    var events = p.events()
+    var builder = TreeBuilder(p.tokens())
+    var parents = Vector[SyntaxKind]()
+    var i = 0.u32
+    while <u64>i < events.size() {
+        var e = events.[<i32>i]
+        if e.tag == EventTag.Start {
+            // this node, then every node that `precede`d it, outermost last
+            parents.clear()
+            parents.push(e.kind)
+            var fp = e.forwardParent
+            while fp != 0 {
+                // `events.[i]` is a reference: read before overwriting (stage0 #10)
+                var outerKind = events.[<i32>fp].kind
+                var outerParent = events.[<i32>fp].forwardParent
+                events.[<i32>fp] = Event{tag: EventTag.Tombstone}
+                parents.push(outerKind)
+                fp = outerParent
+            }
+            var k = parents.size()
+            while k > 0 {
+                k -= 1
+                var kind = parents.[<i32>k]
+                if kind != SyntaxKind.Tombstone {
+                    builder.startNode(kind)
+                }
+            }
+        } else if e.tag == EventTag.Finish {
+            builder.finishNode()
+        } else if e.tag == EventTag.Token {
+            builder.token()
+        }
+        i += 1
+    }
+    return SyntaxTree(&&text, builder.finish(), diags)
+}

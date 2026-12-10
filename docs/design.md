@@ -125,6 +125,13 @@ Modelled on rust-analyzer's rowan / Roslyn red-green trees.
     FuncDecl.name()  FuncDecl.params()  FuncDecl.body()  ...  (all optional: tree may be broken)
 ```
 
+Implementation note (P1): the tree is stored as a **flat, immutable preorder array** of nodes
+and tokens per file (`src/syntax/tree.cxy`: kind, parent, subtree end, byte range), the layout
+Carbon and Zig use. It gives the same API as a red tree (parent, children, siblings, token at
+offset) with no per-node allocation or refcounting. Green-node sharing only matters for
+incremental reparsing; reparsing a whole file is cheap (~1 MB of stdlib in ~80 ms), so it is
+deferred until profiling says otherwise, behind the same API.
+
 Properties:
 - **Lossless:** `text(tree) == source` for every input, including invalid input. Formatters and
   refactorings work on the same tree.
