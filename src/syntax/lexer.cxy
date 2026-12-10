@@ -1,0 +1,758 @@
+module lexer
+
+// Lossless lexer (design §4): every byte of the input belongs to exactly one
+// token, trivia included, so concatenating token texts gives back the source.
+// Never fails: bad input becomes tokens plus diagnostics.
+//
+// Mirrors stage0 `lexer.c` token by token, except:
+//   - whitespace and comments are tokens (Whitespace/LineComment/BlockComment)
+//   - string and char literal ranges include their quotes
+//   - f-strings are lexed into FString* tokens with a mode stack (nesting allowed)
+//   - an unterminated string stops before the newline instead of after it
+
+import { Vector } from "stdlib/vector.cxy"
+import { TextRange, textRange } from "../base/text.cxy"
+import { Diagnostics } from "../base/diagnostics.cxy"
+import { SyntaxKind, keywordKind, isTrivia } from "./kinds.cxy"
+
+pub struct Token {
+    kind: SyntaxKind = SyntaxKind.Eof
+    start: u32 = 0
+    len: u32 = 0
+
+    @inline const func end() => start + len
+    @inline const func span() => textRange(start, start + len)
+
+    const func `str`(os: &OutputStream) {
+        os << kind << "@" << start << ".." << (start + len)
+    }
+}
+
+@inline func isDecDigit(c: char) => c >= '0' && c <= '9'
+@inline func isOctDigit(c: char) => c >= '0' && c <= '7'
+@inline func isHexDigit(c: char) =>
+    isDecDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+@inline func isIdentStart(c: char) =>
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+@inline func isIdentChar(c: char) => isIdentStart(c) || isDecDigit(c)
+
+// C `isspace` in the "C" locale
+@inline func isSpaceChar(c: char) {
+    var b = <u8>c
+    return b == 32 || (b >= 9 && b <= 13)
+}
+
+// C `ispunct` in the "C" locale
+@inline func isPunctChar(c: char) {
+    var b = <u8>c
+    return (b >= 33 && b <= 47) || (b >= 58 && b <= 64) ||
+           (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+// stage0 `isSpaceOrPunctuation`: where a number or @copy/@weak may end
+@inline func isSpaceOrPunct(c: char) => c != '_' && (isSpaceChar(c) || isPunctChar(c))
+
+// f-string mode stack entry: TEXT = inside the quotes, >= 0 = brace depth inside `{...}`
+macro FSTRING_TEXT = -1.i32
+
+pub class Lexer {
+    - _src: strview;
+    - _diags: Diagnostics;
+    - _pos: u64 = 0;
+    // kind of the previous token, trivia included
+    - _last: SyntaxKind = SyntaxKind.Eof;
+    - _modes = Vector[i32]();
+
+    func `init`(src: strview, diags: Diagnostics) {
+        _src = src
+        _diags = diags
+    }
+
+    @inline const func position() => _pos
+
+    func next(): Token {
+        var start = _pos
+        if inFStringText() {
+            return lexFStringText()
+        }
+        if atEnd() {
+            if _modes.size() > 0 {
+                report(start, "unterminated string expression")
+                _modes.clear()
+            }
+            return make(SyntaxKind.Eof, start)
+        }
+
+        var prev = _last
+        var c = _src.[_pos]
+        if isSpaceChar(c) {
+            while !atEnd() && isSpaceChar(_src.[_pos]) {
+                _pos += 1
+            }
+            return make(SyntaxKind.Whitespace, start)
+        }
+
+        // f-string start must win over identifiers
+        if c == 'f' && peek(1) == '"' {
+            _pos += 2
+            _modes.push(FSTRING_TEXT!)
+            return make(SyntaxKind.FStringStart, start)
+        }
+        if isIdentStart(c) {
+            return lexIdent(start)
+        }
+        if isDecDigit(c) {
+            return lexNumber(start, prev)
+        }
+
+        _pos += 1
+        switch (c) {
+            case '(' as char => return make(SyntaxKind.LParen, start)
+            case ')' as char => return make(SyntaxKind.RParen, start)
+            case '[' as char => return make(SyntaxKind.LBracket, start)
+            case ']' as char => return make(SyntaxKind.RBracket, start)
+            case '{' as char => {
+                enterBrace()
+                return make(SyntaxKind.LBrace, start)
+            }
+            case '}' as char => {
+                if leaveBrace() {
+                    return make(SyntaxKind.FStringExprClose, start)
+                }
+                return make(SyntaxKind.RBrace, start)
+            }
+            case '.' as char => {
+                if accept('.') {
+                    if accept('.') {
+                        return make(SyntaxKind.Elipsis, start)
+                    }
+                    return make(SyntaxKind.DotDot, start)
+                }
+                if accept('[') {
+                    return make(SyntaxKind.IndexExpr, start)
+                }
+                return make(SyntaxKind.Dot, start)
+            }
+            case ',' as char => return make(SyntaxKind.Comma, start)
+            case ':' as char => {
+                if accept(':') {
+                    return make(SyntaxKind.DColon, start)
+                }
+                return make(SyntaxKind.Colon, start)
+            }
+            case ';' as char => return make(SyntaxKind.Semicolon, start)
+            case '#' as char => {
+                if accept('{') {
+                    enterBrace()
+                    return make(SyntaxKind.Substitute, start)
+                }
+                if accept('.') {
+                    return make(SyntaxKind.AstMacroAccess, start)
+                }
+                if accept('#') {
+                    return make(SyntaxKind.Define, start)
+                }
+                return make(SyntaxKind.Hash, start)
+            }
+            case '`' as char => return make(SyntaxKind.Quote, start)
+            case '@' as char => return lexAt(start)
+            case '?' as char => {
+                if accept('.') {
+                    return make(SyntaxKind.OptionalDot, start)
+                }
+                if accept('?') {
+                    return make(SyntaxKind.Coalesce, start)
+                }
+                return make(SyntaxKind.Question, start)
+            }
+            case '!' as char => {
+                if accept('=') {
+                    return make(SyntaxKind.NotEqual, start)
+                }
+                if accept(':') {
+                    return make(SyntaxKind.BangColon, start)
+                }
+                return make(SyntaxKind.LNot, start)
+            }
+            case '~' as char => return make(SyntaxKind.BNot, start)
+            case '+' as char => {
+                if accept('+') {
+                    return make(SyntaxKind.PlusPlus, start)
+                }
+                if accept('=') {
+                    return make(SyntaxKind.PlusEqual, start)
+                }
+                return make(SyntaxKind.Plus, start)
+            }
+            case '-' as char => {
+                if accept('-') {
+                    return make(SyntaxKind.MinusMinus, start)
+                }
+                if accept('=') {
+                    return make(SyntaxKind.MinusEqual, start)
+                }
+                if accept('>') {
+                    return make(SyntaxKind.ThinArrow, start)
+                }
+                return make(SyntaxKind.Minus, start)
+            }
+            case '*' as char => {
+                if accept('=') {
+                    return make(SyntaxKind.MultEqual, start)
+                }
+                return make(SyntaxKind.Mult, start)
+            }
+            case '%' as char => {
+                if accept('=') {
+                    return make(SyntaxKind.ModEqual, start)
+                }
+                return make(SyntaxKind.Mod, start)
+            }
+            case '&' as char => {
+                if accept('&') {
+                    return make(SyntaxKind.LAnd, start)
+                }
+                if accept('=') {
+                    return make(SyntaxKind.BAndEqual, start)
+                }
+                if accept('.') {
+                    return make(SyntaxKind.BAndDot, start)
+                }
+                return make(SyntaxKind.BAnd, start)
+            }
+            case '|' as char => {
+                if accept('|') {
+                    return make(SyntaxKind.LOr, start)
+                }
+                if accept('=') {
+                    return make(SyntaxKind.BOrEqual, start)
+                }
+                return make(SyntaxKind.BOr, start)
+            }
+            case '^' as char => {
+                if accept('=') {
+                    return make(SyntaxKind.BXorEqual, start)
+                }
+                return make(SyntaxKind.BXor, start)
+            }
+            case '<' as char => {
+                if accept('<') {
+                    if accept('=') {
+                        return make(SyntaxKind.ShlEqual, start)
+                    }
+                    return make(SyntaxKind.Shl, start)
+                }
+                if accept('=') {
+                    return make(SyntaxKind.LessEqual, start)
+                }
+                return make(SyntaxKind.Less, start)
+            }
+            case '>' as char => {
+                if accept('>') {
+                    if accept('=') {
+                        return make(SyntaxKind.ShrEqual, start)
+                    }
+                    return make(SyntaxKind.Shr, start)
+                }
+                if accept('=') {
+                    return make(SyntaxKind.GreaterEqual, start)
+                }
+                return make(SyntaxKind.Greater, start)
+            }
+            case '=' as char => {
+                if accept('=') {
+                    return make(SyntaxKind.Equal, start)
+                }
+                if accept('>') {
+                    return make(SyntaxKind.FatArrow, start)
+                }
+                return make(SyntaxKind.Assign, start)
+            }
+            case '/' as char => {
+                if accept('/') {
+                    while !atEnd() && _src.[_pos] != '\n' {
+                        _pos += 1
+                    }
+                    return make(SyntaxKind.LineComment, start)
+                }
+                if accept('*') {
+                    return lexBlockComment(start)
+                }
+                if accept('=') {
+                    return make(SyntaxKind.DivEqual, start)
+                }
+                return make(SyntaxKind.Div, start)
+            }
+            case '"' as char => return lexString(start)
+            case '\'' as char => return lexChar(start)
+            ... => {}
+        }
+
+        // keep a multi-byte UTF-8 sequence in one error token
+        if <u8>c >= 0x80 {
+            while !atEnd() && (<u8>_src.[_pos] & 0xC0) == 0x80 {
+                _pos += 1
+            }
+        }
+        report(start, "invalid token")
+        return make(SyntaxKind.Error, start)
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    @inline
+    - const func atEnd(): bool {
+        return _pos >= _src.size()
+    }
+
+    - const func peek(offset: u64): char {
+        var at = _pos + offset
+        if at >= _src.size() {
+            return <char>0
+        }
+        return _src.[at]
+    }
+
+    - func accept(c: char): bool {
+        if _pos < _src.size() && _src.[_pos] == c {
+            _pos += 1
+            return true
+        }
+        return false
+    }
+
+    // Skips up to `n` bytes without passing the end
+    @inline
+    - func advance(n: u64): void {
+        _pos += n
+        if _pos > _src.size() {
+            _pos = _src.size()
+        }
+    }
+
+    - func make(kind: SyntaxKind, start: u64): Token {
+        _last = kind
+        return Token{kind: kind, start: <u32>start, len: <u32>(_pos - start)}
+    }
+
+    - func report(start: u64, message: string): void {
+        var end = _pos
+        if end == start && end < _src.size() {
+            end += 1
+        }
+        _diags.error(textRange(<u32>start, <u32>end), String(message))
+    }
+
+    // ------------------------------------------------------------------ f-string modes
+
+    @inline
+    - const func inFStringText(): bool {
+        return _modes.size() > 0 && _modes.[<i32>(_modes.size() - 1)] == FSTRING_TEXT!
+    }
+
+    - func enterBrace(): void {
+        if _modes.size() > 0 {
+            var depth = _modes.pop()
+            if (depth != FSTRING_TEXT!) {
+                depth += 1
+            }
+            _modes.push(depth)
+        }
+    }
+
+    // True when this `}` closes an f-string `{...}` expression
+    - func leaveBrace(): bool {
+        if _modes.size() == 0 {
+            return false
+        }
+        var depth = _modes.pop()
+        if depth == 0 {
+            return true
+        }
+        _modes.push(depth - 1)
+        return false
+    }
+
+    - func lexFStringText(): Token {
+        var start = _pos
+        while !atEnd() {
+            var c = _src.[_pos]
+            if c == '"' {
+                if _pos > start {
+                    return make(SyntaxKind.FStringText, start)
+                }
+                _pos += 1
+                _modes.pop()
+                return make(SyntaxKind.FStringEnd, start)
+            }
+            if c == '{' && peek(1) != '{' {
+                if _pos > start {
+                    return make(SyntaxKind.FStringText, start)
+                }
+                _pos += 1
+                _modes.push(0)
+                return make(SyntaxKind.FStringExprOpen, start)
+            }
+            if c == '\\' {
+                advance(2)
+                continue
+            }
+            if c == '\n' {
+                if peek(1) == '\\' {
+                    _pos += 2
+                    continue
+                }
+                break
+            }
+            _pos += 1
+        }
+
+        // unterminated: leave text mode and resume normal lexing
+        _modes.pop()
+        report(_pos, "unterminated string expression")
+        if _pos > start {
+            return make(SyntaxKind.FStringText, start)
+        }
+        return next()
+    }
+
+    // ------------------------------------------------------------------ token bodies
+
+    - func lexIdent(start: u64): Token {
+        _pos += 1
+        while !atEnd() && isIdentChar(_src.[_pos]) {
+            _pos += 1
+        }
+        return make(keywordKind(_src.substr(start, <i64>(_pos - start))), start)
+    }
+
+    - func lexAt(start: u64): Token {
+        // `@copy` / `@weak` are one token, `@copyright` is an attribute
+        var rest = _src.size() - _pos
+        if rest >= 4 && (rest == 4 || isSpaceOrPunct(peek(4))) {
+            var word = _src.substr(_pos, 4)
+            if word == strview("copy") {
+                _pos += 4
+                return make(SyntaxKind.AtCopy, start)
+            }
+            if word == strview("weak") {
+                _pos += 4
+                return make(SyntaxKind.AtWeak, start)
+            }
+        }
+        return make(SyntaxKind.At, start)
+    }
+
+    - func lexNumber(start: u64, prev: SyntaxKind): Token {
+        var first = _src.[_pos]
+        _pos += 1
+        if first == '0' {
+            if accept('b') {
+                while !atEnd() && (_src.[_pos] == '0' || _src.[_pos] == '1') {
+                    _pos += 1
+                }
+                return finishRadixInt(start, "binary digit contains invalid characters")
+            }
+            if accept('x') {
+                while !atEnd() && isHexDigit(_src.[_pos]) {
+                    _pos += 1
+                }
+                return finishRadixInt(start, "hexadecimal digit contains invalid characters")
+            }
+            if accept('o') {
+                while !atEnd() && isOctDigit(_src.[_pos]) {
+                    _pos += 1
+                }
+                return finishRadixInt(start, "octal digit contains invalid characters")
+            }
+        }
+
+        while !atEnd() && isDecDigit(_src.[_pos]) {
+            _pos += 1
+        }
+        // `t.0.1` is tuple access: right after `.`, a number never takes a fraction
+        if prev != SyntaxKind.Dot && peek(0) == '.' && isDecDigit(peek(1)) {
+            _pos += 1
+            while !atEnd() && isDecDigit(_src.[_pos]) {
+                _pos += 1
+            }
+            if accept('e') {
+                if !accept('+') {
+                    accept('-')
+                }
+                while !atEnd() && isDecDigit(_src.[_pos]) {
+                    _pos += 1
+                }
+            }
+            return make(SyntaxKind.FloatLiteral, start)
+        }
+        return make(SyntaxKind.IntLiteral, start)
+    }
+
+    - func finishRadixInt(start: u64, message: string): Token {
+        if !atEnd() && !isSpaceOrPunct(_src.[_pos]) {
+            while !atEnd() && !isSpaceOrPunct(_src.[_pos]) {
+                _pos += 1
+            }
+            report(start, message)
+        }
+        return make(SyntaxKind.IntLiteral, start)
+    }
+
+    - func lexBlockComment(start: u64): Token {
+        var nest = 1.u64
+        while nest > 0 && !atEnd() {
+            if accept('/') {
+                if accept('*') {
+                    nest += 1
+                }
+                continue
+            }
+            if accept('*') {
+                if accept('/') {
+                    nest -= 1
+                }
+                continue
+            }
+            _pos += 1
+        }
+        if nest > 0 {
+            report(start, "unterminated block comment")
+        }
+        return make(SyntaxKind.BlockComment, start)
+    }
+
+    - func lexString(start: u64): Token {
+        if peek(0) == '"' && peek(1) == '"' {
+            // """ multiline """
+            _pos += 2
+            while !atEnd() {
+                if _src.[_pos] == '"' && peek(1) == '"' && peek(2) == '"' {
+                    _pos += 3
+                    return make(SyntaxKind.StringLiteral, start)
+                }
+                _pos += 1
+            }
+            report(start, "unterminated multiline string")
+            return make(SyntaxKind.StringLiteral, start)
+        }
+
+        while !atEnd() {
+            var c = _src.[_pos]
+            if c == '"' {
+                _pos += 1
+                return make(SyntaxKind.StringLiteral, start)
+            }
+            if c == '\\' {
+                advance(2)
+                continue
+            }
+            if c == '\n' {
+                // a backslash after the newline continues the string
+                if peek(1) == '\\' {
+                    _pos += 2
+                    continue
+                }
+                break
+            }
+            _pos += 1
+        }
+        report(start, "unterminated string literal")
+        return make(SyntaxKind.StringLiteral, start)
+    }
+
+    - func lexChar(start: u64): Token {
+        while !atEnd() && _src.[_pos] != '\'' && _src.[_pos] != '\n' {
+            if _src.[_pos] == '\\' {
+                advance(2)
+            } else {
+                _pos += 1
+            }
+        }
+        if !accept('\'') {
+            report(start, "unterminated character literal")
+        }
+        return make(SyntaxKind.CharLiteral, start)
+    }
+}
+
+// All tokens of `src`, trivia included, ending with Eof
+pub func tokenize(src: strview, diags: Diagnostics): Vector[Token] {
+    var lexer = Lexer(src, diags)
+    var tokens = Vector[Token]()
+    while true {
+        var tok = lexer.next()
+        tokens.push(tok)
+        if tok.kind == SyntaxKind.Eof {
+            break
+        }
+    }
+    return &&tokens
+}
+
+// ---------------------------------------------------------------------- tests
+
+// Non-trivia kinds (without Eof) equal `expected`
+func kindsAre(src: string, expected: [SyntaxKind]): bool {
+    var diags = Diagnostics()
+    var tokens = tokenize(strview(src), diags)
+    var i = 0.u64
+    for (const tok, _: tokens) {
+        if isTrivia(tok.kind) || tok.kind == SyntaxKind.Eof {
+            continue
+        }
+        if i >= len!(expected) || expected.[i] != tok.kind {
+            println("kindsAre(", src, "): token ", i, " is ", tok)
+            return false
+        }
+        i += 1
+    }
+    if (i != len!(expected)) {
+        println("kindsAre(", src, "): got ", i, " tokens, expected ", len!(expected))
+        return false
+    }
+    return true
+}
+
+// Tokens cover the input exactly, in order, and concatenate back to it
+func isLossless(src: strview): bool {
+    var diags = Diagnostics()
+    var tokens = tokenize(src, diags)
+    var out = String()
+    var at = 0.u32
+    for (const tok, _: tokens) {
+        if tok.start != at {
+            println("gap at ", at, " before ", tok)
+            return false
+        }
+        out << src.substr(tok.start, <i64>tok.len)
+        at = tok.end()
+    }
+    return <u64>at == src.size() && out.view() == src
+}
+
+func diagCount(src: string): u64 {
+    var diags = Diagnostics()
+    tokenize(strview(src), diags)
+    return diags.size()
+}
+
+test "symbols use maximal munch" {
+    ok!(kindsAre("( ) [ ] { } , ; :: : ~", [
+        SyntaxKind.LParen, SyntaxKind.RParen, SyntaxKind.LBracket, SyntaxKind.RBracket,
+        SyntaxKind.LBrace, SyntaxKind.RBrace, SyntaxKind.Comma, SyntaxKind.Semicolon,
+        SyntaxKind.DColon, SyntaxKind.Colon, SyntaxKind.BNot]))
+    ok!(kindsAre("... .. .[ . ?. ?? ? != !: !", [
+        SyntaxKind.Elipsis, SyntaxKind.DotDot, SyntaxKind.IndexExpr, SyntaxKind.Dot,
+        SyntaxKind.OptionalDot, SyntaxKind.Coalesce, SyntaxKind.Question,
+        SyntaxKind.NotEqual, SyntaxKind.BangColon, SyntaxKind.LNot]))
+    ok!(kindsAre("<<= << <= < >>= >> >= > == => =", [
+        SyntaxKind.ShlEqual, SyntaxKind.Shl, SyntaxKind.LessEqual, SyntaxKind.Less,
+        SyntaxKind.ShrEqual, SyntaxKind.Shr, SyntaxKind.GreaterEqual, SyntaxKind.Greater,
+        SyntaxKind.Equal, SyntaxKind.FatArrow, SyntaxKind.Assign]))
+    ok!(kindsAre("++ += + -- -= -> - *= * /= / %= %", [
+        SyntaxKind.PlusPlus, SyntaxKind.PlusEqual, SyntaxKind.Plus,
+        SyntaxKind.MinusMinus, SyntaxKind.MinusEqual, SyntaxKind.ThinArrow, SyntaxKind.Minus,
+        SyntaxKind.MultEqual, SyntaxKind.Mult, SyntaxKind.DivEqual, SyntaxKind.Div,
+        SyntaxKind.ModEqual, SyntaxKind.Mod]))
+    ok!(kindsAre("&& &= &. & || |= | ^= ^", [
+        SyntaxKind.LAnd, SyntaxKind.BAndEqual, SyntaxKind.BAndDot, SyntaxKind.BAnd,
+        SyntaxKind.LOr, SyntaxKind.BOrEqual, SyntaxKind.BOr,
+        SyntaxKind.BXorEqual, SyntaxKind.BXor]))
+    ok!(kindsAre("#{ } #. ## # `", [
+        SyntaxKind.Substitute, SyntaxKind.RBrace, SyntaxKind.AstMacroAccess,
+        SyntaxKind.Define, SyntaxKind.Hash, SyntaxKind.Quote]))
+}
+
+test "at keywords need a word boundary" {
+    ok!(kindsAre("@copy @weak @copyright @inline", [
+        SyntaxKind.AtCopy, SyntaxKind.AtWeak,
+        SyntaxKind.At, SyntaxKind.Ident, SyntaxKind.At, SyntaxKind.Ident]))
+    ok!(kindsAre("@copy", [SyntaxKind.AtCopy]))
+}
+
+test "test helpers can fail" {
+    ok!(!kindsAre("a", [SyntaxKind.KwIf]))
+    ok!(!kindsAre("a b", [SyntaxKind.Ident]))
+    ok!(!kindsAre("a", [SyntaxKind.Ident, SyntaxKind.Ident]))
+    ok!(diagCount("a b") == 0)
+}
+
+test "identifiers and keywords" {
+    ok!(kindsAre("func `init` This this _x9 i32", [
+        SyntaxKind.KwFunc, SyntaxKind.Quote, SyntaxKind.Ident, SyntaxKind.Quote,
+        SyntaxKind.KwThisClass, SyntaxKind.KwThis, SyntaxKind.Ident, SyntaxKind.KwI32]))
+}
+
+test "numbers" {
+    ok!(kindsAre("0 42 0x1F 0b101 0o17 1.5 2.5e10 3.0e-2", [
+        SyntaxKind.IntLiteral, SyntaxKind.IntLiteral, SyntaxKind.IntLiteral,
+        SyntaxKind.IntLiteral, SyntaxKind.IntLiteral, SyntaxKind.FloatLiteral,
+        SyntaxKind.FloatLiteral, SyntaxKind.FloatLiteral]))
+    // suffixes and ranges
+    ok!(kindsAre("10.u32 0..5 1.e", [
+        SyntaxKind.IntLiteral, SyntaxKind.Dot, SyntaxKind.KwU32,
+        SyntaxKind.IntLiteral, SyntaxKind.DotDot, SyntaxKind.IntLiteral,
+        SyntaxKind.IntLiteral, SyntaxKind.Dot, SyntaxKind.Ident]))
+    // tuple member access never forms a float
+    ok!(kindsAre("t.0.1", [
+        SyntaxKind.Ident, SyntaxKind.Dot, SyntaxKind.IntLiteral,
+        SyntaxKind.Dot, SyntaxKind.IntLiteral]))
+    ok!(diagCount("0x1G 0b102 0o78") == 3)
+    ok!(diagCount("0x1F + 0b10") == 0)
+}
+
+test "strings and chars" {
+    ok!(kindsAre("\"hello\" \"a\\\"b\" 'c' '\\n'", [
+        SyntaxKind.StringLiteral, SyntaxKind.StringLiteral,
+        SyntaxKind.CharLiteral, SyntaxKind.CharLiteral]))
+    ok!(kindsAre("\"\"\"multi\nline \" \"\"\" x", [SyntaxKind.StringLiteral, SyntaxKind.Ident]))
+    ok!(diagCount("\"open\nnext") == 1)
+    ok!(diagCount("'x") == 1)
+    ok!(diagCount("\"\"\"never") == 1)
+}
+
+test "f-strings" {
+    ok!(kindsAre("f\"a{x}b\"", [
+        SyntaxKind.FStringStart, SyntaxKind.FStringText, SyntaxKind.FStringExprOpen,
+        SyntaxKind.Ident, SyntaxKind.FStringExprClose, SyntaxKind.FStringText,
+        SyntaxKind.FStringEnd]))
+    // braces inside the expression, adjacent expressions, empty text
+    ok!(kindsAre("f\"{m.{a}}{y}\"", [
+        SyntaxKind.FStringStart, SyntaxKind.FStringExprOpen,
+        SyntaxKind.Ident, SyntaxKind.Dot, SyntaxKind.LBrace, SyntaxKind.Ident, SyntaxKind.RBrace,
+        SyntaxKind.FStringExprClose, SyntaxKind.FStringExprOpen, SyntaxKind.Ident,
+        SyntaxKind.FStringExprClose, SyntaxKind.FStringEnd]))
+    // nested f-string inside an expression
+    ok!(kindsAre("f\"{f\"{x}\"}\"", [
+        SyntaxKind.FStringStart, SyntaxKind.FStringExprOpen,
+        SyntaxKind.FStringStart, SyntaxKind.FStringExprOpen, SyntaxKind.Ident,
+        SyntaxKind.FStringExprClose, SyntaxKind.FStringEnd,
+        SyntaxKind.FStringExprClose, SyntaxKind.FStringEnd]))
+    // `{{` keeps the first brace as text
+    ok!(kindsAre("f\"a{{x}\"", [
+        SyntaxKind.FStringStart, SyntaxKind.FStringText, SyntaxKind.FStringExprOpen,
+        SyntaxKind.Ident, SyntaxKind.FStringExprClose, SyntaxKind.FStringEnd]))
+    ok!(diagCount("f\"abc") == 1)
+    ok!(diagCount("f\"a{x") == 1)
+}
+
+test "comments are trivia" {
+    ok!(kindsAre("a // line\nb /* block /* nested */ */ c", [
+        SyntaxKind.Ident, SyntaxKind.Ident, SyntaxKind.Ident]))
+    ok!(diagCount("/* open /* nested */") == 1)
+}
+
+test "invalid input still produces tokens" {
+    ok!(kindsAre("a $ b", [SyntaxKind.Ident, SyntaxKind.Error, SyntaxKind.Ident]))
+    // one error token for a multi-byte character
+    ok!(kindsAre("x \xC3\xA9 y", [SyntaxKind.Ident, SyntaxKind.Error, SyntaxKind.Ident]))
+}
+
+test "lexing is lossless" {
+    ok!(isLossless(strview("")))
+    ok!(isLossless(strview("func main() {\n    println(f\"x = {x + 1}\")\n}\n")))
+    ok!(isLossless(strview("/* open")))
+    ok!(isLossless(strview("\"open\nnext f\"{ 'z")))
+    ok!(isLossless(strview("0x1G \xC3\xA9 $ @copy @weakly ..[")))
+}
