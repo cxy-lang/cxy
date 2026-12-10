@@ -1,0 +1,140 @@
+module cimport_spec
+
+import { CompilerDb } from "../engine/db.cxy"
+import { Durability } from "../engine/query.cxy"
+import { BindingKind } from "../sema/scope.cxy"
+import { gotoDefinition } from "../sema/resolve.cxy"
+import { CToolchainConfig } from "./config.cxy"
+import { mkdir } from "stdlib/path.cxy"
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+
+func writeTextFile(path: string, content: strview): void {
+    var fd = fcntl.open(path !: ^const char, O_WRONLY! | O_CREAT! | O_TRUNC!, 0o644)
+    if fd >= 0 {
+        unistd.write(fd, content.data() !: ^const void, content.size())
+        unistd.close(fd)
+    }
+}
+
+func findOff(haystack: strview, needle: strview): u32 {
+    var i = 0.u64
+    while i + needle.size() <= haystack.size() {
+        if haystack.substr(i, <i64>needle.size()) == needle {
+            return <u32>i
+        }
+        i += 1
+    }
+    return 0
+}
+
+func endsWithStr(s: strview, suffix: strview): bool {
+    if s.size() < suffix.size() { return false }
+    return s.substr(<u64>(s.size() - suffix.size()), <i64>suffix.size()) == suffix
+}
+
+test "P6 real C header imports type-check functions, structs, enums, typedefs, and macro constants" {
+    var db = CompilerDb()
+    db.setStdlibDir(strview("../cxy/src/cxy"))
+
+    var okSrc = String("""
+module p6_ok
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+import "limits.h" as limits
+import "stdlib.h" as stdlib
+import "native/evloop/ae.h" as ae
+
+func testValid(loop: ^ae.aeEventLoop, path: string): ae.Status {
+    var ctx = loop.context
+    var fd = fcntl.open(path !: ^const char, O_RDONLY!, 0)
+    if fd >= 0 {
+        unistd.close(fd)
+    }
+    var maxP: i32 = PATH_MAX!
+    var maxP2: i32 = limits.PATH_MAX!
+    var env = stdlib.getenv("HOME" !: ^const char)
+    var flags = ae.Flags.AE_FILE_EVENTS | ae.Flags.AE_TIME_EVENTS
+    ae.aeProcessEvents(loop, flags, 0)
+    return ae.Status.AE_OK
+}
+""")
+    var okId = db.setFileText(strview("/p6/ok.cxy"), &&okSrc, Durability.Low)
+    var okDiags = db.checkFile(okId) catch { ok!(false); return }
+    ok!(okDiags.empty())
+
+    // Verify invalid C calls and unknown C fields are diagnosed with real type errors
+    var badSrc = String("""
+module p6_bad
+import "unistd.h" as unistd
+import "native/evloop/ae.h" as ae
+
+func testInvalid(loop: ^ae.aeEventLoop) {
+    var _missing = loop.no_such_field
+    unistd.close("not_an_fd")
+    var _noSym = ae.definitely_missing_c_symbol
+}
+""")
+    var badId = db.setFileText(strview("/p6/bad.cxy"), &&badSrc, Durability.Low)
+    var badDiags = db.checkFile(badId) catch { ok!(false); return }
+    ok!(badDiags.size() == 3)
+}
+
+test "P6 cross-header deduplication shares DefIds/TypeIds and gotoDefinition jumps to .h" {
+    // Create two headers sharing a common sub-header in /tmp
+    var tmpDir = "/tmp/cxy_p6_dedup_test"
+    mkdir(tmpDir, 0o755) catch {}
+    writeTextFile(
+        "/tmp/cxy_p6_dedup_test/common.h",
+        strview("struct SharedPair { int x; int y; };\ntypedef struct SharedPair SharedPair_t;\n")
+    )
+    writeTextFile(
+        "/tmp/cxy_p6_dedup_test/hdr_a.h",
+        strview("#include \"common.h\"\nint usePairA(SharedPair_t *p);\n")
+    )
+    writeTextFile(
+        "/tmp/cxy_p6_dedup_test/hdr_b.h",
+        strview("#include \"common.h\"\nvoid takePairB(struct SharedPair *p);\n")
+    )
+
+    var db = CompilerDb()
+    db.setStdlibDir(strview("../cxy/src/cxy"))
+    var cfg = CToolchainConfig()
+    cfg.addIncludeDir(strview(tmpDir))
+    db.setCToolchainConfig(cfg)
+
+    var modA = db.setFileText(
+        strview("/tmp/cxy_p6_dedup_test/mod_a.cxy"),
+        String("module mod_a\nimport \"hdr_a.h\" as ha\npub func makePtr(): ^ha.SharedPair_t => null\n"),
+        Durability.Low
+    )
+    var modB = db.setFileText(
+        strview("/tmp/cxy_p6_dedup_test/mod_b.cxy"),
+        String("module mod_b\nimport \"hdr_b.h\" as hb\nimport { makePtr } from \"./mod_a.cxy\"\nfunc run() {\n    var p = makePtr()\n    hb.takePairB(p)\n}\n"),
+        Durability.Low
+    )
+
+    var diagsB = db.checkFile(modB) catch { ok!(false); return }
+    ok!(diagsB.empty())
+
+    var expA = db.exports(db.openFile(strview("/tmp/cxy_p6_dedup_test/hdr_a.h"))) catch { ok!(false); return }
+    var expB = db.exports(db.openFile(strview("/tmp/cxy_p6_dedup_test/hdr_b.h"))) catch { ok!(false); return }
+    var nmPair = db.names.intern(strview("SharedPair"))
+    var bA = expA.get(nmPair)
+    var bB = expB.get(nmPair)
+    ok!(bA && bB)
+    ok!((*bA).defId == (*bB).defId)
+    ok!(endsWithStr(db.vfs.pathOf((*bA).file), strview("common.h")))
+
+    // Go-to-definition from Cxy into C header
+    var textB = String("module mod_b\nimport \"hdr_b.h\" as hb\nimport { makePtr } from \"./mod_a.cxy\"\nfunc run() {\n    var p = makePtr()\n    hb.takePairB(p)\n}\n")
+    var offCall = findOff(textB.view(), strview("takePairB"))
+    var locOpt = gotoDefinition(db, modB, offCall)
+    ok!(locOpt)
+    ok!(endsWithStr(db.vfs.pathOf((*locOpt).file), strview("hdr_b.h")))
+
+    unistd.unlink("/tmp/cxy_p6_dedup_test/common.h" !: ^const char)
+    unistd.unlink("/tmp/cxy_p6_dedup_test/hdr_a.h" !: ^const char)
+    unistd.unlink("/tmp/cxy_p6_dedup_test/hdr_b.h" !: ^const char)
+    unistd.rmdir(tmpDir !: ^const char)
+}

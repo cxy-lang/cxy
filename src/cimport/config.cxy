@@ -1,0 +1,245 @@
+module cconfig
+
+// C toolchain configuration (P6): probes `cc` for target predefined macros
+// (`-dM -E`) and system include search paths (`-E -v`) so headers match the target.
+
+import { Vector } from "stdlib/vector.cxy"
+import { execvp } from "stdlib/os.cxy"
+import { Hasher64 } from "../base/hash.cxy"
+import { isRegularFileOnDisk } from "../engine/vfs.cxy"
+
+pub struct CDefine {
+    name: String = String("")
+    value: String = String("")
+}
+
+pub class CToolchainConfig {
+    cc: String = String("cc");
+    cflags = Vector[String]();
+    includeDirs = Vector[String]();
+    sysDirs = Vector[String]();
+    defines = Vector[CDefine]();
+    extraDefines = Vector[CDefine]();
+    probed: bool = false;
+    hash: u64 = 0;
+
+    func `init`(cc: strview = strview("cc")) {
+        this.cc = String(cc)
+        computeHash()
+    }
+
+    func setCompiler(cc: strview): void {
+        this.cc = String(cc)
+        probed = false
+        computeHash()
+    }
+
+    func addCFlag(flag: strview): void {
+        cflags.push(String(flag))
+        probed = false
+        computeHash()
+    }
+
+    func addIncludeDir(dir: strview): void {
+        includeDirs.push(String(dir))
+        computeHash()
+    }
+
+    func addDefine(name: strview, value: strview = strview("1")): void {
+        extraDefines.push(CDefine{name: String(name), value: String(value)})
+        computeHash()
+    }
+
+    func computeHash(): void {
+        var h = Hasher64{}
+        h.writeStr(cc.view())
+        h.writeU64(cflags.size())
+        for (const f, _: cflags) { h.writeStr(f.view()) }
+        h.writeU64(includeDirs.size())
+        for (const d, _: includeDirs) { h.writeStr(d.view()) }
+        h.writeU64(sysDirs.size())
+        for (const d, _: sysDirs) { h.writeStr(d.view()) }
+        h.writeU64(extraDefines.size())
+        for (const d, _: extraDefines) {
+            h.writeStr(d.name.view())
+            h.writeStr(d.value.view())
+        }
+        hash = h.finish()
+    }
+
+    func probe(): bool {
+        if probed { return true }
+        probed = true
+        sysDirs.clear()
+        defines.clear()
+
+        var okDefines = probeDefines()
+        var okDirs = probeSearchDirs()
+        if !okDirs {
+            addFallbackSysDirs()
+        }
+        computeHash()
+        return okDefines || okDirs
+    }
+
+    @private
+    func runCc(extraArgs: &const Vector[strview], captureStderr: bool): String? {
+        var owned = Vector[String]()
+        owned.push(String(cc.view()))
+        for (const f, _: cflags) { owned.push(String(f.view())) }
+        for (const a, _: extraArgs) { owned.push(String(@copy a)) }
+
+        var argv = Vector[string]()
+        for (const s, _: owned) {
+            argv.push(s.str())
+        }
+        argv.push(null)
+
+        var argSlice = slice!(argv.data(), argv.size())
+        var proc = execvp(cc.str(), argSlice) catch { return null }
+        var out = captureStderr ? (proc.stderr().readAsync() catch String(""))
+                                : (proc.stdout().readAsync() catch String(""))
+        var exitCode = proc.wait() catch -1.i32
+        if exitCode != 0 && out.empty() {
+            return null
+        }
+        return &&out
+    }
+
+    @private
+    func probeDefines(): bool {
+        var args = Vector[strview]()
+        args.push(strview("-dM"))
+        args.push(strview("-E"))
+        args.push(strview("-x"))
+        args.push(strview("c"))
+        args.push(strview("/dev/null"))
+        var outOpt = runCc(&args, false)
+        if !outOpt { return false }
+
+        var text = *outOpt
+        var s = text.view()
+        var i = 0.u64
+        while i < s.size() {
+            var lineStart = i
+            while i < s.size() && s.[i] != '\n' { i += 1 }
+            var line = trimRight(s.substr(lineStart, <i64>(i - lineStart)))
+            if i < s.size() && s.[i] == '\n' { i += 1 }
+            parseDefineLine(line)
+        }
+        return !defines.empty()
+    }
+
+    @private
+    func parseDefineLine(line: strview): void {
+        var prefix = strview("#define ")
+        if line.size() <= prefix.size() || line.substr(0, <i64>prefix.size()) != prefix {
+            return
+        }
+        var rest = line.substr(prefix.size(), <i64>(line.size() - prefix.size()))
+        var sp = 0.u64
+        while sp < rest.size() && rest.[sp] != ' ' && rest.[sp] != '\t' {
+            sp += 1
+        }
+        var name = rest.substr(0, <i64>sp)
+        // Skip function-like macros from -dM if any
+        for (const ch, _: name) {
+            if ch == '(' { return }
+        }
+        var val = strview("")
+        if sp < rest.size() {
+            var vs = sp + 1
+            while vs < rest.size() && (rest.[vs] == ' ' || rest.[vs] == '\t') { vs += 1 }
+            val = rest.substr(vs, <i64>(rest.size() - vs))
+        }
+        defines.push(CDefine{name: String(name), value: String(val)})
+    }
+
+    @private
+    func probeSearchDirs(): bool {
+        var args = Vector[strview]()
+        args.push(strview("-E"))
+        args.push(strview("-x"))
+        args.push(strview("c"))
+        args.push(strview("-v"))
+        args.push(strview("-o"))
+        args.push(strview("/dev/null"))
+        args.push(strview("/dev/null"))
+        var outOpt = runCc(&args, true)
+        if !outOpt { return false }
+
+        var text = *outOpt
+        var s = text.view()
+        var inSearch = false
+        var i = 0.u64
+        while i < s.size() {
+            var lineStart = i
+            while i < s.size() && s.[i] != '\n' { i += 1 }
+            var line = trimRight(s.substr(lineStart, <i64>(i - lineStart)))
+            if i < s.size() && s.[i] == '\n' { i += 1 }
+
+            if line == strview("#include <...> search starts here:") {
+                inSearch = true
+                continue
+            }
+            if line == strview("End of search list.") {
+                break
+            }
+            if inSearch && !line.empty() {
+                var dir = trimLeft(line)
+                if endsWith(dir, strview(" (framework directory)")) {
+                    continue
+                }
+                if !dir.empty() {
+                    sysDirs.push(String(dir))
+                }
+            }
+        }
+        return !sysDirs.empty()
+    }
+
+    @private
+    func addFallbackSysDirs(): void {
+        #if (defined MACOS) {
+            sysDirs.push(String("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include"))
+            sysDirs.push(String("/usr/include"))
+        } else {
+            sysDirs.push(String("/usr/local/include"))
+            sysDirs.push(String("/usr/include"))
+        }
+    }
+}
+
+func trimLeft(s: strview): strview {
+    var i = 0.u64
+    while i < s.size() && (s.[i] == ' ' || s.[i] == '\t') { i += 1 }
+    return s.substr(i, <i64>(s.size() - i))
+}
+
+func trimRight(s: strview): strview {
+    var end = s.size()
+    while end > 0 && (s.[end - 1] == ' ' || s.[end - 1] == '\t' || s.[end - 1] == '\r') {
+        end -= 1
+    }
+    return s.substr(0, <i64>end)
+}
+
+func endsWith(s: strview, suffix: strview): bool {
+    if s.size() < suffix.size() { return false }
+    return s.substr(<u64>(s.size() - suffix.size()), <i64>suffix.size()) == suffix
+}
+
+// ====================================================================== tests
+
+test "CToolchainConfig probes cc defines and search paths" {
+    var cfg = CToolchainConfig()
+    ok!(cfg.probe())
+    ok!(!cfg.sysDirs.empty())
+    ok!(!cfg.defines.empty())
+
+    var hasStdc = false
+    for (const d, _: cfg.defines) {
+        if d.name == "__STDC__" { hasStdc = true; break }
+    }
+    ok!(hasStdc)
+}

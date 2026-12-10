@@ -1,0 +1,641 @@
+module cimport
+
+// C header importer & lowering (P6, design §5.5): resolves `.h` imports using
+// CToolchainConfig, runs CPreprocessor + CDeclParser, and lowers CModule into
+// DefTable, TypeTable, ModuleExports, and per-header ModuleSignatures so shared
+// sub-headers deduplicate to identical DefIds and TypeIds.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Name, Interner } from "../base/interner.cxy"
+import { FileId, NO_FILE, Vfs, dirName, joinPath, normalizePath, isRegularFileOnDisk } from "../engine/vfs.cxy"
+import { DefId, NO_DEF, DefKind, DefTable } from "../sema/items.cxy"
+import { BindingKind, ScopeBinding, ModuleExports } from "../sema/scope.cxy"
+import { TypeId, NO_TYPE, TypeKind, TypeTable } from "../sema/types.cxy"
+import {
+    ParamSig, FuncSig, FieldSig, TypeDefSig, EnumOptionSig, EnumSig,
+    TypeAliasSig, VarSig, ModuleSignatures
+} from "../sema/signatures.cxy"
+import { CToolchainConfig } from "./config.cxy"
+import { CPreprocessor } from "./pp.cxy"
+import {
+    CTypeKind, CType, CFieldDecl, CRecordDecl, CEnumDecl, CTypedefDecl,
+    CFuncDecl, CVarDecl, CMacroConstKind, CMacroConst, CModule, CDeclParser
+} from "./parser.cxy"
+
+pub struct CHeaderResult {
+    rootFile: FileId = NO_FILE
+    exports: ModuleExports = ModuleExports(NO_FILE)
+    subSigs: Vector[ModuleSignatures] = Vector[ModuleSignatures]()
+}
+
+pub func resolveCHeaderPath(
+    spec: strview,
+    fromFile: strview,
+    stdlibDir: strview,
+    cfg: &const CToolchainConfig
+): String? {
+    if spec.empty() { return null }
+    if spec.[0] == '/' {
+        if isRegularFileOnDisk(spec) { return normalizePath(spec) }
+        return null
+    }
+    if !fromFile.empty() {
+        var fromDir = dirName(fromFile)
+        if !fromDir.empty() {
+            var cand = joinPath(fromDir, spec)
+            if isRegularFileOnDisk(cand.view()) { return normalizePath(cand.view()) }
+        }
+    }
+    for (const d, _: cfg.includeDirs) {
+        var cand = joinPath(d.view(), spec)
+        if isRegularFileOnDisk(cand.view()) { return normalizePath(cand.view()) }
+    }
+    if !stdlibDir.empty() {
+        var stdSub = joinPath(stdlibDir, strview("stdlib"))
+        var cand1 = joinPath(stdSub.view(), spec)
+        if isRegularFileOnDisk(cand1.view()) { return normalizePath(cand1.view()) }
+        var cand2 = joinPath(stdlibDir, spec)
+        if isRegularFileOnDisk(cand2.view()) { return normalizePath(cand2.view()) }
+    }
+    for (const d, _: cfg.sysDirs) {
+        var cand = joinPath(d.view(), spec)
+        if isRegularFileOnDisk(cand.view()) { return normalizePath(cand.view()) }
+    }
+    return null
+}
+
+func makeStdTypeFallbackMap(): HashMap[strview, u8] {
+    var m = HashMap[strview, u8]()
+    m.insert(strview("size_t"), 1)
+    m.insert(strview("uintptr_t"), 1)
+    m.insert(strview("uint64_t"), 1)
+    m.insert(strview("ssize_t"), 2)
+    m.insert(strview("ptrdiff_t"), 2)
+    m.insert(strview("intptr_t"), 2)
+    m.insert(strview("int64_t"), 2)
+    m.insert(strview("int8_t"), 3)
+    m.insert(strview("uint8_t"), 4)
+    m.insert(strview("int16_t"), 5)
+    m.insert(strview("uint16_t"), 6)
+    m.insert(strview("int32_t"), 7)
+    m.insert(strview("uint32_t"), 8)
+    m.insert(strview("wchar_t"), 9)
+    m.insert(strview("va_list"), 10)
+    m.insert(strview("__builtin_va_list"), 10)
+    return &&m
+}
+
+var STD_TYPE_FALLBACK = makeStdTypeFallbackMap()
+
+class CLowerer {
+    _rootFile: FileId;
+    _pp: CPreprocessor;
+    _mod: CModule;
+    _vfs: Vfs;
+    _names: Interner;
+    _defs: DefTable;
+    _types: TypeTable;
+
+    _exports: ModuleExports;
+    _sigs = Vector[ModuleSignatures]();
+    _sigIdxByFile = HashMap[FileId, u32]();
+    _ppFileToVfs = HashMap[u32, FileId]();
+
+    _recordDefs = HashMap[String, DefId]();
+    _enumDefs = HashMap[String, DefId]();
+    _typedefIdx = HashMap[String, u32]();
+    _typedefDefs = HashMap[String, DefId]();
+    _loweredTypedefs = HashMap[String, TypeId]();
+    _resolvingTypedefs = HashMap[String, bool]();
+    _anonRecordTypes = HashMap[u32, TypeId]();
+
+    func `init`(
+        rootFile: FileId,
+        pp: CPreprocessor,
+        mod: CModule,
+        vfs: Vfs,
+        names: Interner,
+        defs: DefTable,
+        types: TypeTable
+    ) {
+        _rootFile = rootFile
+        _pp = pp
+        _mod = mod
+        _vfs = vfs
+        _names = names
+        _defs = defs
+        _types = types
+        _exports = ModuleExports(rootFile)
+    }
+
+    func run(): CHeaderResult {
+        preRegisterTagsAndTypedefs()
+        lowerRecords()
+        lowerEnums()
+        lowerTypedefs()
+        lowerFuncs()
+        lowerVars()
+        lowerMacroConsts()
+
+        _exports.computeHash()
+        var si = 0.i32
+        while <u64>si < _sigs.size() {
+            _sigs.[si].computeHash()
+            si += 1
+        }
+        return CHeaderResult{
+            rootFile: _rootFile,
+            exports: _exports,
+            subSigs: &&_sigs
+        }
+    }
+
+    @private
+    func mapFileId(ppFileId: u32): FileId {
+        if ppFileId == 0 { return _rootFile }
+        var cached = _ppFileToVfs.[ppFileId]
+        if cached { return *cached }
+        var p = _pp.filePathOf(ppFileId)
+        var fid = (p.empty() || p == strview("<builtin>")) ? _rootFile : _vfs.internPath(p)
+        _ppFileToVfs.insert(ppFileId, fid)
+        return fid
+    }
+
+    @private
+    func sigsFor(fileId: FileId): ModuleSignatures {
+        var idxOpt = _sigIdxByFile.[fileId]
+        if idxOpt { return @copy _sigs.[<i32>*idxOpt] }
+        var idx = <u32>_sigs.size()
+        var sg = ModuleSignatures(fileId)
+        _sigs.push(sg)
+        _sigIdxByFile.insert(fileId, idx)
+        return sg
+    }
+
+    @private
+    func preRegisterTagsAndTypedefs(): void {
+        for (const r, _: _mod.records) {
+            if r.name.empty() { continue }
+            var fid = mapFileId(r.fileId)
+            var nm = _names.intern(r.name.view())
+            var defId = _defs.intern(fid, NO_DEF, DefKind.Struct, nm)
+            _recordDefs.insert(String(r.name.view()), defId)
+        }
+        for (const e, _: _mod.enums) {
+            if e.isUnnamed || e.name.empty() { continue }
+            var fid = mapFileId(e.fileId)
+            var nm = _names.intern(e.name.view())
+            var defId = _defs.intern(fid, NO_DEF, DefKind.Enum, nm)
+            _enumDefs.insert(String(e.name.view()), defId)
+        }
+        for (const td, _: _mod.typedefs) {
+            if td.name.empty() { continue }
+            _typedefIdx.insert(String(td.name.view()), td.typeIdx)
+            if !isSameNameTagAlias(&td) {
+                var fid = mapFileId(td.fileId)
+                var nm = _names.intern(td.name.view())
+                var defId = _defs.intern(fid, NO_DEF, DefKind.TypeAlias, nm)
+                _typedefDefs.insert(String(td.name.view()), defId)
+            }
+        }
+    }
+
+    @private
+    func isSameNameTagAlias(td: &const CTypedefDecl): bool {
+        var ct = _mod.getType(td.typeIdx)
+        if (ct.kind == CTypeKind.Struct || ct.kind == CTypeKind.Union || ct.kind == CTypeKind.Enum) &&
+           !ct.isAnonRecord && ct.name == td.name {
+            return true
+        }
+        return false
+    }
+
+    @private
+    func stdFallbackType(name: strview): TypeId? {
+        var k = STD_TYPE_FALLBACK.[name]
+        if !k { return null }
+        switch (*k) {
+            case 1 => return _types.tU64
+            case 2 => return _types.tI64
+            case 3 => return _types.tI8
+            case 4 => return _types.tU8
+            case 5 => return _types.tI16
+            case 6 => return _types.tU16
+            case 7 => return _types.tI32
+            case 8 => return _types.tU32
+            case 9 => return _types.tWchar
+            case 10 => return _types.pointer(_types.tVoid)
+            ... => {}
+        }
+        return null
+    }
+
+    @private
+    func lowerCType(idx: u32, curFile: FileId): TypeId {
+        if idx == 0 { return _types.tVoid }
+        var ct = _mod.getType(idx)
+        switch (ct.kind) {
+            case CTypeKind.Void => return _types.tVoid
+            case CTypeKind.Bool => return _types.tBool
+            case CTypeKind.Char => return _types.tChar
+            case CTypeKind.SChar => return _types.tI8
+            case CTypeKind.UChar => return _types.tU8
+            case CTypeKind.Short => return _types.tI16
+            case CTypeKind.UShort => return _types.tU16
+            case CTypeKind.Int => return _types.tI32
+            case CTypeKind.UInt => return _types.tU32
+            case CTypeKind.Long => return _types.tI64
+            case CTypeKind.ULong => return _types.tU64
+            case CTypeKind.LongLong => return _types.tI64
+            case CTypeKind.ULongLong => return _types.tU64
+            case CTypeKind.Int128 => return _types.tI128
+            case CTypeKind.UInt128 => return _types.tU128
+            case CTypeKind.Float => return _types.tF32
+            case CTypeKind.Double, CTypeKind.LongDouble => return _types.tF64
+            case CTypeKind.Pointer => {
+                var inner = ct.inner == 0 ? _types.tVoid : lowerCType(ct.inner, curFile)
+                if _types.get(inner).kind == TypeKind.Func { return inner }
+                return _types.pointer(inner)
+            }
+            case CTypeKind.Array => {
+                var elem = lowerCType(ct.inner, curFile)
+                return ct.hasArrayLen ? _types.array(elem, ct.arrayLen) : _types.pointer(elem)
+            }
+            case CTypeKind.Func => {
+                var ps = Vector[TypeId]()
+                for (const p, _: ct.params) {
+                    ps.push(lowerParamCType(p.typeIdx, curFile))
+                }
+                if ct.isVariadic {
+                    ps.push(_types.tAuto)
+                }
+                var ret = lowerCType(ct.inner, curFile)
+                return _types.funcType(&&ps, ret, false, false)
+            }
+            case CTypeKind.Struct, CTypeKind.Union => {
+                if ct.isAnonRecord {
+                    var cached = _anonRecordTypes.[idx]
+                    if cached { return *cached }
+                    var nm = _names.intern(ct.name.view())
+                    var defId = _defs.intern(curFile, NO_DEF, DefKind.Struct, nm)
+                    var nomTy = _types.nominal(defId)
+                    _anonRecordTypes.insert(idx, nomTy)
+                    var fs = lowerRecordFields(&ct.fields, defId, curFile)
+                    sigsFor(curFile).addTypeDef(TypeDefSig{
+                        defId: defId,
+                        kind: DefKind.Struct,
+                        name: nm,
+                        selfType: nomTy,
+                        fields: &&fs
+                    })
+                    return nomTy
+                }
+                var recDef = _recordDefs.[ct.name]
+                if recDef { return _types.nominal(*recDef) }
+                var nm = _names.intern(ct.name.view())
+                var defId = _defs.intern(curFile, NO_DEF, DefKind.Struct, nm)
+                _recordDefs.insert(String(ct.name.view()), defId)
+                return _types.nominal(defId)
+            }
+            case CTypeKind.Enum => {
+                var enDef = _enumDefs.[ct.name]
+                if enDef { return _types.nominal(*enDef) }
+                return _types.tI32
+            }
+            case CTypeKind.Typedef => {
+                var recDef = _recordDefs.[ct.name]
+                if recDef && !_typedefDefs.[ct.name] { return _types.nominal(*recDef) }
+                var enDef = _enumDefs.[ct.name]
+                if enDef && !_typedefDefs.[ct.name] { return _types.nominal(*enDef) }
+
+                var cached = _loweredTypedefs.[ct.name]
+                if cached { return *cached }
+                if _resolvingTypedefs.[ct.name] { return _types.tAuto }
+
+                var tdIdxOpt = _typedefIdx.[ct.name]
+                if tdIdxOpt {
+                    _resolvingTypedefs.insert(String(ct.name.view()), true)
+                    var resolved = lowerCType(*tdIdxOpt, curFile)
+                    _resolvingTypedefs.remove(ct.name)
+                    _loweredTypedefs.insert(String(ct.name.view()), resolved)
+                    return resolved
+                }
+                var fb = stdFallbackType(ct.name.view())
+                if fb { return *fb }
+                return _types.tAuto
+            }
+        }
+        return _types.tAuto
+    }
+
+    @private
+    func lowerParamCType(idx: u32, curFile: FileId): TypeId {
+        var ct = _mod.getType(idx)
+        if ct.kind == CTypeKind.Array {
+            return _types.pointer(lowerCType(ct.inner, curFile))
+        }
+        return lowerCType(idx, curFile)
+    }
+
+    @private
+    func lowerRecordFields(cFields: &const Vector[CFieldDecl], parentDef: DefId, curFile: FileId): Vector[FieldSig] {
+        var out = Vector[FieldSig]()
+        for (const f, _: cFields) {
+            if f.name.empty() {
+                // Promote anonymous struct/union fields into enclosing record (C11)
+                var ft = _mod.getType(f.typeIdx)
+                if (ft.kind == CTypeKind.Struct || ft.kind == CTypeKind.Union) && ft.isAnonRecord {
+                    var promoted = lowerRecordFields(&ft.fields, parentDef, curFile)
+                    for (const pf, _: promoted) {
+                        out.push(FieldSig{
+                            defId: pf.defId,
+                            name: pf.name,
+                            typeId: pf.typeId,
+                            hasDefault: pf.hasDefault
+                        })
+                    }
+                }
+                continue
+            }
+            var fnm = _names.intern(f.name.view())
+            var fDef = _defs.intern(curFile, parentDef, DefKind.Field, fnm)
+            var fTy = lowerCType(f.typeIdx, curFile)
+            out.push(FieldSig{
+                defId: fDef,
+                name: fnm,
+                typeId: fTy,
+                hasDefault: true
+            })
+        }
+        return &&out
+    }
+
+    @private
+    func lowerRecords(): void {
+        for (const r, _: _mod.records) {
+            if r.name.empty() { continue }
+            var fid = mapFileId(r.fileId)
+            var nm = _names.intern(r.name.view())
+            var defId = *_recordDefs.[r.name]
+            var selfTy = _types.nominal(defId)
+            var fs = lowerRecordFields(&r.fields, defId, fid)
+            sigsFor(fid).addTypeDef(TypeDefSig{
+                defId: defId,
+                kind: DefKind.Struct,
+                name: nm,
+                selfType: selfTy,
+                fields: &&fs
+            })
+            _exports.insert(nm, ScopeBinding{
+                kind: BindingKind.Def,
+                defId: defId,
+                defKind: DefKind.Struct,
+                file: fid,
+                name: nm
+            })
+        }
+    }
+
+    @private
+    func lowerEnums(): void {
+        for (const e, _: _mod.enums) {
+            var fid = mapFileId(e.fileId)
+            if e.isUnnamed || e.name.empty() {
+                for (const opt, _: e.options) {
+                    if opt.name.empty() { continue }
+                    var onm = _names.intern(opt.name.view())
+                    var mDef = _defs.intern(fid, NO_DEF, DefKind.Macro, onm)
+                    var fits32 = opt.value >= -2147483648 && opt.value <= 2147483647
+                    var valTy = fits32 ? _types.tI32 : _types.tI64
+                    sigsFor(fid).addVar(VarSig{
+                        defId: mDef,
+                        name: onm,
+                        typeId: valTy,
+                        isConst: true
+                    })
+                    if !_exports.get(onm) {
+                        _exports.insert(onm, ScopeBinding{
+                            kind: BindingKind.Def,
+                            defId: mDef,
+                            defKind: DefKind.Macro,
+                            file: fid,
+                            name: onm
+                        })
+                    }
+                }
+                continue
+            }
+
+            var nm = _names.intern(e.name.view())
+            var defId = *_enumDefs.[e.name]
+            var opts = Vector[EnumOptionSig]()
+            for (const opt, _: e.options) {
+                if opt.name.empty() { continue }
+                var onm = _names.intern(opt.name.view())
+                var oDef = _defs.intern(fid, defId, DefKind.EnumOption, onm)
+                opts.push(EnumOptionSig{defId: oDef, name: onm, hasValue: true})
+            }
+            sigsFor(fid).addEnum(EnumSig{
+                defId: defId,
+                name: nm,
+                baseType: _types.tI32,
+                options: &&opts
+            })
+            _exports.insert(nm, ScopeBinding{
+                kind: BindingKind.Def,
+                defId: defId,
+                defKind: DefKind.Enum,
+                file: fid,
+                name: nm
+            })
+        }
+    }
+
+    @private
+    func lowerTypedefs(): void {
+        for (const td, _: _mod.typedefs) {
+            if td.name.empty() { continue }
+            var fid = mapFileId(td.fileId)
+            var nm = _names.intern(td.name.view())
+
+            if isSameNameTagAlias(&td) {
+                var ct = _mod.getType(td.typeIdx)
+                if ct.kind == CTypeKind.Enum {
+                    var ed = _enumDefs.[ct.name]
+                    if ed {
+                        _exports.insert(nm, ScopeBinding{
+                            kind: BindingKind.Def,
+                            defId: *ed,
+                            defKind: DefKind.Enum,
+                            file: fid,
+                            name: nm
+                        })
+                    }
+                } else {
+                    var rd = _recordDefs.[ct.name]
+                    if rd {
+                        _exports.insert(nm, ScopeBinding{
+                            kind: BindingKind.Def,
+                            defId: *rd,
+                            defKind: DefKind.Struct,
+                            file: fid,
+                            name: nm
+                        })
+                    }
+                }
+                continue
+            }
+
+            var defOpt = _typedefDefs.[td.name]
+            if !defOpt { continue }
+            var defId = *defOpt
+            var target = lowerCType(td.typeIdx, fid)
+            _loweredTypedefs.insert(String(td.name.view()), target)
+            sigsFor(fid).addAlias(TypeAliasSig{
+                defId: defId,
+                name: nm,
+                target: target
+            })
+            _exports.insert(nm, ScopeBinding{
+                kind: BindingKind.Def,
+                defId: defId,
+                defKind: DefKind.TypeAlias,
+                file: fid,
+                name: nm
+            })
+        }
+    }
+
+    @private
+    func lowerFuncs(): void {
+        for (const fn, _: _mod.funcs) {
+            if fn.name.empty() { continue }
+            var fid = mapFileId(fn.fileId)
+            var nm = _names.intern(fn.name.view())
+            var defId = _defs.intern(fid, NO_DEF, DefKind.Func, nm)
+            var params = Vector[ParamSig]()
+            var pTypes = Vector[TypeId]()
+            for (const p, _: fn.params) {
+                var pnm = p.name.empty() ? _names.intern(strview("_")) : _names.intern(p.name.view())
+                var pTy = lowerParamCType(p.typeIdx, fid)
+                params.push(ParamSig{name: pnm, typeId: pTy})
+                pTypes.push(pTy)
+            }
+            if fn.isVariadic {
+                params.push(ParamSig{
+                    name: _names.intern(strview("_")),
+                    typeId: _types.tAuto,
+                    isVariadic: true
+                })
+                pTypes.push(_types.tAuto)
+            }
+            var retTy = lowerCType(fn.retType, fid)
+            var fnTy = _types.funcType(&&pTypes, retTy, false, false)
+            sigsFor(fid).addFunc(FuncSig{
+                defId: defId,
+                name: nm,
+                params: &&params,
+                retType: retTy,
+                funcType: fnTy
+            })
+            _exports.insert(nm, ScopeBinding{
+                kind: BindingKind.Def,
+                defId: defId,
+                defKind: DefKind.Func,
+                file: fid,
+                name: nm
+            })
+        }
+    }
+
+    @private
+    func lowerVars(): void {
+        for (const v, _: _mod.vars) {
+            if v.name.empty() { continue }
+            var fid = mapFileId(v.fileId)
+            var nm = _names.intern(v.name.view())
+            var defId = _defs.intern(fid, NO_DEF, DefKind.Var, nm)
+            var ty = lowerCType(v.typeIdx, fid)
+            sigsFor(fid).addVar(VarSig{
+                defId: defId,
+                name: nm,
+                typeId: ty,
+                isConst: false
+            })
+            _exports.insert(nm, ScopeBinding{
+                kind: BindingKind.Def,
+                defId: defId,
+                defKind: DefKind.Var,
+                file: fid,
+                name: nm
+            })
+        }
+    }
+
+    @private
+    func lowerMacroConsts(): void {
+        for (const mc, _: _mod.consts) {
+            if mc.name.empty() { continue }
+            var fid = mapFileId(mc.fileId)
+            var nm = _names.intern(mc.name.view())
+            var defId = _defs.intern(fid, NO_DEF, DefKind.Macro, nm)
+            var ty = _types.tI32
+            switch (mc.kind) {
+                case CMacroConstKind.Int => {
+                    var fits32 = mc.intVal >= -2147483648 && mc.intVal <= 2147483647
+                    ty = fits32 ? _types.tI32 : _types.tI64
+                }
+                case CMacroConstKind.Float => ty = _types.tF64
+                case CMacroConstKind.Str => ty = _types.tString
+                case CMacroConstKind.Char => ty = _types.tChar
+            }
+            sigsFor(fid).addVar(VarSig{
+                defId: defId,
+                name: nm,
+                typeId: ty,
+                isConst: true
+            })
+            if !_exports.get(nm) {
+                _exports.insert(nm, ScopeBinding{
+                    kind: BindingKind.Def,
+                    defId: defId,
+                    defKind: DefKind.Macro,
+                    file: fid,
+                    name: nm
+                })
+            }
+        }
+    }
+}
+
+pub func importCHeaderFile(
+    headerFileId: FileId,
+    headerPath: strview,
+    stdlibDir: strview,
+    cfg: &const CToolchainConfig,
+    vfs: Vfs,
+    names: Interner,
+    defs: DefTable,
+    types: TypeTable
+): !CHeaderResult {
+    var pp = CPreprocessor()
+    for (const d, _: cfg.includeDirs) { pp.addSysDir(d.view()) }
+    if !stdlibDir.empty() {
+        var stdSub = joinPath(stdlibDir, strview("stdlib"))
+        pp.addSysDir(stdSub.view())
+        pp.addSysDir(stdlibDir)
+    }
+    for (const d, _: cfg.sysDirs) { pp.addSysDir(d.view()) }
+    for (const df, _: cfg.defines) { pp.defineMacro(df.name.view(), df.value.view()) }
+    for (const df, _: cfg.extraDefines) { pp.defineMacro(df.name.view(), df.value.view()) }
+
+    pp.preprocessFile(headerPath)
+    var toks = pp.tokens()
+    var macroDefs = pp.objectMacros()
+    var cp = CDeclParser(&&toks)
+    var mod = cp.parseAll(&macroDefs)
+
+    var lowerer = CLowerer(headerFileId, pp, mod, vfs, names, defs, types)
+    return lowerer.run()
+}

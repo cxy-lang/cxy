@@ -25,6 +25,8 @@ import {
 } from "../sema/signatures.cxy"
 import { BodyResult, BodyChecker } from "../sema/bodies.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
+import { CToolchainConfig } from "../cimport/config.cxy"
+import { resolveCHeaderPath, importCHeaderFile } from "../cimport/cimport.cxy"
 
 const Q_FILE: u16 = 1
 const Q_CONFIG: u16 = 2
@@ -43,6 +45,7 @@ pub class CompilerDb {
     defs = DefTable();
     types = TypeTable();
     defines = HashMap[Name, bool]();
+    cConfig = CToolchainConfig();
 
     - _parseMemo = MemoTable[SyntaxTree](Q_PARSE);
     - _itemsMemo = MemoTable[ItemTree](Q_ITEMS);
@@ -51,6 +54,10 @@ pub class CompilerDb {
     - _scopeMemo = MemoTable[ModuleScope](Q_SCOPE);
     - _sigMemo = MemoTable[ModuleSignatures](Q_SIGNATURES);
     - _bodyMemo = MemoTable[BodyResult](Q_BODY);
+    _cHeaderFiles = HashMap[FileId, bool]();
+    _cHeaderConfigHash = HashMap[FileId, u64]();
+    _cExportsCache = HashMap[FileId, ModuleExports]();
+    _cSigsCache = HashMap[FileId, ModuleSignatures]();
 
     func `init`() {
         #if (defined MACOS) {
@@ -81,6 +88,69 @@ pub class CompilerDb {
         vfs.setPackagesDir(rt, dir)
     }
 
+    func setCToolchainConfig(cfg: CToolchainConfig): void {
+        cConfig = cfg
+        _cHeaderConfigHash.clear()
+        rt.bumpRevision(Durability.High)
+    }
+
+    func ensureCConfigProbed(): void {
+        if !cConfig.probed {
+            cConfig.probe()
+        }
+    }
+
+    const func isCHeaderFile(file: FileId): bool {
+        if !!_cHeaderFiles.[file] { return true }
+        return isCHeaderSpec(vfs.pathOf(file))
+    }
+
+    func resolveCHeader(fromFile: FileId, spec: strview): FileId? {
+        rt.recordDep(DepKey{queryKind: Q_CONFIG, keyId: 0}, Durability.High)
+        ensureCConfigProbed()
+        var hit = resolveCHeaderPath(spec, vfs.pathOf(fromFile), vfs.stdlibDir(), &cConfig)
+        if !hit { return null }
+        var fid = vfs.internPath((*hit).view())
+        _cHeaderFiles.insert(fid, true)
+        return fid
+    }
+
+    func cHeader(headerFileId: FileId): !ModuleExports {
+        rt.recordDep(DepKey{queryKind: Q_CONFIG, keyId: 0}, Durability.High)
+        ensureCConfigProbed()
+        var hOpt = _cHeaderConfigHash.[headerFileId]
+        var exOpt = _cExportsCache.[headerFileId]
+        if hOpt && *hOpt == cConfig.hash && exOpt {
+            return @copy *exOpt
+        }
+        var res = importCHeaderFile(
+            headerFileId,
+            vfs.pathOf(headerFileId),
+            vfs.stdlibDir(),
+            &cConfig,
+            vfs,
+            names,
+            defs,
+            types
+        )
+        _cHeaderFiles.insert(headerFileId, true)
+        _cHeaderConfigHash.insert(headerFileId, cConfig.hash)
+        _cExportsCache.insert(headerFileId, @copy res.exports)
+        var si = 0.i32
+        while <u64>si < res.subSigs.size() {
+            var sg = @copy res.subSigs.[si]
+            _cHeaderFiles.insert(sg.file, true)
+            var existing = _cSigsCache.[sg.file]
+            if existing {
+                mergeCSigs(@copy *existing, &sg)
+            } else {
+                _cSigsCache.insert(sg.file, &&sg)
+            }
+            si += 1
+        }
+        return res.exports
+    }
+
     func setFileText(path: strview, text: String, dur: Durability = Durability.Low): FileId {
         return vfs.setFileText(rt, path, &&text, dur)
     }
@@ -98,20 +168,36 @@ pub class CompilerDb {
     func parse(file: FileId): !SyntaxTree =>
         _parseMemo.get[CompilerDb](rt, file, this, computeParse, hashSyntaxTree)
 
-    func items(file: FileId): !ItemTree =>
-        _itemsMemo.get[CompilerDb](rt, file, this, computeItems, hashItemTree)
+    func items(file: FileId): !ItemTree {
+        if isCHeaderFile(file) { return ItemTree(file) }
+        return _itemsMemo.get[CompilerDb](rt, file, this, computeItems, hashItemTree)
+    }
 
-    func itemSpans(file: FileId): !ItemSpans =>
-        _spansMemo.get[CompilerDb](rt, file, this, computeSpans, hashItemSpans)
+    func itemSpans(file: FileId): !ItemSpans {
+        if isCHeaderFile(file) { return ItemSpans() }
+        return _spansMemo.get[CompilerDb](rt, file, this, computeSpans, hashItemSpans)
+    }
 
-    func exports(file: FileId): !ModuleExports =>
-        _exportsMemo.get[CompilerDb](rt, file, this, computeExports, hashExports)
+    func exports(file: FileId): !ModuleExports {
+        if isCHeaderFile(file) { return cHeader(file) }
+        return _exportsMemo.get[CompilerDb](rt, file, this, computeExports, hashExports)
+    }
 
     func scope(file: FileId): !ModuleScope =>
         _scopeMemo.get[CompilerDb](rt, file, this, computeScope, hashScope)
 
-    func signatures(file: FileId): !ModuleSignatures =>
-        _sigMemo.get[CompilerDb](rt, file, this, computeSignatures, hashSignatures)
+    func signatures(file: FileId): !ModuleSignatures {
+        if isCHeaderFile(file) {
+            var sgOpt = _cSigsCache.[file]
+            if !sgOpt {
+                @unused var _ex = cHeader(file)
+                sgOpt = _cSigsCache.[file]
+            }
+            if sgOpt { return @copy *sgOpt }
+            return ModuleSignatures(file)
+        }
+        return _sigMemo.get[CompilerDb](rt, file, this, computeSignatures, hashSignatures)
+    }
 
     func body(fnDefId: DefId): !BodyResult =>
         _bodyMemo.get[CompilerDb](rt, fnDefId, this, computeBody, hashBodyResult)
@@ -147,6 +233,38 @@ pub class CompilerDb {
     }
 
     func resolveMember(file: FileId, parentDef: DefId, name: Name): !ScopeBinding? {
+        if isCHeaderFile(file) {
+            var sigs = signatures(file)
+            var tdOpt = sigs.getTypeDef(parentDef)
+            if tdOpt {
+                for (const f, _: (*tdOpt).fields) {
+                    if f.name == name {
+                        return ScopeBinding{
+                            kind: BindingKind.Def,
+                            defId: f.defId,
+                            defKind: DefKind.Field,
+                            file: file,
+                            name: name
+                        }
+                    }
+                }
+            }
+            var enOpt = sigs.getEnum(parentDef)
+            if enOpt {
+                for (const opt, _: (*enOpt).options) {
+                    if opt.name == name {
+                        return ScopeBinding{
+                            kind: BindingKind.Def,
+                            defId: opt.defId,
+                            defKind: DefKind.EnumOption,
+                            file: file,
+                            name: name
+                        }
+                    }
+                }
+            }
+            return null
+        }
         var it = items(file)
         var pIdxOpt = it.findByDef(parentDef)
         if !pIdxOpt {
@@ -170,6 +288,11 @@ pub class CompilerDb {
 
     func resolveMembers(file: FileId, parentDef: DefId, memberName: Name): !Vector[ScopeBinding] {
         var out = Vector[ScopeBinding]()
+        if isCHeaderFile(file) {
+            var hit = resolveMember(file, parentDef, memberName)
+            if hit { out.push(*hit) }
+            return &&out
+        }
         var it = items(file)
         var pIdxOpt = it.findByDef(parentDef)
         if !pIdxOpt {
@@ -263,6 +386,25 @@ func hashExports(ex: &const ModuleExports): u64 => ex.hash
 func hashScope(sc: &const ModuleScope): u64 => sc.hash
 func hashSignatures(sg: &const ModuleSignatures): u64 => sg.hash
 func hashBodyResult(br: &const BodyResult): u64 => br.hash
+
+func mergeCSigs(dst: ModuleSignatures, src: &const ModuleSignatures): void {
+    for (const id, f: src.funcs) {
+        if !dst.funcs.[id] { dst.addFunc(@copy f) }
+    }
+    for (const id, t: src.typeDefs) {
+        if !dst.typeDefs.[id] { dst.addTypeDef(@copy t) }
+    }
+    for (const id, e: src.enums) {
+        if !dst.enums.[id] { dst.addEnum(@copy e) }
+    }
+    for (const id, a: src.aliases) {
+        if !dst.aliases.[id] { dst.addAlias(@copy a) }
+    }
+    for (const id, v: src.vars) {
+        if !dst.vars.[id] { dst.addVar(@copy v) }
+    }
+    dst.computeHash()
+}
 
 func computeParse(db: &CompilerDb, file: u32): !SyntaxTree {
     var textOpt = db.vfs.fileText(db.rt, file, Q_FILE)
@@ -410,6 +552,36 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
             continue
         }
         if isCHeaderSpec(imp.spec.view()) {
+            var hOpt = db.resolveCHeader(file, imp.spec.view())
+            if hOpt {
+                var hId = *hOpt
+                var hexOpt: ModuleExports? = db.cHeader(hId) catch null
+                if hexOpt {
+                    var hex = *hexOpt
+                    if !imp.entities.empty() {
+                        for (const ent, _: imp.entities) {
+                            var found = hex.get(ent.name)
+                            if found {
+                                var bindName = ent.alias != 0 ? ent.alias : ent.name
+                                sc.insert(bindName, *found)
+                            }
+                        }
+                    } else if imp.alias != 0 {
+                        sc.insertNamespace(imp.alias, hId)
+                        // Export C object-like constant macros unqualified into scope (stage0 parity)
+                        for (const k, b: hex.bindings) {
+                            if b.defKind == DefKind.Macro && !sc.get(k) {
+                                sc.insert(k, @copy b)
+                            }
+                        }
+                    } else {
+                        for (const k, b: hex.bindings) {
+                            sc.insert(k, @copy b)
+                        }
+                    }
+                    continue
+                }
+            }
             if imp.alias != 0 {
                 sc.insert(imp.alias, ScopeBinding{
                     kind: BindingKind.CImportNs,
