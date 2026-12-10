@@ -1,0 +1,865 @@
+module analysis
+
+// Semantic IDE analysis layer (P5, design §3 & §6): diagnostics, hover,
+// go-to-definition, completion, find-references, and document symbols over CompilerDb.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { TextRange, textRange, LineCol, LineIndex } from "../base/text.cxy"
+import { Name } from "../base/interner.cxy"
+import { Diagnostics } from "../base/diagnostics.cxy"
+import { SyntaxKind } from "../syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
+import {
+    SyntaxNode, SyntaxToken, SourceFile, FuncDecl, StructDecl, ClassDecl,
+    InterfaceDecl, EnumDecl, FieldDecl, TypeAlias, VarDecl, MacroDecl,
+    ExceptionDecl, MemberExpr, PathExpr, PathSegment, ImportDecl,
+    BlockStmt, ForStmt, CatchExpr, ClosureExpr, CaseClause
+} from "../syntax/ast.cxy"
+import { FileId, NO_FILE } from "../engine/vfs.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans } from "../sema/items.cxy"
+import { BindingKind, ScopeBinding, ModuleExports, ModuleScope } from "../sema/scope.cxy"
+import { TypeId, NO_TYPE, TypeKind } from "../sema/types.cxy"
+import { ModuleSignatures, FuncSig, TypeDefSig, EnumSig } from "../sema/signatures.cxy"
+import { BodyResult } from "../sema/bodies.cxy"
+import { Location, Resolution, resolveAt, gotoDefinition } from "../sema/resolve.cxy"
+
+pub struct IdeDiagnostic {
+    span: TextRange = TextRange{}
+    start: LineCol = LineCol{}
+    end: LineCol = LineCol{}
+    severity: u8 = 1 // 1 = Error, 2 = Warning
+    message: String = String("")
+}
+
+pub struct HoverInfo {
+    span: TextRange = TextRange{}
+    markdown: String = String("")
+}
+
+pub enum CompletionKind : u8 {
+    Function,
+    Method,
+    Field,
+    Variable,
+    Parameter,
+    Struct,
+    Class,
+    Interface,
+    Enum,
+    EnumMember,
+    Module,
+    Keyword,
+    Macro,
+    TypeParameter
+}
+
+pub struct CompletionItem {
+    label: String = String("")
+    kind: CompletionKind = CompletionKind.Variable
+    detail: String = String("")
+    insertText: String = String("")
+}
+
+pub enum SymbolKind : u8 {
+    Module,
+    Struct,
+    Class,
+    Interface,
+    Enum,
+    EnumMember,
+    Function,
+    Method,
+    Field,
+    Variable,
+    TypeAlias,
+    Macro,
+    Exception
+}
+
+pub struct DocumentSymbolItem {
+    name: String = String("")
+    detail: String = String("")
+    kind: SymbolKind = SymbolKind.Variable
+    span: TextRange = TextRange{}
+    selectionSpan: TextRange = TextRange{}
+    children: Vector[DocumentSymbolItem] = Vector[DocumentSymbolItem]()
+}
+
+// ---- diagnostics
+
+pub func fileDiagnostics(db: CompilerDb, file: FileId): !Vector[IdeDiagnostic] {
+    var out = Vector[IdeDiagnostic]()
+    var tree = db.parse(file)
+    var lines = LineIndex(tree.text())
+    var diags = db.checkFile(file)
+    var i = 0.i32
+    while <u64>i < diags.size() {
+        var d = diags.[i]
+        out.push(IdeDiagnostic{
+            span: d.span,
+            start: lines.lineCol(d.span.start),
+            end: lines.lineCol(d.span.end),
+            severity: 1,
+            message: String(d.message.view())
+        })
+        i += 1
+    }
+    return &&out
+}
+
+// ---- helpers
+
+func findEnclosingFuncDef(db: CompilerDb, file: FileId, tree: SyntaxTree, offset: u32): !DefId {
+    var tokIdx = tree.tokenAt(offset)
+    if tokIdx == NO_ELEMENT && offset > 0 {
+        tokIdx = tree.tokenAt(offset - 1)
+    }
+    if tokIdx == NO_ELEMENT { return NO_DEF }
+
+    var cur = tree.parent(tokIdx)
+    var fnAst = NO_ELEMENT
+    while cur != NO_ELEMENT {
+        if tree.kind(cur) == SyntaxKind.FuncDecl {
+            fnAst = cur
+            break
+        }
+        cur = tree.parent(cur)
+    }
+    if fnAst == NO_ELEMENT { return NO_DEF }
+
+    var it = db.items(file)
+    var spans = db.itemSpans(file)
+    for (const entry, _: it.items) {
+        if entry.kind == DefKind.Func {
+            var sp = spans.getDef(entry.defId)
+            if sp && (*sp).astIndex == fnAst {
+                return entry.defId
+            }
+        }
+    }
+    return NO_DEF
+}
+
+func findTokenSpanTouching(tree: SyntaxTree, offset: u32): TextRange {
+    var idx = tree.tokenAt(offset)
+    if idx != NO_ELEMENT && (tree.kind(idx) == SyntaxKind.Ident ||
+        tree.kind(idx) == SyntaxKind.KwThis || tree.kind(idx) == SyntaxKind.KwSuper ||
+        tree.kind(idx) == SyntaxKind.KwThisClass) {
+        return tree.span(idx)
+    }
+    if offset > 0 {
+        var prev = tree.tokenAt(offset - 1)
+        if prev != NO_ELEMENT && (tree.kind(prev) == SyntaxKind.Ident ||
+            tree.kind(prev) == SyntaxKind.KwThis || tree.kind(prev) == SyntaxKind.KwSuper ||
+            tree.kind(prev) == SyntaxKind.KwThisClass) {
+            return tree.span(prev)
+        }
+    }
+    return textRange(offset, offset)
+}
+
+func formatFuncSignature(db: CompilerDb, fs: &const FuncSig): String {
+    var out = String("func ")
+    out << db.names.lookup(fs.name)
+    if !fs.genericParams.empty() {
+        out << "["
+        var g = 0.u64
+        while g < fs.genericParams.size() {
+            if g > 0 { out << ", " }
+            out << db.names.lookup(fs.genericParams.[<i32>g].name)
+            g += 1
+        }
+        out << "]"
+    }
+    out << "("
+    var i = 0.u64
+    while i < fs.params.size() {
+        if i > 0 { out << ", " }
+        var p = &fs.params.[<i32>i]
+        if p.isVariadic { out << "..." }
+        if p.name != 0 { out << db.names.lookup(p.name) << ": " }
+        if p.isConst { out << "const " }
+        out << db.types.format(p.typeId, db.names, db.defs)
+        i += 1
+    }
+    out << ")"
+    if fs.retType != NO_TYPE && fs.retType != db.types.tAuto {
+        out << ": "
+        if fs.isThrows { out << "!" }
+        out << db.types.format(fs.retType, db.names, db.defs)
+    }
+    return &&out
+}
+
+func extractLeadingDocComment(tree: SyntaxTree, defStartByte: u32): String {
+    var src = tree.text()
+    if defStartByte == 0 || <u64>defStartByte > src.size() { return String("") }
+    // Walk backwards from the start of the line containing defStartByte
+    var lineStart = <u64>defStartByte
+    while lineStart > 0 && src.[lineStart - 1] != '\n' {
+        lineStart -= 1
+    }
+    var lines = Vector[strview]()
+    var pos = lineStart
+    while pos > 0 {
+        var prevEnd = pos - 1 // points at '\n'
+        var prevStart = prevEnd
+        while prevStart > 0 && src.[prevStart - 1] != '\n' {
+            prevStart -= 1
+        }
+        var raw = src.substr(prevStart, <i64>(prevEnd - prevStart))
+        // Trim leading spaces/tabs
+        var s = 0.u64
+        while s < raw.size() && (raw.[s] == ' ' || raw.[s] == '\t') { s += 1 }
+        var trimmed = raw.substr(s, <i64>(raw.size() - s))
+        if trimmed.size() >= 2 && trimmed.[0] == '/' && trimmed.[1] == '/' {
+            var body = trimmed.size() >= 3 && trimmed.[2] == '/'
+                     ? trimmed.substr(3, <i64>(trimmed.size() - 3))
+                     : trimmed.substr(2, <i64>(trimmed.size() - 2))
+            if body.size() > 0 && body.[0] == ' ' {
+                body = body.substr(1, <i64>(body.size() - 1))
+            }
+            lines.push(body)
+            pos = prevStart
+            continue
+        }
+        break
+    }
+    if lines.empty() { return String("") }
+    var out = String("")
+    var k = lines.size()
+    while k > 0 {
+        k -= 1
+        if !out.empty() { out << "\n" }
+        out << lines.[<i32>k]
+    }
+    return &&out
+}
+
+func formatDeclHover(db: CompilerDb, file: FileId, defId: DefId, kind: DefKind, name: Name, span: TextRange): !String {
+    var sigs = db.signatures(file)
+    var out = String("")
+    var nmStr = name != 0 ? db.names.lookup(name) : strview("<anonymous>")
+
+    if kind == DefKind.Func {
+        var fs = sigs.getFunc(defId)
+        if fs {
+            out << "```cxy\n" << formatFuncSignature(db, &(*fs)) << "\n```"
+        }
+    } else if kind == DefKind.Struct || kind == DefKind.Class || kind == DefKind.Interface {
+        var kw = kind == DefKind.Struct ? "struct" : (kind == DefKind.Class ? "class" : "interface")
+        var td = sigs.getTypeDef(defId)
+        out << "```cxy\n" << kw << " " << nmStr
+        if td && !(*td).genericParams.empty() {
+            out << "["
+            var g = 0.u64
+            while g < (*td).genericParams.size() {
+                if g > 0 { out << ", " }
+                out << db.names.lookup((*td).genericParams.[<i32>g].name)
+                g += 1
+            }
+            out << "]"
+        }
+        out << "\n```"
+    } else if kind == DefKind.Enum {
+        var es = sigs.getEnum(defId)
+        out << "```cxy\nenum " << nmStr
+        if es && (*es).baseType != NO_TYPE {
+            out << " : " << db.types.format((*es).baseType, db.names, db.defs)
+        }
+        out << "\n```"
+    } else if kind == DefKind.Field {
+        var info = db.defs.info(defId)
+        var fTy = NO_TYPE
+        if info && (*info).parent != NO_DEF {
+            var td = sigs.getTypeDef((*info).parent)
+            if td {
+                for (const fld, _: (*td).fields) {
+                    if fld.defId == defId { fTy = fld.typeId; break }
+                }
+            }
+        }
+        out << "```cxy\n" << nmStr
+        if fTy != NO_TYPE { out << ": " << db.types.format(fTy, db.names, db.defs) }
+        out << "\n```"
+    } else if kind == DefKind.TypeAlias {
+        var al = sigs.getAlias(defId)
+        out << "```cxy\ntype " << nmStr
+        if al && (*al).target != NO_TYPE {
+            out << " = " << db.types.format((*al).target, db.names, db.defs)
+        }
+        out << "\n```"
+    } else if kind == DefKind.Var {
+        var vs = sigs.getVar(defId)
+        out << "```cxy\nvar " << nmStr
+        if vs && (*vs).typeId != NO_TYPE {
+            out << ": " << db.types.format((*vs).typeId, db.names, db.defs)
+        }
+        out << "\n```"
+    } else if kind == DefKind.Module {
+        out << "```cxy\nmodule " << nmStr << "\n```"
+    } else if kind == DefKind.Exception {
+        out << "```cxy\nexception " << nmStr << "\n```"
+    } else if kind == DefKind.Macro {
+        out << "```cxy\nmacro " << nmStr << "\n```"
+    } else if kind == DefKind.EnumOption {
+        out << "```cxy\n" << nmStr << "\n```"
+    }
+
+    if !out.empty() && defId != NO_DEF {
+        var dsp = db.defSpan(defId)
+        if dsp {
+            var targetTree = db.parse(file)
+            var doc = extractLeadingDocComment(targetTree, (*dsp).fullSpan.start)
+            if !doc.empty() {
+                out << "\n\n" << doc
+            }
+        }
+    }
+    return &&out
+}
+
+// ---- hover
+
+pub func hoverAt(db: CompilerDb, file: FileId, offset: u32): !HoverInfo? {
+    var tree = db.parse(file)
+    var tokSpan = findTokenSpanTouching(tree, offset)
+    var resOpt = resolveAt(db, file, offset)
+    var fnDef = findEnclosingFuncDef(db, file, tree, offset)
+
+    // Try body type info if inside a function
+    var inferredTy = NO_TYPE
+    var resolvedBodyDef = NO_DEF
+    if fnDef != NO_DEF {
+        var br = db.body(fnDef)
+        var tokIdx = tree.tokenAt(offset)
+        if tokIdx == NO_ELEMENT && offset > 0 { tokIdx = tree.tokenAt(offset - 1) }
+        if tokIdx != NO_ELEMENT {
+            var cur = tree.parent(tokIdx)
+            while cur != NO_ELEMENT {
+                if inferredTy == NO_TYPE {
+                    var tyOpt = br.typeOf(cur)
+                    if tyOpt && *tyOpt != NO_TYPE && *tyOpt != db.types.tError {
+                        inferredTy = *tyOpt
+                    }
+                }
+                if resolvedBodyDef == NO_DEF {
+                    var rOpt = br.resolutionOf(cur)
+                    if rOpt { resolvedBodyDef = *rOpt }
+                }
+                if tree.kind(cur) == SyntaxKind.FuncDecl ||
+                   tree.kind(cur) == SyntaxKind.BlockStmt {
+                    break
+                }
+                cur = tree.parent(cur)
+            }
+        }
+    }
+
+    if resolvedBodyDef != NO_DEF {
+        var info = db.defs.info(resolvedBodyDef)
+        if info {
+            var sp = db.defSpan(resolvedBodyDef)
+            var md = formatDeclHover(
+                db, (*info).file, resolvedBodyDef, (*info).kind, (*info).name,
+                sp ? (*sp).nameSpan : TextRange{}
+            )
+            if !md.empty() {
+                return HoverInfo{span: tokSpan, markdown: &&md}
+            }
+        }
+    }
+
+    if resOpt {
+        var res = *resOpt
+        if res.defId != NO_DEF {
+            var md = formatDeclHover(db, res.file, res.defId, res.kind, res.name, res.span)
+            if !md.empty() {
+                return HoverInfo{span: tokSpan, markdown: &&md}
+            }
+        }
+        // Local variable / parameter / self-decl
+        var nmStr = res.name != 0 ? db.names.lookup(res.name) : strview("expr")
+        var md = String("```cxy\n")
+        if res.kind == DefKind.Param { md << "(param) " }
+        else if res.kind == DefKind.LocalVar { md << "var " }
+        else if res.kind == DefKind.ForVar { md << "(for) " }
+        else if res.kind == DefKind.CatchVar { md << "(catch) " }
+        else if res.kind == DefKind.GenericParam { md << "(type param) " }
+        md << nmStr
+        if inferredTy != NO_TYPE {
+            md << ": " << db.types.format(inferredTy, db.names, db.defs)
+        }
+        md << "\n```"
+        return HoverInfo{span: tokSpan, markdown: &&md}
+    }
+
+    if inferredTy != NO_TYPE {
+        var md = String("```cxy\n")
+        md << db.types.format(inferredTy, db.names, db.defs) << "\n```"
+        return HoverInfo{span: tokSpan, markdown: &&md}
+    }
+
+    return null
+}
+
+// ---- completion
+
+func startsWithCI(s: strview, prefix: strview): bool {
+    if prefix.empty() { return true }
+    if s.size() < prefix.size() { return false }
+    return s.substr(0, <i64>prefix.size()) == prefix
+}
+
+func completionKindForDef(k: DefKind): CompletionKind {
+    switch (k) {
+        case DefKind.Func => return CompletionKind.Function
+        case DefKind.Field => return CompletionKind.Field
+        case DefKind.Struct => return CompletionKind.Struct
+        case DefKind.Class => return CompletionKind.Class
+        case DefKind.Interface => return CompletionKind.Interface
+        case DefKind.Enum => return CompletionKind.Enum
+        case DefKind.EnumOption => return CompletionKind.EnumMember
+        case DefKind.Var, DefKind.LocalVar, DefKind.ForVar, DefKind.CatchVar => return CompletionKind.Variable
+        case DefKind.Param => return CompletionKind.Parameter
+        case DefKind.Macro => return CompletionKind.Macro
+        case DefKind.Module, DefKind.ImportAlias => return CompletionKind.Module
+        case DefKind.GenericParam => return CompletionKind.TypeParameter
+        ... => return CompletionKind.Variable
+    }
+    return CompletionKind.Variable
+}
+
+func addUniqueCompletion(
+    out: &Vector[CompletionItem],
+    seen: &HashMap[String, bool],
+    label: strview,
+    kind: CompletionKind,
+    detail: String
+): void {
+    if label.empty() { return }
+    var key = String(label)
+    if seen.[key] { return }
+    seen.insert(String(label), true)
+    out.push(CompletionItem{
+        label: &&key,
+        kind: kind,
+        detail: &&detail,
+        insertText: String(label)
+    })
+}
+
+func collectTypeMembers(
+    db: CompilerDb,
+    typeDefId: DefId,
+    typeArgs: &const Vector[TypeId],
+    prefix: strview,
+    out: &Vector[CompletionItem],
+    seen: &HashMap[String, bool]
+): !void {
+    var curDef = typeDefId
+    var curArgs = @copy typeArgs
+    var depth = 0.u32
+    while curDef != NO_DEF && depth < 16 {
+        depth += 1
+        var info = db.defs.info(curDef)
+        if !info { break }
+        var file = (*info).file
+        var sigs = db.signatures(file)
+        if (*info).kind == DefKind.Enum {
+            var es = sigs.getEnum(curDef)
+            if es {
+                for (const opt, _: (*es).options) {
+                    var nm = db.names.lookup(opt.name)
+                    if startsWithCI(nm, prefix) {
+                        addUniqueCompletion(out, seen, nm, CompletionKind.EnumMember, String(db.names.lookup((*info).name)))
+                    }
+                }
+            }
+            break
+        }
+        var tdOpt = sigs.getTypeDef(curDef)
+        if !tdOpt { break }
+        var td = *tdOpt
+        for (const fld, _: td.fields) {
+            var nm = db.names.lookup(fld.name)
+            if startsWithCI(nm, prefix) {
+                var subTy = db.types.substitute(fld.typeId, curDef, &curArgs)
+                var det = subTy != NO_TYPE ? db.types.format(subTy, db.names, db.defs) : String("")
+                addUniqueCompletion(out, seen, nm, CompletionKind.Field, &&det)
+            }
+        }
+        for (const mDef, _: td.methods) {
+            var fsOpt = sigs.getFunc(mDef)
+            if fsOpt {
+                var fs = *fsOpt
+                var nm = db.names.lookup(fs.name)
+                if startsWithCI(nm, prefix) {
+                    var det = formatFuncSignature(db, &fs)
+                    addUniqueCompletion(out, seen, nm, CompletionKind.Method, &&det)
+                }
+            }
+        }
+        if td.baseType != NO_TYPE {
+            var subBase = db.types.substitute(td.baseType, curDef, &curArgs)
+            var bd = db.types.get(subBase)
+            if bd.kind == TypeKind.Nominal {
+                curDef = bd.defId
+                curArgs = @copy bd.elems
+                continue
+            }
+        }
+        break
+    }
+}
+
+func isIdentByte(b: char): bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+           (b >= '0' && b <= '9') || b == '_'
+}
+
+pub func completionsAt(db: CompilerDb, file: FileId, offset: u32): !Vector[CompletionItem] {
+    var out = Vector[CompletionItem]()
+    var seen = HashMap[String, bool]()
+    var tree = db.parse(file)
+    var src = tree.text()
+    var off = <u64>offset
+    if off > src.size() { off = src.size() }
+
+    // Determine identifier prefix immediately before cursor
+    var prefStart = off
+    while prefStart > 0 && isIdentByte(src.[prefStart - 1]) {
+        prefStart -= 1
+    }
+    var prefix = src.substr(prefStart, <i64>(off - prefStart))
+
+    // Check if preceded by `.` (or `?.` / `&.`) for member/module completion
+    var beforePref = prefStart
+    while beforePref > 0 && (src.[beforePref - 1] == ' ' || src.[beforePref - 1] == '\t') {
+        beforePref -= 1
+    }
+    if beforePref > 0 && src.[beforePref - 1] == '.' {
+        var dotPos = <u32>(beforePref - 1)
+        // Skip optional/redirect `?` or `&`
+        var recvEnd = dotPos
+        if recvEnd > 0 && (src.[recvEnd - 1] == '?' || src.[recvEnd - 1] == '&') {
+            recvEnd -= 1
+        }
+        if recvEnd > 0 {
+            var recvOff = recvEnd - 1
+            // 1. Try body type of receiver expression if inside a function
+            var fnDef = findEnclosingFuncDef(db, file, tree, recvOff)
+            if fnDef != NO_DEF {
+                var br = db.body(fnDef)
+                var tokIdx = tree.tokenAt(recvOff)
+                if tokIdx != NO_ELEMENT {
+                    var cur = tree.parent(tokIdx)
+                    while cur != NO_ELEMENT {
+                        var k = tree.kind(cur)
+                        if k == SyntaxKind.MemberExpr || k == SyntaxKind.PathExpr ||
+                           k == SyntaxKind.CallExpr || k == SyntaxKind.IndexExpr ||
+                           k == SyntaxKind.ParenExpr {
+                            var tyOpt = br.typeOf(cur)
+                            if tyOpt && *tyOpt != NO_TYPE && *tyOpt != db.types.tError {
+                                var baseTy = db.types.stripRef(*tyOpt)
+                                var td = db.types.get(baseTy)
+                                if td.kind == TypeKind.Optional || td.kind == TypeKind.Pointer {
+                                    td = db.types.get(td.inner)
+                                }
+                                if td.kind == TypeKind.Nominal {
+                                    collectTypeMembers(db, td.defId, &td.elems, prefix, &out, &seen)
+                                    return &&out
+                                }
+                            }
+                            if k == SyntaxKind.MemberExpr {
+                                var me = *SyntaxNode{_tree: tree, _index: cur}.to[MemberExpr]()
+                                if me.base() {
+                                    var bTyOpt = br.typeOf((*me.base()).rawIndex())
+                                    if bTyOpt {
+                                        var td = db.types.get(db.types.stripRef(*bTyOpt))
+                                        if td.kind == TypeKind.Optional || td.kind == TypeKind.Pointer {
+                                            td = db.types.get(td.inner)
+                                        }
+                                        if td.kind == TypeKind.Nominal {
+                                            collectTypeMembers(db, td.defId, &td.elems, prefix, &out, &seen)
+                                            return &&out
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if k == SyntaxKind.BlockStmt || k == SyntaxKind.FuncDecl { break }
+                        cur = tree.parent(cur)
+                    }
+                }
+            }
+
+            // 2. Fall back to static resolveAt on receiver token (handles module namespaces `u.`, types `Color.`, `this.`)
+            var rOpt = resolveAt(db, file, recvOff)
+            if rOpt {
+                var r = *rOpt
+                if r.kind == DefKind.Module {
+                    var ex = db.exports(r.file)
+                    for (const k, b: ex.bindings) {
+                        var nm = db.names.lookup(k)
+                        if startsWithCI(nm, prefix) {
+                            var det = b.defId != NO_DEF
+                                    ? formatDeclHover(db, b.file, b.defId, b.defKind, b.name, TextRange{})
+                                    : String("module")
+                            addUniqueCompletion(&out, &seen, nm, completionKindForDef(b.defKind), &&det)
+                        }
+                    }
+                    return &&out
+                }
+                if r.defId != NO_DEF && (r.kind == DefKind.Struct || r.kind == DefKind.Class ||
+                                          r.kind == DefKind.Interface || r.kind == DefKind.Enum) {
+                    var emptyArgs = Vector[TypeId]()
+                    collectTypeMembers(db, r.defId, &emptyArgs, prefix, &out, &seen)
+                    return &&out
+                }
+            }
+        }
+        return &&out
+    }
+
+    // Lexical locals/params/enclosing members
+    var tokIdx = tree.tokenAt(offset > 0 ? offset - 1 : 0)
+    if tokIdx != NO_ELEMENT {
+        var curOpt: u32 = tree.parent(tokIdx)
+        while curOpt != NO_ELEMENT {
+            var node = SyntaxNode{_tree: tree, _index: curOpt}
+            switch (node.kind()) {
+                case SyntaxKind.BlockStmt => {
+                    var blk = *node.to[BlockStmt]()
+                    for (const st, _: blk.stmts()) {
+                        if st.span().start >= offset { break }
+                        if st.kind() == SyntaxKind.VarDecl {
+                            var vd = *st.to[VarDecl]()
+                            if vd.names() {
+                                for (const idTok, _: (*vd.names()).idents()) {
+                                    if startsWithCI(idTok.text(), prefix) {
+                                        addUniqueCompletion(&out, &seen, idTok.text(), CompletionKind.Variable, String("local"))
+                                    }
+                                }
+                            }
+                        } else if st.kind() == SyntaxKind.FuncDecl {
+                            var fn = *st.to[FuncDecl]()
+                            if fn.name() && startsWithCI((*fn.name()).text(), prefix) {
+                                addUniqueCompletion(&out, &seen, (*fn.name()).text(), CompletionKind.Function, String("local func"))
+                            }
+                        }
+                    }
+                }
+                case SyntaxKind.ForStmt => {
+                    var fs = *node.to[ForStmt]()
+                    if fs.binding() {
+                        for (const idTok, _: (*fs.binding()).names()) {
+                            if startsWithCI(idTok.text(), prefix) {
+                                addUniqueCompletion(&out, &seen, idTok.text(), CompletionKind.Variable, String("for var"))
+                            }
+                        }
+                    }
+                }
+                case SyntaxKind.FuncDecl => {
+                    var fn = *node.to[FuncDecl]()
+                    if fn.params() {
+                        for (const p, _: (*fn.params()).params()) {
+                            if p.name() && startsWithCI((*p.name()).text(), prefix) {
+                                addUniqueCompletion(&out, &seen, (*p.name()).text(), CompletionKind.Parameter, String("param"))
+                            }
+                        }
+                    }
+                    if fn.genericParams() {
+                        for (const gp, _: (*fn.genericParams()).params()) {
+                            if gp.name() && startsWithCI((*gp.name()).text(), prefix) {
+                                addUniqueCompletion(&out, &seen, (*gp.name()).text(), CompletionKind.TypeParameter, String("type param"))
+                            }
+                        }
+                    }
+                }
+                case SyntaxKind.StructDecl, SyntaxKind.ClassDecl, SyntaxKind.InterfaceDecl => {
+                    var it = db.items(file)
+                    var spans = db.itemSpans(file)
+                    for (const entry, _: it.items) {
+                        if entry.kind == DefKind.Struct || entry.kind == DefKind.Class || entry.kind == DefKind.Interface {
+                            var dsp = spans.getDef(entry.defId)
+                            if dsp && (*dsp).astIndex == curOpt {
+                                var emptyArgs = Vector[TypeId]()
+                                collectTypeMembers(db, entry.defId, &emptyArgs, prefix, &out, &seen)
+                                break
+                            }
+                        }
+                    }
+                }
+                ... => {}
+            }
+            curOpt = tree.parent(curOpt)
+        }
+    }
+
+    // Module scope (own items + imports)
+    var sc = db.scope(file)
+    for (const k, b: sc.bindings) {
+        var nm = db.names.lookup(k)
+        if startsWithCI(nm, prefix) {
+            var det = String("")
+            if b.kind == BindingKind.ModuleNs { det = String("module") }
+            else if b.kind == BindingKind.CImportNs { det = String("C header") }
+            addUniqueCompletion(&out, &seen, nm, completionKindForDef(b.defKind), &&det)
+        }
+    }
+
+    // Common Cxy keywords matching prefix
+    if !prefix.empty() {
+        var kws = [
+            "func", "struct", "class", "interface", "enum", "type", "var", "const",
+            "pub", "import", "export", "module", "return", "if", "else", "for",
+            "while", "switch", "match", "case", "default", "break", "continue",
+            "defer", "raise", "catch", "discard", "true", "false", "null",
+            "this", "This", "super", "async", "await", "macro", "exception", "test"
+        ]
+        for (const kw, _: kws) {
+            var kwv = strview(kw)
+            if startsWithCI(kwv, prefix) {
+                addUniqueCompletion(&out, &seen, kwv, CompletionKind.Keyword, String("keyword"))
+            }
+        }
+    }
+
+    return &&out
+}
+
+// ---- document symbols
+
+func symbolKindForDef(k: DefKind, hasParent: bool): SymbolKind {
+    switch (k) {
+        case DefKind.Struct => return SymbolKind.Struct
+        case DefKind.Class => return SymbolKind.Class
+        case DefKind.Interface => return SymbolKind.Interface
+        case DefKind.Enum => return SymbolKind.Enum
+        case DefKind.EnumOption => return SymbolKind.EnumMember
+        case DefKind.Field => return SymbolKind.Field
+        case DefKind.Func => return hasParent ? SymbolKind.Method : SymbolKind.Function
+        case DefKind.TypeAlias => return SymbolKind.TypeAlias
+        case DefKind.Macro => return SymbolKind.Macro
+        case DefKind.Exception => return SymbolKind.Exception
+        ... => return SymbolKind.Variable
+    }
+    return SymbolKind.Variable
+}
+
+func buildSymbolItem(
+    db: CompilerDb,
+    it: ItemTree,
+    spans: ItemSpans,
+    sigs: ModuleSignatures,
+    idx: u32,
+    hasParent: bool
+): DocumentSymbolItem {
+    var entry = &it.items.[<i32>idx]
+    var dsp = spans.getDef(entry.defId)
+    var fullSp = dsp ? (*dsp).fullSpan : TextRange{}
+    var selSp = dsp ? (*dsp).nameSpan : TextRange{}
+    var nm = entry.name != 0 ? String(db.names.lookup(entry.name)) : String("<unnamed>")
+    var det = String("")
+    if entry.kind == DefKind.Func {
+        var fs = sigs.getFunc(entry.defId)
+        if fs { det = formatFuncSignature(db, &(*fs)) }
+    }
+    var children = Vector[DocumentSymbolItem]()
+    for (const mIdx, _: entry.members) {
+        children.push(buildSymbolItem(db, it, spans, sigs, mIdx, true))
+    }
+    return DocumentSymbolItem{
+        name: &&nm,
+        detail: &&det,
+        kind: symbolKindForDef(entry.kind, hasParent),
+        span: fullSp,
+        selectionSpan: selSp,
+        children: &&children
+    }
+}
+
+pub func documentSymbols(db: CompilerDb, file: FileId): !Vector[DocumentSymbolItem] {
+    var out = Vector[DocumentSymbolItem]()
+    var it = db.items(file)
+    var spans = db.itemSpans(file)
+    var sigs = db.signatures(file)
+    for (const topIdx, _: it.topItems) {
+        out.push(buildSymbolItem(db, it, spans, sigs, topIdx, false))
+    }
+    return &&out
+}
+
+// ---- find references
+
+pub func findReferences(
+    db: CompilerDb,
+    file: FileId,
+    offset: u32,
+    files: &const Vector[FileId],
+    includeDecl: bool = true
+): !Vector[Location] {
+    var out = Vector[Location]()
+    var targetOpt = resolveAt(db, file, offset)
+    if !targetOpt { return &&out }
+    var target = *targetOpt
+    if target.name == 0 { return &&out }
+    var targetName = db.names.lookup(target.name)
+
+    // Local/param/for/catch variable: search only within `file`
+    if target.defId == NO_DEF {
+        var tree = db.parse(file)
+        var i = 0.u32
+        while i < tree.size() {
+            if tree.kind(i) == SyntaxKind.Ident && tree.textOf(i) == targetName {
+                var sp = tree.span(i)
+                if !includeDecl && sp == target.span {
+                    i += 1
+                    continue
+                }
+                var rOpt = resolveAt(db, file, sp.start)
+                if rOpt && (*rOpt).file == target.file && (*rOpt).span == target.span {
+                    out.push(Location{file: file, span: sp})
+                }
+            }
+            i += 1
+        }
+        return &&out
+    }
+
+    // DefId symbol: scan provided workspace files (or open VFS files)
+    var scanFiles = @copy files
+    if scanFiles.empty() {
+        var fc = db.vfs.fileCount()
+        var fid = 0.u32
+        while <u64>fid < fc {
+            if db.vfs.exists(fid) {
+                scanFiles.push(fid)
+            }
+            fid += 1
+        }
+    }
+
+    for (const fid, _: scanFiles) {
+        var tree = db.parse(fid)
+        var i = 0.u32
+        while i < tree.size() {
+            if tree.kind(i) == SyntaxKind.Ident && tree.textOf(i) == targetName {
+                var sp = tree.span(i)
+                if !includeDecl && fid == target.file && sp == target.span {
+                    i += 1
+                    continue
+                }
+                var rOpt = resolveAt(db, fid, sp.start)
+                if rOpt && (*rOpt).defId == target.defId {
+                    out.push(Location{file: fid, span: sp})
+                }
+            }
+            i += 1
+        }
+    }
+    return &&out
+}

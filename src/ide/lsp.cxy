@@ -1,0 +1,753 @@
+module lsp
+
+// Language Server Protocol (LSP 3.17) JSON-RPC 2.0 server over CompilerDb (P5).
+// Uses typed @json structs for all outgoing LSP payloads and stdio Content-Length framing,
+// with pure `processMessage` dispatch so the protocol is testable in memory.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Value } from "stdlib/value.cxy"
+import { parse as parseJson, toJSON } from "stdlib/json.cxy"
+import "unistd.h" as unistd
+import { TextRange, LineCol, LineIndex } from "../base/text.cxy"
+import { Durability } from "../engine/query.cxy"
+import { FileId, NO_FILE, joinPath } from "../engine/vfs.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { Location, gotoDefinition } from "../sema/resolve.cxy"
+import {
+    IdeDiagnostic, HoverInfo, CompletionItem, CompletionKind,
+    DocumentSymbolItem, SymbolKind,
+    fileDiagnostics, hoverAt, completionsAt, documentSymbols, findReferences
+} from "./analysis.cxy"
+
+// ---- Typed @json LSP outgoing structures
+
+@json
+struct LspPosition {
+    line: u32 = 0;
+    character: u32 = 0;
+    func `init`() {}
+    func `init`(line: u32, character: u32) {
+        this.line = line
+        this.character = character
+    }
+}
+
+@json
+struct LspRange {
+    start: LspPosition = LspPosition();
+    end: LspPosition = LspPosition();
+    func `init`() {}
+    func `init`(start: LspPosition, end: LspPosition) {
+        this.start = start
+        this.end = end
+    }
+}
+
+@json
+struct LspLocation {
+    uri: String = String("");
+    @json(name: "range")
+    rng: LspRange = LspRange();
+    func `init`() {}
+    func `init`(uri: String, rng: LspRange) {
+        this.uri = &&uri
+        this.rng = rng
+    }
+}
+
+@json
+struct LspTextDocSyncOptions {
+    openClose: bool = true;
+    change: i64 = 2;
+    save: bool = true;
+    func `init`() {}
+}
+
+@json
+struct LspCompletionOptions {
+    triggerCharacters: Vector[String] = Vector[String]();
+    resolveProvider: bool = false;
+    func `init`() {}
+}
+
+@json
+struct LspServerCapabilities {
+    textDocumentSync: LspTextDocSyncOptions = LspTextDocSyncOptions();
+    hoverProvider: bool = true;
+    definitionProvider: bool = true;
+    referencesProvider: bool = true;
+    documentSymbolProvider: bool = true;
+    completionProvider: LspCompletionOptions = LspCompletionOptions();
+    func `init`() {}
+}
+
+@json
+struct LspServerInfo {
+    name: String = String("cxy-lsp");
+    version: String = String("0.1.0");
+    func `init`() {}
+}
+
+@json
+struct LspInitializeResult {
+    capabilities: LspServerCapabilities = LspServerCapabilities();
+    serverInfo: LspServerInfo = LspServerInfo();
+    func `init`() {}
+}
+
+@json
+struct LspDiagnostic {
+    @json(name: "range")
+    rng: LspRange = LspRange();
+    severity: i64 = 1;
+    source: String = String("cxy");
+    message: String = String("");
+    func `init`() {}
+}
+
+@json
+struct LspPublishDiagnosticsParams {
+    uri: String = String("");
+    diagnostics: Vector[LspDiagnostic] = Vector[LspDiagnostic]();
+    func `init`() {}
+}
+
+@json
+struct LspMarkupContent {
+    kind: String = String("markdown");
+    value: String = String("");
+    func `init`() {}
+}
+
+@json
+struct LspHover {
+    contents: LspMarkupContent = LspMarkupContent();
+    @json(name: "range")
+    rng: LspRange = LspRange();
+    func `init`() {}
+}
+
+@json
+struct LspCompletionItem {
+    label: String = String("");
+    kind: i64 = 1;
+    @json(optional: true)
+    detail: String? = null;
+    @json(optional: true)
+    insertText: String? = null;
+    func `init`() {}
+}
+
+@json
+struct LspCompletionList {
+    isIncomplete: bool = false;
+    items: Vector[LspCompletionItem] = Vector[LspCompletionItem]();
+    func `init`() {}
+}
+
+@json
+struct LspDocumentSymbol {
+    name: String = String("");
+    @json(optional: true)
+    detail: String? = null;
+    kind: i64 = 13;
+    @json(name: "range")
+    rng: LspRange = LspRange();
+    selectionRange: LspRange = LspRange();
+    @json(optional: true)
+    children: Vector[LspDocumentSymbol] = Vector[LspDocumentSymbol]();
+    func `init`() {}
+}
+
+@json
+struct LspRpcError {
+    code: i64 = 0;
+    message: String = String("");
+    func `init`() {}
+}
+
+// ---- URI & coordinate helpers
+
+func hexVal(c: char): i32 {
+    if c >= '0' && c <= '9' { return <i32>(c - '0') }
+    if c >= 'a' && c <= 'f' { return <i32>(c - 'a') + 10 }
+    if c >= 'A' && c <= 'F' { return <i32>(c - 'A') + 10 }
+    return -1
+}
+
+pub func uriToPath(uri: strview): String {
+    var rest = uri
+    if rest.size() >= 7 && rest.substr(0, 7) == strview("file://") {
+        rest = rest.substr(7, <i64>(rest.size() - 7))
+    }
+    var out = String()
+    var i = 0.u64
+    while i < rest.size() {
+        if rest.[i] == '%' && i + 2 < rest.size() {
+            var hi = hexVal(rest.[i + 1])
+            var lo = hexVal(rest.[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out << <char>((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        out << rest.[i]
+        i += 1
+    }
+    return &&out
+}
+
+pub func pathToUri(path: strview): String {
+    if path.size() >= 7 && path.substr(0, 7) == strview("file://") {
+        return String(path)
+    }
+    var out = String("file://")
+    out << path
+    return &&out
+}
+
+func makeLspPosition(lc: LineCol): LspPosition => LspPosition(lc.line, lc.col)
+
+func makeLspRange(lines: LineIndex, sp: TextRange): LspRange {
+    return LspRange(makeLspPosition(lines.lineCol(sp.start)), makeLspPosition(lines.lineCol(sp.end)))
+}
+
+func lspCompletionKind(k: CompletionKind): i64 {
+    switch (k) {
+        case CompletionKind.Method => return 2
+        case CompletionKind.Function => return 3
+        case CompletionKind.Field => return 5
+        case CompletionKind.Variable => return 6
+        case CompletionKind.Class => return 7
+        case CompletionKind.Interface => return 8
+        case CompletionKind.Module => return 9
+        case CompletionKind.Enum => return 13
+        case CompletionKind.Keyword => return 14
+        case CompletionKind.EnumMember => return 20
+        case CompletionKind.Struct => return 22
+        case CompletionKind.TypeParameter => return 25
+        case CompletionKind.Parameter => return 6
+        case CompletionKind.Macro => return 15
+    }
+    return 1
+}
+
+func lspSymbolKind(k: SymbolKind): i64 {
+    switch (k) {
+        case SymbolKind.Module => return 2
+        case SymbolKind.Class => return 5
+        case SymbolKind.Method => return 6
+        case SymbolKind.Field => return 8
+        case SymbolKind.Enum => return 10
+        case SymbolKind.Interface => return 11
+        case SymbolKind.Function => return 12
+        case SymbolKind.Variable => return 13
+        case SymbolKind.EnumMember => return 22
+        case SymbolKind.Struct => return 23
+        ... => return 13
+    }
+    return 13
+}
+
+func makeTypedResponse[T](idVal: &const Value, res: &const T): String {
+    var os = String()
+    os << "{\"jsonrpc\":\"2.0\",\"id\":"
+    toJSON(&os, idVal)
+    os << ",\"result\":"
+    toJSON(&os, res)
+    os << "}"
+    return &&os
+}
+
+func makeNullResponse(idVal: &const Value): String {
+    var os = String()
+    os << "{\"jsonrpc\":\"2.0\",\"id\":"
+    toJSON(&os, idVal)
+    os << ",\"result\":null}"
+    return &&os
+}
+
+func makeErrorResponse(idVal: &const Value, code: i64, msg: strview): String {
+    var err = LspRpcError{code: code, message: String(msg)}
+    var os = String()
+    os << "{\"jsonrpc\":\"2.0\",\"id\":"
+    toJSON(&os, idVal)
+    os << ",\"error\":"
+    toJSON(&os, &err)
+    os << "}"
+    return &&os
+}
+
+func makeTypedNotification[T](method: strview, params: &const T): String {
+    var os = String()
+    os << "{\"jsonrpc\":\"2.0\",\"method\":"
+    toJSON(&os, &method)
+    os << ",\"params\":"
+    toJSON(&os, params)
+    os << "}"
+    return &&os
+}
+
+func applyIncrementalEdit(
+    text: strview,
+    startLine: u32,
+    startCol: u32,
+    endLine: u32,
+    endCol: u32,
+    newText: strview
+): String {
+    var lines = LineIndex(text)
+    var sOff = lines.offset(LineCol{line: startLine, col: startCol}) ?? <u32>text.size()
+    var eOff = lines.offset(LineCol{line: endLine, col: endCol}) ?? <u32>text.size()
+    if eOff < sOff { eOff = sOff }
+    var out = String()
+    if sOff > 0 {
+        out << text.substr(0, <i64>sOff)
+    }
+    out << newText
+    if <u64>eOff < text.size() {
+        out << text.substr(<u64>eOff, <i64>(text.size() - <u64>eOff))
+    }
+    return &&out
+}
+
+pub class LspServer {
+    db = CompilerDb();
+    shouldExit: bool = false;
+    exitCode: i32 = 0;
+    _shutdownRequested: bool = false;
+    _openDocs = HashMap[FileId, String]();
+    _workspaceRoot = String("");
+
+    func `init`() {}
+
+    func setStdlibDir(dir: strview): void {
+        if !dir.empty() { db.setStdlibDir(dir) }
+    }
+
+    func setPackagesDir(dir: strview): void {
+        if !dir.empty() { db.setPackagesDir(dir) }
+    }
+
+    @private
+    func getStrField(obj: &const Value, key: strview): String? {
+        var v = obj.[String(key)]
+        if !v { return null }
+        var s = (*v).getString()
+        if s { return String((*s).view()) }
+        return null
+    }
+
+    @private
+    func getIntField(obj: &const Value, key: strview): i64? {
+        var v = obj.[String(key)]
+        if !v { return null }
+        return (*v).getInt()
+    }
+
+    @private
+    func getPosParams(params: &const Value): (FileId, u32)? {
+        var td = params.[String("textDocument")]
+        var pos = params.[String("position")]
+        if !td || !pos { return null }
+        var uriOpt = getStrField(&(*td), strview("uri"))
+        if !uriOpt { return null }
+        var lineOpt = getIntField(&(*pos), strview("line"))
+        var charOpt = getIntField(&(*pos), strview("character"))
+        if !lineOpt || !charOpt { return null }
+
+        var path = uriToPath((*uriOpt).view())
+        var fid = db.openFile(path.view())
+        var tree = db.parse(fid) catch { return null }
+        var lines = LineIndex(tree.text())
+        var offOpt = lines.offset(LineCol{line: <u32>(*lineOpt), col: <u32>(*charOpt)})
+        if !offOpt { return null }
+        return (fid, *offOpt)
+    }
+
+    @private
+    func publishDiagsFor(uri: strview, fid: FileId): String {
+        var p = LspPublishDiagnosticsParams{uri: String(uri)}
+        var diags = fileDiagnostics(db, fid) catch Vector[IdeDiagnostic]()
+        for (const d, _: diags) {
+            p.diagnostics.push(LspDiagnostic{
+                rng: LspRange(makeLspPosition(d.start), makeLspPosition(d.end)),
+                severity: <i64>d.severity,
+                source: String("cxy"),
+                message: String(d.message.view())
+            })
+        }
+        return makeTypedNotification(strview("textDocument/publishDiagnostics"), &p)
+    }
+
+    @private
+    func buildSymbolItem(lines: LineIndex, sym: &const DocumentSymbolItem): LspDocumentSymbol {
+        var sel = sym.selectionSpan.isEmpty() ? sym.span : sym.selectionSpan
+        var children = Vector[LspDocumentSymbol]()
+        for (const c, _: sym.children) {
+            children.push(buildSymbolItem(lines, &c))
+        }
+        return LspDocumentSymbol{
+            name: String(sym.name.view()),
+            detail: !sym.detail.empty() ? String(sym.detail.view()) : null,
+            kind: lspSymbolKind(sym.kind),
+            rng: makeLspRange(lines, sym.span),
+            selectionRange: makeLspRange(lines, sel),
+            children: &&children
+        }
+    }
+
+    func processMessage(rawJson: strview): Vector[String] {
+        var out = Vector[String]()
+        var msg = parseJson[Value](rawJson) catch {
+            return &&out
+        }
+        var methodOpt = getStrField(&msg, strview("method"))
+        var idPtr = msg.[String("id")]
+        var hasId = !!idPtr
+        var idVal = hasId ? (@copy *idPtr) : Value()
+
+        if !methodOpt {
+            return &&out
+        }
+        var methodStr = *methodOpt
+        var method = methodStr.view()
+        var paramsPtr = msg.[String("params")]
+        var params = paramsPtr ? (@copy *paramsPtr) : Value.Object()
+
+        if method == strview("initialize") {
+            var rootUri = getStrField(&params, strview("rootUri"))
+            var rootPath = getStrField(&params, strview("rootPath"))
+            if rootUri {
+                _workspaceRoot = uriToPath((*rootUri).view())
+            } else if rootPath {
+                _workspaceRoot = String((*rootPath).view())
+            }
+            if !_workspaceRoot.empty() && db.vfs.packagesDir().empty() {
+                var pkgCandidate = joinPath(_workspaceRoot.view(), strview(".cxy/packages"))
+                db.setPackagesDir(pkgCandidate.view())
+            }
+
+            var triggers = Vector[String]()
+            triggers.push(String("."))
+            triggers.push(String(":"))
+
+            var res = LspInitializeResult{}
+            res.capabilities.completionProvider.triggerCharacters = &&triggers
+            if hasId { out.push(makeTypedResponse(&idVal, &res)) }
+            return &&out
+        }
+
+        if method == strview("initialized") {
+            return &&out
+        }
+
+        if method == strview("shutdown") {
+            _shutdownRequested = true
+            if hasId { out.push(makeNullResponse(&idVal)) }
+            return &&out
+        }
+
+        if method == strview("exit") {
+            shouldExit = true
+            exitCode = _shutdownRequested ? 0 : 1
+            return &&out
+        }
+
+        if method == strview("textDocument/didOpen") {
+            var td = params.[String("textDocument")]
+            if td {
+                var uriOpt = getStrField(&(*td), strview("uri"))
+                var textOpt = getStrField(&(*td), strview("text"))
+                if uriOpt && textOpt {
+                    var path = uriToPath((*uriOpt).view())
+                    var fid = db.setFileText(path.view(), String((*textOpt).view()), Durability.Low)
+                    _openDocs.insert(fid, String((*textOpt).view()))
+                    out.push(publishDiagsFor((*uriOpt).view(), fid))
+                }
+            }
+            return &&out
+        }
+
+        if method == strview("textDocument/didChange") {
+            var td = params.[String("textDocument")]
+            var changesPtr = params.[String("contentChanges")]
+            if td && changesPtr {
+                var uriOpt = getStrField(&(*td), strview("uri"))
+                if uriOpt {
+                    var path = uriToPath((*uriOpt).view())
+                    var fid = db.openFile(path.view())
+                    var curText = String("")
+                    var openOpt = _openDocs.[fid]
+                    if openOpt {
+                        curText = String((*openOpt).view())
+                    } else {
+                        var treeOpt = db.parse(fid) catch null
+                        if treeOpt { curText = String(treeOpt.text()) }
+                    }
+                    var changes = (*changesPtr).getArray()
+                    for (const ch, _: changes) {
+                        var newTextOpt = getStrField(&ch, strview("text"))
+                        if !newTextOpt { continue }
+                        var rngPtr = ch.[String("range")]
+                        if rngPtr {
+                            var startPtr = (*rngPtr).[String("start")]
+                            var endPtr = (*rngPtr).[String("end")]
+                            if startPtr && endPtr {
+                                var sl = getIntField(&(*startPtr), strview("line")) ?? 0
+                                var sc = getIntField(&(*startPtr), strview("character")) ?? 0
+                                var el = getIntField(&(*endPtr), strview("line")) ?? 0
+                                var ec = getIntField(&(*endPtr), strview("character")) ?? 0
+                                var updated = applyIncrementalEdit(
+                                    curText.view(), <u32>sl, <u32>sc, <u32>el, <u32>ec, (*newTextOpt).view()
+                                )
+                                curText = &&updated
+                            }
+                        } else {
+                            curText = String((*newTextOpt).view())
+                        }
+                    }
+                    var copyForDb = String(curText.view())
+                    _openDocs.insert(fid, String(curText.view()))
+                    db.setFileTextById(fid, &&copyForDb, Durability.Low)
+                    out.push(publishDiagsFor((*uriOpt).view(), fid))
+                }
+            }
+            return &&out
+        }
+
+        if method == strview("textDocument/didSave") {
+            var td = params.[String("textDocument")]
+            if td {
+                var uriOpt = getStrField(&(*td), strview("uri"))
+                if uriOpt {
+                    var path = uriToPath((*uriOpt).view())
+                    var fid = db.openFile(path.view())
+                    var textOpt = getStrField(&params, strview("text"))
+                    if textOpt {
+                        _openDocs.insert(fid, String((*textOpt).view()))
+                        db.setFileTextById(fid, String((*textOpt).view()), Durability.Low)
+                    }
+                    out.push(publishDiagsFor((*uriOpt).view(), fid))
+                }
+            }
+            return &&out
+        }
+
+        if method == strview("textDocument/didClose") {
+            var td = params.[String("textDocument")]
+            if td {
+                var uriOpt = getStrField(&(*td), strview("uri"))
+                if uriOpt {
+                    var path = uriToPath((*uriOpt).view())
+                    var fidOpt = db.vfs.findPath(path.view())
+                    if fidOpt { _openDocs.remove(*fidOpt) }
+                }
+            }
+            return &&out
+        }
+
+        if method == strview("textDocument/hover") && hasId {
+            var posPair = getPosParams(&params)
+            if !posPair {
+                out.push(makeNullResponse(&idVal))
+                return &&out
+            }
+            var fid = (*posPair).0
+            var off = (*posPair).1
+            var hvOpt = hoverAt(db, fid, off) catch null
+            if !hvOpt {
+                out.push(makeNullResponse(&idVal))
+                return &&out
+            }
+            var hv = *hvOpt
+            var tree = db.parse(fid) catch {
+                out.push(makeNullResponse(&idVal))
+                return &&out
+            }
+            var lines = LineIndex(tree.text())
+            var res = LspHover{
+                contents: LspMarkupContent{kind: String("markdown"), value: String(hv.markdown.view())},
+                rng: makeLspRange(lines, hv.span)
+            }
+            out.push(makeTypedResponse(&idVal, &res))
+            return &&out
+        }
+
+        if method == strview("textDocument/definition") && hasId {
+            var posPair = getPosParams(&params)
+            if !posPair {
+                out.push(makeNullResponse(&idVal))
+                return &&out
+            }
+            var locOpt = gotoDefinition(db, (*posPair).0, (*posPair).1) catch null
+            if !locOpt {
+                out.push(makeNullResponse(&idVal))
+                return &&out
+            }
+            var loc = *locOpt
+            var targetTree = db.parse(loc.file) catch {
+                out.push(makeNullResponse(&idVal))
+                return &&out
+            }
+            var targetLines = LineIndex(targetTree.text())
+            var res = LspLocation(pathToUri(db.vfs.pathOf(loc.file)), makeLspRange(targetLines, loc.span))
+            out.push(makeTypedResponse(&idVal, &res))
+            return &&out
+        }
+
+        if method == strview("textDocument/completion") && hasId {
+            var res = LspCompletionList{}
+            var posPair = getPosParams(&params)
+            if posPair {
+                var items = completionsAt(db, (*posPair).0, (*posPair).1) catch Vector[CompletionItem]()
+                for (const it, _: items) {
+                    res.items.push(LspCompletionItem{
+                        label: String(it.label.view()),
+                        kind: lspCompletionKind(it.kind),
+                        detail: !it.detail.empty() ? String(it.detail.view()) : null,
+                        insertText: !it.insertText.empty() ? String(it.insertText.view()) : null
+                    })
+                }
+            }
+            out.push(makeTypedResponse(&idVal, &res))
+            return &&out
+        }
+
+        if method == strview("textDocument/references") && hasId {
+            var locsOut = Vector[LspLocation]()
+            var posPair = getPosParams(&params)
+            if posPair {
+                var includeDecl = true
+                var ctxPtr = params.[String("context")]
+                if ctxPtr {
+                    var incOpt = (*ctxPtr).[String("includeDeclaration")]
+                    if incOpt {
+                        var b = (*incOpt).getBool()
+                        if b { includeDecl = *b }
+                    }
+                }
+                var emptyFiles = Vector[FileId]()
+                var locs = findReferences(db, (*posPair).0, (*posPair).1, &emptyFiles, includeDecl) catch Vector[Location]()
+                for (const loc, _: locs) {
+                    var t = db.parse(loc.file) catch null
+                    if !t { continue }
+                    var l = LineIndex(t.text())
+                    locsOut.push(LspLocation(pathToUri(db.vfs.pathOf(loc.file)), makeLspRange(l, loc.span)))
+                }
+            }
+            out.push(makeTypedResponse(&idVal, &locsOut))
+            return &&out
+        }
+
+        if method == strview("textDocument/documentSymbol") && hasId {
+            var symsOut = Vector[LspDocumentSymbol]()
+            var td = params.[String("textDocument")]
+            if td {
+                var uriOpt = getStrField(&(*td), strview("uri"))
+                if uriOpt {
+                    var path = uriToPath((*uriOpt).view())
+                    var fid = db.openFile(path.view())
+                    var tree = db.parse(fid) catch {
+                        out.push(makeTypedResponse(&idVal, &symsOut))
+                        return &&out
+                    }
+                    var lines = LineIndex(tree.text())
+                    var syms = documentSymbols(db, fid) catch Vector[DocumentSymbolItem]()
+                    for (const s, _: syms) {
+                        symsOut.push(buildSymbolItem(lines, &s))
+                    }
+                }
+            }
+            out.push(makeTypedResponse(&idVal, &symsOut))
+            return &&out
+        }
+
+        if hasId {
+            out.push(makeErrorResponse(&idVal, -32601.i64, strview("Method not found")))
+        }
+        return &&out
+    }
+
+    @private
+    func readByte(): i32 {
+        var b: u8 = 0
+        var n = unistd.read(0, ptrof b !: ^void, 1)
+        if n <= 0 { return -1 }
+        return <i32>b
+    }
+
+    @private
+    func readHeaderLine(): String? {
+        var line = String()
+        while true {
+            var ch = readByte()
+            if ch < 0 {
+                if line.empty() { return null }
+                break
+            }
+            if ch == <i32>'\n' { break }
+            if ch != <i32>'\r' { line << <char>ch }
+        }
+        return &&line
+    }
+
+    @private
+    func writeAll(ptr: ^const void, size: u64): void {
+        var off = 0.u64
+        while off < size {
+            var n = unistd.write(1, ptroff!((ptr !: ^const u8) + off) !: ^const void, size - off)
+            if n <= 0 { break }
+            off += <u64>n
+        }
+    }
+
+    func runStdio(): i32 {
+        while !shouldExit {
+            var contentLength = -1.i64
+            var eof = false
+            while true {
+                var lineOpt = readHeaderLine()
+                if !lineOpt {
+                    eof = true
+                    break
+                }
+                var line = (*lineOpt).view()
+                if line.empty() {
+                    break
+                }
+                var prefix = strview("Content-Length:")
+                if line.size() >= prefix.size() && line.substr(0, <i64>prefix.size()) == prefix {
+                    var numStr = line.substr(prefix.size(), <i64>(line.size() - prefix.size())).trim()
+                    var numOwned = String(numStr)
+                    contentLength = strtoll(numOwned.str() !: ^const char, null, 10)
+                }
+            }
+            if eof || contentLength < 0 {
+                break
+            }
+
+            var buf = __alloc_buffer(<u64>contentLength + 1) !: ^char
+            var readTotal = 0.u64
+            while readTotal < <u64>contentLength {
+                var n = unistd.read(0, ptroff!(buf + readTotal) !: ^void, <u64>contentLength - readTotal)
+                if n <= 0 { break }
+                readTotal += <u64>n
+            }
+            buf.[readTotal] = '\0'`char
+            var body = strview(buf !: string, readTotal)
+
+            var responses = processMessage(body)
+            __free_buffer(buf !: ^void)
+
+            for (const msg, _: responses) {
+                var hdr = f"Content-Length: {msg.size()}\r\n\r\n"
+                writeAll(hdr.data() !: ^const void, hdr.size())
+                writeAll(msg.data() !: ^const void, msg.size())
+            }
+        }
+        return exitCode
+    }
+}
