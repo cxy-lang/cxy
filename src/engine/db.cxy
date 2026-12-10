@@ -12,10 +12,12 @@ import { parse as parseSource } from "../syntax/grammar.cxy"
 import { Durability, DepKey, QueryRuntime, MemoTable, QueryCycle } from "./query.cxy"
 import { FileId, NO_FILE, Vfs, joinPath } from "./vfs.cxy"
 import {
-    DefId, NO_DEF, DefKind, DefTable, ItemTree, ItemSpans, DefSpan, extractItems
+    DefId, NO_DEF, DefKind, DefTable, ItemTree, ItemSpans, DefSpan,
+    extractItems, extractItemsWithDefines
 } from "../sema/items.cxy"
 import {
-    BindingKind, ScopeBinding, ModuleExports, ModuleScope, resolveImportSpec
+    BindingKind, ScopeBinding, ModuleExports, ModuleScope, resolveImportSpec,
+    isCHeaderSpec
 } from "../sema/scope.cxy"
 import { TypeId, NO_TYPE, TypeTable } from "../sema/types.cxy"
 import {
@@ -40,6 +42,7 @@ pub class CompilerDb {
     names = Interner();
     defs = DefTable();
     types = TypeTable();
+    defines = HashMap[Name, bool]();
 
     - _parseMemo = MemoTable[SyntaxTree](Q_PARSE);
     - _itemsMemo = MemoTable[ItemTree](Q_ITEMS);
@@ -49,7 +52,24 @@ pub class CompilerDb {
     - _sigMemo = MemoTable[ModuleSignatures](Q_SIGNATURES);
     - _bodyMemo = MemoTable[BodyResult](Q_BODY);
 
-    func `init`() {}
+    func `init`() {
+        #if (defined MACOS) {
+            defines.insert(names.intern(strview("MACOS")), true)
+            defines.insert(names.intern(strview("UNIX")), true)
+            defines.insert(names.intern(strview("__APPLE__")), true)
+        } else #if (defined LINUX) {
+            defines.insert(names.intern(strview("LINUX")), true)
+            defines.insert(names.intern(strview("UNIX")), true)
+        }
+        #if (defined __ARCH_ARM64 || defined __aarch64__) {
+            defines.insert(names.intern(strview("__ARCH_ARM64")), true)
+            defines.insert(names.intern(strview("__aarch64__")), true)
+        } else #if (defined __ARCH_X86_64 || defined __x86_64__) {
+            defines.insert(names.intern(strview("__ARCH_X86_64")), true)
+            defines.insert(names.intern(strview("__x86_64")), true)
+            defines.insert(names.intern(strview("__x86_64__")), true)
+        }
+    }
 
     // ---- inputs / config
 
@@ -254,13 +274,13 @@ func computeParse(db: &CompilerDb, file: u32): !SyntaxTree {
 
 func computeItems(db: &CompilerDb, file: u32): !ItemTree {
     var tree = db.parse(file)
-    var res = extractItems(file, tree, db.names, db.defs)
+    var res = extractItemsWithDefines(file, tree, db.names, db.defs, &db.defines)
     return res.0
 }
 
 func computeSpans(db: &CompilerDb, file: u32): !ItemSpans {
     var tree = db.parse(file)
-    var res = extractItems(file, tree, db.names, db.defs)
+    var res = extractItemsWithDefines(file, tree, db.names, db.defs, &db.defines)
     return res.1
 }
 
@@ -283,13 +303,23 @@ func computeExports(db: &CompilerDb, file: u32): !ModuleExports {
     for (const idx, _: it.topItems) {
         var entry = &it.items.[<i32>idx]
         if entry.isPub {
-            ex.insert(entry.name, ScopeBinding{
+            var sb = ScopeBinding{
                 kind: BindingKind.Def,
                 defId: entry.defId,
                 defKind: entry.kind,
                 file: file,
                 name: entry.name
-            })
+            }
+            ex.insert(entry.name, sb)
+            if entry.aliasName != 0 {
+                ex.insert(entry.aliasName, ScopeBinding{
+                    kind: BindingKind.Def,
+                    defId: entry.defId,
+                    defKind: entry.kind,
+                    file: file,
+                    name: entry.aliasName
+                })
+            }
         }
     }
 
@@ -339,7 +369,7 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
     var it = db.items(file)
     var sc = ModuleScope(file)
 
-    // 0. Implicit builtins (runtime/builtins.cxy relative to stdlibDir)
+    // 0. Implicit builtins (runtime/builtins.cxy and coro override builtins)
     if !db.vfs.stdlibDir().empty() {
         var bPath = joinPath(db.vfs.stdlibDir(), strview("runtime/builtins.cxy"))
         var bOpt = db.vfs.hasFileOnDiskOrVfs(bPath.view())
@@ -352,11 +382,43 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
                 }
             }
         }
+        var cPath = joinPath(db.vfs.stdlibDir(), strview("stdlib/coro.cxy"))
+        var cOpt = db.vfs.hasFileOnDiskOrVfs(cPath.view())
+        if cOpt && *cOpt != file {
+            var citOpt = tryItems(db, *cOpt)
+            if citOpt {
+                var cit = *citOpt
+                for (const idx, _: cit.topItems) {
+                    var entry = &cit.items.[<i32>idx]
+                    if entry.isBuiltinOverride && entry.aliasName != 0 {
+                        sc.insert(entry.aliasName, ScopeBinding{
+                            kind: BindingKind.Def,
+                            defId: entry.defId,
+                            defKind: entry.kind,
+                            file: *cOpt,
+                            name: entry.aliasName
+                        })
+                    }
+                }
+            }
+        }
     }
 
     // 1. Imported bindings
     for (const imp, _: it.imports) {
         if imp.isPlugin {
+            continue
+        }
+        if isCHeaderSpec(imp.spec.view()) {
+            if imp.alias != 0 {
+                sc.insert(imp.alias, ScopeBinding{
+                    kind: BindingKind.CImportNs,
+                    defId: NO_DEF,
+                    defKind: DefKind.Module,
+                    file: NO_FILE,
+                    name: imp.alias
+                })
+            }
             continue
         }
         var targetOpt = db.resolveImport(file, imp.spec.view())
@@ -405,6 +467,15 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
             file: file,
             name: entry.name
         })
+        if entry.aliasName != 0 {
+            sc.insert(entry.aliasName, ScopeBinding{
+                kind: BindingKind.Def,
+                defId: entry.defId,
+                defKind: entry.kind,
+                file: file,
+                name: entry.aliasName
+            })
+        }
     }
 
     sc.computeHash()
@@ -435,7 +506,8 @@ func computeSignatures(db: &CompilerDb, file: u32): !ModuleSignatures {
     var spans = db.itemSpans(file)
     var sc = db.scope(file)
     var env = DbSigEnv(@copy db)
-    var builder = SignatureBuilder[DbSigEnv](file, tree, it, spans, db.names, db.types, sc, &&env)
+    var definesCopy = @copy db.defines
+    var builder = SignatureBuilder[DbSigEnv](file, tree, it, spans, db.names, db.types, sc, &&env, &&definesCopy)
     return builder.build()
 }
 
@@ -455,6 +527,17 @@ class DbBodyEnv {
         _db.resolveMember(file, parentDef, name)
     func getMembers(file: FileId, parentDef: DefId, name: Name): !Vector[ScopeBinding] =>
         _db.resolveMembers(file, parentDef, name)
+    func getTopFuncs(file: FileId, name: Name): !Vector[DefId] {
+        var out = Vector[DefId]()
+        var it = _db.items(file)
+        for (const idx, _: it.topItems) {
+            var entry = &it.items.[<i32>idx]
+            if entry.kind == DefKind.Func && (entry.name == name || entry.aliasName == name) {
+                out.push(entry.defId)
+            }
+        }
+        return &&out
+    }
     func getAliasTarget(file: FileId, defId: DefId): !TypeId? {
         var sigs = _db.signatures(file)
         var al = sigs.getAlias(defId)
@@ -480,8 +563,9 @@ func computeBody(db: &CompilerDb, fnDefId: u32): !BodyResult {
     var sc = db.scope(file)
     var sigs = db.signatures(file)
     var env = DbBodyEnv(@copy db)
+    var definesCopy = @copy db.defines
     var checker = BodyChecker[DbBodyEnv](
-        file, tree, it, spans, db.names, db.defs, db.types, sc, sigs, &&env, fnDefId
+        file, tree, it, spans, db.names, db.defs, db.types, sc, sigs, &&env, fnDefId, &&definesCopy
     )
     return checker.checkFunc(fnDefId)
 }

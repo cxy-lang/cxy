@@ -13,7 +13,7 @@ import { SyntaxKind } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
     SyntaxNode, SyntaxToken, SourceFile, Item, Member, MemberList, ImportDecl,
-    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl, FieldDecl,
+    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl, ExceptionDecl, FieldDecl,
     TypeAlias, VarDecl, Param, GenericParam, GenericParamList, InheritanceList,
     RetType, TypeNode, PrimitiveType, PathType, TupleType, ArrayType, FuncType,
     PointerType, ReferenceType, OptionalType, ResultType, UnionType, WeakType,
@@ -21,7 +21,7 @@ import {
     WhileStmt, Expr, CallExpr, StructExpr, PathExpr, PathSegment, SuffixExpr
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
-import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans } from "./items.cxy"
+import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans, evalStaticCond } from "./items.cxy"
 import { BindingKind, ScopeBinding, ModuleExports, ModuleScope } from "./scope.cxy"
 import { TypeId, NO_TYPE, TypeKind, TypeTable } from "./types.cxy"
 
@@ -276,6 +276,7 @@ pub class TypeResolver[E] {
     - _diags: Diagnostics;
     - _genStack = Vector[GenericEnvFrame]();
     - _localAliases = HashMap[DefId, TypeId]();
+    - _comptimeTypes = HashMap[Name, TypeId]();
 
     func `init`(
         file: FileId,
@@ -295,6 +296,14 @@ pub class TypeResolver[E] {
 
     func addLocalAlias(defId: DefId, target: TypeId): void {
         _localAliases.insert(defId, target)
+    }
+
+    func setComptimeType(name: Name, ty: TypeId): void {
+        _comptimeTypes.insert(name, ty)
+    }
+
+    func clearComptimeTypes(): void {
+        _comptimeTypes.clear()
     }
 
     func pushFrame(ownerDef: DefId, selfType: TypeId, gps: &const Vector[GenericParamSig]): void {
@@ -318,6 +327,8 @@ pub class TypeResolver[E] {
     }
 
     func lookupGenericVar(name: Name): TypeId? {
+        var ct = _comptimeTypes.[name]
+        if ct { return *ct }
         var i = _genStack.size()
         while i > 0 {
             i -= 1
@@ -484,6 +495,9 @@ pub class TypeResolver[E] {
                 popFrame()
                 return _types.funcType(&&pTypes, retTy, isThrows, ft.isAsync())
             }
+            case SyntaxKind.SubstituteExpr, SyntaxKind.MacroCallExpr, SyntaxKind.XformType => {
+                return _types.tAuto
+            }
             ... => return _types.tError
         }
         return _types.tError
@@ -514,10 +528,15 @@ pub class TypeResolver[E] {
             if selfOpt { return *selfOpt }
         }
 
-        // 1. Check generic type parameters in scope (only if single segment, no generic args)
-        if segs.size() == 1 && !seg0.genericArgs() {
-            var gv = lookupGenericVar(name0)
-            if gv { return *gv }
+        // 1. Check generic type parameters in scope
+        var gv = lookupGenericVar(name0)
+        if gv {
+            if segs.size() == 1 && !seg0.genericArgs() {
+                return *gv
+            }
+            if segs.size() > 1 {
+                return _types.tAuto
+            }
         }
 
         // 1b. Check enclosing type members (e.g. `type Id = i32` inside `struct Outer`)
@@ -552,15 +571,22 @@ pub class TypeResolver[E] {
             return _types.tError
         }
         var cur = *curOpt
+        if cur.kind == BindingKind.CImportNs {
+            return _types.tAuto
+        }
 
         // Walk remaining segments (`ns.Struct` or `Outer.Inner`)
+        var ownerDefForAlias = NO_DEF
+        var ownerArgsForAlias = Vector[TypeId]()
         var i = 1.u64
         while i < segs.size() {
             var seg = segs.[<i32>i]
             if !seg.name() { return _types.tError }
             var segTok = *seg.name()
             var segName = _names.intern(segTok.text())
-            if cur.kind == BindingKind.ModuleNs {
+            if cur.kind == BindingKind.CImportNs {
+                return _types.tAuto
+            } else if cur.kind == BindingKind.ModuleNs {
                 var exOpt: ModuleExports? = _env.getExports(cur.file) catch null
                 if !exOpt { return _types.tError }
                 var nextOpt = (*exOpt).get(segName)
@@ -569,7 +595,16 @@ pub class TypeResolver[E] {
                     return _types.tError
                 }
                 cur = *nextOpt
+                if cur.kind == BindingKind.CImportNs { return _types.tAuto }
             } else {
+                var prevSeg = segs.[<i32>(i - 1)]
+                ownerDefForAlias = cur.defId
+                ownerArgsForAlias = Vector[TypeId]()
+                if prevSeg.genericArgs() {
+                    for (const ta, _: (*prevSeg.genericArgs()).typeArgs()) {
+                        ownerArgsForAlias.push(resolveTypeNode(ta))
+                    }
+                }
                 var nextOpt: ScopeBinding? = _env.getMember(cur.file, cur.defId, segName) catch null
                 if !nextOpt {
                     _diags.error(segTok.span(), f"unknown member type '{segTok.text()}'")
@@ -599,24 +634,33 @@ pub class TypeResolver[E] {
             if cur.file == _file {
                 var locAl = _localAliases.[cur.defId]
                 if locAl {
-                    if !typeArgs.empty() {
-                        return _types.substitute(*locAl, cur.defId, &typeArgs)
+                    var res = *locAl
+                    if ownerDefForAlias != NO_DEF && !ownerArgsForAlias.empty() {
+                        res = _types.substitute(res, ownerDefForAlias, &ownerArgsForAlias)
                     }
-                    return *locAl
+                    if !typeArgs.empty() {
+                        return _types.substitute(res, cur.defId, &typeArgs)
+                    }
+                    return res
                 }
             }
             var aliasedOpt: TypeId? = _env.getAliasTarget(cur.file, cur.defId) catch null
             if aliasedOpt && *aliasedOpt != NO_TYPE {
-                if !typeArgs.empty() {
-                    return _types.substitute(*aliasedOpt, cur.defId, &typeArgs)
+                var res = *aliasedOpt
+                if ownerDefForAlias != NO_DEF && !ownerArgsForAlias.empty() {
+                    res = _types.substitute(res, ownerDefForAlias, &ownerArgsForAlias)
                 }
-                return *aliasedOpt
+                if !typeArgs.empty() {
+                    return _types.substitute(res, cur.defId, &typeArgs)
+                }
+                return res
             }
             return _types.tError
         }
 
         if cur.defKind == DefKind.Struct || cur.defKind == DefKind.Class ||
-           cur.defKind == DefKind.Interface || cur.defKind == DefKind.Enum {
+           cur.defKind == DefKind.Interface || cur.defKind == DefKind.Enum ||
+           cur.defKind == DefKind.Exception {
             return _types.nominal(cur.defId, &&typeArgs)
         }
 
@@ -635,17 +679,21 @@ pub class TypeResolver[E] {
         var curOpt = _scope.get(name0)
         if !curOpt { return NO_TYPE }
         var cur = *curOpt
+        if cur.kind == BindingKind.CImportNs { return _types.tAuto }
         var i = 1.u64
         while i < segs.size() {
             var seg = segs.[<i32>i]
             if !seg.name() { return NO_TYPE }
             var segName = _names.intern((*seg.name()).text())
-            if cur.kind == BindingKind.ModuleNs {
+            if cur.kind == BindingKind.CImportNs {
+                return _types.tAuto
+            } else if cur.kind == BindingKind.ModuleNs {
                 var exOpt: ModuleExports? = _env.getExports(cur.file) catch null
                 if !exOpt { return NO_TYPE }
                 var nextOpt = (*exOpt).get(segName)
                 if !nextOpt { return NO_TYPE }
                 cur = *nextOpt
+                if cur.kind == BindingKind.CImportNs { return _types.tAuto }
             } else {
                 var nextOpt: ScopeBinding? = _env.getMember(cur.file, cur.defId, segName) catch null
                 if !nextOpt { return NO_TYPE }
@@ -655,7 +703,7 @@ pub class TypeResolver[E] {
         }
         if cur.defKind != DefKind.Struct && cur.defKind != DefKind.Class &&
            cur.defKind != DefKind.Interface && cur.defKind != DefKind.Enum &&
-           cur.defKind != DefKind.TypeAlias {
+           cur.defKind != DefKind.Exception && cur.defKind != DefKind.TypeAlias {
             return NO_TYPE
         }
         var lastSeg = segs.[<i32>(segs.size() - 1)]
@@ -714,29 +762,46 @@ pub class TypeResolver[E] {
     }
 }
 
-func blockHasReturnExpr(blk: BlockStmt): bool {
-    // Quick shallow check for `return expr` statements (or nested blocks/ifs/loops)
-    for (const st, _: blk.stmts()) {
-        if st.kind() == SyntaxKind.ReturnStmt {
+func stmtHasReturnExpr(st: SyntaxNode): bool {
+    switch (st.kind()) {
+        case SyntaxKind.ReturnStmt => {
             var r = *st.to[ReturnStmt]()
-            if r.expr() { return true }
-        } else if st.kind() == SyntaxKind.BlockStmt {
-            if blockHasReturnExpr(*st.to[BlockStmt]()) { return true }
-        } else if st.kind() == SyntaxKind.IfStmt {
-            var ifs = *st.to[IfStmt]()
-            if ifs.thenBranch() && (*ifs.thenBranch()).kind() == SyntaxKind.BlockStmt &&
-               blockHasReturnExpr(*(*ifs.thenBranch()).to[BlockStmt]()) { return true }
-            if ifs.elseBranch() && (*ifs.elseBranch()).kind() == SyntaxKind.BlockStmt &&
-               blockHasReturnExpr(*(*ifs.elseBranch()).to[BlockStmt]()) { return true }
-        } else if st.kind() == SyntaxKind.ForStmt {
-            var fs = *st.to[ForStmt]()
-            if fs.body() && (*fs.body()).kind() == SyntaxKind.BlockStmt &&
-               blockHasReturnExpr(*(*fs.body()).to[BlockStmt]()) { return true }
-        } else if st.kind() == SyntaxKind.WhileStmt {
-            var ws = *st.to[WhileStmt]()
-            if ws.body() && (*ws.body()).kind() == SyntaxKind.BlockStmt &&
-               blockHasReturnExpr(*(*ws.body()).to[BlockStmt]()) { return true }
+            return !!r.expr()
         }
+        case SyntaxKind.BlockStmt => return blockHasReturnExpr(*st.to[BlockStmt]())
+        case SyntaxKind.IfStmt => {
+            var ifs = *st.to[IfStmt]()
+            if ifs.thenBranch() && stmtHasReturnExpr((*ifs.thenBranch()).syntax()) { return true }
+            if ifs.elseBranch() && stmtHasReturnExpr((*ifs.elseBranch()).syntax()) { return true }
+        }
+        case SyntaxKind.ForStmt => {
+            var fs = *st.to[ForStmt]()
+            if fs.body() && stmtHasReturnExpr((*fs.body()).syntax()) { return true }
+        }
+        case SyntaxKind.WhileStmt => {
+            var ws = *st.to[WhileStmt]()
+            if ws.body() && stmtHasReturnExpr((*ws.body()).syntax()) { return true }
+        }
+        ... => {
+            // Check SwitchStmt / MatchStmt cases recursively via child nodes
+            var ch = st.firstChild()
+            while ch {
+                var c = *ch
+                if c.kind() == SyntaxKind.BlockStmt || c.kind() == SyntaxKind.ReturnStmt ||
+                   c.kind() == SyntaxKind.IfStmt || c.kind() == SyntaxKind.CaseClause ||
+                   c.kind() == SyntaxKind.SwitchStmt || c.kind() == SyntaxKind.MatchStmt {
+                    if stmtHasReturnExpr(c) { return true }
+                }
+                ch = c.nextSibling()
+            }
+        }
+    }
+    return false
+}
+
+func blockHasReturnExpr(blk: BlockStmt): bool {
+    for (const st, _: blk.stmts()) {
+        if stmtHasReturnExpr(st.syntax()) { return true }
     }
     return false
 }
@@ -751,6 +816,7 @@ pub class SignatureBuilder[E] {
     - _res: TypeResolver[E];
     - _out: ModuleSignatures;
     - _byAst = HashMap[u32, DefId]();
+    - _defines = HashMap[Name, bool]();
 
     func `init`(
         file: FileId,
@@ -760,7 +826,8 @@ pub class SignatureBuilder[E] {
         names: Interner,
         types: TypeTable,
         scope: ModuleScope,
-        env: E
+        env: E,
+        defines: HashMap[Name, bool] = HashMap[Name, bool]()
     ) {
         _file = file
         _tree = tree
@@ -768,6 +835,7 @@ pub class SignatureBuilder[E] {
         _spans = spans
         _names = names
         _types = types
+        _defines = &&defines
         _out = ModuleSignatures(file)
         _res = TypeResolver[E](file, names, types, scope, env, _out.diags)
         for (const entry, _: it.items) {
@@ -891,12 +959,35 @@ pub class SignatureBuilder[E] {
                 )
             }
             case SyntaxKind.ComptimeIf => {
-                var ci = *m.to[ComptimeIf]()
-                if ci.thenBlock() {
-                    buildComptimeMembers(*ci.thenBlock(), fields, methods)
-                }
+                buildComptimeIfMembers(*m.to[ComptimeIf](), fields, methods)
             }
             ... => {}
+        }
+    }
+
+    - func buildComptimeIfMembers(
+        ci: ComptimeIf,
+        fields: &Vector[FieldSig],
+        methods: &Vector[DefId]
+    ): void {
+        var condVal: bool? = null
+        if ci.cond() {
+            var cn = *ci.cond()
+            if Expr.canCast(cn.kind()) {
+                condVal = evalStaticCond(*Expr.castNode(&cn), &_defines, _names)
+            }
+        }
+        if condVal {
+            if *condVal {
+                if ci.thenBlock() { buildComptimeMembers(*ci.thenBlock(), fields, methods) }
+            } else {
+                if ci.elseIf() { buildComptimeIfMembers(*ci.elseIf(), fields, methods) }
+                else if ci.elseBlock() { buildComptimeMembers(*ci.elseBlock(), fields, methods) }
+            }
+        } else {
+            if ci.thenBlock() { buildComptimeMembers(*ci.thenBlock(), fields, methods) }
+            if ci.elseIf() { buildComptimeIfMembers(*ci.elseIf(), fields, methods) }
+            if ci.elseBlock() { buildComptimeMembers(*ci.elseBlock(), fields, methods) }
         }
     }
 
@@ -1026,6 +1117,42 @@ pub class SignatureBuilder[E] {
                 }
             }
             case SyntaxKind.TypeAlias => buildTypeAlias(*it.to[TypeAlias]())
+            case SyntaxKind.ExceptionDecl => {
+                var ex = *it.to[ExceptionDecl]()
+                var defId = defForAst(ex.rawIndex())
+                if defId != NO_DEF {
+                    var nm = ex.name() ? _names.intern((*ex.name()).text()) : 0.u32
+                    var params = Vector[ParamSig]()
+                    var paramTypes = Vector[TypeId]()
+                    if ex.params() {
+                        for (const p, _: (*ex.params()).params()) {
+                            var pName = p.name() ? _names.intern((*p.name()).text()) : 0.u32
+                            var pTy = p.typeNode() ? _res.resolveTypeNode(*p.typeNode()) : _types.tError
+                            params.push(ParamSig{
+                                name: pName,
+                                typeId: pTy,
+                                hasDefault: !!p.defaultExpr(),
+                                isConst: p.isConst(),
+                                isVariadic: p.isVariadic()
+                            })
+                            paramTypes.push(pTy)
+                        }
+                    }
+                    var retTy = _types.nominal(defId)
+                    var fTy = _types.funcType(&&paramTypes, retTy, false, false)
+                    _out.addFunc(FuncSig{
+                        defId: defId,
+                        name: nm,
+                        genericParams: Vector[GenericParamSig](),
+                        params: &&params,
+                        retType: retTy,
+                        isThrows: false,
+                        isAsync: false,
+                        isMethod: false,
+                        funcType: fTy
+                    })
+                }
+            }
             case SyntaxKind.VarDecl => {
                 var v = *it.to[VarDecl]()
                 var vTy = v.typeNode() ? _res.resolveTypeNode(*v.typeNode())
@@ -1054,14 +1181,36 @@ pub class SignatureBuilder[E] {
                 }
             }
             case SyntaxKind.ComptimeIf => {
-                var ci = *it.to[ComptimeIf]()
-                if ci.thenBlock() {
-                    for (const sub, _: (*ci.thenBlock()).items()) {
-                        buildTopItem(sub)
-                    }
-                }
+                buildTopComptimeIf(*it.to[ComptimeIf]())
             }
             ... => {}
+        }
+    }
+
+    - func buildTopComptimeIf(ci: ComptimeIf): void {
+        var condVal: bool? = null
+        if ci.cond() {
+            var cn = *ci.cond()
+            if Expr.canCast(cn.kind()) {
+                condVal = evalStaticCond(*Expr.castNode(&cn), &_defines, _names)
+            }
+        }
+        if condVal {
+            if *condVal {
+                if ci.thenBlock() {
+                    for (const sub, _: (*ci.thenBlock()).items()) { buildTopItem(sub) }
+                }
+            } else {
+                if ci.elseIf() {
+                    buildTopComptimeIf(*ci.elseIf())
+                } else if ci.elseBlock() {
+                    for (const sub, _: (*ci.elseBlock()).items()) { buildTopItem(sub) }
+                }
+            }
+        } else {
+            if ci.thenBlock() {
+                for (const sub, _: (*ci.thenBlock()).items()) { buildTopItem(sub) }
+            }
         }
     }
 }

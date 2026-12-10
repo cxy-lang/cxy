@@ -12,9 +12,11 @@ import { Hasher64 } from "../base/hash.cxy"
 import { SyntaxKind } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
-    SourceFile, Item, Member, MemberList, ImportDecl, FuncDecl, StructDecl, ClassDecl,
-    InterfaceDecl, EnumDecl, EnumOption, FieldDecl, TypeAlias, VarDecl,
-    MacroDecl, ExceptionDecl, DefineDecl, ComptimeIf, ComptimeBlock
+    SourceFile, Item, Member, MemberList, ImportDecl, ConditionalImports,
+    AttributeList, FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl,
+    EnumOption, FieldDecl, TypeAlias, VarDecl, MacroDecl, ExceptionDecl,
+    DefineDecl, ComptimeIf, ComptimeBlock, Expr, ParenExpr, PrefixExpr,
+    BinaryExpr, DefinedExpr, Literal
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import test { parse } from "../syntax/grammar.cxy"
@@ -123,8 +125,10 @@ pub struct ItemEntry {
     parentDef: DefId = NO_DEF
     kind: DefKind = DefKind.Var
     name: Name = 0
+    aliasName: Name = 0
     isPub: bool = false
     isPrivate: bool = false
+    isBuiltinOverride: bool = false
     members: Vector[u32] = Vector[u32]()
 }
 
@@ -187,8 +191,10 @@ pub class ItemTree {
         h.writeU32(e.defId)
         h.writeByte(<u8>e.kind)
         h.writeU32(e.name)
+        h.writeU32(e.aliasName)
         h.writeBool(e.isPub)
         h.writeBool(e.isPrivate)
+        h.writeBool(e.isBuiltinOverride)
         h.writeU64(e.members.size())
         for (const mIdx, _: e.members) {
             hashEntry(h, mIdx)
@@ -242,17 +248,97 @@ func stripBackticks(s: strview): strview {
     return s
 }
 
+// Evaluate host/define-only comptime conditions for items(F) and signatures(M).
+// Returns null if the condition depends on types, generics, or unknown symbols.
+pub func evalStaticCond(expr: Expr, defines: &const HashMap[Name, bool], names: Interner): bool? {
+    switch (expr.kind()) {
+        case SyntaxKind.ParenExpr => {
+            var p = *expr.to[ParenExpr]()
+            if p.expr() { return evalStaticCond(*p.expr(), defines, names) }
+            return null
+        }
+        case SyntaxKind.Literal => {
+            var lit = *expr.to[Literal]()
+            if !lit.token() { return null }
+            var k = (*lit.token()).kind()
+            if k == SyntaxKind.KwTrue { return true }
+            if k == SyntaxKind.KwFalse { return false }
+            return null
+        }
+        case SyntaxKind.DefinedExpr => {
+            var de = *expr.to[DefinedExpr]()
+            if !de.name() { return false }
+            var nm = names.intern((*de.name()).text())
+            var f = defines.[nm]
+            return f ? *f : false
+        }
+        case SyntaxKind.PrefixExpr => {
+            var pe = *expr.to[PrefixExpr]()
+            if pe.op() && (*pe.op()).kind() == SyntaxKind.LNot && pe.operand() {
+                var inner = evalStaticCond(*pe.operand(), defines, names)
+                if inner { return !*inner }
+            }
+            return null
+        }
+        case SyntaxKind.BinaryExpr => {
+            var be = *expr.to[BinaryExpr]()
+            if !be.op() || !be.lhs() { return null }
+            var op = (*be.op()).kind()
+            if op == SyntaxKind.LAnd {
+                var l = evalStaticCond(*be.lhs(), defines, names)
+                if l && !*l { return false }
+                if l && *l && be.rhs() { return evalStaticCond(*be.rhs(), defines, names) }
+                return null
+            }
+            if op == SyntaxKind.LOr {
+                var l = evalStaticCond(*be.lhs(), defines, names)
+                if l && *l { return true }
+                if l && !*l && be.rhs() { return evalStaticCond(*be.rhs(), defines, names) }
+                return null
+            }
+            return null
+        }
+        ... => return null
+    }
+    return null
+}
+
+func extractAliasAttr(attrsOpt: AttributeList?, names: Interner): (Name, bool) {
+    if !attrsOpt { return (0.u32, false) }
+    for (const a, _: (*attrsOpt).attributes()) {
+        if a.name() && a.args() {
+            var attrName = (*a.name()).text()
+            var isAlias = attrName == strview("alias")
+            var isOverride = attrName == strview("__override_builtin")
+            if isAlias || isOverride {
+                for (const arg, _: (*a.args()).args()) {
+                    if arg.value() && (*arg.value()).kind() == SyntaxKind.Literal {
+                        var lit = *(*arg.value()).to[Literal]()
+                        if lit.token() && (*lit.token()).kind() == SyntaxKind.StringLiteral {
+                            var s = unquoteString((*lit.token()).text())
+                            if !s.empty() { return (names.intern(s.view()), isOverride) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return (0.u32, false)
+}
+
 class ItemExtractor {
     - _file: FileId;
     - _names: Interner;
     - _defs: DefTable;
+    - _defines: HashMap[Name, bool];
     - _out: ItemTree;
     - _spans: ItemSpans;
 
-    func `init`(file: FileId, names: Interner, defs: DefTable) {
+    func `init`(file: FileId, names: Interner, defs: DefTable, defines: &const HashMap[Name, bool]) {
         _file = file
         _names = names
         _defs = defs
+        _defines = @copy defines
         _out = ItemTree(file)
         _spans = ItemSpans()
     }
@@ -297,7 +383,9 @@ class ItemExtractor {
         fullSpan: TextRange,
         nameSpan: TextRange,
         astIndex: u32,
-        counts: &HashMap[u64, u32]
+        counts: &HashMap[u64, u32],
+        aliasName: Name = 0,
+        isBuiltinOverride: bool = false
     ): u32 {
         var ov = nextOverload(counts, kind, name)
         var defId = _defs.intern(_file, parentDef, kind, name, ov)
@@ -307,8 +395,10 @@ class ItemExtractor {
             parentDef: parentDef,
             kind: kind,
             name: name,
+            aliasName: aliasName,
             isPub: isPub,
-            isPrivate: isPrivate
+            isPrivate: isPrivate,
+            isBuiltinOverride: isBuiltinOverride
         })
     }
 
@@ -359,9 +449,10 @@ class ItemExtractor {
             nmSpan = op.span()
         }
         var isPub = isMember ? !fn.isPrivate() : fn.isPub()
+        var al = extractAliasAttr(fn.attrs(), _names)
         return addNodeItem(
             parentDef, DefKind.Func, nm, isPub, fn.isPrivate(),
-            fn.span(), nmSpan, fn.rawIndex(), counts
+            fn.span(), nmSpan, fn.rawIndex(), counts, al.0, al.1
         )
     }
 
@@ -418,14 +509,39 @@ class ItemExtractor {
     ): void {
         for (const m, _: memList.members()) {
             if m.kind() == SyntaxKind.ComptimeIf {
-                var ci = *m.to[ComptimeIf]()
-                if ci.thenBlock() {
-                    extractComptimeMembers(*ci.thenBlock(), parentDef, counts, out)
-                }
+                extractComptimeIfMembers(*m.to[ComptimeIf](), parentDef, counts, out)
             } else {
                 var mIdx = extractMember(m, parentDef, counts)
                 if mIdx { out.push(*mIdx) }
             }
+        }
+    }
+
+    - func extractComptimeIfMembers(
+        ci: ComptimeIf,
+        parentDef: DefId,
+        counts: &HashMap[u64, u32],
+        out: &Vector[u32]
+    ): void {
+        var condVal: bool? = null
+        if ci.cond() {
+            var cn = *ci.cond()
+            if Expr.canCast(cn.kind()) {
+                condVal = evalStaticCond(*Expr.castNode(&cn), &_defines, _names)
+            }
+        }
+        if condVal {
+            if *condVal {
+                if ci.thenBlock() { extractComptimeMembers(*ci.thenBlock(), parentDef, counts, out) }
+            } else {
+                if ci.elseIf() { extractComptimeIfMembers(*ci.elseIf(), parentDef, counts, out) }
+                else if ci.elseBlock() { extractComptimeMembers(*ci.elseBlock(), parentDef, counts, out) }
+            }
+        } else {
+            // Condition depends on generic params/types: include all conditional branches
+            if ci.thenBlock() { extractComptimeMembers(*ci.thenBlock(), parentDef, counts, out) }
+            if ci.elseIf() { extractComptimeIfMembers(*ci.elseIf(), parentDef, counts, out) }
+            if ci.elseBlock() { extractComptimeMembers(*ci.elseBlock(), parentDef, counts, out) }
         }
     }
 
@@ -437,10 +553,7 @@ class ItemExtractor {
     ): void {
         for (const m, _: blk.members()) {
             if m.kind() == SyntaxKind.ComptimeIf {
-                var ci = *m.to[ComptimeIf]()
-                if ci.thenBlock() {
-                    extractComptimeMembers(*ci.thenBlock(), parentDef, counts, out)
-                }
+                extractComptimeIfMembers(*m.to[ComptimeIf](), parentDef, counts, out)
             } else {
                 var mIdx = extractMember(m, parentDef, counts)
                 if mIdx { out.push(*mIdx) }
@@ -457,9 +570,10 @@ class ItemExtractor {
             nmSpan = tok.span()
         }
         var isPub = isNested ? true : s.isPub()
+        var al = extractAliasAttr(s.attrs(), _names)
         var idx = addNodeItem(
             parentDef, DefKind.Struct, nm, isPub, false,
-            s.span(), nmSpan, s.rawIndex(), counts
+            s.span(), nmSpan, s.rawIndex(), counts, al.0, al.1
         )
         var myDef = _out.items.[<i32>idx].defId
         if s.members() {
@@ -484,9 +598,10 @@ class ItemExtractor {
             nm = _names.intern(tok.text())
             nmSpan = tok.span()
         }
+        var al = extractAliasAttr(c.attrs(), _names)
         var idx = addNodeItem(
             parentDef, DefKind.Class, nm, c.isPub(), false,
-            c.span(), nmSpan, c.rawIndex(), counts
+            c.span(), nmSpan, c.rawIndex(), counts, al.0, al.1
         )
         var myDef = _out.items.[<i32>idx].defId
         if c.members() {
@@ -589,9 +704,10 @@ class ItemExtractor {
                 if t.name() {
                     var tok = *t.name()
                     var nm = _names.intern(tok.text())
+                    var al = extractAliasAttr(t.attrs(), _names)
                     _out.topItems.push(addNodeItem(
                         parentDef, DefKind.TypeAlias, nm, t.isPub(), false,
-                        t.span(), tok.span(), t.rawIndex(), counts
+                        t.span(), tok.span(), t.rawIndex(), counts, al.0, al.1
                     ))
                 }
             }
@@ -653,14 +769,73 @@ class ItemExtractor {
                 }
             }
             case SyntaxKind.ComptimeIf => {
-                var ci = *it.to[ComptimeIf]()
+                extractTopComptimeIf(*it.to[ComptimeIf](), parentDef, counts)
+            }
+            case SyntaxKind.ConditionalImports => {
+                extractConditionalImports(*it.to[ConditionalImports](), parentDef, counts)
+            }
+            ... => {}
+        }
+    }
+
+    - func extractTopComptimeIf(ci: ComptimeIf, parentDef: DefId, counts: &HashMap[u64, u32]): void {
+        var condVal: bool? = null
+        if ci.cond() {
+            var cn = *ci.cond()
+            if Expr.canCast(cn.kind()) {
+                condVal = evalStaticCond(*Expr.castNode(&cn), &_defines, _names)
+            }
+        }
+        if condVal {
+            if *condVal {
                 if ci.thenBlock() {
                     for (const sub, _: (*ci.thenBlock()).items()) {
                         extractTopItem(sub, parentDef, counts)
                     }
                 }
+            } else {
+                if ci.elseIf() {
+                    extractTopComptimeIf(*ci.elseIf(), parentDef, counts)
+                } else if ci.elseBlock() {
+                    for (const sub, _: (*ci.elseBlock()).items()) {
+                        extractTopItem(sub, parentDef, counts)
+                    }
+                }
             }
-            ... => {}
+        } else {
+            if ci.thenBlock() {
+                for (const sub, _: (*ci.thenBlock()).items()) {
+                    extractTopItem(sub, parentDef, counts)
+                }
+            }
+        }
+    }
+
+    - func extractConditionalImports(ci: ConditionalImports, parentDef: DefId, counts: &HashMap[u64, u32]): void {
+        var condVal: bool? = null
+        if ci.cond() {
+            condVal = evalStaticCond(*ci.cond(), &_defines, _names)
+        }
+        if condVal && *condVal {
+            if ci.thenBranch() {
+                var children = (*ci.thenBranch()).syntax().children()
+                for (const ch, _: children) {
+                    if ch.kind() == SyntaxKind.ImportDecl {
+                        extractImport(*ch.to[ImportDecl]())
+                    }
+                }
+            }
+        } else if condVal && !*condVal {
+            if ci.elseIf() {
+                extractConditionalImports(*ci.elseIf(), parentDef, counts)
+            } else if ci.elseBranch() {
+                var children = (*ci.elseBranch()).syntax().children()
+                for (const ch, _: children) {
+                    if ch.kind() == SyntaxKind.ImportDecl {
+                        extractImport(*ch.to[ImportDecl]())
+                    }
+                }
+            }
         }
     }
 }
@@ -671,7 +846,19 @@ pub func extractItems(
     names: Interner,
     defs: DefTable
 ): (ItemTree, ItemSpans) {
-    var ex = ItemExtractor(file, names, defs)
+    var emptyDefs = HashMap[Name, bool]()
+    var ex = ItemExtractor(file, names, defs, &emptyDefs)
+    return ex.extract(tree)
+}
+
+pub func extractItemsWithDefines(
+    file: FileId,
+    tree: SyntaxTree,
+    names: Interner,
+    defs: DefTable,
+    defines: &const HashMap[Name, bool]
+): (ItemTree, ItemSpans) {
+    var ex = ItemExtractor(file, names, defs, defines)
     return ex.extract(tree)
 }
 

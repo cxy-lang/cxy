@@ -1,0 +1,142 @@
+module comptime_spec
+
+import { Diagnostics } from "../base/diagnostics.cxy"
+import { parseExpressionText } from "../syntax/grammar.cxy"
+import { SourceFile, Expr } from "../syntax/ast.cxy"
+import { FileId, NO_FILE } from "../engine/vfs.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { Name } from "../base/interner.cxy"
+import { DefId } from "./items.cxy"
+import { ScopeBinding, ModuleExports } from "./scope.cxy"
+import { TypeId } from "./types.cxy"
+import { ModuleSignatures } from "./signatures.cxy"
+import { ComptimeVal, ComptimeEnv, ComptimeEvaluator, initHostDefines } from "./comptime.cxy"
+
+class DummyEvalEnv {
+    - _db: CompilerDb;
+    func `init`(db: CompilerDb) { _db = db }
+    func getExports(file: FileId): !ModuleExports => _db.exports(file)
+    func getSignatures(file: FileId): !ModuleSignatures => _db.signatures(file)
+    func getMember(file: FileId, parentDef: DefId, name: Name): !ScopeBinding? =>
+        _db.resolveMember(file, parentDef, name)
+    func getAliasTarget(file: FileId, defId: DefId): !TypeId? {
+        var sigs = _db.signatures(file)
+        var al = sigs.getAlias(defId)
+        if al { return (*al).target }
+        return null
+    }
+    func defFile(defId: DefId): FileId {
+        var info = _db.defs.info(defId)
+        return info ? (*info).file : NO_FILE
+    }
+}
+
+func evalOne(db: CompilerDb, file: FileId, exprText: string): !ComptimeVal {
+    var tree = parseExpressionText(String(exprText))
+    var sf = *SourceFile.cast(tree, tree.root())
+    var node = *sf.syntax().firstChild()
+    var ex = *Expr.castNode(&node)
+    var sc = db.scope(file)
+    var sigs = db.signatures(file)
+    var env = DummyEvalEnv(db)
+    var cenv = ComptimeEnv()
+    initHostDefines(cenv, db.names)
+    cenv.setDefine(db.names.intern(strview("FEATURE_X")), ComptimeVal.makeInt(42))
+    var diags = Diagnostics()
+    var ev = ComptimeEvaluator[DummyEvalEnv](
+        file, db.names, db.defs, db.types, sc, sigs, &&env, cenv, diags
+    )
+    return ev.evalExpr(ex)
+}
+
+test "ComptimeEvaluator folds arithmetic, defined, typeinfo, and reflection" {
+    var db = CompilerDb()
+    var fid = db.setFileText(
+        strview("/ct/mod.cxy"),
+        String("struct Pair { a: i32 = 0; b: i64 = 0; func sum(): i64 => 0 }\n")
+    )
+
+    ok!(evalOne(db, fid, "1 + 2 * 3 == 7 && !(false)").boolVal)
+    ok!(evalOne(db, fid, "defined FEATURE_X && !defined MISSING_Y").boolVal)
+    ok!(evalOne(db, fid, "FEATURE_X * 2").intVal == 84)
+    ok!(evalOne(db, fid, "#i32 == #i32 && #i32 != #u32").boolVal)
+    ok!(evalOne(db, fid, "(#Pair).isStruct && !(#Pair).isClass").boolVal)
+    ok!(evalOne(db, fid, "(#Pair).membersCount").intVal == 3)
+    ok!(evalOne(db, fid, "sizeof!(#Pair)").intVal == 12)
+    ok!(evalOne(db, fid, "has_member!(#Pair, \"sum\") && !has_member!(#Pair, \"nope\")").boolVal)
+    ok!(evalOne(db, fid, "typeat!(#(i32, string), 1) == #string").boolVal)
+    ok!(evalOne(db, fid, "len!(0..5)").intVal == 5)
+}
+
+test "P4 comptime branch selection, type narrowing, #const, #for, CImportNs, and stdlib rules" {
+    var db = CompilerDb()
+    var fid = db.setFileText(
+        strview("/p4/demo.cxy"),
+        String("""
+module demo
+import "stdio.h" as stdio
+
+##if (defined MISSING_OPT_FEATURE) {
+    import "nonexistent_thread_hdr.h" as threadHdr
+}
+
+pub exception MyErr(msg: string) => msg
+pub type ErrAlias = MyErr
+
+struct Box { x: i32 = 0 }
+
+@alias("BoxAlias")
+pub struct Wrapper {
+    inner: Box = Box{}
+    func `&.`(): &Box => &inner
+}
+
+func takeVoidPtr(p: ^void) {}
+
+func narrowEq[T](b: Box): T {
+    #if (#T == #Box) {
+        return b
+    } else {
+        return narrowEq[T](b)
+    }
+}
+
+func narrowKinds[T](x: T): T {
+    var v: T = x
+    #if T.isInteger {
+        v = 0
+    } else #if T.isBoolean {
+        v = false
+    } else #if T.isPointer {
+        v = null
+    }
+    return v
+}
+
+func testComptimeConstAndFor[T](...args: i32) {
+    #if (T.isOptional) {
+        #const Inner = T.targetType;
+        var p: Inner? = null
+    }
+    #for (const a: args) {
+        var _k = #{a}
+    }
+}
+
+func testAll() {
+    #if (defined MISSING_OPT_FEATURE) {
+        threadHdr.unreachableCall()
+    }
+    var buf: [u8, 4] = []
+    takeVoidPtr(ptrof buf.[0])
+    var cRes = stdio.printf("ok")
+    var w = Wrapper{}
+    var _x: i32 = w&.x
+    var _e: ErrAlias = MyErr("boom")
+}
+""")
+    )
+
+    var diags = db.checkFile(fid) catch { ok!(false); return }
+    ok!(diags.empty())
+}

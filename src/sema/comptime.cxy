@@ -1,0 +1,972 @@
+module comptime
+
+// Comptime value model and AST-based interpreter (design §5.4).
+// Evaluates constant expressions, #if / ##if conditions, #const bindings,
+// type reflection (#T, T.isStruct, T.members, sizeof!, typeat!, has_member!),
+// and built-in comptime functions without mutating any SyntaxTree.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Name, Interner } from "../base/interner.cxy"
+import { Diagnostics } from "../base/diagnostics.cxy"
+import { SyntaxKind } from "../syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
+import {
+    SyntaxNode, Expr, TypeNode, Literal, SuffixExpr, TypedExpr, BinaryExpr,
+    PrefixExpr, ParenExpr, TernaryExpr, CastExpr, CallExpr, MacroCallExpr,
+    MemberExpr, PathExpr, PathSegment, ArrayExpr, TupleExpr, DefinedExpr,
+    TypeinfoExpr, SubstituteExpr, FStringExpr, IndexExpr, RangeExpr
+} from "../syntax/ast.cxy"
+import { FileId, NO_FILE } from "../engine/vfs.cxy"
+import { DefId, NO_DEF, DefKind, DefTable } from "./items.cxy"
+import { BindingKind, ScopeBinding, ModuleExports, ModuleScope } from "./scope.cxy"
+import {
+    TypeId, NO_TYPE, PrimKind, TypeKind, TypeTable,
+    isIntPrim, isSignedIntPrim, isUnsignedIntPrim, isFloatPrim
+} from "./types.cxy"
+import { ModuleSignatures, TypeDefSig, EnumSig, GenericParamSig, TypeResolver } from "./signatures.cxy"
+
+pub enum ComptimeKind : u8 {
+    Void,
+    Bool,
+    Int,
+    Float,
+    Char,
+    Str,
+    Type,
+    Tuple,
+    Array,
+    Ident,
+    MemberMeta,
+    Error
+}
+
+pub struct MemberMetaInfo {
+    name: Name = 0
+    defId: DefId = NO_DEF
+    kind: DefKind = DefKind.Field
+    typeId: TypeId = NO_TYPE
+    isFunction: bool = false
+    isField: bool = false
+}
+
+pub class ComptimeVal {
+    kind: ComptimeKind = ComptimeKind.Void;
+    boolVal: bool = false;
+    intVal: i64 = 0;
+    floatVal: f64 = 0.0;
+    strVal = String("");
+    typeVal: TypeId = NO_TYPE;
+    elems = Vector[ComptimeVal]();
+    meta: MemberMetaInfo = MemberMetaInfo{};
+
+    func `init`(kind: ComptimeKind = ComptimeKind.Void) {
+        this.kind = kind
+    }
+
+    @static func makeVoid() => ComptimeVal(ComptimeKind.Void)
+
+    @static func makeError() => ComptimeVal(ComptimeKind.Error)
+
+    @static func makeBool(b: bool): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.Bool)
+        v.boolVal = b
+        return &&v
+    }
+
+    @static func makeInt(n: i64): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.Int)
+        v.intVal = n
+        return &&v
+    }
+
+    @static func makeFloat(f: f64): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.Float)
+        v.floatVal = f
+        return &&v
+    }
+
+    @static func makeChar(c: i64): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.Char)
+        v.intVal = c
+        return &&v
+    }
+
+    @static func makeStr(s: String): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.Str)
+        v.strVal = &&s
+        return &&v
+    }
+
+    @static func makeIdent(s: String): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.Ident)
+        v.strVal = &&s
+        return &&v
+    }
+
+    @static func makeType(t: TypeId): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.Type)
+        v.typeVal = t
+        return &&v
+    }
+
+    @static func makeTuple(items: Vector[ComptimeVal]): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.Tuple)
+        v.elems = &&items
+        return &&v
+    }
+
+    @static func makeArray(items: Vector[ComptimeVal]): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.Array)
+        v.elems = &&items
+        return &&v
+    }
+
+    @static func makeMemberMeta(m: MemberMetaInfo): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.MemberMeta)
+        v.meta = m
+        return &&v
+    }
+
+    const func isTruthy(): bool {
+        switch (kind) {
+            case ComptimeKind.Bool => return boolVal
+            case ComptimeKind.Int, ComptimeKind.Char => return intVal != 0
+            case ComptimeKind.Float => return floatVal != 0.0
+            case ComptimeKind.Str => return !strVal.empty()
+            case ComptimeKind.Type => return typeVal != NO_TYPE
+            case ComptimeKind.Tuple, ComptimeKind.Array => return !elems.empty()
+            ... => return false
+        }
+        return false
+    }
+}
+
+pub class ComptimeEnv {
+    defines = HashMap[Name, ComptimeVal]();
+    - _frames = Vector[HashMap[Name, ComptimeVal]]();
+
+    func `init`() {}
+
+    func setDefine(name: Name, val: ComptimeVal): void {
+        defines.insert(name, val)
+    }
+
+    func pushFrame(): void {
+        _frames.push(HashMap[Name, ComptimeVal]())
+    }
+
+    func popFrame(): void {
+        if !_frames.empty() { _frames.pop() }
+    }
+
+    func setLocal(name: Name, val: ComptimeVal): void {
+        if _frames.empty() { pushFrame() }
+        var idx = <i32>(_frames.size() - 1)
+        var m = _frames.[idx]
+        m.insert(name, val)
+    }
+
+    const func get(name: Name): ComptimeVal? {
+        var i = _frames.size()
+        while i > 0 {
+            i -= 1
+            var found = _frames.[<i32>i].[name]
+            if found { return @copy *found }
+        }
+        var d = defines.[name]
+        if d { return @copy *d }
+        return null
+    }
+
+    const func isDefined(name: Name): bool {
+        return !!get(name)
+    }
+}
+
+// Populates host platform defines matching stage0 (`MACOS`/`UNIX` on macOS, `LINUX`/`UNIX` on Linux).
+pub func initHostDefines(env: ComptimeEnv, names: Interner): void {
+    #if (defined MACOS) {
+        env.setDefine(names.intern(strview("MACOS")), ComptimeVal.makeBool(true))
+        env.setDefine(names.intern(strview("UNIX")), ComptimeVal.makeBool(true))
+        env.setDefine(names.intern(strview("__APPLE__")), ComptimeVal.makeBool(true))
+    } else #if (defined LINUX) {
+        env.setDefine(names.intern(strview("LINUX")), ComptimeVal.makeBool(true))
+        env.setDefine(names.intern(strview("UNIX")), ComptimeVal.makeBool(true))
+    }
+    #if (defined __ARCH_ARM64 || defined __aarch64__) {
+        env.setDefine(names.intern(strview("__ARCH_ARM64")), ComptimeVal.makeBool(true))
+        env.setDefine(names.intern(strview("__aarch64__")), ComptimeVal.makeBool(true))
+    } else #if (defined __ARCH_X86_64 || defined __x86_64__) {
+        env.setDefine(names.intern(strview("__ARCH_X86_64")), ComptimeVal.makeBool(true))
+        env.setDefine(names.intern(strview("__x86_64")), ComptimeVal.makeBool(true))
+        env.setDefine(names.intern(strview("__x86_64__")), ComptimeVal.makeBool(true))
+    }
+}
+
+func parseIntStr(s: strview): i64? {
+    if s.empty() { return null }
+    var val = 0.i64
+    var base = 10.i64
+    var i = 0.u64
+    if s.size() >= 2 && s.[0] == '0' {
+        if s.[1] == 'x' || s.[1] == 'X' { base = 16; i = 2 }
+        else if s.[1] == 'b' || s.[1] == 'B' { base = 2; i = 2 }
+        else if s.[1] == 'o' || s.[1] == 'O' { base = 8; i = 2 }
+    }
+    var hasDigit = false
+    while i < s.size() {
+        var c = s.[i]
+        if c == '_' { i += 1; continue }
+        var d = -1.i64
+        if c >= '0' && c <= '9' { d = <i64>(c - '0') }
+        else if base == 16 && c >= 'a' && c <= 'f' { d = <i64>(c - 'a') + 10 }
+        else if base == 16 && c >= 'A' && c <= 'F' { d = <i64>(c - 'A') + 10 }
+        if d < 0 || d >= base { break }
+        val = val * base + d
+        hasDigit = true
+        i += 1
+    }
+    if !hasDigit { return null }
+    return val
+}
+
+func unquoteStr(s: strview): String {
+    if s.size() < 2 { return String(s) }
+    var inner = s.substr(1, <i64>(s.size() - 2))
+    var out = String()
+    var i = 0.u64
+    while i < inner.size() {
+        if inner.[i] == '\\' && i + 1 < inner.size() {
+            var nxt = inner.[i + 1]
+            if nxt == 'n' { out << '\n' }
+            else if nxt == 'r' { out << '\r' }
+            else if nxt == 't' { out << '\t' }
+            else if nxt == '0' { out << '\0' }
+            else { out << nxt }
+            i += 2
+        } else {
+            out << inner.[i]
+            i += 1
+        }
+    }
+    return &&out
+}
+
+func primSizeBytes(p: PrimKind): i64 {
+    switch (p) {
+        case PrimKind.Bool, PrimKind.I8, PrimKind.U8, PrimKind.Char => return 1
+        case PrimKind.I16, PrimKind.U16 => return 2
+        case PrimKind.I32, PrimKind.U32, PrimKind.F32, PrimKind.Wchar => return 4
+        case PrimKind.I64, PrimKind.U64, PrimKind.F64, PrimKind.String => return 8
+        case PrimKind.I128, PrimKind.U128 => return 16
+        ... => return 0
+    }
+    return 0
+}
+
+pub class ComptimeEvaluator[E] {
+    - _file: FileId;
+    - _names: Interner;
+    - _defs: DefTable;
+    - _types: TypeTable;
+    - _scope: ModuleScope;
+    - _sigs: ModuleSignatures;
+    - _typeRes: TypeResolver[E];
+    - _env: E;
+    - _cenv: ComptimeEnv;
+    - _diags: Diagnostics;
+
+    func `init`(
+        file: FileId,
+        names: Interner,
+        defs: DefTable,
+        types: TypeTable,
+        scope: ModuleScope,
+        sigs: ModuleSignatures,
+        env: E,
+        cenv: ComptimeEnv,
+        diags: Diagnostics
+    ) {
+        _file = file
+        _names = names
+        _defs = defs
+        _types = types
+        _scope = scope
+        _sigs = sigs
+        _env = env
+        _cenv = cenv
+        _diags = diags
+        _typeRes = TypeResolver[E](file, names, types, scope, env, diags)
+        for (const k, al: sigs.aliases) {
+            _typeRes.addLocalAlias(k, al.target)
+        }
+    }
+
+    func addGenericFrame(ownerDef: DefId, selfType: TypeId, gps: &const Vector[GenericParamSig]): void {
+        _typeRes.pushFrame(ownerDef, selfType, gps)
+    }
+
+    func popGenericFrame(): void {
+        _typeRes.popFrame()
+    }
+
+    func setComptimeType(name: Name, ty: TypeId): void {
+        _typeRes.setComptimeType(name, ty)
+    }
+
+    func evalExpr(expr: Expr): ComptimeVal {
+        switch (expr.kind()) {
+            case SyntaxKind.ParenExpr => {
+                var p = *expr.to[ParenExpr]()
+                if p.expr() { return evalExpr(*p.expr()) }
+                return ComptimeVal.makeError()
+            }
+            case SyntaxKind.Literal => return evalLiteral(*expr.to[Literal]())
+            case SyntaxKind.SuffixExpr => {
+                var s = *expr.to[SuffixExpr]()
+                if s.expr() {
+                    return evalLiteral(*s.expr())
+                }
+                return ComptimeVal.makeError()
+            }
+            case SyntaxKind.TypedExpr => {
+                var t = *expr.to[TypedExpr]()
+                if t.expr() { return evalExpr(*t.expr()) }
+                return ComptimeVal.makeError()
+            }
+            case SyntaxKind.DefinedExpr => {
+                var de = *expr.to[DefinedExpr]()
+                if !de.name() { return ComptimeVal.makeBool(false) }
+                var nm = _names.intern((*de.name()).text())
+                return ComptimeVal.makeBool(_cenv.isDefined(nm))
+            }
+            case SyntaxKind.TypeinfoExpr => return evalTypeinfo(*expr.to[TypeinfoExpr]())
+            case SyntaxKind.PrefixExpr => return evalPrefix(*expr.to[PrefixExpr]())
+            case SyntaxKind.BinaryExpr => return evalBinary(*expr.to[BinaryExpr]())
+            case SyntaxKind.TernaryExpr => return evalTernary(*expr.to[TernaryExpr]())
+            case SyntaxKind.CastExpr => {
+                var c = *expr.to[CastExpr]()
+                if c.expr() { return evalExpr(*c.expr()) }
+                return ComptimeVal.makeError()
+            }
+            case SyntaxKind.PathExpr => return evalPath(*expr.to[PathExpr]())
+            case SyntaxKind.MemberExpr => return evalMember(*expr.to[MemberExpr]())
+            case SyntaxKind.IndexExpr => return evalIndex(*expr.to[IndexExpr]())
+            case SyntaxKind.MacroCallExpr => return evalMacroCall(*expr.to[MacroCallExpr]())
+            case SyntaxKind.ArrayExpr => {
+                var a = *expr.to[ArrayExpr]()
+                var items = Vector[ComptimeVal]()
+                for (const el, _: a.elems()) { items.push(evalExpr(el)) }
+                return ComptimeVal.makeArray(&&items)
+            }
+            case SyntaxKind.TupleExpr => {
+                var t = *expr.to[TupleExpr]()
+                var items = Vector[ComptimeVal]()
+                for (const el, _: t.elems()) { items.push(evalExpr(el)) }
+                return ComptimeVal.makeTuple(&&items)
+            }
+            case SyntaxKind.SubstituteExpr => {
+                var s = *expr.to[SubstituteExpr]()
+                if s.expr() { return evalExpr(*s.expr()) }
+                return ComptimeVal.makeError()
+            }
+            ... => return ComptimeVal.makeError()
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func evalLiteral(lit: Literal): ComptimeVal {
+        if !lit.token() { return ComptimeVal.makeError() }
+        var tok = *lit.token()
+        switch (tok.kind()) {
+            case SyntaxKind.KwTrue => return ComptimeVal.makeBool(true)
+            case SyntaxKind.KwFalse => return ComptimeVal.makeBool(false)
+            case SyntaxKind.KwNull => return ComptimeVal.makeVoid()
+            case SyntaxKind.IntLiteral => {
+                var n = parseIntStr(tok.text())
+                if n { return ComptimeVal.makeInt(*n) }
+                return ComptimeVal.makeError()
+            }
+            case SyntaxKind.FloatLiteral => {
+                var f = strtod(String(tok.text()).str() !: ^const char, null)
+                return ComptimeVal.makeFloat(f)
+            }
+            case SyntaxKind.CharLiteral => {
+                var s = unquoteStr(tok.text())
+                if s.size() > 0 { return ComptimeVal.makeChar(<i64>s.[0]) }
+                return ComptimeVal.makeChar(0)
+            }
+            case SyntaxKind.StringLiteral => return ComptimeVal.makeStr(unquoteStr(tok.text()))
+            ... => return ComptimeVal.makeError()
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func evalTypeinfo(ti: TypeinfoExpr): ComptimeVal {
+        if ti.typeNode() {
+            return ComptimeVal.makeType(_typeRes.resolveTypeNode(*ti.typeNode()))
+        }
+        if ti.path() {
+            var pe = *ti.path()
+            var segs = pe.segments()
+            if segs.size() == 1 && segs.[0].name() && !segs.[0].genericArgs() {
+                var tok0 = *segs.[0].name()
+                var nm0 = _names.intern(tok0.text())
+                // Check if `#V` refers to a comptime local holding a TypeId or value
+                var cv = _cenv.get(nm0)
+                if cv { return *cv }
+            }
+            var ty = _typeRes.tryResolveExprPathAsType(pe)
+            if ty != NO_TYPE {
+                return ComptimeVal.makeType(ty)
+            }
+            // Fallback: check generic var
+            if segs.size() == 1 && segs.[0].name() {
+                var nm0 = _names.intern((*segs.[0].name()).text())
+                var gv = _typeRes.lookupGenericVar(nm0)
+                if gv { return ComptimeVal.makeType(*gv) }
+            }
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func evalPrefix(p: PrefixExpr): ComptimeVal {
+        if !p.operand() { return ComptimeVal.makeError() }
+        var v = evalExpr(*p.operand())
+        if v.kind == ComptimeKind.Error { return v }
+        var op = p.op() ? (*p.op()).kind() : SyntaxKind.Tombstone
+        switch (op) {
+            case SyntaxKind.LNot => return ComptimeVal.makeBool(!v.isTruthy())
+            case SyntaxKind.Minus => {
+                if v.kind == ComptimeKind.Int { return ComptimeVal.makeInt(-v.intVal) }
+                if v.kind == ComptimeKind.Float { return ComptimeVal.makeFloat(-v.floatVal) }
+            }
+            case SyntaxKind.Plus => return v
+            case SyntaxKind.BNot => {
+                if v.kind == ComptimeKind.Int { return ComptimeVal.makeInt(~v.intVal) }
+            }
+            ... => {}
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func evalBinary(b: BinaryExpr): ComptimeVal {
+        if !b.lhs() || !b.rhs() { return ComptimeVal.makeError() }
+        var op = b.op() ? (*b.op()).kind() : SyntaxKind.Tombstone
+
+        // Short-circuit logical operators
+        if op == SyntaxKind.LAnd {
+            var l = evalExpr(*b.lhs())
+            if l.kind == ComptimeKind.Error { return l }
+            if !l.isTruthy() { return ComptimeVal.makeBool(false) }
+            var r = evalExpr(*b.rhs())
+            if r.kind == ComptimeKind.Error { return r }
+            return ComptimeVal.makeBool(r.isTruthy())
+        }
+        if op == SyntaxKind.LOr {
+            var l = evalExpr(*b.lhs())
+            if l.kind == ComptimeKind.Error { return l }
+            if l.isTruthy() { return ComptimeVal.makeBool(true) }
+            var r = evalExpr(*b.rhs())
+            if r.kind == ComptimeKind.Error { return r }
+            return ComptimeVal.makeBool(r.isTruthy())
+        }
+
+        var l = evalExpr(*b.lhs())
+        var r = evalExpr(*b.rhs())
+        if l.kind == ComptimeKind.Error || r.kind == ComptimeKind.Error {
+            return ComptimeVal.makeError()
+        }
+
+        // Type equality `#T == #U` / `#T != #U`
+        if l.kind == ComptimeKind.Type && r.kind == ComptimeKind.Type {
+            if l.typeVal == NO_TYPE || r.typeVal == NO_TYPE ||
+               l.typeVal == _types.tError || r.typeVal == _types.tError ||
+               l.typeVal == _types.tAuto || r.typeVal == _types.tAuto {
+                return ComptimeVal.makeError()
+            }
+            var ld = _types.get(l.typeVal)
+            var rd = _types.get(r.typeVal)
+            if (ld.kind == TypeKind.TypeVar || rd.kind == TypeKind.TypeVar) && l.typeVal != r.typeVal {
+                return ComptimeVal.makeError()
+            }
+            if op == SyntaxKind.Equal { return ComptimeVal.makeBool(l.typeVal == r.typeVal) }
+            if op == SyntaxKind.NotEqual { return ComptimeVal.makeBool(l.typeVal != r.typeVal) }
+            return ComptimeVal.makeError()
+        }
+
+        // String comparisons / concatenation
+        if l.kind == ComptimeKind.Str && r.kind == ComptimeKind.Str {
+            if op == SyntaxKind.Equal { return ComptimeVal.makeBool(l.strVal.view() == r.strVal.view()) }
+            if op == SyntaxKind.NotEqual { return ComptimeVal.makeBool(l.strVal.view() != r.strVal.view()) }
+            if op == SyntaxKind.Plus {
+                var out = String(l.strVal.view())
+                out << r.strVal.view()
+                return ComptimeVal.makeStr(&&out)
+            }
+            return ComptimeVal.makeError()
+        }
+
+        // Bool comparisons
+        if l.kind == ComptimeKind.Bool && r.kind == ComptimeKind.Bool {
+            if op == SyntaxKind.Equal { return ComptimeVal.makeBool(l.boolVal == r.boolVal) }
+            if op == SyntaxKind.NotEqual { return ComptimeVal.makeBool(l.boolVal != r.boolVal) }
+            return ComptimeVal.makeError()
+        }
+
+        // Integer range `a..b`
+        if op == SyntaxKind.DotDot && l.kind == ComptimeKind.Int && r.kind == ComptimeKind.Int {
+            var items = Vector[ComptimeVal]()
+            var cur = l.intVal
+            while cur < r.intVal {
+                items.push(ComptimeVal.makeInt(cur))
+                cur += 1
+            }
+            return ComptimeVal.makeArray(&&items)
+        }
+
+        // Integer arithmetic & comparisons
+        if (l.kind == ComptimeKind.Int || l.kind == ComptimeKind.Char) &&
+           (r.kind == ComptimeKind.Int || r.kind == ComptimeKind.Char) {
+            var a = l.intVal
+            var c = r.intVal
+            switch (op) {
+                case SyntaxKind.Plus => return ComptimeVal.makeInt(a + c)
+                case SyntaxKind.Minus => return ComptimeVal.makeInt(a - c)
+                case SyntaxKind.Mult => return ComptimeVal.makeInt(a * c)
+                case SyntaxKind.Div => return c != 0 ? ComptimeVal.makeInt(a / c) : ComptimeVal.makeError()
+                case SyntaxKind.Mod => return c != 0 ? ComptimeVal.makeInt(a % c) : ComptimeVal.makeError()
+                case SyntaxKind.BAnd => return ComptimeVal.makeInt(a & c)
+                case SyntaxKind.BOr => return ComptimeVal.makeInt(a | c)
+                case SyntaxKind.BXor => return ComptimeVal.makeInt(a ^ c)
+                case SyntaxKind.Shl => return ComptimeVal.makeInt(a << c)
+                case SyntaxKind.Shr => return ComptimeVal.makeInt(a >> c)
+                case SyntaxKind.Equal => return ComptimeVal.makeBool(a == c)
+                case SyntaxKind.NotEqual => return ComptimeVal.makeBool(a != c)
+                case SyntaxKind.Less => return ComptimeVal.makeBool(a < c)
+                case SyntaxKind.LessEqual => return ComptimeVal.makeBool(a <= c)
+                case SyntaxKind.Greater => return ComptimeVal.makeBool(a > c)
+                case SyntaxKind.GreaterEqual => return ComptimeVal.makeBool(a >= c)
+                ... => {}
+            }
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func evalTernary(t: TernaryExpr): ComptimeVal {
+        if !t.cond() { return ComptimeVal.makeError() }
+        var c = evalExpr(*t.cond())
+        if c.kind == ComptimeKind.Error { return c }
+        if c.isTruthy() {
+            if t.thenExpr() { return evalExpr(*t.thenExpr()) }
+            return c
+        }
+        if t.elseExpr() { return evalExpr(*t.elseExpr()) }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func evalPath(pe: PathExpr): ComptimeVal {
+        var segs = pe.segments()
+        if segs.empty() || !segs.[0].name() { return ComptimeVal.makeError() }
+        var tok0 = *segs.[0].name()
+        var nm0 = _names.intern(tok0.text())
+
+        var curOpt = _cenv.get(nm0)
+        var cur = ComptimeVal.makeError()
+        if curOpt {
+            cur = *curOpt
+        } else {
+            // Check generic var or nominal type in scope
+            var gv = _typeRes.lookupGenericVar(nm0)
+            if gv {
+                cur = ComptimeVal.makeType(*gv)
+            } else {
+                var ty = _typeRes.tryResolveExprPathAsType(pe)
+                if ty != NO_TYPE {
+                    return ComptimeVal.makeType(ty)
+                }
+                return ComptimeVal.makeError()
+            }
+        }
+
+        var i = 1.u64
+        while i < segs.size() {
+            if !segs.[<i32>i].name() { return ComptimeVal.makeError() }
+            var prop = (*segs.[<i32>i].name()).text()
+            cur = evalProperty(cur, prop)
+            if cur.kind == ComptimeKind.Error { return cur }
+            i += 1
+        }
+        return cur
+    }
+
+    @private
+    func evalMember(me: MemberExpr): ComptimeVal {
+        if !me.base() || !me.member() { return ComptimeVal.makeError() }
+        var cur = evalExpr(*me.base())
+        for (const seg, _: (*me.member()).segments()) {
+            if !seg.name() { return ComptimeVal.makeError() }
+            cur = evalProperty(cur, (*seg.name()).text())
+            if cur.kind == ComptimeKind.Error { return cur }
+        }
+        return cur
+    }
+
+    @private
+    func evalIndex(idx: IndexExpr): ComptimeVal {
+        if !idx.base() || !idx.index() { return ComptimeVal.makeError() }
+        var arr = evalExpr(*idx.base())
+        var iv = evalExpr(*idx.index())
+        if (arr.kind == ComptimeKind.Array || arr.kind == ComptimeKind.Tuple) &&
+           iv.kind == ComptimeKind.Int {
+            if iv.intVal >= 0 && <u64>iv.intVal < arr.elems.size() {
+                return @copy arr.elems.[<i32>iv.intVal]
+            }
+        }
+        if arr.kind == ComptimeKind.Str && iv.kind == ComptimeKind.Int {
+            if iv.intVal >= 0 && <u64>iv.intVal < arr.strVal.size() {
+                return ComptimeVal.makeChar(<i64>arr.strVal.[<i32>iv.intVal])
+            }
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func lookupTypeDefSig(defId: DefId): TypeDefSig? {
+        if defId == NO_DEF { return null }
+        var f = _env.defFile(defId)
+        if f == _file { return _sigs.getTypeDef(defId) }
+        var sigsOpt: ModuleSignatures? = _env.getSignatures(f) catch null
+        if !sigsOpt { return null }
+        return (*sigsOpt).getTypeDef(defId)
+    }
+
+    @private
+    func lookupEnumSig(defId: DefId): EnumSig? {
+        if defId == NO_DEF { return null }
+        var f = _env.defFile(defId)
+        if f == _file { return _sigs.getEnum(defId) }
+        var sigsOpt: ModuleSignatures? = _env.getSignatures(f) catch null
+        if !sigsOpt { return null }
+        return (*sigsOpt).getEnum(defId)
+    }
+
+    @private
+    func evalProperty(val: ComptimeVal, prop: strview): ComptimeVal {
+        if val.kind == ComptimeKind.Type {
+            return evalTypeProperty(val.typeVal, prop)
+        }
+        if val.kind == ComptimeKind.MemberMeta {
+            var m = val.meta
+            if prop == strview("name") { return ComptimeVal.makeStr(String(_names.lookup(m.name))) }
+            if prop == strview("isFunction") { return ComptimeVal.makeBool(m.isFunction) }
+            if prop == strview("isField") { return ComptimeVal.makeBool(m.isField) }
+            if prop == strview("type") || prop == strview("T") {
+                return m.typeId != NO_TYPE ? ComptimeVal.makeType(m.typeId) : ComptimeVal.makeError()
+            }
+            return ComptimeVal.makeError()
+        }
+        if val.kind == ComptimeKind.Str && prop == strview("size") {
+            return ComptimeVal.makeInt(<i64>val.strVal.size())
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func evalTypeProperty(ty: TypeId, prop: strview): ComptimeVal {
+        if ty == NO_TYPE || ty == _types.tError || ty == _types.tAuto { return ComptimeVal.makeError() }
+        var d = _types.get(ty)
+        // Properties on an uninstantiated generic TypeVar are indeterminate
+        if d.kind == TypeKind.TypeVar {
+            if prop == strview("name") {
+                return ComptimeVal.makeStr(_types.format(ty, _names, _defs))
+            }
+            return ComptimeVal.makeError()
+        }
+        var info = d.kind == TypeKind.Nominal ? _defs.info(d.defId) : null
+
+        if prop == strview("isPrimitive") { return ComptimeVal.makeBool(d.kind == TypeKind.Primitive) }
+        if prop == strview("isInteger") {
+            return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && isIntPrim(d.prim))
+        }
+        if prop == strview("isNumber") {
+            return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && (isIntPrim(d.prim) || isFloatPrim(d.prim)))
+        }
+        if prop == strview("isChar") {
+            return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && (d.prim == PrimKind.Char || d.prim == PrimKind.Wchar))
+        }
+        if prop == strview("targetType") {
+            if d.kind == TypeKind.Optional || d.kind == TypeKind.Pointer ||
+               d.kind == TypeKind.Reference || d.kind == TypeKind.Result ||
+               d.kind == TypeKind.Slice || d.kind == TypeKind.Array || d.kind == TypeKind.Weak {
+                return ComptimeVal.makeType(d.inner)
+            }
+            return ComptimeVal.makeError()
+        }
+        if prop == strview("isSigned") {
+            return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && isSignedIntPrim(d.prim))
+        }
+        if prop == strview("isUnsigned") {
+            return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && isUnsignedIntPrim(d.prim))
+        }
+        if prop == strview("isFloat") {
+            return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && (d.prim == PrimKind.F32 || d.prim == PrimKind.F64))
+        }
+        if prop == strview("isBoolean") {
+            return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && d.prim == PrimKind.Bool)
+        }
+        if prop == strview("isString") {
+            if d.kind == TypeKind.Primitive && d.prim == PrimKind.String { return ComptimeVal.makeBool(true) }
+            if info {
+                var nm = _names.lookup((*info).name)
+                return ComptimeVal.makeBool(nm == strview("String") || nm == strview("strview"))
+            }
+            return ComptimeVal.makeBool(false)
+        }
+        if prop == strview("isPointer") { return ComptimeVal.makeBool(d.kind == TypeKind.Pointer) }
+        if prop == strview("isReference") { return ComptimeVal.makeBool(d.kind == TypeKind.Reference) }
+        if prop == strview("isOptional") { return ComptimeVal.makeBool(d.kind == TypeKind.Optional) }
+        if prop == strview("isResult") { return ComptimeVal.makeBool(d.kind == TypeKind.Result) }
+        if prop == strview("isArray") { return ComptimeVal.makeBool(d.kind == TypeKind.Array) }
+        if prop == strview("isSlice") { return ComptimeVal.makeBool(d.kind == TypeKind.Slice) }
+        if prop == strview("isTuple") { return ComptimeVal.makeBool(d.kind == TypeKind.Tuple) }
+        if prop == strview("isUnion") { return ComptimeVal.makeBool(d.kind == TypeKind.Union) }
+        if prop == strview("isFunc") { return ComptimeVal.makeBool(d.kind == TypeKind.Func) }
+        if prop == strview("isStruct") {
+            return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Struct)
+        }
+        if prop == strview("isClass") {
+            return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Class)
+        }
+        if prop == strview("isInterface") {
+            return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Interface)
+        }
+        if prop == strview("isEnum") {
+            return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Enum)
+        }
+        if prop == strview("isDestructible") {
+            return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Class)
+        }
+        if prop == strview("name") {
+            return ComptimeVal.makeStr(_types.format(ty, _names, _defs))
+        }
+        if prop == strview("membersCount") {
+            if d.kind == TypeKind.Tuple || d.kind == TypeKind.Union {
+                return ComptimeVal.makeInt(<i64>d.elems.size())
+            }
+            if info && ((*info).kind == DefKind.Struct || (*info).kind == DefKind.Class || (*info).kind == DefKind.Interface) {
+                var td = lookupTypeDefSig(d.defId)
+                if td { return ComptimeVal.makeInt(<i64>((*td).fields.size() + (*td).methods.size())) }
+            }
+            if info && (*info).kind == DefKind.Enum {
+                var es = lookupEnumSig(d.defId)
+                if es { return ComptimeVal.makeInt(<i64>(*es).options.size()) }
+            }
+            return ComptimeVal.makeInt(0)
+        }
+        if prop == strview("members") {
+            var out = Vector[ComptimeVal]()
+            if d.kind == TypeKind.Tuple || d.kind == TypeKind.Union {
+                for (const subTy, _: d.elems) {
+                    out.push(ComptimeVal.makeType(subTy))
+                }
+                return ComptimeVal.makeArray(&&out)
+            }
+            if info && ((*info).kind == DefKind.Struct || (*info).kind == DefKind.Class || (*info).kind == DefKind.Interface) {
+                var tdOpt = lookupTypeDefSig(d.defId)
+                if tdOpt {
+                    var td = *tdOpt
+                    for (const f, _: td.fields) {
+                        var fTy = _types.substitute(f.typeId, d.defId, &d.elems)
+                        out.push(ComptimeVal.makeMemberMeta(MemberMetaInfo{
+                            name: f.name, defId: f.defId, kind: DefKind.Field,
+                            typeId: fTy, isFunction: false, isField: true
+                        }))
+                    }
+                    for (const mDef, _: td.methods) {
+                        var mInfo = _defs.info(mDef)
+                        var mName = mInfo ? (*mInfo).name : 0.u32
+                        out.push(ComptimeVal.makeMemberMeta(MemberMetaInfo{
+                            name: mName, defId: mDef, kind: DefKind.Func,
+                            typeId: NO_TYPE, isFunction: true, isField: false
+                        }))
+                    }
+                }
+                return ComptimeVal.makeArray(&&out)
+            }
+            if info && (*info).kind == DefKind.Enum {
+                var esOpt = lookupEnumSig(d.defId)
+                if esOpt {
+                    for (const opt, _: (*esOpt).options) {
+                        out.push(ComptimeVal.makeMemberMeta(MemberMetaInfo{
+                            name: opt.name, defId: opt.defId, kind: DefKind.EnumOption,
+                            typeId: ty, isFunction: false, isField: false
+                        }))
+                    }
+                }
+                return ComptimeVal.makeArray(&&out)
+            }
+            return ComptimeVal.makeArray(&&out)
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func typeSizeBytes(ty: TypeId): i64 {
+        if ty == NO_TYPE || ty == _types.tError { return 0 }
+        var d = _types.get(ty)
+        switch (d.kind) {
+            case TypeKind.Primitive => return primSizeBytes(d.prim)
+            case TypeKind.Pointer, TypeKind.Reference, TypeKind.Weak, TypeKind.Func => return 8
+            case TypeKind.Slice => return 16
+            case TypeKind.Optional, TypeKind.Result => return typeSizeBytes(d.inner) + 8
+            case TypeKind.Array => return typeSizeBytes(d.inner) * <i64>d.count
+            case TypeKind.Tuple => {
+                var sum = 0.i64
+                for (const el, _: d.elems) { sum += typeSizeBytes(el) }
+                return sum
+            }
+            case TypeKind.Nominal => {
+                var info = _defs.info(d.defId)
+                if info && (*info).kind == DefKind.Class { return 8 }
+                if info && (*info).kind == DefKind.Enum {
+                    var es = lookupEnumSig(d.defId)
+                    return es ? typeSizeBytes((*es).baseType) : 4
+                }
+                var td = lookupTypeDefSig(d.defId)
+                if td {
+                    var sum = 0.i64
+                    for (const f, _: (*td).fields) {
+                        var fTy = _types.substitute(f.typeId, d.defId, &d.elems)
+                        sum += typeSizeBytes(fTy)
+                    }
+                    return sum
+                }
+            }
+            ... => {}
+        }
+        return 0
+    }
+
+    @private
+    func evalMacroCall(mc: MacroCallExpr): ComptimeVal {
+        if !mc.callee() || (*mc.callee()).kind() != SyntaxKind.PathExpr {
+            return ComptimeVal.makeError()
+        }
+        var pe = *(*mc.callee()).to[PathExpr]()
+        var segs = pe.segments()
+        if segs.empty() || !segs.[0].name() { return ComptimeVal.makeError() }
+        var mName = (*segs.[0].name()).text()
+
+        var args = Vector[Expr]()
+        if mc.args() {
+            for (const a, _: (*mc.args()).args()) { args.push(a) }
+        }
+
+        if mName == strview("sizeof") && !args.empty() {
+            var tv = evalExpr(@copy args.[0])
+            if tv.kind == ComptimeKind.Type {
+                return ComptimeVal.makeInt(typeSizeBytes(tv.typeVal))
+            }
+            return ComptimeVal.makeError()
+        }
+        if mName == strview("len") && !args.empty() {
+            var av = evalExpr(@copy args.[0])
+            if av.kind == ComptimeKind.Array || av.kind == ComptimeKind.Tuple {
+                return ComptimeVal.makeInt(<i64>av.elems.size())
+            }
+            if av.kind == ComptimeKind.Str {
+                return ComptimeVal.makeInt(<i64>av.strVal.size())
+            }
+            return ComptimeVal.makeError()
+        }
+        if mName == strview("typeat") && args.size() >= 2 {
+            var tv = evalExpr(@copy args.[0])
+            var iv = evalExpr(@copy args.[1])
+            if tv.kind == ComptimeKind.Type && iv.kind == ComptimeKind.Int {
+                var d = _types.get(tv.typeVal)
+                if (d.kind == TypeKind.Tuple || d.kind == TypeKind.Union) &&
+                   iv.intVal >= 0 && <u64>iv.intVal < d.elems.size() {
+                    return ComptimeVal.makeType(d.elems.[<i32>iv.intVal])
+                }
+            }
+            return ComptimeVal.makeError()
+        }
+        if mName == strview("has_member") && args.size() >= 2 {
+            var tv = evalExpr(@copy args.[0])
+            var nv = evalExpr(@copy args.[1])
+            if tv.kind == ComptimeKind.Type && nv.kind == ComptimeKind.Str {
+                var d = _types.get(tv.typeVal)
+                if d.kind == TypeKind.TypeVar || tv.typeVal == _types.tAuto {
+                    return ComptimeVal.makeError()
+                }
+                if d.kind == TypeKind.Nominal {
+                    var nm = _names.intern(nv.strVal.view())
+                    var mOpt: ScopeBinding? = _env.getMember(_env.defFile(d.defId), d.defId, nm) catch null
+                    return ComptimeVal.makeBool(!!mOpt)
+                }
+                return ComptimeVal.makeBool(false)
+            }
+            return ComptimeVal.makeError()
+        }
+        if mName == strview("mk_ident") && !args.empty() {
+            var sv = evalExpr(@copy args.[0])
+            if sv.kind == ComptimeKind.Str {
+                return ComptimeVal.makeIdent(String(sv.strVal.view()))
+            }
+            return ComptimeVal.makeError()
+        }
+        if mName == strview("require") && !args.empty() {
+            var cv = evalExpr(@copy args.[0])
+            if cv.kind != ComptimeKind.Error && !cv.isTruthy() {
+                _diags.error(mc.span(), String("compile-time requirement failed"))
+            }
+            return ComptimeVal.makeVoid()
+        }
+        if mName == strview("has_type") && args.size() >= 2 {
+            var tv = evalExpr(@copy args.[0])
+            var nv = evalExpr(@copy args.[1])
+            if tv.kind == ComptimeKind.Type && nv.kind == ComptimeKind.Str {
+                var d = _types.get(tv.typeVal)
+                if d.kind == TypeKind.TypeVar || tv.typeVal == _types.tAuto {
+                    return ComptimeVal.makeError()
+                }
+                if d.kind == TypeKind.Nominal {
+                    var nm = _names.intern(nv.strVal.view())
+                    var mOpt: ScopeBinding? = _env.getMember(_env.defFile(d.defId), d.defId, nm) catch null
+                    return ComptimeVal.makeBool(!!mOpt && (*mOpt).defKind == DefKind.TypeAlias)
+                }
+                return ComptimeVal.makeBool(false)
+            }
+            return ComptimeVal.makeError()
+        }
+        if mName == strview("is_base_of") && args.size() >= 2 {
+            var bv = evalExpr(@copy args.[0])
+            var tv = evalExpr(@copy args.[1])
+            if bv.kind == ComptimeKind.Type && tv.kind == ComptimeKind.Type {
+                var bd = _types.get(bv.typeVal)
+                var td = _types.get(tv.typeVal)
+                if bd.kind == TypeKind.TypeVar || td.kind == TypeKind.TypeVar {
+                    return ComptimeVal.makeError()
+                }
+                if td.kind == TypeKind.Nominal && bd.kind == TypeKind.Nominal {
+                    var sigOpt = lookupTypeDefSig(td.defId)
+                    if sigOpt && (*sigOpt).baseType != NO_TYPE {
+                        var baseD = _types.get((*sigOpt).baseType)
+                        return ComptimeVal.makeBool(baseD.kind == TypeKind.Nominal && baseD.defId == bd.defId)
+                    }
+                }
+                return ComptimeVal.makeBool(false)
+            }
+            return ComptimeVal.makeError()
+        }
+        return ComptimeVal.makeError()
+    }
+}
