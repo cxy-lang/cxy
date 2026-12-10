@@ -22,3 +22,4 @@ Each entry: what happened, minimal repro, workaround used, status.
 | 15 | Codegen | `opt != null` on an `Optional` of a struct (`Optional_ast_SyntaxToken != nullptr`) fails C compilation (`invalid operands to binary expression`) | Use truthiness `ok!(opt)` / `if opt` instead of `opt != null` | Open |
 | 16 | Dump | `cxy dev --dump-ast=JSON` emits `binaryExpr.lhs` twice instead of `rhs` (`lang/middle/dump/json.c:765`) | Use `--dump-ast=YAML` for differential AST checks | Open |
 | 17 | Mem | Calling `.view()` on a temporary `String` (e.g. `fn().view() == strview(...)`) frees the temporary `String` before the `strview` is consumed | Bind the `String` to a local variable first, or compare `String` directly | Open |
+| 18 | Codegen | Storing an `interface` as a field in a class generates `void _field;` in C and fails C compilation | Parameterize the class over a generic `E` instead of an `interface` field | Open |

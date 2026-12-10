@@ -10,13 +10,19 @@ import { Hasher64 } from "../base/hash.cxy"
 import { SyntaxTree } from "../syntax/tree.cxy"
 import { parse as parseSource } from "../syntax/grammar.cxy"
 import { Durability, DepKey, QueryRuntime, MemoTable, QueryCycle } from "./query.cxy"
-import { FileId, NO_FILE, Vfs } from "./vfs.cxy"
+import { FileId, NO_FILE, Vfs, joinPath } from "./vfs.cxy"
 import {
     DefId, NO_DEF, DefKind, DefTable, ItemTree, ItemSpans, DefSpan, extractItems
 } from "../sema/items.cxy"
 import {
     BindingKind, ScopeBinding, ModuleExports, ModuleScope, resolveImportSpec
 } from "../sema/scope.cxy"
+import { TypeId, NO_TYPE, TypeTable } from "../sema/types.cxy"
+import {
+    ModuleSignatures, SignatureBuilder
+} from "../sema/signatures.cxy"
+import { BodyResult, BodyChecker } from "../sema/bodies.cxy"
+import { Diagnostics } from "../base/diagnostics.cxy"
 
 const Q_FILE: u16 = 1
 const Q_CONFIG: u16 = 2
@@ -25,18 +31,23 @@ const Q_ITEMS: u16 = 4
 const Q_SPANS: u16 = 5
 const Q_EXPORTS: u16 = 6
 const Q_SCOPE: u16 = 7
+const Q_SIGNATURES: u16 = 8
+const Q_BODY: u16 = 9
 
 pub class CompilerDb {
     rt = QueryRuntime();
     vfs = Vfs();
     names = Interner();
     defs = DefTable();
+    types = TypeTable();
 
     - _parseMemo = MemoTable[SyntaxTree](Q_PARSE);
     - _itemsMemo = MemoTable[ItemTree](Q_ITEMS);
     - _spansMemo = MemoTable[ItemSpans](Q_SPANS);
     - _exportsMemo = MemoTable[ModuleExports](Q_EXPORTS);
     - _scopeMemo = MemoTable[ModuleScope](Q_SCOPE);
+    - _sigMemo = MemoTable[ModuleSignatures](Q_SIGNATURES);
+    - _bodyMemo = MemoTable[BodyResult](Q_BODY);
 
     func `init`() {}
 
@@ -79,12 +90,43 @@ pub class CompilerDb {
     func scope(file: FileId): !ModuleScope =>
         _scopeMemo.get[CompilerDb](rt, file, this, computeScope, hashScope)
 
+    func signatures(file: FileId): !ModuleSignatures =>
+        _sigMemo.get[CompilerDb](rt, file, this, computeSignatures, hashSignatures)
+
+    func body(fnDefId: DefId): !BodyResult =>
+        _bodyMemo.get[CompilerDb](rt, fnDefId, this, computeBody, hashBodyResult)
+
+    - func appendDiags(dst: &Diagnostics, src: &const Diagnostics): void {
+        var i = 0.i32
+        while <u64>i < src.size() {
+            var d = src.[i]
+            dst.error(d.span, String(d.message.view()))
+            i += 1
+        }
+    }
+
+    func checkFile(file: FileId): !Diagnostics {
+        var out = Diagnostics()
+        var tree = parse(file)
+        appendDiags(&out, &tree.diagnostics())
+        var sigs = signatures(file)
+        appendDiags(&out, &sigs.diags)
+        var it = items(file)
+        for (const entry, _: it.items) {
+            if entry.kind == DefKind.Func {
+                var br = body(entry.defId)
+                appendDiags(&out, &br.diags)
+            }
+        }
+        return out
+    }
+
     func resolveImport(fromFile: FileId, spec: strview): FileId? {
         rt.recordDep(DepKey{queryKind: Q_CONFIG, keyId: 0}, Durability.High)
         return resolveImportSpec(vfs, fromFile, spec)
     }
 
-    func resolveMember(file: FileId, parentDef: DefId, memberName: Name): !ScopeBinding? {
+    func resolveMember(file: FileId, parentDef: DefId, name: Name): !ScopeBinding? {
         var it = items(file)
         var pIdxOpt = it.findByDef(parentDef)
         if !pIdxOpt {
@@ -93,7 +135,7 @@ pub class CompilerDb {
         var pEntry = &it.items.[<i32>*pIdxOpt]
         for (const mIdx, _: pEntry.members) {
             var m = &it.items.[<i32>mIdx]
-            if m.name == memberName {
+            if m.name == name {
                 return ScopeBinding{
                     kind: BindingKind.Def,
                     defId: m.defId,
@@ -104,6 +146,29 @@ pub class CompilerDb {
             }
         }
         return null
+    }
+
+    func resolveMembers(file: FileId, parentDef: DefId, memberName: Name): !Vector[ScopeBinding] {
+        var out = Vector[ScopeBinding]()
+        var it = items(file)
+        var pIdxOpt = it.findByDef(parentDef)
+        if !pIdxOpt {
+            return &&out
+        }
+        var pEntry = &it.items.[<i32>*pIdxOpt]
+        for (const mIdx, _: pEntry.members) {
+            var m = &it.items.[<i32>mIdx]
+            if m.name == memberName {
+                out.push(ScopeBinding{
+                    kind: BindingKind.Def,
+                    defId: m.defId,
+                    defKind: m.kind,
+                    file: file,
+                    name: m.name
+                })
+            }
+        }
+        return &&out
     }
 
     func defSpan(defId: DefId): !DefSpan? {
@@ -119,6 +184,8 @@ pub class CompilerDb {
     @inline const func itemsCount(): u64 => _itemsMemo.recomputeCount()
     @inline const func exportsCount(): u64 => _exportsMemo.recomputeCount()
     @inline const func scopeCount(): u64 => _scopeMemo.recomputeCount()
+    @inline const func signaturesCount(): u64 => _sigMemo.recomputeCount()
+    @inline const func bodyCount(): u64 => _bodyMemo.recomputeCount()
 
     func depChangedAfter(kind: u16, id: u32, sinceRev: u64): bool {
         if kind == Q_FILE {
@@ -141,6 +208,12 @@ pub class CompilerDb {
         }
         if kind == Q_SCOPE {
             return (_scopeMemo.changedAfter[CompilerDb](rt, id, sinceRev, this, computeScope, hashScope)) catch true
+        }
+        if kind == Q_SIGNATURES {
+            return (_sigMemo.changedAfter[CompilerDb](rt, id, sinceRev, this, computeSignatures, hashSignatures)) catch true
+        }
+        if kind == Q_BODY {
+            return (_bodyMemo.changedAfter[CompilerDb](rt, id, sinceRev, this, computeBody, hashBodyResult)) catch true
         }
         return true
     }
@@ -168,6 +241,8 @@ func hashItemSpans(sp: &const ItemSpans): u64 {
 
 func hashExports(ex: &const ModuleExports): u64 => ex.hash
 func hashScope(sc: &const ModuleScope): u64 => sc.hash
+func hashSignatures(sg: &const ModuleSignatures): u64 => sg.hash
+func hashBodyResult(br: &const BodyResult): u64 => br.hash
 
 func computeParse(db: &CompilerDb, file: u32): !SyntaxTree {
     var textOpt = db.vfs.fileText(db.rt, file, Q_FILE)
@@ -264,6 +339,21 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
     var it = db.items(file)
     var sc = ModuleScope(file)
 
+    // 0. Implicit builtins (runtime/builtins.cxy relative to stdlibDir)
+    if !db.vfs.stdlibDir().empty() {
+        var bPath = joinPath(db.vfs.stdlibDir(), strview("runtime/builtins.cxy"))
+        var bOpt = db.vfs.hasFileOnDiskOrVfs(bPath.view())
+        if bOpt && *bOpt != file {
+            var bexOpt = tryExports(db, *bOpt)
+            if bexOpt {
+                var bex = *bexOpt
+                for (const k, b: bex.bindings) {
+                    sc.insert(k, @copy b)
+                }
+            }
+        }
+    }
+
     // 1. Imported bindings
     for (const imp, _: it.imports) {
         if imp.isPlugin {
@@ -321,6 +411,81 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
     return sc
 }
 
+class DbSigEnv {
+    - _db: CompilerDb;
+
+    func `init`(db: CompilerDb) {
+        _db = db
+    }
+
+    func getExports(file: FileId): !ModuleExports => _db.exports(file)
+    func getMember(file: FileId, parentDef: DefId, name: Name): !ScopeBinding? =>
+        _db.resolveMember(file, parentDef, name)
+    func getAliasTarget(file: FileId, defId: DefId): !TypeId? {
+        var sigs = _db.signatures(file)
+        var al = sigs.getAlias(defId)
+        if al { return (*al).target }
+        return null
+    }
+}
+
+func computeSignatures(db: &CompilerDb, file: u32): !ModuleSignatures {
+    var tree = db.parse(file)
+    var it = db.items(file)
+    var spans = db.itemSpans(file)
+    var sc = db.scope(file)
+    var env = DbSigEnv(@copy db)
+    var builder = SignatureBuilder[DbSigEnv](file, tree, it, spans, db.names, db.types, sc, &&env)
+    return builder.build()
+}
+
+class DbBodyEnv {
+    - _db: CompilerDb;
+
+    func `init`(db: CompilerDb) {
+        _db = db
+    }
+
+    func getTree(file: FileId): !SyntaxTree => _db.parse(file)
+    func getItems(file: FileId): !ItemTree => _db.items(file)
+    func getExports(file: FileId): !ModuleExports => _db.exports(file)
+    func getScope(file: FileId): !ModuleScope => _db.scope(file)
+    func getSignatures(file: FileId): !ModuleSignatures => _db.signatures(file)
+    func getMember(file: FileId, parentDef: DefId, name: Name): !ScopeBinding? =>
+        _db.resolveMember(file, parentDef, name)
+    func getMembers(file: FileId, parentDef: DefId, name: Name): !Vector[ScopeBinding] =>
+        _db.resolveMembers(file, parentDef, name)
+    func getAliasTarget(file: FileId, defId: DefId): !TypeId? {
+        var sigs = _db.signatures(file)
+        var al = sigs.getAlias(defId)
+        if al { return (*al).target }
+        return null
+    }
+    func defFile(defId: DefId): FileId {
+        var info = _db.defs.info(defId)
+        if info { return (*info).file }
+        return NO_FILE
+    }
+}
+
+func computeBody(db: &CompilerDb, fnDefId: u32): !BodyResult {
+    var infoOpt = db.defs.info(fnDefId)
+    if !infoOpt {
+        return BodyResult(fnDefId, NO_FILE)
+    }
+    var file = (*infoOpt).file
+    var tree = db.parse(file)
+    var it = db.items(file)
+    var spans = db.itemSpans(file)
+    var sc = db.scope(file)
+    var sigs = db.signatures(file)
+    var env = DbBodyEnv(@copy db)
+    var checker = BodyChecker[DbBodyEnv](
+        file, tree, it, spans, db.names, db.defs, db.types, sc, sigs, &&env, fnDefId
+    )
+    return checker.checkFunc(fnDefId)
+}
+
 // ====================================================================== tests
 
 test "CompilerDb early cutoff on body edit and lazy import namespace" {
@@ -373,4 +538,52 @@ test "CompilerDb early cutoff on body edit and lazy import namespace" {
     ok!(db.itemsCount() == 4)   // items(lib) recomputed, same hash -> early cutoff!
     ok!(db.exportsCount() == 1) // exports(lib) NOT recomputed
     ok!(db.scopeCount() == 2)   // scope(app) NOT recomputed
+}
+
+test "signatures(M) resolves cross-module types and generics" {
+    var db = CompilerDb()
+    var modA = db.setFileText(
+        strview("/sig/a.cxy"),
+        String("module a\npub struct Box[T] { val: T; func get(): T => val }\npub enum Mode : u8 { Fast, Slow }\n"),
+        Durability.Low
+    )
+    var modB = db.setFileText(
+        strview("/sig/b.cxy"),
+        String("import { Box, Mode } from \"./a.cxy\"\npub func unwrap(b: &const Box[i32], m: Mode): !i32 { return 0 }\n"),
+        Durability.Low
+    )
+    var sigB = db.signatures(modB) catch { ok!(false); return }
+    ok!(sigB.diags.empty())
+    var itB = db.items(modB) catch { ok!(false); return }
+    var fnDef = itB.items.[<i32>itB.topItems.[0]].defId
+    var fnSig = *sigB.getFunc(fnDef)
+    ok!(fnSig.isThrows)
+    ok!(fnSig.params.size() == 2)
+    ok!(db.types.format(fnSig.params.[0].typeId, db.names, db.defs) == "&const Box[i32]")
+    ok!(db.types.format(fnSig.params.[1].typeId, db.names, db.defs) == "Mode")
+    ok!(db.types.format(fnSig.retType, db.names, db.defs) == "i32")
+}
+
+test "bodies(fn) type-checks generics by substitution, locals, and diagnostics" {
+    var db = CompilerDb()
+    var libId = db.setFileText(
+        strview("/chk/lib.cxy"),
+        String("module lib\npub struct Box[T] { val: T; func get(): T => val }\npub func id[T](x: T): T => x\n"),
+        Durability.Low
+    )
+    var okId = db.setFileText(
+        strview("/chk/ok.cxy"),
+        String("import { Box, id } from \"./lib.cxy\"\nfunc testOk(b: Box[i32]): i32 {\n    var x = id(42)\n    var y = b.get()\n    return x + y\n}\n"),
+        Durability.Low
+    )
+    var diagsOk = db.checkFile(okId) catch { ok!(false); return }
+    ok!(diagsOk.empty())
+
+    var badId = db.setFileText(
+        strview("/chk/bad.cxy"),
+        String("import { Box } from \"./lib.cxy\"\nfunc takeInt(x: i32) {}\nfunc testBad(b: Box[string]): i32 {\n    takeInt(b.get())\n    return \"oops\"\n}\n"),
+        Durability.Low
+    )
+    var diagsBad = db.checkFile(badId) catch { ok!(false); return }
+    ok!(diagsBad.size() == 2)
 }
