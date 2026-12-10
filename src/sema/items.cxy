@@ -1,0 +1,699 @@
+module items
+
+// Position-independent per-file item tree (`items(F)`) and separate span table
+// (`itemSpans(F)`). Ignoring byte spans and function bodies makes `items(F)`'s
+// hash invariant across body/whitespace edits, enabling early cutoff in P2+.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { TextRange, textRange } from "../base/text.cxy"
+import { Name, Interner } from "../base/interner.cxy"
+import { Hasher64 } from "../base/hash.cxy"
+import { SyntaxKind } from "../syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
+import {
+    SourceFile, Item, Member, ImportDecl, FuncDecl, StructDecl, ClassDecl,
+    InterfaceDecl, EnumDecl, EnumOption, FieldDecl, TypeAlias, VarDecl,
+    MacroDecl, ExceptionDecl, DefineDecl
+} from "../syntax/ast.cxy"
+import { FileId, NO_FILE } from "../engine/vfs.cxy"
+import test { parse } from "../syntax/grammar.cxy"
+
+pub type DefId = u32
+pub const NO_DEF: DefId = 0xFFFFFFFF.u32
+
+pub enum DefKind : u8 {
+    Module,
+    Func,
+    Struct,
+    Class,
+    Interface,
+    Enum,
+    EnumOption,
+    Field,
+    TypeAlias,
+    Var,
+    Macro,
+    Exception,
+    Define,
+    GenericParam,
+    Param,
+    LocalVar,
+    ForVar,
+    CatchVar,
+    ImportAlias
+}
+
+pub struct DefInfo {
+    id: DefId = NO_DEF
+    file: FileId = NO_FILE
+    parent: DefId = NO_DEF
+    kind: DefKind = DefKind.Var
+    name: Name = 0
+}
+
+struct DefKey {
+    file: FileId = NO_FILE
+    parent: DefId = NO_DEF
+    kind: DefKind = DefKind.Var
+    name: Name = 0
+    overloadIdx: u32 = 0
+
+    @inline const func `==`(other: &const This): bool =>
+        file == other.file && parent == other.parent &&
+        kind == other.kind && name == other.name &&
+        overloadIdx == other.overloadIdx
+
+    const func `hash`(): HashCode {
+        var h = Hasher64{}
+        h.writeU32(file)
+        h.writeU32(parent)
+        h.writeByte(<u8>kind)
+        h.writeU32(name)
+        h.writeU32(overloadIdx)
+        return <HashCode>h.finish()
+    }
+}
+
+// Process-wide table assigning stable DefIds by (file, parent, kind, name, overloadIdx).
+pub class DefTable {
+    - _defs = Vector[DefInfo]();
+    - _byKey = HashMap[DefKey, DefId]();
+
+    func `init`() {}
+
+    func intern(file: FileId, parent: DefId, kind: DefKind, name: Name, overloadIdx: u32 = 0): DefId {
+        var key = DefKey{file: file, parent: parent, kind: kind, name: name, overloadIdx: overloadIdx}
+        var found = _byKey.[key]
+        if found {
+            return *found
+        }
+        var id = <DefId>_defs.size()
+        _defs.push(DefInfo{id: id, file: file, parent: parent, kind: kind, name: name})
+        _byKey.insert(key, id)
+        return id
+    }
+
+    const func info(id: DefId): DefInfo? {
+        if <u64>id >= _defs.size() {
+            return null
+        }
+        return @copy _defs.[<i32>id]
+    }
+
+    @inline const func size(): u64 => _defs.size()
+}
+
+pub struct ImportEntityInfo {
+    name: Name = 0
+    alias: Name = 0
+}
+
+pub struct ImportInfo {
+    spec: String = String("")
+    alias: Name = 0
+    isExport: bool = false
+    isTest: bool = false
+    isPlugin: bool = false
+    entities: Vector[ImportEntityInfo] = Vector[ImportEntityInfo]()
+}
+
+pub struct ItemEntry {
+    defId: DefId = NO_DEF
+    parentDef: DefId = NO_DEF
+    kind: DefKind = DefKind.Var
+    name: Name = 0
+    isPub: bool = false
+    isPrivate: bool = false
+    members: Vector[u32] = Vector[u32]()
+}
+
+// Position-independent item summary of one file.
+pub class ItemTree {
+    file: FileId = NO_FILE;
+    moduleName: Name = 0;
+    imports = Vector[ImportInfo]();
+    topItems = Vector[u32]();
+    items = Vector[ItemEntry]();
+    hash: u64 = 0;
+    - _byDef = HashMap[DefId, u32]();
+
+    func `init`(file: FileId) {
+        this.file = file
+    }
+
+    func addItem(entry: ItemEntry): u32 {
+        var idx = <u32>items.size()
+        var defId = entry.defId
+        items.push(&&entry)
+        _byDef.insert(defId, idx)
+        return idx
+    }
+
+    const func findByDef(defId: DefId): u32? {
+        var found = _byDef.[defId]
+        if found {
+            return *found
+        }
+        return null
+    }
+
+    func computeHash(): void {
+        var h = Hasher64{}
+        h.writeU32(file)
+        h.writeU32(moduleName)
+        h.writeU64(imports.size())
+        for (const imp, _: imports) {
+            h.writeStr(imp.spec.view())
+            h.writeU32(imp.alias)
+            h.writeBool(imp.isExport)
+            h.writeBool(imp.isTest)
+            h.writeBool(imp.isPlugin)
+            h.writeU64(imp.entities.size())
+            for (const ent, _: imp.entities) {
+                h.writeU32(ent.name)
+                h.writeU32(ent.alias)
+            }
+        }
+        h.writeU64(topItems.size())
+        for (const idx, _: topItems) {
+            hashEntry(&h, idx)
+        }
+        hash = h.finish()
+    }
+
+    - func hashEntry(h: &Hasher64, idx: u32): void {
+        var e = &items.[<i32>idx]
+        h.writeU32(e.defId)
+        h.writeByte(<u8>e.kind)
+        h.writeU32(e.name)
+        h.writeBool(e.isPub)
+        h.writeBool(e.isPrivate)
+        h.writeU64(e.members.size())
+        for (const mIdx, _: e.members) {
+            hashEntry(h, mIdx)
+        }
+    }
+}
+
+pub struct DefSpan {
+    fullSpan: TextRange = TextRange{}
+    nameSpan: TextRange = TextRange{}
+    astIndex: u32 = NO_ELEMENT
+}
+
+pub struct ImportSpan {
+    pathSpan: TextRange = TextRange{}
+    entityNameSpans: Vector[TextRange] = Vector[TextRange]()
+    entityAliasSpans: Vector[TextRange] = Vector[TextRange]()
+}
+
+// Byte-span side table for items/imports in the current SyntaxTree.
+pub class ItemSpans {
+    - _defs = HashMap[DefId, DefSpan]();
+    imports = Vector[ImportSpan]();
+
+    func `init`() {}
+
+    func setDef(defId: DefId, fullSpan: TextRange, nameSpan: TextRange, astIndex: u32): void {
+        _defs.insert(defId, DefSpan{fullSpan: fullSpan, nameSpan: nameSpan, astIndex: astIndex})
+    }
+
+    const func getDef(defId: DefId): DefSpan? {
+        var found = _defs.[defId]
+        if found {
+            return @copy *found
+        }
+        return null
+    }
+}
+
+func unquoteString(s: strview): String {
+    if s.size() >= 2 && s.[0] == '"' && s.[s.size() - 1] == '"' {
+        return String(s.substr(1, <i64>(s.size() - 2)))
+    }
+    return String(s)
+}
+
+func stripBackticks(s: strview): strview {
+    if s.size() >= 2 && s.[0] == '`' && s.[s.size() - 1] == '`' {
+        return s.substr(1, <i64>(s.size() - 2))
+    }
+    return s
+}
+
+class ItemExtractor {
+    - _file: FileId;
+    - _names: Interner;
+    - _defs: DefTable;
+    - _out: ItemTree;
+    - _spans: ItemSpans;
+
+    func `init`(file: FileId, names: Interner, defs: DefTable) {
+        _file = file
+        _names = names
+        _defs = defs
+        _out = ItemTree(file)
+        _spans = ItemSpans()
+    }
+
+    func extract(tree: SyntaxTree): (ItemTree, ItemSpans) {
+        var sfOpt = SourceFile.cast(tree, tree.root())
+        if !sfOpt {
+            _out.computeHash()
+            return (_out, _spans)
+        }
+        var sf = *sfOpt
+        var modOpt = sf.moduleDecl()
+        if modOpt {
+            var m = *modOpt
+            if m.name() {
+                _out.moduleName = _names.intern((*m.name()).text())
+            }
+        }
+
+        var topCounts = HashMap[u64, u32]()
+        for (const it, _: sf.items()) {
+            extractTopItem(it, NO_DEF, &topCounts)
+        }
+        _out.computeHash()
+        return (_out, _spans)
+    }
+
+    - func nextOverload(counts: &HashMap[u64, u32], kind: DefKind, name: Name): u32 {
+        var k = (<u64>kind << 32) | <u64>name
+        var found = counts.[k]
+        var idx = found ? *found : 0.u32
+        counts.insert(k, idx + 1)
+        return idx
+    }
+
+    - func addNodeItem(
+        parentDef: DefId,
+        kind: DefKind,
+        name: Name,
+        isPub: bool,
+        isPrivate: bool,
+        fullSpan: TextRange,
+        nameSpan: TextRange,
+        astIndex: u32,
+        counts: &HashMap[u64, u32]
+    ): u32 {
+        var ov = nextOverload(counts, kind, name)
+        var defId = _defs.intern(_file, parentDef, kind, name, ov)
+        _spans.setDef(defId, fullSpan, nameSpan, astIndex)
+        return _out.addItem(ItemEntry{
+            defId: defId,
+            parentDef: parentDef,
+            kind: kind,
+            name: name,
+            isPub: isPub,
+            isPrivate: isPrivate
+        })
+    }
+
+    - func extractImport(imp: ImportDecl): void {
+        var spec = imp.path() ? unquoteString((*imp.path()).text()) : String("")
+        var pathSpan = imp.path() ? (*imp.path()).span() : TextRange{}
+        var aliasName = 0.u32
+        if imp.alias() {
+            aliasName = _names.intern((*imp.alias()).text())
+        }
+        var ents = Vector[ImportEntityInfo]()
+        var entNameSpans = Vector[TextRange]()
+        var entAliasSpans = Vector[TextRange]()
+        if imp.entities() {
+            for (const ent, _: (*imp.entities()).entities()) {
+                var eName = ent.name() ? _names.intern((*ent.name()).text()) : 0.u32
+                var eAlias = ent.alias() ? _names.intern((*ent.alias()).text()) : 0.u32
+                ents.push(ImportEntityInfo{name: eName, alias: eAlias})
+                entNameSpans.push(ent.name() ? (*ent.name()).span() : TextRange{})
+                entAliasSpans.push(ent.alias() ? (*ent.alias()).span() : TextRange{})
+            }
+        }
+        _out.imports.push(ImportInfo{
+            spec: &&spec,
+            alias: aliasName,
+            isExport: imp.isExport(),
+            isTest: imp.isTest(),
+            isPlugin: imp.isPlugin(),
+            entities: &&ents
+        })
+        _spans.imports.push(ImportSpan{
+            pathSpan: pathSpan,
+            entityNameSpans: &&entNameSpans,
+            entityAliasSpans: &&entAliasSpans
+        })
+    }
+
+    - func extractFunc(fn: FuncDecl, parentDef: DefId, isMember: bool, counts: &HashMap[u64, u32]): u32 {
+        var nm = 0.u32
+        var nmSpan = fn.span()
+        if fn.name() {
+            var tok = *fn.name()
+            nm = _names.intern(tok.text())
+            nmSpan = tok.span()
+        } else if fn.opName() {
+            var op = *fn.opName()
+            nm = _names.intern(stripBackticks(op.text()))
+            nmSpan = op.span()
+        }
+        var isPub = isMember ? !fn.isPrivate() : fn.isPub()
+        return addNodeItem(
+            parentDef, DefKind.Func, nm, isPub, fn.isPrivate(),
+            fn.span(), nmSpan, fn.rawIndex(), counts
+        )
+    }
+
+    - func extractMember(m: Member, parentDef: DefId, counts: &HashMap[u64, u32]): u32? {
+        switch (m.kind()) {
+            case SyntaxKind.FuncDecl => {
+                var fn = *m.to[FuncDecl]()
+                return extractFunc(fn, parentDef, true, counts)
+            }
+            case SyntaxKind.FieldDecl => {
+                var f = *m.to[FieldDecl]()
+                if !f.name() { return null }
+                var tok = *f.name()
+                var nm = _names.intern(tok.text())
+                return addNodeItem(
+                    parentDef, DefKind.Field, nm, !f.isPrivate(), f.isPrivate(),
+                    f.span(), tok.span(), f.rawIndex(), counts
+                )
+            }
+            case SyntaxKind.TypeAlias => {
+                var t = *m.to[TypeAlias]()
+                if !t.name() { return null }
+                var tok = *t.name()
+                var nm = _names.intern(tok.text())
+                return addNodeItem(
+                    parentDef, DefKind.TypeAlias, nm, !t.isPrivate(), t.isPrivate(),
+                    t.span(), tok.span(), t.rawIndex(), counts
+                )
+            }
+            case SyntaxKind.MacroDecl => {
+                var mc = *m.to[MacroDecl]()
+                if !mc.name() { return null }
+                var tok = *mc.name()
+                var nm = _names.intern(tok.text())
+                return addNodeItem(
+                    parentDef, DefKind.Macro, nm, !mc.isPrivate(), mc.isPrivate(),
+                    mc.span(), tok.span(), mc.rawIndex(), counts
+                )
+            }
+            case SyntaxKind.StructDecl => {
+                var s = *m.to[StructDecl]()
+                return extractStruct(s, parentDef, true, counts)
+            }
+            ... => return null
+        }
+        return null
+    }
+
+    - func extractStruct(s: StructDecl, parentDef: DefId, isNested: bool, counts: &HashMap[u64, u32]): u32 {
+        var nm = 0.u32
+        var nmSpan = s.span()
+        if s.name() {
+            var tok = *s.name()
+            nm = _names.intern(tok.text())
+            nmSpan = tok.span()
+        }
+        var isPub = isNested ? true : s.isPub()
+        var idx = addNodeItem(
+            parentDef, DefKind.Struct, nm, isPub, false,
+            s.span(), nmSpan, s.rawIndex(), counts
+        )
+        var myDef = _out.items.[<i32>idx].defId
+        if s.members() {
+            var mCounts = HashMap[u64, u32]()
+            var memIndices = Vector[u32]()
+            for (const m, _: (*s.members()).members()) {
+                var mIdx = extractMember(m, myDef, &mCounts)
+                if mIdx { memIndices.push(*mIdx) }
+            }
+            var cur = _out.items.[<i32>idx]
+            _out.items.[<i32>idx] = ItemEntry{
+                defId: cur.defId, parentDef: cur.parentDef, kind: cur.kind,
+                name: cur.name, isPub: cur.isPub, isPrivate: cur.isPrivate,
+                members: &&memIndices
+            }
+        }
+        return idx
+    }
+
+    - func extractClass(c: ClassDecl, parentDef: DefId, counts: &HashMap[u64, u32]): u32 {
+        var nm = 0.u32
+        var nmSpan = c.span()
+        if c.name() {
+            var tok = *c.name()
+            nm = _names.intern(tok.text())
+            nmSpan = tok.span()
+        }
+        var idx = addNodeItem(
+            parentDef, DefKind.Class, nm, c.isPub(), false,
+            c.span(), nmSpan, c.rawIndex(), counts
+        )
+        var myDef = _out.items.[<i32>idx].defId
+        if c.members() {
+            var mCounts = HashMap[u64, u32]()
+            var memIndices = Vector[u32]()
+            for (const m, _: (*c.members()).members()) {
+                var mIdx = extractMember(m, myDef, &mCounts)
+                if mIdx { memIndices.push(*mIdx) }
+            }
+            var cur = _out.items.[<i32>idx]
+            _out.items.[<i32>idx] = ItemEntry{
+                defId: cur.defId, parentDef: cur.parentDef, kind: cur.kind,
+                name: cur.name, isPub: cur.isPub, isPrivate: cur.isPrivate,
+                members: &&memIndices
+            }
+        }
+        return idx
+    }
+
+    - func extractInterface(iface: InterfaceDecl, parentDef: DefId, counts: &HashMap[u64, u32]): u32 {
+        var nm = 0.u32
+        var nmSpan = iface.span()
+        if iface.name() {
+            var tok = *iface.name()
+            nm = _names.intern(tok.text())
+            nmSpan = tok.span()
+        }
+        var idx = addNodeItem(
+            parentDef, DefKind.Interface, nm, iface.isPub(), false,
+            iface.span(), nmSpan, iface.rawIndex(), counts
+        )
+        var myDef = _out.items.[<i32>idx].defId
+        if iface.members() {
+            var mCounts = HashMap[u64, u32]()
+            var memIndices = Vector[u32]()
+            for (const m, _: (*iface.members()).members()) {
+                var mIdx = extractMember(m, myDef, &mCounts)
+                if mIdx { memIndices.push(*mIdx) }
+            }
+            var cur = _out.items.[<i32>idx]
+            _out.items.[<i32>idx] = ItemEntry{
+                defId: cur.defId, parentDef: cur.parentDef, kind: cur.kind,
+                name: cur.name, isPub: cur.isPub, isPrivate: cur.isPrivate,
+                members: &&memIndices
+            }
+        }
+        return idx
+    }
+
+    - func extractEnum(e: EnumDecl, parentDef: DefId, counts: &HashMap[u64, u32]): u32 {
+        var nm = 0.u32
+        var nmSpan = e.span()
+        if e.name() {
+            var tok = *e.name()
+            nm = _names.intern(tok.text())
+            nmSpan = tok.span()
+        }
+        var idx = addNodeItem(
+            parentDef, DefKind.Enum, nm, e.isPub(), false,
+            e.span(), nmSpan, e.rawIndex(), counts
+        )
+        var myDef = _out.items.[<i32>idx].defId
+        if e.members() {
+            var oCounts = HashMap[u64, u32]()
+            var optIndices = Vector[u32]()
+            for (const opt, _: (*e.members()).options()) {
+                if opt.name() {
+                    var tok = *opt.name()
+                    var oName = _names.intern(tok.text())
+                    optIndices.push(addNodeItem(
+                        myDef, DefKind.EnumOption, oName, true, false,
+                        opt.span(), tok.span(), opt.rawIndex(), &oCounts
+                    ))
+                }
+            }
+            var cur = _out.items.[<i32>idx]
+            _out.items.[<i32>idx] = ItemEntry{
+                defId: cur.defId, parentDef: cur.parentDef, kind: cur.kind,
+                name: cur.name, isPub: cur.isPub, isPrivate: cur.isPrivate,
+                members: &&optIndices
+            }
+        }
+        return idx
+    }
+
+    - func extractTopItem(it: Item, parentDef: DefId, counts: &HashMap[u64, u32]): void {
+        switch (it.kind()) {
+            case SyntaxKind.ImportDecl => extractImport(*it.to[ImportDecl]())
+            case SyntaxKind.FuncDecl => {
+                _out.topItems.push(extractFunc(*it.to[FuncDecl](), parentDef, false, counts))
+            }
+            case SyntaxKind.StructDecl => {
+                _out.topItems.push(extractStruct(*it.to[StructDecl](), parentDef, false, counts))
+            }
+            case SyntaxKind.ClassDecl => {
+                _out.topItems.push(extractClass(*it.to[ClassDecl](), parentDef, counts))
+            }
+            case SyntaxKind.InterfaceDecl => {
+                _out.topItems.push(extractInterface(*it.to[InterfaceDecl](), parentDef, counts))
+            }
+            case SyntaxKind.EnumDecl => {
+                _out.topItems.push(extractEnum(*it.to[EnumDecl](), parentDef, counts))
+            }
+            case SyntaxKind.TypeAlias => {
+                var t = *it.to[TypeAlias]()
+                if t.name() {
+                    var tok = *t.name()
+                    var nm = _names.intern(tok.text())
+                    _out.topItems.push(addNodeItem(
+                        parentDef, DefKind.TypeAlias, nm, t.isPub(), false,
+                        t.span(), tok.span(), t.rawIndex(), counts
+                    ))
+                }
+            }
+            case SyntaxKind.VarDecl => {
+                var v = *it.to[VarDecl]()
+                if v.names() {
+                    for (const tok, _: (*v.names()).idents()) {
+                        var nm = _names.intern(tok.text())
+                        _out.topItems.push(addNodeItem(
+                            parentDef, DefKind.Var, nm, v.isPub(), false,
+                            v.span(), tok.span(), v.rawIndex(), counts
+                        ))
+                    }
+                }
+            }
+            case SyntaxKind.MacroDecl => {
+                var m = *it.to[MacroDecl]()
+                if m.name() {
+                    var tok = *m.name()
+                    var nm = _names.intern(tok.text())
+                    _out.topItems.push(addNodeItem(
+                        parentDef, DefKind.Macro, nm, m.isPub(), false,
+                        m.span(), tok.span(), m.rawIndex(), counts
+                    ))
+                }
+            }
+            case SyntaxKind.ExceptionDecl => {
+                var ex = *it.to[ExceptionDecl]()
+                if ex.name() {
+                    var tok = *ex.name()
+                    var nm = _names.intern(tok.text())
+                    _out.topItems.push(addNodeItem(
+                        parentDef, DefKind.Exception, nm, ex.isPub(), false,
+                        ex.span(), tok.span(), ex.rawIndex(), counts
+                    ))
+                }
+            }
+            case SyntaxKind.DefineDecl => {
+                var d = *it.to[DefineDecl]()
+                if d.name() {
+                    var tok = *d.name()
+                    var nm = _names.intern(tok.text())
+                    _out.topItems.push(addNodeItem(
+                        parentDef, DefKind.Define, nm, d.isPub(), false,
+                        d.span(), tok.span(), d.rawIndex(), counts
+                    ))
+                } else {
+                    for (const dn, _: d.names()) {
+                        var tokOpt = dn.target() ? dn.target() : dn.name()
+                        if tokOpt {
+                            var tok = *tokOpt
+                            var nm = _names.intern(tok.text())
+                            _out.topItems.push(addNodeItem(
+                                parentDef, DefKind.Define, nm, d.isPub(), false,
+                                d.span(), tok.span(), d.rawIndex(), counts
+                            ))
+                        }
+                    }
+                }
+            }
+            ... => {}
+        }
+    }
+}
+
+pub func extractItems(
+    file: FileId,
+    tree: SyntaxTree,
+    names: Interner,
+    defs: DefTable
+): (ItemTree, ItemSpans) {
+    var ex = ItemExtractor(file, names, defs)
+    return ex.extract(tree)
+}
+
+// ====================================================================== tests
+
+test "extractItems extracts declarations, members, imports, and spans" {
+    var names = Interner()
+    var defs = DefTable()
+    var src = "module demo\nimport { Vector } from \"stdlib/vector.cxy\"\npub struct Point { x: i32 = 0; - _y: i32 = 1; func sum() => x + _y }\nenum Color { Red, Blue }\n"
+    var tree = parse(String(src))
+    var res = extractItems(0, tree, names, defs)
+    var items = res.0
+    var spans = res.1
+
+    ok!(names.lookup(items.moduleName) == strview("demo"))
+    ok!(items.imports.size() == 1)
+    ok!(items.imports.[0].spec == "stdlib/vector.cxy")
+    ok!(items.imports.[0].entities.size() == 1)
+    ok!(names.lookup(items.imports.[0].entities.[0].name) == strview("Vector"))
+
+    ok!(items.topItems.size() == 2)
+    var pt = &items.items.[<i32>items.topItems.[0]]
+    ok!(pt.kind == DefKind.Struct)
+    ok!(pt.isPub)
+    ok!(names.lookup(pt.name) == strview("Point"))
+    ok!(pt.members.size() == 3)
+
+    var f0 = &items.items.[<i32>pt.members.[0]]
+    ok!(f0.kind == DefKind.Field && f0.isPub && names.lookup(f0.name) == strview("x"))
+    var f1 = &items.items.[<i32>pt.members.[1]]
+    ok!(f1.kind == DefKind.Field && f1.isPrivate && !f1.isPub && names.lookup(f1.name) == strview("_y"))
+    var fn = &items.items.[<i32>pt.members.[2]]
+    ok!(fn.kind == DefKind.Func && fn.isPub && names.lookup(fn.name) == strview("sum"))
+
+    var sp = *spans.getDef(pt.defId)
+    ok!(tree.text().substr(sp.nameSpan.start, <i64>sp.nameSpan.len()) == strview("Point"))
+
+    var col = &items.items.[<i32>items.topItems.[1]]
+    ok!(col.kind == DefKind.Enum && !col.isPub && col.members.size() == 2)
+}
+
+test "ItemTree hash is invariant to whitespace and body edits (early cutoff)" {
+    var names = Interner()
+    var defs = DefTable()
+
+    var s1 = "module m\npub func add(a: i32, b: i32): i32 { return a + b }\n"
+    var s2 = "module m\n\n// comment added\npub func add(a: i32, b: i32): i32 {\n    var tmp = a * 2\n    return tmp + b\n}\n"
+    var s3 = "module m\npub func sub(a: i32, b: i32): i32 { return a + b }\n"
+
+    var r1 = extractItems(0, parse(String(s1)), names, defs)
+    var r2 = extractItems(0, parse(String(s2)), names, defs)
+    var r3 = extractItems(0, parse(String(s3)), names, defs)
+
+    ok!(r1.0.hash == r2.0.hash)
+    ok!(r1.0.hash != r3.0.hash)
+    // DefId of `add` stayed identical across the body edit
+    ok!(r1.0.items.[<i32>r1.0.topItems.[0]].defId == r2.0.items.[<i32>r2.0.topItems.[0]].defId)
+    // While spans updated to the new offset
+    var sp1 = *r1.1.getDef(r1.0.items.[<i32>r1.0.topItems.[0]].defId)
+    var sp2 = *r2.1.getDef(r2.0.items.[<i32>r2.0.topItems.[0]].defId)
+    ok!(sp1.nameSpan != sp2.nameSpan)
+}

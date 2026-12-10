@@ -1,0 +1,351 @@
+module vfs
+
+// Virtual File System: maps normalized paths to FileIds, tracks file contents,
+// durability, and disk fallback so in-memory edits and real files share one API.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { readAll, Stat, stat } from "stdlib/os.cxy"
+import "unistd.h" as unistd
+import { Durability, DepKey, QueryRuntime } from "./query.cxy"
+
+pub type FileId = u32
+pub const NO_FILE: FileId = 0xFFFFFFFF.u32
+
+// Lexical path normalization: collapses `.`, `..`, and duplicate `/`.
+pub func normalizePath(raw: strview): String {
+    var isAbs = raw.size() > 0 && raw.[0] == '/'
+    var parts = Vector[strview]()
+    var pos = 0.u64
+    while pos < raw.size() {
+        while pos < raw.size() && raw.[pos] == '/' {
+            pos += 1
+        }
+        if pos >= raw.size() {
+            break
+        }
+        var end = pos
+        while end < raw.size() && raw.[end] != '/' {
+            end += 1
+        }
+        var seg = raw.substr(pos, <i64>(end - pos))
+        pos = end
+        if seg == strview(".") {
+            continue
+        }
+        if seg == strview("..") {
+            if !parts.empty() && parts.[<i32>(parts.size() - 1)] != strview("..") {
+                parts.pop()
+            } else if !isAbs {
+                parts.push(seg)
+            }
+            continue
+        }
+        parts.push(seg)
+    }
+
+    var out = String()
+    if isAbs {
+        out << '/'
+    }
+    var i = 0.u64
+    while i < parts.size() {
+        if i > 0 {
+            out << '/'
+        }
+        out << parts.[<i32>i]
+        i += 1
+    }
+    if out.empty() {
+        out << (isAbs ? "/" : ".")
+    }
+    return &&out
+}
+
+pub func dirName(path: strview): strview {
+    var i = path.size()
+    while i > 0 {
+        i -= 1
+        if path.[i] == '/' {
+            if i == 0 {
+                return strview("/")
+            }
+            return path.substr(0, <i64>i)
+        }
+    }
+    return strview(".")
+}
+
+pub func joinPath(base: strview, rel: strview): String {
+    if rel.size() > 0 && rel.[0] == '/' {
+        return normalizePath(rel)
+    }
+    if base.empty() || base == strview(".") {
+        return normalizePath(rel)
+    }
+    var joined = String(base)
+    if base.[base.size() - 1] != '/' {
+        joined << '/'
+    }
+    joined << rel
+    return normalizePath(joined.view())
+}
+
+pub func isRegularFileOnDisk(path: strview): bool {
+    var owned = String(path)
+    var st = Stat{}
+    if stat(owned.str(), ptrof st) != 0 {
+        return false
+    }
+    // S_ISREG: (mode & S_IFMT) == S_IFREG (0100000)
+    return (<u32>st.st_mode & 0xF000.u32) == 0x8000.u32
+}
+
+struct FileEntry {
+    path: String
+    text: String
+    durability: Durability = Durability.Low
+    changedAt: u64 = 1
+    loaded: bool = false
+    inMemory: bool = false
+    exists: bool = false
+}
+
+pub class Vfs {
+    - _entries = Vector[FileEntry]();
+    - _byPath = HashMap[String, FileId]();
+    - _stdlibDir = String("");
+    - _packagesDir = String("");
+    - _configChangedAt: u64 = 1;
+
+    func `init`() {}
+
+    func setStdlibDir(rt: QueryRuntime, dir: strview): void {
+        _stdlibDir = normalizePath(dir)
+        _configChangedAt = rt.bumpRevision(Durability.High)
+    }
+
+    func setPackagesDir(rt: QueryRuntime, dir: strview): void {
+        _packagesDir = normalizePath(dir)
+        _configChangedAt = rt.bumpRevision(Durability.High)
+    }
+
+    @inline const func stdlibDir(): strview => _stdlibDir.view()
+    @inline const func packagesDir(): strview => _packagesDir.view()
+    @inline const func configChangedAt(): u64 => _configChangedAt
+
+    func internPath(rawPath: strview): FileId {
+        var norm = normalizePath(rawPath)
+        var found = _byPath.[norm]
+        if found {
+            return *found
+        }
+        var id = <FileId>_entries.size()
+        _byPath.insert(String(norm.view()), id)
+        _entries.push(FileEntry{
+            path: &&norm,
+            text: String(""),
+            durability: Durability.High,
+            changedAt: 1,
+            loaded: false,
+            inMemory: false,
+            exists: false
+        })
+        return id
+    }
+
+    func findPath(rawPath: strview): FileId? {
+        var norm = normalizePath(rawPath)
+        var found = _byPath.[norm]
+        if found {
+            return *found
+        }
+        return null
+    }
+
+    const func pathOf(id: FileId): strview {
+        if <u64>id >= _entries.size() {
+            return strview("")
+        }
+        return _entries.[<i32>id].path.view()
+    }
+
+    func defaultDurabilityFor(path: strview): Durability {
+        if !_stdlibDir.empty() && path.size() >= _stdlibDir.size() &&
+           path.substr(0, <i64>_stdlibDir.size()) == _stdlibDir.view() {
+            return Durability.High
+        }
+        if !_packagesDir.empty() && path.size() >= _packagesDir.size() &&
+           path.substr(0, <i64>_packagesDir.size()) == _packagesDir.view() {
+            return Durability.High
+        }
+        return Durability.Low
+    }
+
+    func setFileText(
+        rt: QueryRuntime,
+        rawPath: strview,
+        text: String,
+        dur: Durability = Durability.Low
+    ): FileId {
+        var id = internPath(rawPath)
+        setFileTextById(rt, id, &&text, dur)
+        return id
+    }
+
+    func setFileTextById(
+        rt: QueryRuntime,
+        id: FileId,
+        text: String,
+        dur: Durability = Durability.Low
+    ): void {
+        var rev = rt.bumpRevision(dur)
+        var cur = _entries.[<i32>id]
+        var p = String(cur.path.view())
+        _entries.[<i32>id] = FileEntry{
+            path: &&p,
+            text: &&text,
+            durability: dur,
+            changedAt: rev,
+            loaded: true,
+            inMemory: true,
+            exists: true
+        }
+    }
+
+    func removeFile(rt: QueryRuntime, rawPath: strview): void {
+        var idOpt = findPath(rawPath)
+        if !idOpt {
+            return
+        }
+        var id = *idOpt
+        var cur = _entries.[<i32>id]
+        var dur = cur.durability
+        var rev = rt.bumpRevision(dur)
+        var p = String(cur.path.view())
+        _entries.[<i32>id] = FileEntry{
+            path: &&p,
+            text: String(""),
+            durability: dur,
+            changedAt: rev,
+            loaded: true,
+            inMemory: false,
+            exists: false
+        }
+    }
+
+    func exists(id: FileId): bool {
+        if <u64>id >= _entries.size() {
+            return false
+        }
+        var cur = &_entries.[<i32>id]
+        if cur.inMemory {
+            return cur.exists
+        }
+        if cur.loaded {
+            return cur.exists
+        }
+        return isRegularFileOnDisk(cur.path.view())
+    }
+
+    func hasFileOnDiskOrVfs(rawPath: strview): FileId? {
+        var norm = normalizePath(rawPath)
+        var found = _byPath.[norm]
+        if found {
+            if exists(*found) {
+                return *found
+            }
+            return null
+        }
+        if isRegularFileOnDisk(norm.view()) {
+            return internPath(norm.view())
+        }
+        return null
+    }
+
+    func fileText(rt: QueryRuntime, id: FileId, qKind: u16): String? {
+        if <u64>id >= _entries.size() {
+            return null
+        }
+        var cur = _entries.[<i32>id]
+        if !cur.loaded {
+            var pathStr = String(cur.path.view())
+            var dur = defaultDurabilityFor(cur.path.view())
+            var loadedText = readAll(pathStr.str()) catch {
+                var p = String(cur.path.view())
+                _entries.[<i32>id] = FileEntry{
+                    path: &&p,
+                    text: String(""),
+                    durability: dur,
+                    changedAt: cur.changedAt,
+                    loaded: true,
+                    inMemory: false,
+                    exists: false
+                }
+                rt.recordDep(DepKey{queryKind: qKind, keyId: id}, dur)
+                return null
+            }
+            var p = String(cur.path.view())
+            _entries.[<i32>id] = FileEntry{
+                path: &&p,
+                text: &&loadedText,
+                durability: dur,
+                changedAt: cur.changedAt,
+                loaded: true,
+                inMemory: false,
+                exists: true
+            }
+        }
+        var refreshed = &_entries.[<i32>id]
+        rt.recordDep(DepKey{queryKind: qKind, keyId: id}, refreshed.durability)
+        if !refreshed.exists {
+            return null
+        }
+        return String(refreshed.text.view())
+    }
+
+    const func fileChangedAfter(id: FileId, sinceRev: u64): bool {
+        if <u64>id >= _entries.size() {
+            return true
+        }
+        return _entries.[<i32>id].changedAt > sinceRev
+    }
+}
+
+// ====================================================================== tests
+
+test "normalizePath, dirName, joinPath" {
+    ok!(normalizePath(strview("/a/b/../c/./d.cxy")) == "/a/c/d.cxy")
+    ok!(normalizePath(strview("a//b/./c/../d.cxy")) == "a/b/d.cxy")
+    ok!(normalizePath(strview("./foo.cxy")) == "foo.cxy")
+    ok!(dirName(strview("/a/b/c.cxy")) == strview("/a/b"))
+    ok!(dirName(strview("foo.cxy")) == strview("."))
+    ok!(joinPath(strview("/a/b"), strview("../c.cxy")) == "/a/c.cxy")
+    ok!(joinPath(strview("/a/b"), strview("/x/y.cxy")) == "/x/y.cxy")
+}
+
+test "Vfs tracks in-memory edits and disk fallback" {
+    var rt = QueryRuntime()
+    var vfs = Vfs()
+    var id1 = vfs.setFileText(rt, strview("/proj/a/../main.cxy"), String("func main() {}"), Durability.Low)
+    var id2 = vfs.internPath(strview("/proj/main.cxy"))
+    ok!(id1 == id2)
+    ok!(vfs.exists(id1))
+    var t1 = *vfs.fileText(rt, id1, 1)
+    ok!(t1 == "func main() {}")
+    ok!(!vfs.fileChangedAfter(id1, rt.revision()))
+
+    var beforeRev = rt.revision()
+    vfs.setFileTextById(rt, id1, String("func main() { return }"), Durability.Low)
+    ok!(vfs.fileChangedAfter(id1, beforeRev))
+    var t2 = *vfs.fileText(rt, id1, 1)
+    ok!(t2 == "func main() { return }")
+
+    // Disk fallback on a real file in this repo
+    var diskId = vfs.hasFileOnDiskOrVfs(strview("src/base/text.cxy"))
+    ok!(diskId)
+    var diskText = vfs.fileText(rt, *diskId, 1)
+    ok!(diskText)
+    var diskStr = *diskText
+    ok!(diskStr.view().contains(strview("TextRange")))
+}

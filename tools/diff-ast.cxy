@@ -1,0 +1,1870 @@
+// Differential AST checker (P1): compares cxy-cxy's parsed typed AST
+// against stage0 (`cxy dev --last-stage=Parse --dump-ast=YAML`).
+//
+// Usage: diff-ast <file.cxy>...
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { readAll, execvp, setNonblocking } from "stdlib/os.cxy"
+import "unistd.h" as unistd
+import { SyntaxKind, isPrimitiveType } from "../src/syntax/kinds.cxy"
+import { parse } from "../src/syntax/grammar.cxy"
+import {
+    SyntaxNode, SourceFile, Item, Member, Stmt, Expr, TypeNode,
+    ModuleDecl, ImportDecl, ImportEntity, FuncDecl, StructDecl, ClassDecl,
+    InterfaceDecl, EnumDecl, EnumOption, FieldDecl, TypeAlias, VarDecl,
+    MacroDecl, ExceptionDecl, DefineDecl, DefineName, Param, GenericParam,
+    RetType, InheritanceList, BlockStmt, ExprStmt, IfStmt, ForStmt, WhileStmt,
+    SwitchStmt, MatchStmt, CaseClause, DeferStmt, ReturnStmt, RaiseStmt,
+    YieldStmt, AsmStmt, AsmOperand, Literal, SuffixExpr, TypedExpr, FStringExpr,
+    PathExpr, PathSegment, ModulePathExpr, ParenExpr, TupleExpr, ArrayExpr,
+    StructExpr, FieldInit, PrefixExpr, PostfixExpr, BinaryExpr, AssignExpr,
+    TernaryExpr, CastExpr, MemberExpr, ImplicitMemberExpr, IndexExpr, CallExpr,
+    SpreadExpr, MacroCallExpr, PluginActionExpr, ClosureExpr, Capture,
+    CatchExpr, RangeExpr, SymbolExpr, DefinedExpr, LaunchExpr, AsyncExpr,
+    AsyncTaskExpr, IteratorExpr, SubstituteExpr, TypeinfoExpr, XformExpr,
+    CopyExpr, AttributedExpr, PrimitiveType, PathType, TupleType, ArrayType,
+    FuncType, PointerType, ReferenceType, OptionalType, ResultType, UnionType,
+    WeakType, XformType, ConstType, ExprMember, ComptimeBlockMember,
+    ComptimeIf, ComptimeFor, ComptimeWhile, ComptimeBlock
+} from "../src/syntax/ast.cxy"
+
+// ====================================================================== minimal YAML tree for stage0 --dump-ast=YAML
+
+enum YValKind : u8 {
+    Map,
+    List,
+    Scalar,
+    Empty
+}
+
+struct YField {
+    key: String
+    val: u32
+}
+
+struct YNode {
+    kind: YValKind = YValKind.Empty
+    tag: String = String("")
+    scalar: String = String("")
+    fields: Vector[YField] = Vector[YField]()
+    items: Vector[u32] = Vector[u32]()
+}
+
+class YTree {
+    - _nodes = Vector[YNode]();
+
+    func `init`() {}
+
+    func alloc(n: YNode): u32 {
+        var id = <u32>_nodes.size()
+        _nodes.push(&&n)
+        return id
+    }
+
+    func node(id: u32): &const YNode => &_nodes.[<i32>id]
+
+    func addField(id: u32, key: String, val: u32): void {
+        var cur = _nodes.[<i32>id]
+        var fs = cur.fields
+        fs.push(YField{key: &&key, val: val})
+    }
+
+    func addItem(id: u32, item: u32): void {
+        var cur = _nodes.[<i32>id]
+        var its = cur.items
+        its.push(item)
+    }
+
+    func setKind(id: u32, k: YValKind): void {
+        var cur = _nodes.[<i32>id]
+        _nodes.[<i32>id] = YNode{
+            kind: k,
+            tag: String(cur.tag.view()),
+            scalar: String(cur.scalar.view()),
+            fields: cur.fields,
+            items: cur.items
+        }
+    }
+
+    func setTag(id: u32, t: String): void {
+        var cur = _nodes.[<i32>id]
+        _nodes.[<i32>id] = YNode{
+            kind: cur.kind,
+            tag: &&t,
+            scalar: String(cur.scalar.view()),
+            fields: cur.fields,
+            items: cur.items
+        }
+    }
+
+    func field(id: u32, key: strview): u32? {
+        var n = &_nodes.[<i32>id]
+        for (const f, _: n.fields) {
+            if f.key.view() == key {
+                return f.val
+            }
+        }
+        return null
+    }
+}
+
+struct YLine {
+    indent: u32
+    isDash: bool
+    key: String
+    hasColon: bool
+    val: String
+}
+
+func stripQuotes(s: strview): String {
+    if s.size() >= 2 && s.[0] == '"' && s.[s.size() - 1] == '"' {
+        return String(s.substr(1, <i64>(s.size() - 2)))
+    }
+    if s.size() >= 2 && s.[0] == '\'' && s.[s.size() - 1] == '\'' {
+        return String(s.substr(1, <i64>(s.size() - 2)))
+    }
+    return String(s)
+}
+
+func parseYamlLine(raw: strview): YLine? {
+    var indent = 0.u32
+    var pos = 0.u64
+    while pos < raw.size() && raw.[pos] == ' ' {
+        indent += 1
+        pos += 1
+    }
+    if pos >= raw.size() {
+        return null
+    }
+    var isDash = false
+    if raw.[pos] == '-' && (pos + 1 >= raw.size() || raw.[pos + 1] == ' ') {
+        isDash = true
+        pos += 1
+        if pos < raw.size() && raw.[pos] == ' ' {
+            pos += 1
+        }
+    }
+    var rest = raw.substr(pos, <i64>(raw.size() - pos))
+    // Find key: val (not inside quotes)
+    var inQuote = '\0'
+    var colonAt = 0.u64
+    var foundColon = false
+    var i = 0.u64
+    while i < rest.size() {
+        var c = rest.[i]
+        if inQuote != '\0' {
+            if c == '\\' { i += 2; continue }
+            if c == inQuote { inQuote = '\0' }
+        } else {
+            if c == '"' || c == '\'' { inQuote = c }
+            else if c == ':' && (i + 1 >= rest.size() || rest.[i + 1] == ' ') {
+                colonAt = i
+                foundColon = true
+                break
+            }
+        }
+        i += 1
+    }
+    if foundColon {
+        var key = String(rest.substr(0, <i64>colonAt))
+        var vPos = colonAt + 1
+        while vPos < rest.size() && rest.[vPos] == ' ' {
+            vPos += 1
+        }
+        var val = stripQuotes(rest.substr(vPos, <i64>(rest.size() - vPos)))
+        return YLine{indent: indent, isDash: isDash, key: &&key, hasColon: true, val: &&val}
+    }
+    return YLine{indent: indent, isDash: isDash, key: String(""), hasColon: false, val: stripQuotes(rest)}
+}
+
+func isClosedSingleQuote(s: strview): bool {
+    var inSQ = false
+    var inDQ = false
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if inDQ {
+            if c == '\\' { i += 2; continue }
+            if c == '"' { inDQ = false }
+        } else if inSQ {
+            if c == '\'' {
+                if i + 1 < s.size() && s.[i + 1] == '\'' {
+                    i += 2
+                    continue
+                }
+                inSQ = false
+            }
+        } else {
+            if c == '"' {
+                inDQ = true
+            } else if c == '\'' {
+                // Only count opening single quote at value start (after ": " or "- ")
+                if i >= 2 && s.[i - 1] == ' ' && (s.[i - 2] == ':' || s.[i - 2] == '-') {
+                    inSQ = true
+                }
+            }
+        }
+        i += 1
+    }
+    return !inSQ
+}
+
+func tokenizeYamlLines(src: strview): Vector[YLine] {
+    var out = Vector[YLine]()
+    var pos = 0.u64
+    while pos < src.size() {
+        var end = pos
+        while end < src.size() && src.[end] != '\n' {
+            end += 1
+        }
+        var buf = String(src.substr(pos, <i64>(end - pos)))
+        pos = end + 1
+        while !isClosedSingleQuote(buf.view()) && pos < src.size() {
+            var nextEnd = pos
+            while nextEnd < src.size() && src.[nextEnd] != '\n' {
+                nextEnd += 1
+            }
+            buf << '\n' << src.substr(pos, <i64>(nextEnd - pos))
+            pos = nextEnd + 1
+        }
+        var line = buf.view()
+        if line.size() > 0 && line.[line.size() - 1] == '\r' {
+            line = line.substr(0, <i64>(line.size() - 1))
+        }
+        if line == strview("---") || line == strview("...") {
+            continue
+        }
+        var parsed = parseYamlLine(line)
+        if parsed {
+            out.push(*parsed)
+        }
+    }
+    return &&out
+}
+
+class YParser {
+    - _yt = YTree();
+    - _lines: Vector[YLine];
+    - _pos: u64 = 0;
+
+    func `init`(lines: Vector[YLine]) {
+        _lines = &&lines
+    }
+
+    func parse(): (YTree, u32) {
+        var rootTag = String("")
+        if _pos < _lines.size() && _lines.[0].hasColon && _lines.[0].val.empty() {
+            rootTag = String(_lines.[0].key.view())
+            _pos = 1
+        }
+        var root = parseMap(0, &&rootTag)
+        return (&&_yt, root)
+    }
+
+    - func parseMap(baseIndent: u32, initialTag: String): u32 {
+        var id = _yt.alloc(YNode{kind: YValKind.Map, tag: &&initialTag})
+        while _pos < _lines.size() {
+            var ln = &_lines.[<i32>_pos]
+            if ln.indent < baseIndent || ln.isDash {
+                break
+            }
+            if ln.indent > baseIndent {
+                _pos += 1
+                continue
+            }
+            if !ln.hasColon {
+                _pos += 1
+                continue
+            }
+            var key = String(ln.key.view())
+            var val = String(ln.val.view())
+            _pos += 1
+            if !val.empty() {
+                var sId = _yt.alloc(YNode{kind: YValKind.Scalar, scalar: &&val})
+                _yt.addField(id, &&key, sId)
+                continue
+            }
+            if _pos < _lines.size() {
+                var nxt = &_lines.[<i32>_pos]
+                if nxt.isDash && nxt.indent >= baseIndent {
+                    var listId = parseList(nxt.indent)
+                    _yt.addField(id, &&key, listId)
+                    continue
+                }
+                if nxt.indent > baseIndent {
+                    var childTag = String("")
+                    if nxt.hasColon && nxt.val.empty() {
+                        childTag = String(nxt.key.view())
+                        var childIndent = nxt.indent
+                        _pos += 1
+                        var childId = parseMap(childIndent, &&childTag)
+                        _yt.addField(id, &&key, childId)
+                    } else {
+                        var childId = parseMap(nxt.indent, String(""))
+                        _yt.addField(id, &&key, childId)
+                    }
+                    continue
+                }
+            }
+            if _yt.node(id).tag.empty() {
+                _yt.setTag(id, &&key)
+            } else {
+                var emptyId = _yt.alloc(YNode{kind: YValKind.Empty})
+                _yt.addField(id, &&key, emptyId)
+            }
+        }
+        return id
+    }
+
+    - func parseList(baseIndent: u32): u32 {
+        var id = _yt.alloc(YNode{kind: YValKind.List})
+        while _pos < _lines.size() {
+            var ln = &_lines.[<i32>_pos]
+            if ln.indent != baseIndent || !ln.isDash {
+                break
+            }
+            _pos += 1
+            if ln.hasColon && ln.val.empty() {
+                var itemTag = String(ln.key.view())
+                var itemId = parseMap(baseIndent + 2, &&itemTag)
+                _yt.addItem(id, itemId)
+            } else if ln.hasColon {
+                var itemId = _yt.alloc(YNode{kind: YValKind.Map})
+                var sId = _yt.alloc(YNode{kind: YValKind.Scalar, scalar: String(ln.val.view())})
+                _yt.addField(itemId, String(ln.key.view()), sId)
+                var extraId = parseMap(baseIndent + 2, String(""))
+                for (const f, _: _yt.node(extraId).fields) {
+                    _yt.addField(itemId, String(f.key.view()), f.val)
+                }
+                _yt.addItem(id, itemId)
+            } else {
+                var itemId = _yt.alloc(YNode{kind: YValKind.Scalar, scalar: String(ln.val.view())})
+                _yt.addItem(id, itemId)
+            }
+        }
+        return id
+    }
+}
+
+func parseStage0Yaml(src: strview): (YTree, u32) {
+    var lines = tokenizeYamlLines(src)
+    var yp = YParser(&&lines)
+    return yp.parse()
+}
+
+// ====================================================================== canonicalization
+
+// Map stage0 UnaryOp integer (when --with-named-enums is enabled) to symbol
+var UNARY_OP_MAP = initUnaryOpMap()
+
+func initUnaryOpMap(): HashMap[strview, strview] {
+    var m = HashMap[strview, strview]()
+    m.insert(strview("23"), strview("--"))
+    m.insert(strview("24"), strview("++"))
+    m.insert(strview("25"), strview("-"))
+    m.insert(strview("26"), strview("+"))
+    m.insert(strview("27"), strview("*"))
+    m.insert(strview("28"), strview("!"))
+    m.insert(strview("29"), strview("~"))
+    m.insert(strview("30"), strview("&"))
+    m.insert(strview("31"), strview("&&"))
+    m.insert(strview("32"), strview("..."))
+    m.insert(strview("33"), strview("await"))
+    m.insert(strview("34"), strview("delete"))
+    m.insert(strview("35"), strview("ptrof"))
+    m.insert(strview("36"), strview("post--"))
+    m.insert(strview("37"), strview("post++"))
+    return &&m
+}
+
+func stage0UnaryOpStr(s: strview): strview {
+    var found = UNARY_OP_MAP.[s]
+    if found { return @copy *found }
+    return s
+}
+
+// Map stage0 overload name ("op__eq", "op__init", etc.) -> raw operator ("==", "init", etc.)
+var OVERLOAD_NAME_MAP = initOverloadNameMap()
+
+func initOverloadNameMap(): HashMap[strview, strview] {
+    var m = HashMap[strview, strview]()
+    m.insert(strview("op__eq"), strview("=="))
+    m.insert(strview("op__neq"), strview("!="))
+    m.insert(strview("op__lt"), strview("<"))
+    m.insert(strview("op__leq"), strview("<="))
+    m.insert(strview("op__gt"), strview(">"))
+    m.insert(strview("op__geq"), strview(">="))
+    m.insert(strview("op__add"), strview("+"))
+    m.insert(strview("op__sub"), strview("-"))
+    m.insert(strview("op__mul"), strview("*"))
+    m.insert(strview("op__div"), strview("/"))
+    m.insert(strview("op__rem"), strview("%"))
+    m.insert(strview("op__and"), strview("&"))
+    m.insert(strview("op__or"), strview("|"))
+    m.insert(strview("op__xor"), strview("^"))
+    m.insert(strview("op__lshift"), strview("<<"))
+    m.insert(strview("op__rshift"), strview(">>"))
+    m.insert(strview("op__lnot"), strview("!"))
+    m.insert(strview("op__bnot"), strview("~"))
+    m.insert(strview("op__deref"), strview("*"))
+    m.insert(strview("op__idx"), strview("[]"))
+    m.insert(strview("op__idx_assign"), strview("[]="))
+    m.insert(strview("op__slice"), strview("[..]"))
+    m.insert(strview("op__call"), strview("()"))
+    m.insert(strview("op__str"), strview("str"))
+    m.insert(strview("op__init"), strview("init"))
+    m.insert(strview("op__deinit"), strview("deinit"))
+    m.insert(strview("op__copy"), strview("copy"))
+    m.insert(strview("op__hash"), strview("hash"))
+    m.insert(strview("op__redirect"), strview("&."))
+    m.insert(strview("op__cast"), strview("as"))
+    m.insert(strview("op__range"), strview(".."))
+    m.insert(strview("op__truthy"), strview("!!"))
+    return &&m
+}
+
+func normalizeOverloadName(name: strview): strview {
+    var found = OVERLOAD_NAME_MAP.[name]
+    if found { return @copy *found }
+    return name
+}
+
+func stripBackticks(s: strview): String {
+    if s.size() >= 2 && s.[0] == '`' && s.[s.size() - 1] == '`' {
+        return String(s.substr(1, <i64>(s.size() - 2)))
+    }
+    return String(s)
+}
+
+// ---- Stage0 YAML -> canonical S-expression
+
+func yScalar(yt: YTree, id: u32, key: strview): String {
+    var f = yt.field(id, key)
+    if !f { return String("") }
+    return String(yt.node(*f).scalar.view())
+}
+
+func canonStage0(yt: YTree, id: u32): String {
+    var n = yt.node(id)
+    var tag = n.tag.view()
+
+    if tag == strview("GenericDecl") {
+        var declId = yt.field(id, strview("decl"))
+        if declId { return canonStage0(yt, *declId) }
+        return String("(GenericDecl)")
+    }
+    if tag == strview("ModuleDecl") {
+        var nm = yScalar(yt, id, strview("name"))
+        return f"(Module {nm})"
+    }
+    if tag == strview("FuncDecl") {
+        var rawName = yScalar(yt, id, strview("name"))
+        if rawName.view().size() >= 9 && rawName.view().substr(0, 9) == strview("$comptime") {
+            return String("(ComptimeBlock)")
+        }
+        var name = normalizeOverloadName(rawName.view())
+        var out = String("(Func ")
+        out << name << " ("
+        var ps = yt.field(id, strview("params"))
+        if ps {
+            for (const p, i: yt.node(*ps).items) {
+                if i > 0 { out << " " }
+                var pName = yScalar(yt, p, strview("name"))
+                var pt = yt.field(p, strview("paramType"))
+                var def = yt.field(p, strview("default"))
+                out << "(Param "
+                if pName.view().size() >= 2 && pName.view().substr(0, 1) == strview("_") {
+                    var allDigits = true
+                    var pi = 1.u64
+                    while pi < pName.size() {
+                        var ch = pName.view().[pi]
+                        if ch < '0' || ch > '9' { allDigits = false; break }
+                        pi += 1
+                    }
+                    out << (allDigits ? strview("_") : pName.view())
+                } else {
+                    out << pName
+                }
+                if pt { out << " " << canonStage0(yt, *pt) }
+                if def { out << " " << canonStage0(yt, *def) }
+                out << ")"
+            }
+        }
+        out << ")"
+        var ret = yt.field(id, strview("ret"))
+        if ret { out << " " << canonStage0(yt, *ret) }
+        var body = yt.field(id, strview("body"))
+        if body { out << " " << canonStage0(yt, *body) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("FuncParamDecl") {
+        var out = String("(Param ")
+        out << yScalar(yt, id, strview("name"))
+        var pt = yt.field(id, strview("paramType"))
+        if pt { out << " " << canonStage0(yt, *pt) }
+        var def = yt.field(id, strview("default"))
+        if def { out << " " << canonStage0(yt, *def) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("StructDecl") || tag == strview("ClassDecl") || tag == strview("InterfaceDecl") {
+        var out = String("(")
+        if tag == strview("StructDecl") { out << "Struct " }
+        else if tag == strview("ClassDecl") { out << "Class " }
+        else { out << "Interface " }
+        out << yScalar(yt, id, strview("name"))
+        var ms = yt.field(id, strview("members"))
+        if ms {
+            for (const m, _: yt.node(*ms).items) {
+                out << " " << canonStage0(yt, m)
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("FieldDecl") {
+        var out = String("(Field ")
+        out << yScalar(yt, id, strview("name"))
+        var ty = yt.field(id, strview("type"))
+        if ty { out << " " << canonStage0(yt, *ty) }
+        var v = yt.field(id, strview("value"))
+        if v { out << " " << canonStage0(yt, *v) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("EnumDecl") {
+        var out = String("(Enum ")
+        out << yScalar(yt, id, strview("name"))
+        var b = yt.field(id, strview("base"))
+        if b { out << " " << canonStage0(yt, *b) }
+        var opts = yt.field(id, strview("options"))
+        if opts {
+            for (const o, _: yt.node(*opts).items) {
+                out << " " << canonStage0(yt, o)
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("EnumOptionDecl") {
+        var out = String("(EnumOpt ")
+        out << yScalar(yt, id, strview("name"))
+        var v = yt.field(id, strview("value"))
+        if v { out << " " << canonStage0(yt, *v) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("TypeDecl") {
+        var out = String("(TypeAlias ")
+        out << yScalar(yt, id, strview("name"))
+        var a = yt.field(id, strview("aliased"))
+        if a { out << " " << canonStage0(yt, *a) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("VarDecl") {
+        var out = String("(Var")
+        var ns = yt.field(id, strview("names"))
+        if ns {
+            for (const nm, _: yt.node(*ns).items) {
+                out << " " << yScalar(yt, nm, strview("value"))
+            }
+        }
+        var vt = yt.field(id, strview("varType"))
+        if vt { out << " " << canonStage0(yt, *vt) }
+        var init = yt.field(id, strview("init"))
+        if init { out << " " << canonStage0(yt, *init) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("BlockStmt") {
+        var out = String("(Block")
+        var stmts = yt.field(id, strview("stmts"))
+        if stmts {
+            for (const s, _: yt.node(*stmts).items) {
+                out << " " << canonStage0(yt, s)
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("ExprStmt") {
+        var e = yt.field(id, strview("expr"))
+        if e { return f"(ExprStmt {canonStage0(yt, *e)})" }
+        return String("(ExprStmt)")
+    }
+    if tag == strview("ReturnStmt") {
+        var e = yt.field(id, strview("expr"))
+        if e { return f"(Return {canonStage0(yt, *e)})" }
+        return String("(Return)")
+    }
+    if tag == strview("DeferStmt") {
+        var e = yt.field(id, strview("expr"))
+        if e { return f"(Defer {canonStage0(yt, *e)})" }
+        return String("(Defer)")
+    }
+    if tag == strview("BreakStmt") { return String("(Break)") }
+    if tag == strview("ContinueStmt") { return String("(Continue)") }
+    if tag == strview("IfStmt") || tag == strview("TernaryExpr") {
+        var pfx = tag == strview("IfStmt") ? "If" : "Ternary"
+        var out = String("(")
+        out << pfx
+        var c = yt.field(id, strview("cond"))
+        if c { out << " " << canonStage0(yt, *c) }
+        var b = yt.field(id, strview("body"))
+        if b { out << " " << canonStage0(yt, *b) }
+        var o = yt.field(id, strview("otherwise"))
+        if o { out << " " << canonStage0(yt, *o) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("WhileStmt") {
+        var out = String("(While")
+        var c = yt.field(id, strview("cond"))
+        if c {
+            // Stage0 synthesizes `BoolLit(true)` for `while { ... }`
+            var cn = yt.node(*c)
+            if cn.tag.view() != strview("BoolLit") {
+                out << " " << canonStage0(yt, *c)
+            } else {
+                out << " " << canonStage0(yt, *c)
+            }
+        }
+        var b = yt.field(id, strview("body"))
+        if b { out << " " << canonStage0(yt, *b) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("ForStmt") {
+        var out = String("(For")
+        var r = yt.field(id, strview("range"))
+        if r { out << " " << canonStage0(yt, *r) }
+        var b = yt.field(id, strview("body"))
+        if b { out << " " << canonStage0(yt, *b) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("SwitchStmt") {
+        var out = String("(Switch")
+        var c = yt.field(id, strview("cond"))
+        if c { out << " " << canonStage0(yt, *c) }
+        var cs = yt.field(id, strview("cases"))
+        if cs {
+            for (const ca, _: yt.node(*cs).items) {
+                out << " " << canonStage0(yt, ca)
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("CaseStmt") {
+        var out = String("(Case")
+        var m = yt.field(id, strview("match"))
+        if m { out << " " << canonStage0(yt, *m) }
+        var b = yt.field(id, strview("body"))
+        if b {
+            for (const s, _: yt.node(*b).items) {
+                out << " " << canonStage0(yt, s)
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("BinaryExpr") {
+        var op = yScalar(yt, id, strview("op"))
+        var lhs = yt.field(id, strview("lhs"))
+        var rhs = yt.field(id, strview("rhs"))
+        var out = String("(Bin ")
+        out << op
+        if lhs { out << " " << canonStage0(yt, *lhs) }
+        if rhs { out << " " << canonStage0(yt, *rhs) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("AssignExpr") {
+        var lhs = yt.field(id, strview("lhs"))
+        var rhs = yt.field(id, strview("rhs"))
+        var out = String("(Assign")
+        if lhs { out << " " << canonStage0(yt, *lhs) }
+        if rhs { out << " " << canonStage0(yt, *rhs) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("UnaryExpr") || tag == strview("ReferenceOf") || tag == strview("PointerOf") {
+        var rawOp = yScalar(yt, id, strview("op"))
+        var op = stage0UnaryOpStr(rawOp.view())
+        var lhs = yt.field(id, strview("lhs"))
+        if lhs { return f"(Unary {op} {canonStage0(yt, *lhs)})" }
+        return f"(Unary {op})"
+    }
+    if tag == strview("GroupExpr") {
+        var e = yt.field(id, strview("expr"))
+        if e { return canonStage0(yt, *e) }
+        return String("(Group)")
+    }
+    if tag == strview("SpreadExpr") {
+        var e = yt.field(id, strview("expr"))
+        if e { return f"(Spread {canonStage0(yt, *e)})" }
+        return String("(Spread)")
+    }
+    if tag == strview("CastExpr") {
+        var exp = yt.field(id, strview("exp"))
+        var to = yt.field(id, strview("to"))
+        var out = String("(Cast")
+        if exp { out << " " << canonStage0(yt, *exp) }
+        if to { out << " " << canonStage0(yt, *to) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("TypedExpr") {
+        var exp = yt.field(id, strview("expr"))
+        var ty = yt.field(id, strview("teType"))
+        var out = String("(Typed")
+        if exp { out << " " << canonStage0(yt, *exp) }
+        if ty { out << " " << canonStage0(yt, *ty) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("CallExpr") || tag == strview("MacroCallExpr") {
+        var pfx = tag == strview("MacroCallExpr") ? "MacroCall" : "Call"
+        var out = String("(")
+        out << pfx
+        var callee = yt.field(id, strview("callee"))
+        if callee { out << " " << canonStage0(yt, *callee) }
+        var args = yt.field(id, strview("args"))
+        if args {
+            for (const a, _: yt.node(*args).items) {
+                out << " " << canonStage0(yt, a)
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("MemberExpr") {
+        var out = String("(Member")
+        var t = yt.field(id, strview("target"))
+        if t { out << " " << canonStage0(yt, *t) }
+        var m = yt.field(id, strview("member"))
+        if m { out << " " << canonStage0(yt, *m) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("IndexExpr") {
+        var out = String("(Index")
+        var t = yt.field(id, strview("target"))
+        if t { out << " " << canonStage0(yt, *t) }
+        var idx = yt.field(id, strview("index"))
+        if idx { out << " " << canonStage0(yt, *idx) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("SliceExpr") {
+        var out = String("(Slice")
+        var t = yt.field(id, strview("target"))
+        if t { out << " " << canonStage0(yt, *t) }
+        var r = yt.field(id, strview("range"))
+        if r { out << " " << canonStage0(yt, *r) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("Asm") { return String("(AsmStmt)") }
+    if tag == strview("Launch") { return String("(LaunchExpr)") }
+    if tag == strview("RangeExpr") {
+        var out = String("(Range")
+        var s = yt.field(id, strview("start"))
+        if s { out << " " << canonStage0(yt, *s) }
+        var e = yt.field(id, strview("end"))
+        if e { out << " " << canonStage0(yt, *e) }
+        var st = yt.field(id, strview("step"))
+        if st { out << " " << canonStage0(yt, *st) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("CatchExpr") {
+        var out = String("(Catch")
+        var e = yt.field(id, strview("expr"))
+        if e { out << " " << canonStage0(yt, *e) }
+        var b = yt.field(id, strview("body"))
+        if b { out << " " << canonStage0(yt, *b) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("ClosureExpr") {
+        var out = String("(Closure (")
+        var ps = yt.field(id, strview("params"))
+        if ps {
+            for (const p, i: yt.node(*ps).items) {
+                if i > 0 { out << " " }
+                out << canonStage0(yt, p)
+            }
+        }
+        out << ")"
+        var ret = yt.field(id, strview("ret"))
+        if ret { out << " " << canonStage0(yt, *ret) }
+        var body = yt.field(id, strview("body"))
+        if body { out << " " << canonStage0(yt, *body) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("StructExpr") {
+        var out = String("(StructExpr")
+        var left = yt.field(id, strview("left"))
+        if left { out << " " << canonStage0(yt, *left) }
+        var ms = yt.field(id, strview("members"))
+        if ms {
+            for (const f, _: yt.node(*ms).items) {
+                out << " " << canonStage0(yt, f)
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("FieldExpr") {
+        var out = String("(FieldInit ")
+        out << yScalar(yt, id, strview("name"))
+        var v = yt.field(id, strview("value"))
+        if v { out << " " << canonStage0(yt, *v) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("ArrayExpr") {
+        var out = String("(Array")
+        var es = yt.field(id, strview("elements"))
+        if es {
+            for (const e, _: yt.node(*es).items) {
+                out << " " << canonStage0(yt, e)
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("TupleExpr") || tag == strview("TupleType") {
+        var pfx = tag == strview("TupleExpr") ? "Tuple" : "TupleType"
+        var out = String("(")
+        out << pfx
+        var ms = yt.field(id, strview("members"))
+        if ms {
+            for (const e, _: yt.node(*ms).items) {
+                out << " " << canonStage0(yt, e)
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("Path") {
+        var out = String("(Path")
+        var es = yt.field(id, strview("elements"))
+        if es {
+            for (const e, _: yt.node(*es).items) {
+                out << " " << yScalar(yt, e, strview("name"))
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("IntegerLit") { return String("(Lit int)") }
+    if tag == strview("FloatLit") { return String("(Lit float)") }
+    if tag == strview("CharLit") { return String("(Lit char)") }
+    if tag == strview("StringLit") { return String("(Lit string)") }
+    if tag == strview("BoolLit") { return String("(Lit bool)") }
+    if tag == strview("NullLit") { return String("(Lit null)") }
+    if tag == strview("StringExpr") {
+        var out = String("(FString")
+        var ps = yt.field(id, strview("parts"))
+        if ps {
+            for (const p, _: yt.node(*ps).items) {
+                if yt.node(p).tag.view() != strview("StringLit") {
+                    out << " " << canonStage0(yt, p)
+                }
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("PrimitiveType") {
+        var nm = yScalar(yt, id, strview("name"))
+        return f"(Prim {nm})"
+    }
+    if tag == strview("VoidType") { return String("(Prim void)") }
+    if tag == strview("StringType") { return String("(Prim string)") }
+    if tag == strview("AutoType") { return String("(Prim auto)") }
+    if tag == strview("OptionalType") {
+        var t = yt.field(id, strview("optType"))
+        if t { return f"(Opt {canonStage0(yt, *t)})" }
+        return String("(Opt)")
+    }
+    if tag == strview("PointerType") {
+        var t = yt.field(id, strview("pointed"))
+        if t { return f"(Ptr {canonStage0(yt, *t)})" }
+        return String("(Ptr)")
+    }
+    if tag == strview("ReferenceType") {
+        var t = yt.field(id, strview("referred"))
+        if t { return f"(Ref {canonStage0(yt, *t)})" }
+        return String("(Ref)")
+    }
+    if tag == strview("ArrayType") {
+        var out = String("(ArrayType")
+        var e = yt.field(id, strview("element"))
+        if e { out << " " << canonStage0(yt, *e) }
+        var d = yt.field(id, strview("dim"))
+        if d { out << " " << canonStage0(yt, *d) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("FuncType") {
+        var out = String("(FuncType (")
+        var ps = yt.field(id, strview("params"))
+        if ps {
+            for (const p, i: yt.node(*ps).items) {
+                if i > 0 { out << " " }
+                var pt = yt.field(p, strview("paramType"))
+                var def = yt.field(p, strview("default"))
+                out << "(Param"
+                if pt { out << " " << canonStage0(yt, *pt) }
+                if def { out << " " << canonStage0(yt, *def) }
+                out << ")"
+            }
+        }
+        out << ")"
+        var ret = yt.field(id, strview("ret"))
+        if ret { out << " " << canonStage0(yt, *ret) }
+        out << ")"
+        return &&out
+    }
+    if tag == strview("Identifier") {
+        var val = yScalar(yt, id, strview("value"))
+        return f"(Path {val})"
+    }
+    if tag == strview("BackendCall") {
+        var args = yt.field(id, strview("args"))
+        if args && yt.node(*args).items.size() == 1 {
+            return f"(Copy {canonStage0(yt, yt.node(*args).items.[0])})"
+        }
+        return String("(BackendCall)")
+    }
+    if tag == strview("UnionDecl") {
+        var out = String("(Union")
+        var ms = yt.field(id, strview("members"))
+        if ms {
+            for (const m, _: yt.node(*ms).items) {
+                out << " " << canonStage0(yt, m)
+            }
+        }
+        out << ")"
+        return &&out
+    }
+    return f"({tag})"
+}
+
+// ---- cxy-cxy AST -> canonical S-expression
+
+class CxyCanon {
+    func `init`() {}
+
+    func canonExpr(e: Expr): String {
+    switch (e.kind()) {
+        case SyntaxKind.ParenExpr => {
+            var p = *e.to[ParenExpr]()
+            if p.expr() { return canonExpr(*p.expr()) }
+            return String("(Group)")
+        }
+        case SyntaxKind.AttributedExpr => {
+            var a = *e.to[AttributedExpr]()
+            if a.expr() { return canonExpr(*a.expr()) }
+            return String("(Attr)")
+        }
+        case SyntaxKind.BinaryExpr => {
+            var b = *e.to[BinaryExpr]()
+            var op = b.op() ? (*b.op()).text() : strview("")
+            // `a..` inside slice `v.[a..]`
+            if op == strview("..") && !b.rhs() {
+                var out = String("(Range")
+                if b.lhs() { out << " " << canonExpr(*b.lhs()) }
+                out << ")"
+                return &&out
+            }
+            var out = String("(Bin ")
+            out << op
+            if b.lhs() { out << " " << canonExpr(*b.lhs()) }
+            if b.rhs() { out << " " << canonExpr(*b.rhs()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.AssignExpr => {
+            var a = *e.to[AssignExpr]()
+            var out = String("(Assign")
+            if a.lhs() { out << " " << canonExpr(*a.lhs()) }
+            if a.rhs() { out << " " << canonExpr(*a.rhs()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.PrefixExpr => {
+            var p = *e.to[PrefixExpr]()
+            var op = p.op() ? (*p.op()).text() : strview("")
+            if op == strview("...") {
+                if p.operand() { return f"(Spread {canonExpr(*p.operand())})" }
+                return String("(Spread)")
+            }
+            if op == strview("-") && p.operand() {
+                var inner = *p.operand()
+                if inner.kind() == SyntaxKind.Literal {
+                    var lit = *inner.to[Literal]()
+                    if lit.token() {
+                        var lk = (*lit.token()).kind()
+                        if lk == SyntaxKind.IntLiteral { return String("(Lit int)") }
+                        if lk == SyntaxKind.FloatLiteral { return String("(Lit float)") }
+                    }
+                } else if inner.kind() == SyntaxKind.TypedExpr {
+                    return canonExpr(inner)
+                }
+            }
+            if p.operand() { return f"(Unary {op} {canonExpr(*p.operand())})" }
+            return f"(Unary {op})"
+        }
+        case SyntaxKind.PostfixExpr => {
+            var p = *e.to[PostfixExpr]()
+            var op = p.op() ? (*p.op()).text() : strview("")
+            if p.operand() { return f"(Unary post{op} {canonExpr(*p.operand())})" }
+            return f"(Unary post{op})"
+        }
+        case SyntaxKind.TernaryExpr => {
+            var t = *e.to[TernaryExpr]()
+            var out = String("(Ternary")
+            if t.cond() { out << " " << canonExpr(*t.cond()) }
+            if t.thenExpr() { out << " " << canonExpr(*t.thenExpr()) }
+            if t.elseExpr() { out << " " << canonExpr(*t.elseExpr()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.CastExpr => {
+            var c = *e.to[CastExpr]()
+            var out = String("(Cast")
+            if c.expr() { out << " " << canonExpr(*c.expr()) }
+            if c.typeNode() { out << " " << canonType(*c.typeNode()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.TypedExpr => {
+            var t = *e.to[TypedExpr]()
+            var out = String("(Typed")
+            if t.expr() { out << " " << canonExpr(*t.expr()) }
+            if t.typeNode() { out << " " << canonType(*t.typeNode()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.CallExpr => {
+            var c = *e.to[CallExpr]()
+            var out = String("(Call")
+            if c.callee() { out << " " << canonExpr(*c.callee()) }
+            if c.args() {
+                for (const a, _: (*c.args()).args()) {
+                    out << " " << canonExpr(a)
+                }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.MacroCallExpr => {
+            var c = *e.to[MacroCallExpr]()
+            var out = String("(MacroCall")
+            if c.callee() { out << " " << canonExpr(*c.callee()) }
+            if c.args() {
+                for (const a, _: (*c.args()).args()) {
+                    out << " " << canonExpr(a)
+                }
+            }
+            if c.block() {
+                out << " " << canonStmt(Stmt{_tree: c._tree, _index: (*c.block())._index})
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.MemberExpr => {
+            var m = *e.to[MemberExpr]()
+            var out = String("(Member")
+            if m.base() { out << " " << canonExpr(*m.base()) }
+            if m.member() { out << " " << canonExpr(Expr{_tree: m._tree, _index: (*m.member())._index}) }
+            else if m.substitute() {
+                var sub = *m.substitute()
+                if sub.expr() { out << " " << canonExpr(*sub.expr()) }
+                else { out << " (Substitute)" }
+            }
+            else if m.tupleIndex() { out << " (Lit int)" }
+            else if m.attr() { out << " (Path " << (*m.attr()).text() << ")" }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.ImplicitMemberExpr => {
+            var im = *e.to[ImplicitMemberExpr]()
+            if im.name() { return f"(Member (Path {(*im.name()).text()}))" }
+            return String("(Member)")
+        }
+        case SyntaxKind.SymbolExpr => return String("(Lit string)")
+        case SyntaxKind.IndexExpr => {
+            var idx = *e.to[IndexExpr]()
+            var isSlice = false
+            if idx.index() {
+                var ik = (*idx.index()).kind()
+                if ik == SyntaxKind.RangeExpr {
+                    isSlice = true
+                } else if ik == SyntaxKind.BinaryExpr {
+                    var bin = *(*idx.index()).to[BinaryExpr]()
+                    if bin.op() && (*bin.op()).text() == strview("..") {
+                        isSlice = true
+                    }
+                }
+            }
+            var out = String(isSlice ? "(Slice" : "(Index")
+            if idx.base() { out << " " << canonExpr(*idx.base()) }
+            if idx.index() {
+                if isSlice && (*idx.index()).kind() == SyntaxKind.BinaryExpr {
+                    var bin = *(*idx.index()).to[BinaryExpr]()
+                    out << " (Range"
+                    if bin.lhs() { out << " " << canonExpr(*bin.lhs()) }
+                    if bin.rhs() { out << " " << canonExpr(*bin.rhs()) }
+                    out << ")"
+                } else {
+                    out << " " << canonExpr(*idx.index())
+                }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.RangeExpr => {
+            var r = *e.to[RangeExpr]()
+            var out = String("(Range")
+            if r.end() { out << " " << canonExpr(*r.end()) }
+            for (const a, _: r.args()) {
+                out << " " << canonExpr(a)
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.CatchExpr => {
+            var c = *e.to[CatchExpr]()
+            var out = String("(Catch")
+            if c.expr() { out << " " << canonExpr(*c.expr()) }
+            if c.isDiscard() { out << " (Block)" }
+            else if c.handler() { out << " " << canonExpr(*c.handler()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.ClosureExpr => {
+            var c = *e.to[ClosureExpr]()
+            var out = String("(Closure (")
+            if c.params() {
+                for (const p, i: (*c.params()).params()) {
+                    if i > 0 { out << " " }
+                    var po = String("(Param ")
+                    if p.name() { po << (*p.name()).text() }
+                    if p.typeNode() { po << " " << canonType(*p.typeNode()) }
+                    if p.defaultExpr() { po << " " << canonExpr(*p.defaultExpr()) }
+                    po << ")"
+                    out << po
+                }
+            }
+            out << ")"
+            if c.retType() && (*c.retType()).typeNode() {
+                out << " " << canonType(*(*c.retType()).typeNode())
+            }
+            if c.body() { out << " " << canonExpr(*c.body()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.StructExpr => {
+            var s = *e.to[StructExpr]()
+            var out = String("(StructExpr")
+            if s.path() { out << " " << canonExpr(Expr{_tree: s._tree, _index: (*s.path())._index}) }
+            for (const f, _: s.fields()) {
+                out << " (FieldInit "
+                if f.name() { out << (*f.name()).text() }
+                if f.value() { out << " " << canonExpr(*f.value()) }
+                out << ")"
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.ArrayExpr => {
+            var a = *e.to[ArrayExpr]()
+            var out = String("(Array")
+            for (const el, _: a.elems()) {
+                out << " " << canonExpr(el)
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.TupleExpr => {
+            var t = *e.to[TupleExpr]()
+            var out = String("(Tuple")
+            for (const el, _: t.elems()) {
+                out << " " << canonExpr(el)
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.SpreadExpr => {
+            var s = *e.to[SpreadExpr]()
+            if s.inner() {
+                var n = *s.inner()
+                if Expr.canCast(n.kind()) { return f"(Spread {canonExpr(*Expr.castNode(&n))})" }
+                if TypeNode.canCast(n.kind()) { return f"(Spread {canonType(*TypeNode.castNode(&n))})" }
+            }
+            return String("(Spread)")
+        }
+        case SyntaxKind.PathExpr => {
+            var p = *e.to[PathExpr]()
+            var out = String("(Path")
+            for (const seg, _: p.segments()) {
+                if seg.name() { out << " " << (*seg.name()).text() }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.Literal => {
+            var lit = *e.to[Literal]()
+            if lit.token() {
+                switch ((*lit.token()).kind()) {
+                    case SyntaxKind.IntLiteral => return String("(Lit int)")
+                    case SyntaxKind.FloatLiteral => return String("(Lit float)")
+                    case SyntaxKind.CharLiteral => return String("(Lit char)")
+                    case SyntaxKind.StringLiteral => return String("(Lit string)")
+                    case SyntaxKind.KwTrue, SyntaxKind.KwFalse => return String("(Lit bool)")
+                    case SyntaxKind.KwNull => return String("(Lit null)")
+                    ... => {}
+                }
+            }
+            return String("(Lit)")
+        }
+        case SyntaxKind.FStringExpr => {
+            var fs = *e.to[FStringExpr]()
+            var out = String("(FString")
+            for (const ex, _: fs.exprs()) {
+                out << " " << canonExpr(ex)
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.SuffixExpr => {
+            var s = *e.to[SuffixExpr]()
+            if s.suffix() {
+                var st = (*s.suffix()).text()
+                if st == strview("S") { return String("(Call (Path String) (Lit string))") }
+                if st == strview("s") { return String("(Call (Path __string) (Lit string))") }
+            }
+            var out = String("(Cast")
+            if s.expr() { out << " " << canonExpr(Expr{_tree: s._tree, _index: (*s.expr())._index}) }
+            if s.suffix() {
+                var tok = *s.suffix()
+                if isPrimitiveType(tok.kind()) {
+                    out << " (Prim " << tok.text() << ")"
+                } else {
+                    out << " (Path " << tok.text() << ")"
+                }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.TypeinfoExpr => {
+            var ti = *e.to[TypeinfoExpr]()
+            if ti.path() { return canonExpr(Expr{_tree: ti._tree, _index: (*ti.path())._index}) }
+            if ti.typeNode() { return canonType(*ti.typeNode()) }
+            return String("(TypeinfoExpr)")
+        }
+        case SyntaxKind.AsyncExpr => {
+            var a = *e.to[AsyncExpr]()
+            var out = String("(MacroCall (Path __async)")
+            if a.body() {
+                var b = *a.body()
+                if b.kind() == SyntaxKind.ExprStmt {
+                    var es = *b.to[ExprStmt]()
+                    if es.expr() { out << " " << canonExpr(*es.expr()) }
+                } else if Stmt.canCast(b.kind()) {
+                    out << " " << canonStmt(*Stmt.castNode(&b))
+                } else if Expr.canCast(b.kind()) {
+                    out << " " << canonExpr(*Expr.castNode(&b))
+                }
+            }
+            out << " (Lit null))"
+            return &&out
+        }
+        case SyntaxKind.SubstituteExpr => {
+            var s = *e.to[SubstituteExpr]()
+            if s.expr() { return canonExpr(*s.expr()) }
+            return String("(Substitute)")
+        }
+        case SyntaxKind.CopyExpr => {
+            var c = *e.to[CopyExpr]()
+            if c.operand() { return f"(Copy {canonExpr(*c.operand())})" }
+            return String("(Copy)")
+        }
+        case SyntaxKind.BlockStmt => {
+            return canonStmt(Stmt{_tree: e._tree, _index: e._index})
+        }
+        ... => return f"({e.kind()})"
+    }
+    return f"({e.kind()})"
+}
+
+func canonType(t: TypeNode): String {
+    switch (t.kind()) {
+        case SyntaxKind.PrimitiveType => {
+            var p = *t.to[PrimitiveType]()
+            if p.token() { return f"(Prim {(*p.token()).text()})" }
+            return String("(Prim)")
+        }
+        case SyntaxKind.OptionalType => {
+            var o = *t.to[OptionalType]()
+            if o.inner() { return f"(Opt {canonType(*o.inner())})" }
+            return String("(Opt)")
+        }
+        case SyntaxKind.PointerType => {
+            var p = *t.to[PointerType]()
+            if p.pointee() { return f"(Ptr {canonType(*p.pointee())})" }
+            return String("(Ptr)")
+        }
+        case SyntaxKind.ReferenceType => {
+            var r = *t.to[ReferenceType]()
+            if r.inner() { return f"(Ref {canonType(*r.inner())})" }
+            return String("(Ref)")
+        }
+        case SyntaxKind.ArrayType => {
+            var a = *t.to[ArrayType]()
+            var out = String("(ArrayType")
+            if a.elemType() { out << " " << canonType(*a.elemType()) }
+            if a.sizeExpr() { out << " " << canonExpr(*a.sizeExpr()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.TupleType => {
+            var tup = *t.to[TupleType]()
+            var els = tup.elems()
+            if els.size() == 1 && tup.spreads().empty() {
+                return canonType(els.[0])
+            }
+            var out = String("(TupleType")
+            for (const el, _: els) {
+                out << " " << canonType(el)
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.FuncType => {
+            var ft = *t.to[FuncType]()
+            var out = String("(FuncType (")
+            if ft.params() {
+                for (const p, i: (*ft.params()).params()) {
+                    if i > 0 { out << " " }
+                    var po = String("(Param")
+                    if p.typeNode() { po << " " << canonType(*p.typeNode()) }
+                    if p.defaultExpr() { po << " " << canonExpr(*p.defaultExpr()) }
+                    po << ")"
+                    out << po
+                }
+            }
+            out << ")"
+            if ft.retType() {
+                var rt = *ft.retType()
+                if rt.isThrows() { out << " (ResultType)" }
+                else if rt.typeNode() { out << " " << canonType(*rt.typeNode()) }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.SubstituteExpr => {
+            var s = *t.to[SubstituteExpr]()
+            if s.expr() { return canonExpr(*s.expr()) }
+            return String("(Substitute)")
+        }
+        case SyntaxKind.UnionType => {
+            var u = *t.to[UnionType]()
+            var out = String("(Union")
+            for (const v, _: u.variants()) {
+                out << " " << canonType(v)
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.PathType => {
+            var pt = *t.to[PathType]()
+            if pt.path() { return canonType(TypeNode{_tree: pt._tree, _index: (*pt.path())._index}) }
+            var out = String("(Path")
+            for (const seg, _: pt.segments()) {
+                if seg.name() { out << " " << (*seg.name()).text() }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.ConstType => {
+            var ct = *t.to[ConstType]()
+            if ct.inner() { return canonType(*ct.inner()) }
+            return String("(Const)")
+        }
+        ... => return f"({t.kind()})"
+    }
+    return f"({t.kind()})"
+}
+
+func canonStmt(s: Stmt): String {
+    switch (s.kind()) {
+        case SyntaxKind.BlockStmt => {
+            var b = *s.to[BlockStmt]()
+            var out = String("(Block")
+            for (const st, _: b.stmts()) {
+                out << " " << canonStmt(st)
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.ExprStmt => {
+            var e = *s.to[ExprStmt]()
+            if e.expr() { return f"(ExprStmt {canonExpr(*e.expr())})" }
+            return String("(ExprStmt)")
+        }
+        case SyntaxKind.ReturnStmt => {
+            var r = *s.to[ReturnStmt]()
+            if r.expr() { return f"(Return {canonExpr(*r.expr())})" }
+            return String("(Return)")
+        }
+        case SyntaxKind.RaiseStmt => {
+            var r = *s.to[RaiseStmt]()
+            if r.expr() { return f"(Return {canonExpr(*r.expr())})" }
+            return String("(Return)")
+        }
+        case SyntaxKind.DeferStmt => {
+            var d = *s.to[DeferStmt]()
+            if d.expr() { return f"(Defer {canonExpr(*d.expr())})" }
+            return String("(Defer)")
+        }
+        case SyntaxKind.BreakStmt => return String("(Break)")
+        case SyntaxKind.ContinueStmt => return String("(Continue)")
+        case SyntaxKind.IfStmt => {
+            var ifs = *s.to[IfStmt]()
+            var out = String("(If")
+            if ifs.cond() {
+                var cn = *ifs.cond()
+                if cn.kind() == SyntaxKind.VarDecl {
+                    out << " " << canonItem(Item{_tree: cn._tree, _index: cn._index})
+                } else if Expr.canCast(cn.kind()) {
+                    out << " " << canonExpr(*Expr.castNode(&cn))
+                }
+            }
+            if ifs.thenBranch() { out << " " << canonStmt(*ifs.thenBranch()) }
+            if ifs.elseBranch() { out << " " << canonStmt(*ifs.elseBranch()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.WhileStmt => {
+            var ws = *s.to[WhileStmt]()
+            var out = String("(While")
+            if ws.cond() {
+                var cn = *ws.cond()
+                if cn.kind() == SyntaxKind.VarDecl {
+                    out << " " << canonItem(Item{_tree: cn._tree, _index: cn._index})
+                } else if Expr.canCast(cn.kind()) {
+                    out << " " << canonExpr(*Expr.castNode(&cn))
+                }
+            } else {
+                out << " (Lit bool)"
+            }
+            if ws.body() { out << " " << canonStmt(*ws.body()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.ForStmt => {
+            var fs = *s.to[ForStmt]()
+            var out = String("(For")
+            if fs.iter() { out << " " << canonExpr(*fs.iter()) }
+            if fs.body() { out << " " << canonStmt(*fs.body()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.SwitchStmt => {
+            var sw = *s.to[SwitchStmt]()
+            var out = String("(Switch")
+            if sw.cond() { out << " " << canonExpr(*sw.cond()) }
+            var swChildren = sw.syntax().children()
+            for (const ch, _: swChildren) {
+                if ch.kind() == SyntaxKind.CaseClause {
+                    var c = *ch.to[CaseClause]()
+                    out << " (Case"
+                    if c.expr() { out << " " << canonExpr(*c.expr()) }
+                    if c.body() { out << " " << canonStmt(*c.body()) }
+                    out << ")"
+                } else if ch.kind() == SyntaxKind.ComptimeFor {
+                    out << " " << canonComptimeFor(*ch.to[ComptimeFor](), true)
+                } else if ch.kind() == SyntaxKind.ComptimeIf {
+                    out << " " << canonComptimeIf(*ch.to[ComptimeIf](), true)
+                }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.VarDecl => {
+            return canonItem(Item{_tree: s._tree, _index: s._index})
+        }
+        case SyntaxKind.FuncDecl => {
+            return canonItem(Item{_tree: s._tree, _index: s._index})
+        }
+        ... => return f"({s.kind()})"
+    }
+    return f"({s.kind()})"
+}
+
+func canonFunc(fn: FuncDecl): String {
+    var out = String("(Func ")
+    if fn.name() {
+        out << (*fn.name()).text()
+    } else if fn.opName() {
+        out << stripBackticks((*fn.opName()).text())
+    }
+    out << " ("
+    if fn.params() {
+        for (const p, i: (*fn.params()).params()) {
+            if i > 0 { out << " " }
+            var po = String("(Param ")
+            if p.name() { po << (*p.name()).text() }
+            if p.typeNode() { po << " " << canonType(*p.typeNode()) }
+            if p.defaultExpr() { po << " " << canonExpr(*p.defaultExpr()) }
+            po << ")"
+            out << po
+        }
+    }
+    out << ")"
+    if fn.retType() {
+        var rt = *fn.retType()
+        if rt.isThrows() {
+            out << " (ResultType)"
+        } else if rt.typeNode() {
+            out << " " << canonType(*rt.typeNode())
+        }
+    }
+    if fn.body() { out << " " << canonExpr(*fn.body()) }
+    out << ")"
+    return &&out
+}
+
+func canonComptimeBlock(blk: ComptimeBlock, isCaseCtx: bool): String {
+    var out = String("(Block")
+    var blkChildren = blk.syntax().children()
+    for (const ch, _: blkChildren) {
+        if isCaseCtx && ch.kind() == SyntaxKind.CaseClause {
+            var c = *ch.to[CaseClause]()
+            out << " (Case"
+            if c.expr() { out << " " << canonExpr(*c.expr()) }
+            if c.body() { out << " " << canonStmt(*c.body()) }
+            out << ")"
+        } else if ch.kind() == SyntaxKind.ComptimeIf {
+            out << " " << canonComptimeIf(*ch.to[ComptimeIf](), isCaseCtx)
+        } else if ch.kind() == SyntaxKind.ComptimeFor {
+            out << " " << canonComptimeFor(*ch.to[ComptimeFor](), isCaseCtx)
+        } else if Member.canCast(ch.kind()) {
+            var m = *Member.castNode(&ch)
+            if m.kind() != SyntaxKind.Annotation {
+                out << " " << canonMember(m)
+            }
+        }
+    }
+    out << ")"
+    return &&out
+}
+
+func canonComptimeIf(ci: ComptimeIf, isCaseCtx: bool): String {
+    var out = String("(If")
+    if ci.cond() {
+        var cn = *ci.cond()
+        if cn.kind() == SyntaxKind.VarDecl {
+            out << " " << canonItem(Item{_tree: cn._tree, _index: cn._index})
+        } else if Expr.canCast(cn.kind()) {
+            out << " " << canonExpr(*Expr.castNode(&cn))
+        }
+    }
+    if ci.thenBlock() { out << " " << canonComptimeBlock(*ci.thenBlock(), isCaseCtx) }
+    if ci.elseBlock() { out << " " << canonComptimeBlock(*ci.elseBlock(), isCaseCtx) }
+    else if ci.elseIf() { out << " " << canonComptimeIf(*ci.elseIf(), isCaseCtx) }
+    out << ")"
+    return &&out
+}
+
+func canonComptimeFor(cf: ComptimeFor, isCaseCtx: bool): String {
+    var out = String("(For")
+    if cf.iter() { out << " " << canonExpr(*cf.iter()) }
+    if cf.body() { out << " " << canonComptimeBlock(*cf.body(), isCaseCtx) }
+    out << ")"
+    return &&out
+}
+
+func canonMember(m: Member): String {
+    switch (m.kind()) {
+        case SyntaxKind.FuncDecl => return canonFunc(*m.to[FuncDecl]())
+        case SyntaxKind.FieldDecl => {
+            var f = *m.to[FieldDecl]()
+            var out = String("(Field ")
+            if f.name() { out << (*f.name()).text() }
+            if f.typeNode() { out << " " << canonType(*f.typeNode()) }
+            if f.init() { out << " " << canonExpr(*f.init()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.TypeAlias => {
+            var t = *m.to[TypeAlias]()
+            var out = String("(TypeAlias ")
+            if t.name() { out << (*t.name()).text() }
+            if t.typeNode() { out << " " << canonType(*t.typeNode()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.StructDecl => {
+            return canonItem(Item{_tree: m._tree, _index: m._index})
+        }
+        case SyntaxKind.ExprMember => {
+            var em = *m.to[ExprMember]()
+            if em.expr() { return canonExpr(*em.expr()) }
+            return String("(ExprMember)")
+        }
+        case SyntaxKind.ComptimeBlockMember => return String("(ComptimeBlock)")
+        case SyntaxKind.ComptimeIf => return canonComptimeIf(*m.to[ComptimeIf](), false)
+        case SyntaxKind.ComptimeFor => return canonComptimeFor(*m.to[ComptimeFor](), false)
+        ... => return f"({m.kind()})"
+    }
+    return f"({m.kind()})"
+}
+
+func canonItem(it: Item): String {
+    switch (it.kind()) {
+        case SyntaxKind.FuncDecl => return canonFunc(*it.to[FuncDecl]())
+        case SyntaxKind.StructDecl => {
+            var s = *it.to[StructDecl]()
+            var out = String("(Struct ")
+            if s.name() { out << (*s.name()).text() }
+            if s.members() {
+                for (const m, _: (*s.members()).members()) {
+                    if m.kind() != SyntaxKind.Annotation {
+                        out << " " << canonMember(m)
+                    }
+                }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.ClassDecl => {
+            var c = *it.to[ClassDecl]()
+            var out = String("(Class ")
+            if c.name() { out << (*c.name()).text() }
+            if c.members() {
+                for (const m, _: (*c.members()).members()) {
+                    if m.kind() != SyntaxKind.Annotation {
+                        out << " " << canonMember(m)
+                    }
+                }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.InterfaceDecl => {
+            var iface = *it.to[InterfaceDecl]()
+            var out = String("(Interface ")
+            if iface.name() { out << (*iface.name()).text() }
+            if iface.members() {
+                for (const m, _: (*iface.members()).members()) {
+                    if m.kind() != SyntaxKind.Annotation {
+                        out << " " << canonMember(m)
+                    }
+                }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.EnumDecl => {
+            var e = *it.to[EnumDecl]()
+            var out = String("(Enum ")
+            if e.name() { out << (*e.name()).text() }
+            if e.baseType() { out << " " << canonType(*e.baseType()) }
+            if e.members() {
+                for (const o, _: (*e.members()).options()) {
+                    out << " (EnumOpt "
+                    if o.name() { out << (*o.name()).text() }
+                    if o.value() { out << " " << canonExpr(*o.value()) }
+                    out << ")"
+                }
+            }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.TypeAlias => {
+            var t = *it.to[TypeAlias]()
+            var out = String("(TypeAlias ")
+            if t.name() { out << (*t.name()).text() }
+            if t.typeNode() { out << " " << canonType(*t.typeNode()) }
+            out << ")"
+            return &&out
+        }
+        case SyntaxKind.VarDecl => {
+            var v = *it.to[VarDecl]()
+            var out = String("(Var")
+            if v.names() {
+                for (const nm, _: (*v.names()).idents()) {
+                    out << " " << nm.text()
+                }
+            }
+            if v.typeNode() { out << " " << canonType(*v.typeNode()) }
+            if v.init() { out << " " << canonExpr(*v.init()) }
+            out << ")"
+            return &&out
+        }
+        ... => return f"({it.kind()})"
+    }
+    return f"({it.kind()})"
+}
+}
+
+// ====================================================================== runner
+
+func runStage0Yaml(path: string): !String? {
+    var argv: [string, 11] = [
+        "cxy", "dev",
+        "--last-stage=Parse",
+        "--dump-ast=YAML",
+        "--clean-ast",
+        "--with-named-enums",
+        "--without-attrs",
+        "--no-progress",
+        "--dump-stats=NONE",
+        path,
+        null
+    ]
+    var proc = execvp("cxy", argv)
+    var fis = proc.stdout()
+    setNonblocking(fis.fd, true)
+    var out = String()
+    fis.readAll(&out)
+    var status = proc.wait()
+    if status != 0 {
+        return null
+    }
+    return &&out
+}
+
+func isComparedDecl(it: Item): bool {
+    switch (it.kind()) {
+        case SyntaxKind.FuncDecl, SyntaxKind.StructDecl, SyntaxKind.ClassDecl,
+             SyntaxKind.InterfaceDecl, SyntaxKind.EnumDecl, SyntaxKind.TypeAlias,
+             SyntaxKind.VarDecl => return true
+        ... => return false
+    }
+    return false
+}
+
+func isStage0ComparedDecl(yt: YTree, id: u32): bool {
+    var tag = yt.node(id).tag.view()
+    if tag == strview("GenericDecl") {
+        var d = yt.field(id, strview("decl"))
+        if d { return isStage0ComparedDecl(yt, *d) }
+        return false
+    }
+    return tag == strview("FuncDecl") || tag == strview("StructDecl") ||
+           tag == strview("ClassDecl") || tag == strview("InterfaceDecl") ||
+           tag == strview("EnumDecl") || tag == strview("TypeDecl") ||
+           tag == strview("VarDecl")
+}
+
+func diffFile(path: string): !i32 {
+    var text = readAll(path)
+    // Skip files with ##if (stage0 evaluates ##if at parse time)
+    if text.view().contains(strview("##if")) {
+        return 2
+    }
+    var stage0Opt = runStage0Yaml(path)
+    if !stage0Opt {
+        return 2
+    }
+
+    var tree = parse(&&text)
+    if !tree.diagnostics().empty() {
+        println("MISMATCH ", path, ": cxy-cxy reported ", tree.diagnostics().size(), " syntax errors")
+        return 1
+    }
+
+    var yres = parseStage0Yaml((*stage0Opt).view())
+    var yt = &&yres.0
+    var yroot = yres.1
+
+    var s0Decls = Vector[String]()
+    var declsField = yt.field(yroot, strview("decls"))
+    if declsField {
+        for (const d, _: yt.node(*declsField).items) {
+            if isStage0ComparedDecl(yt, d) {
+                s0Decls.push(canonStage0(yt, d))
+            }
+        }
+    }
+
+    var canon = CxyCanon()
+    var cxyDecls = Vector[String]()
+    var sf = *SourceFile.cast(tree, tree.root())
+    for (const it, _: sf.items()) {
+        if isComparedDecl(it) {
+            cxyDecls.push(canon.canonItem(it))
+        }
+    }
+
+    if s0Decls.size() != cxyDecls.size() {
+        println("MISMATCH ", path, ": decl count stage0=", s0Decls.size(), " vs cxy-cxy=", cxyDecls.size())
+        return 1
+    }
+
+    var i = 0.u64
+    while i < s0Decls.size() {
+        var a = s0Decls.[<i32>i].view()
+        var b = cxyDecls.[<i32>i].view()
+        if a != b {
+            var diffAt = 0.u64
+            while diffAt < a.size() && diffAt < b.size() && a.[diffAt] == b.[diffAt] {
+                diffAt += 1
+            }
+            var start = diffAt > 40 ? diffAt - 40 : 0
+            var lenA = a.size() - start
+            if lenA > 120 { lenA = 120 }
+            var lenB = b.size() - start
+            if lenB > 120 { lenB = 120 }
+            println("MISMATCH ", path, " decl #", i, " at offset ", diffAt, ":")
+            println("  stage0 : ...", a.substr(start, <i64>lenA), "...")
+            println("  cxy-cxy: ...", b.substr(start, <i64>lenB), "...")
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+func diffFileSafe(path: string): i32 {
+    return diffFile(path) catch {
+        println("error on ", path, ": ", ex!.what())
+        1
+    }
+}
+
+func main(args: [string]): i32 {
+    if (len!(args) < 2) {
+        println("usage: diff-ast <file.cxy>...")
+        return 2
+    }
+    var total = 0.u64
+    var matched = 0.u64
+    var mismatched = 0.u64
+    var skipped = 0.u64
+
+    var i = 1.u64
+    while (i < len!(args)) {
+        var r = diffFileSafe(args.[i])
+        total += 1
+        if r == 0 { matched += 1 }
+        else if r == 2 { skipped += 1 }
+        else { mismatched += 1 }
+        i += 1
+    }
+    println("diff-ast: ", total, " files, ", matched, " matched, ", mismatched, " mismatched, ", skipped, " skipped")
+    return mismatched == 0 ? 0 : 1
+}

@@ -1,0 +1,376 @@
+module db
+
+// Compiler database (design §3.1): combines QueryRuntime, Vfs, Interner, DefTable,
+// and memoized queries parse -> items -> exports -> scope with early cutoff.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Interner, Name } from "../base/interner.cxy"
+import { Hasher64 } from "../base/hash.cxy"
+import { SyntaxTree } from "../syntax/tree.cxy"
+import { parse as parseSource } from "../syntax/grammar.cxy"
+import { Durability, DepKey, QueryRuntime, MemoTable, QueryCycle } from "./query.cxy"
+import { FileId, NO_FILE, Vfs } from "./vfs.cxy"
+import {
+    DefId, NO_DEF, DefKind, DefTable, ItemTree, ItemSpans, DefSpan, extractItems
+} from "../sema/items.cxy"
+import {
+    BindingKind, ScopeBinding, ModuleExports, ModuleScope, resolveImportSpec
+} from "../sema/scope.cxy"
+
+const Q_FILE: u16 = 1
+const Q_CONFIG: u16 = 2
+const Q_PARSE: u16 = 3
+const Q_ITEMS: u16 = 4
+const Q_SPANS: u16 = 5
+const Q_EXPORTS: u16 = 6
+const Q_SCOPE: u16 = 7
+
+pub class CompilerDb {
+    rt = QueryRuntime();
+    vfs = Vfs();
+    names = Interner();
+    defs = DefTable();
+
+    - _parseMemo = MemoTable[SyntaxTree](Q_PARSE);
+    - _itemsMemo = MemoTable[ItemTree](Q_ITEMS);
+    - _spansMemo = MemoTable[ItemSpans](Q_SPANS);
+    - _exportsMemo = MemoTable[ModuleExports](Q_EXPORTS);
+    - _scopeMemo = MemoTable[ModuleScope](Q_SCOPE);
+
+    func `init`() {}
+
+    // ---- inputs / config
+
+    func setStdlibDir(dir: strview): void {
+        vfs.setStdlibDir(rt, dir)
+    }
+
+    func setPackagesDir(dir: strview): void {
+        vfs.setPackagesDir(rt, dir)
+    }
+
+    func setFileText(path: strview, text: String, dur: Durability = Durability.Low): FileId {
+        return vfs.setFileText(rt, path, &&text, dur)
+    }
+
+    func setFileTextById(id: FileId, text: String, dur: Durability = Durability.Low): void {
+        vfs.setFileTextById(rt, id, &&text, dur)
+    }
+
+    func openFile(path: strview): FileId {
+        return vfs.internPath(path)
+    }
+
+    // ---- query accessors
+
+    func parse(file: FileId): !SyntaxTree =>
+        _parseMemo.get[CompilerDb](rt, file, this, computeParse, hashSyntaxTree)
+
+    func items(file: FileId): !ItemTree =>
+        _itemsMemo.get[CompilerDb](rt, file, this, computeItems, hashItemTree)
+
+    func itemSpans(file: FileId): !ItemSpans =>
+        _spansMemo.get[CompilerDb](rt, file, this, computeSpans, hashItemSpans)
+
+    func exports(file: FileId): !ModuleExports =>
+        _exportsMemo.get[CompilerDb](rt, file, this, computeExports, hashExports)
+
+    func scope(file: FileId): !ModuleScope =>
+        _scopeMemo.get[CompilerDb](rt, file, this, computeScope, hashScope)
+
+    func resolveImport(fromFile: FileId, spec: strview): FileId? {
+        rt.recordDep(DepKey{queryKind: Q_CONFIG, keyId: 0}, Durability.High)
+        return resolveImportSpec(vfs, fromFile, spec)
+    }
+
+    func resolveMember(file: FileId, parentDef: DefId, memberName: Name): !ScopeBinding? {
+        var it = items(file)
+        var pIdxOpt = it.findByDef(parentDef)
+        if !pIdxOpt {
+            return null
+        }
+        var pEntry = &it.items.[<i32>*pIdxOpt]
+        for (const mIdx, _: pEntry.members) {
+            var m = &it.items.[<i32>mIdx]
+            if m.name == memberName {
+                return ScopeBinding{
+                    kind: BindingKind.Def,
+                    defId: m.defId,
+                    defKind: m.kind,
+                    file: file,
+                    name: m.name
+                }
+            }
+        }
+        return null
+    }
+
+    func defSpan(defId: DefId): !DefSpan? {
+        var infoOpt = defs.info(defId)
+        if !infoOpt {
+            return null
+        }
+        var sp = itemSpans((*infoOpt).file)
+        return sp.getDef(defId)
+    }
+
+    @inline const func parseCount(): u64 => _parseMemo.recomputeCount()
+    @inline const func itemsCount(): u64 => _itemsMemo.recomputeCount()
+    @inline const func exportsCount(): u64 => _exportsMemo.recomputeCount()
+    @inline const func scopeCount(): u64 => _scopeMemo.recomputeCount()
+
+    func depChangedAfter(kind: u16, id: u32, sinceRev: u64): bool {
+        if kind == Q_FILE {
+            return vfs.fileChangedAfter(id, sinceRev)
+        }
+        if kind == Q_CONFIG {
+            return vfs.configChangedAt() > sinceRev
+        }
+        if kind == Q_PARSE {
+            return (_parseMemo.changedAfter[CompilerDb](rt, id, sinceRev, this, computeParse, hashSyntaxTree)) catch true
+        }
+        if kind == Q_ITEMS {
+            return (_itemsMemo.changedAfter[CompilerDb](rt, id, sinceRev, this, computeItems, hashItemTree)) catch true
+        }
+        if kind == Q_SPANS {
+            return (_spansMemo.changedAfter[CompilerDb](rt, id, sinceRev, this, computeSpans, hashItemSpans)) catch true
+        }
+        if kind == Q_EXPORTS {
+            return (_exportsMemo.changedAfter[CompilerDb](rt, id, sinceRev, this, computeExports, hashExports)) catch true
+        }
+        if kind == Q_SCOPE {
+            return (_scopeMemo.changedAfter[CompilerDb](rt, id, sinceRev, this, computeScope, hashScope)) catch true
+        }
+        return true
+    }
+}
+
+func hashSyntaxTree(t: &const SyntaxTree): u64 {
+    var h = Hasher64{}
+    h.writeU32(t.size())
+    h.writeStr(t.text())
+    return h.finish()
+}
+
+func hashItemTree(it: &const ItemTree): u64 => it.hash
+
+func hashItemSpans(sp: &const ItemSpans): u64 {
+    // Spans intentionally track byte positions, so always reflect latest parse
+    var h = Hasher64{}
+    h.writeU64(sp.imports.size())
+    for (const im, _: sp.imports) {
+        h.writeU32(im.pathSpan.start)
+        h.writeU32(im.pathSpan.end)
+    }
+    return h.finish()
+}
+
+func hashExports(ex: &const ModuleExports): u64 => ex.hash
+func hashScope(sc: &const ModuleScope): u64 => sc.hash
+
+func computeParse(db: &CompilerDb, file: u32): !SyntaxTree {
+    var textOpt = db.vfs.fileText(db.rt, file, Q_FILE)
+    if !textOpt {
+        return parseSource(String(""))
+    }
+    return parseSource(&&(*textOpt))
+}
+
+func computeItems(db: &CompilerDb, file: u32): !ItemTree {
+    var tree = db.parse(file)
+    var res = extractItems(file, tree, db.names, db.defs)
+    return res.0
+}
+
+func computeSpans(db: &CompilerDb, file: u32): !ItemSpans {
+    var tree = db.parse(file)
+    var res = extractItems(file, tree, db.names, db.defs)
+    return res.1
+}
+
+func tryExports(db: &CompilerDb, target: FileId): !ModuleExports? {
+    var okVal: ModuleExports? = db.exports(target) catch null
+    db.rt.checkCancelled()
+    return okVal
+}
+
+func tryItems(db: &CompilerDb, target: FileId): !ItemTree? {
+    var okVal: ItemTree? = db.items(target) catch null
+    db.rt.checkCancelled()
+    return okVal
+}
+
+func computeExports(db: &CompilerDb, file: u32): !ModuleExports {
+    var it = db.items(file)
+    var ex = ModuleExports(file)
+
+    for (const idx, _: it.topItems) {
+        var entry = &it.items.[<i32>idx]
+        if entry.isPub {
+            ex.insert(entry.name, ScopeBinding{
+                kind: BindingKind.Def,
+                defId: entry.defId,
+                defKind: entry.kind,
+                file: file,
+                name: entry.name
+            })
+        }
+    }
+
+    for (const imp, _: it.imports) {
+        if !imp.isExport || imp.isPlugin {
+            continue
+        }
+        var targetOpt = db.resolveImport(file, imp.spec.view())
+        if !targetOpt || *targetOpt == file {
+            continue
+        }
+        var target = *targetOpt
+        if !imp.entities.empty() {
+            var texOpt = tryExports(db, target)
+            if !texOpt { continue }
+            var tex = *texOpt
+            for (const ent, _: imp.entities) {
+                var found = tex.get(ent.name)
+                if found {
+                    var bindName = ent.alias != 0 ? ent.alias : ent.name
+                    ex.insert(bindName, *found)
+                }
+            }
+        } else if imp.alias != 0 {
+            ex.insert(imp.alias, ScopeBinding{
+                kind: BindingKind.ModuleNs,
+                defId: NO_DEF,
+                defKind: DefKind.Module,
+                file: target,
+                name: imp.alias
+            })
+        } else {
+            var texOpt = tryExports(db, target)
+            if !texOpt { continue }
+            var tex = *texOpt
+            for (const k, b: tex.bindings) {
+                ex.insert(k, @copy b)
+            }
+        }
+    }
+
+    ex.computeHash()
+    return ex
+}
+
+func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
+    var it = db.items(file)
+    var sc = ModuleScope(file)
+
+    // 1. Imported bindings
+    for (const imp, _: it.imports) {
+        if imp.isPlugin {
+            continue
+        }
+        var targetOpt = db.resolveImport(file, imp.spec.view())
+        if !targetOpt || *targetOpt == file {
+            continue
+        }
+        var target = *targetOpt
+        if !imp.entities.empty() {
+            var texOpt = tryExports(db, target)
+            if !texOpt { continue }
+            var tex = *texOpt
+            for (const ent, _: imp.entities) {
+                var found = tex.get(ent.name)
+                if found {
+                    var bindName = ent.alias != 0 ? ent.alias : ent.name
+                    sc.insert(bindName, *found)
+                }
+            }
+        } else if imp.alias != 0 {
+            // Lazy: `import "x.cxy" as ns` does not parse target until ns.foo is queried
+            sc.insertNamespace(imp.alias, target)
+        } else {
+            var texOpt = tryExports(db, target)
+            if !texOpt { continue }
+            var tex = *texOpt
+            for (const k, b: tex.bindings) {
+                sc.insert(k, @copy b)
+            }
+            var targetItemsOpt = tryItems(db, target)
+            if targetItemsOpt {
+                var targetItems = *targetItemsOpt
+                if targetItems.moduleName != 0 && !sc.get(targetItems.moduleName) {
+                    sc.insertNamespace(targetItems.moduleName, target)
+                }
+            }
+        }
+    }
+
+    // 2. Own top-level items (shadow imports)
+    for (const idx, _: it.topItems) {
+        var entry = &it.items.[<i32>idx]
+        sc.insert(entry.name, ScopeBinding{
+            kind: BindingKind.Def,
+            defId: entry.defId,
+            defKind: entry.kind,
+            file: file,
+            name: entry.name
+        })
+    }
+
+    sc.computeHash()
+    return sc
+}
+
+// ====================================================================== tests
+
+test "CompilerDb early cutoff on body edit and lazy import namespace" {
+    var db = CompilerDb()
+    var libId = db.setFileText(
+        strview("/ws/lib.cxy"),
+        String("module lib\npub struct Widget { x: i32 = 0 }\npub func makeWidget(): Widget => Widget{}\n"),
+        Durability.Low
+    )
+    var appId = db.setFileText(
+        strview("/ws/app.cxy"),
+        String("import { Widget } from \"./lib.cxy\"\nfunc main() { var w = Widget{} }\n"),
+        Durability.Low
+    )
+    var nsId = db.setFileText(
+        strview("/ws/ns.cxy"),
+        String("import \"./unused_heavy.cxy\" as uh\nfunc f() {}\n"),
+        Durability.Low
+    )
+    var heavyId = db.setFileText(
+        strview("/ws/unused_heavy.cxy"),
+        String("pub func big() {}\n"),
+        Durability.Low
+    )
+
+    // Query scope(app): parses app and lib, builds exports(lib) and scope(app)
+    var sc = db.scope(appId) catch { ok!(false); return }
+    var wBind = sc.get(db.names.intern(strview("Widget")))
+    ok!(wBind && (*wBind).file == libId && (*wBind).defKind == DefKind.Struct)
+    ok!(db.parseCount() == 2)
+    ok!(db.exportsCount() == 1)
+    ok!(db.scopeCount() == 1)
+
+    // Opening ns.cxy with `import "./unused_heavy.cxy" as uh` does NOT parse unused_heavy.cxy
+    var scNs = db.scope(nsId) catch { ok!(false); return }
+    var uhNs = scNs.getNamespace(db.names.intern(strview("uh")))
+    ok!(uhNs && *uhNs == heavyId)
+    ok!(db.parseCount() == 3) // only ns.cxy was parsed, not unused_heavy.cxy
+
+    // Body-only edit in lib.cxy: parse(lib) and items(lib) recompute,
+    // early cutoff keeps exports(lib) and scope(app) cached!
+    db.setFileTextById(
+        libId,
+        String("module lib\n\npub struct Widget { x: i32 = 0 }\npub func makeWidget(): Widget {\n  return Widget{x: 42}\n}\n"),
+        Durability.Low
+    )
+    var sc2 = db.scope(appId) catch { ok!(false); return }
+    ok!(sc2.get(db.names.intern(strview("Widget"))))
+    ok!(db.parseCount() == 4)   // lib reparsed
+    ok!(db.itemsCount() == 4)   // items(lib) recomputed, same hash -> early cutoff!
+    ok!(db.exportsCount() == 1) // exports(lib) NOT recomputed
+    ok!(db.scopeCount() == 2)   // scope(app) NOT recomputed
+}

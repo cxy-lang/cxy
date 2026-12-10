@@ -1,0 +1,366 @@
+module query
+
+// Incremental query core (Salsa-style): revisions, durability levels,
+// memoization, dependency tracking, early cutoff, cycle detection, cancellation.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+
+pub enum Durability : u8 {
+    Low = 0,
+    Normal = 1,
+    High = 2
+}
+
+pub exception Cancelled() => "query cancelled"
+pub exception QueryCycle(msg: String) => msg.str()
+
+pub struct DepKey {
+    queryKind: u16 = 0
+    keyId: u32 = 0
+
+    @inline const func `==`(other: &const This): bool =>
+        queryKind == other.queryKind && keyId == other.keyId
+}
+
+pub struct ActiveFrame {
+    key: DepKey
+    deps: Vector[DepKey]
+    minDurability: Durability = Durability.High
+}
+
+pub interface QueryValidator {
+    func depChangedAfter(kind: u16, id: u32, sinceRev: u64): bool
+}
+
+// Runtime coordinating revisions and dependency recording.
+pub class QueryRuntime {
+    - _revision: u64 = 1;
+    - _changedLow: u64 = 1;
+    - _changedNormal: u64 = 1;
+    - _changedHigh: u64 = 1;
+    - _cancelled: bool = false;
+    - _stack = Vector[ActiveFrame]();
+
+    func `init`() {}
+
+    @inline const func revision(): u64 => _revision
+    @inline const func isCancelled(): bool => _cancelled
+
+    func cancel(): void {
+        _cancelled = true
+    }
+
+    func resetCancel(): void {
+        _cancelled = false
+    }
+
+    func checkCancelled(): !void {
+        if _cancelled {
+            raise Cancelled()
+        }
+    }
+
+    func bumpRevision(durability: Durability): u64 {
+        _revision += 1
+        _changedLow = _revision
+        if durability == Durability.Normal || durability == Durability.High {
+            _changedNormal = _revision
+        }
+        if durability == Durability.High {
+            _changedHigh = _revision
+        }
+        return _revision
+    }
+
+    const func lastChangedFor(durability: Durability): u64 {
+        switch (durability) {
+            case Durability.Low => return _changedLow
+            case Durability.Normal => return _changedNormal
+            case Durability.High => return _changedHigh
+        }
+        return _changedLow
+    }
+
+    func recordDep(key: DepKey, dur: Durability): void {
+        if _stack.empty() {
+            return
+        }
+        var topIdx = <i32>(_stack.size() - 1)
+        var top = _stack.[topIdx]
+        top.deps.push(key)
+        if <u8>dur < <u8>top.minDurability {
+            var newDeps = top.deps
+            var topKey = top.key
+            _stack.[topIdx] = ActiveFrame{
+                key: topKey,
+                deps: newDeps,
+                minDurability: dur
+            }
+        }
+    }
+
+    func beginQuery(key: DepKey): !void {
+        checkCancelled()
+        for (const frame, _: _stack) {
+            if frame.key == key {
+                raise QueryCycle(f"cyclic query dependency on kind={key.queryKind} id={key.keyId}")
+            }
+        }
+        _stack.push(ActiveFrame{
+            key: key,
+            deps: Vector[DepKey](),
+            minDurability: Durability.High
+        })
+    }
+
+    func endQuery(): ActiveFrame {
+        return _stack.pop()
+    }
+}
+
+pub struct MemoEntry[V] {
+    value: V
+    hash: u64 = 0
+    verifiedAt: u64 = 0
+    changedAt: u64 = 0
+    durability: Durability = Durability.Low
+    deps: Vector[DepKey] = Vector[DepKey]()
+}
+
+// Per-query memoized table keyed by u32 ID (FileId, DefId, etc.).
+pub class MemoTable[V] {
+    - _entries = HashMap[u32, MemoEntry[V]]();
+    - _queryKind: u16;
+    - _recomputeCount: u64 = 0;
+
+    func `init`(queryKind: u16) {
+        _queryKind = queryKind
+    }
+
+    @inline const func recomputeCount(): u64 => _recomputeCount
+
+    func clear(): void {
+        _entries.clear()
+    }
+
+    func get[C](
+        rt: QueryRuntime,
+        id: u32,
+        ctx: &C,
+        computeFn: func(ctx: &C, id: u32) -> !V,
+        hashFn: func(v: &const V) -> u64
+    ): !V {
+        rt.checkCancelled()
+        var rev = rt.revision()
+        var existing = _entries.[id]
+        if existing {
+            var e = *existing
+            if e.verifiedAt == rev {
+                rt.recordDep(DepKey{queryKind: _queryKind, keyId: id}, e.durability)
+                return @copy e.value
+            }
+            if rt.lastChangedFor(e.durability) <= e.verifiedAt {
+                var updated = MemoEntry[V]{
+                    value: @copy e.value,
+                    hash: e.hash,
+                    verifiedAt: rev,
+                    changedAt: e.changedAt,
+                    durability: e.durability,
+                    deps: e.deps
+                }
+                _entries.insert(id, &&updated)
+                rt.recordDep(DepKey{queryKind: _queryKind, keyId: id}, e.durability)
+                return @copy e.value
+            }
+            // Validate dependencies
+            var anyChanged = false
+            for (const dep, _: e.deps) {
+                if ctx.depChangedAfter(dep.queryKind, dep.keyId, e.verifiedAt) {
+                    anyChanged = true
+                    break
+                }
+            }
+            if !anyChanged {
+                var updated = MemoEntry[V]{
+                    value: @copy e.value,
+                    hash: e.hash,
+                    verifiedAt: rev,
+                    changedAt: e.changedAt,
+                    durability: e.durability,
+                    deps: e.deps
+                }
+                _entries.insert(id, &&updated)
+                rt.recordDep(DepKey{queryKind: _queryKind, keyId: id}, e.durability)
+                return @copy e.value
+            }
+        }
+
+        // Recompute
+        rt.beginQuery(DepKey{queryKind: _queryKind, keyId: id})
+        var val = computeFn(ctx, id) catch {
+            rt.endQuery()
+            raise ex!
+        }
+        var frame = rt.endQuery()
+        _recomputeCount += 1
+
+        var newHash = hashFn(&val)
+        var changedAt = rev
+        var prev = _entries.[id]
+        if prev && (*prev).hash == newHash {
+            // Early cutoff: output hash unchanged, keep previous changedAt
+            changedAt = (*prev).changedAt
+        }
+        var entry = MemoEntry[V]{
+            value: @copy val,
+            hash: newHash,
+            verifiedAt: rev,
+            changedAt: changedAt,
+            durability: frame.minDurability,
+            deps: &&frame.deps
+        }
+        _entries.insert(id, &&entry)
+        rt.recordDep(DepKey{queryKind: _queryKind, keyId: id}, frame.minDurability)
+        return &&val
+    }
+
+    func changedAfter[C](
+        rt: QueryRuntime,
+        id: u32,
+        sinceRev: u64,
+        ctx: &C,
+        computeFn: func(ctx: &C, id: u32) -> !V,
+        hashFn: func(v: &const V) -> u64
+    ): !bool {
+        get[C](rt, id, ctx, computeFn, hashFn)
+        var e = _entries.[id]
+        if !e {
+            return true
+        }
+        return (*e).changedAt > sinceRev
+    }
+}
+
+// ====================================================================== tests
+
+const Q_INPUT: u16 = 1
+const Q_MID: u16 = 2
+const Q_OUT: u16 = 3
+
+class TestDb {
+    rt = QueryRuntime();
+    inputs = HashMap[u32, (String, Durability, u64)]();
+    mids = MemoTable[u64](Q_MID);
+    outs = MemoTable[u64](Q_OUT);
+    cycleFlag: bool = false;
+
+    func `init`() {}
+
+    func setInput(id: u32, val: String, dur: Durability): void {
+        var rev = rt.bumpRevision(dur)
+        inputs.insert(id, (&&val, dur, rev))
+    }
+
+    func readInputLen(id: u32): u64 {
+        var entry = inputs.[id]
+        if !entry { return 0 }
+        rt.recordDep(DepKey{queryKind: Q_INPUT, keyId: id}, (*entry).1)
+        return (*entry).0.size()
+    }
+
+    func mid(id: u32): !u64 => mids.get[TestDb](rt, id, this, computeMid, hashU64)
+    func out(id: u32): !u64 => outs.get[TestDb](rt, id, this, computeOut, hashU64)
+
+    func depChangedAfter(kind: u16, id: u32, sinceRev: u64): bool {
+        if kind == Q_INPUT {
+            var e = inputs.[id]
+            if !e { return true }
+            return (*e).2 > sinceRev
+        }
+        if kind == Q_MID {
+            return (mids.changedAfter[TestDb](rt, id, sinceRev, this, computeMid, hashU64)) catch true
+        }
+        if kind == Q_OUT {
+            return (outs.changedAfter[TestDb](rt, id, sinceRev, this, computeOut, hashU64)) catch true
+        }
+        return true
+    }
+}
+
+func hashU64(v: &const u64): u64 => v
+
+func computeMid(db: &TestDb, id: u32): !u64 {
+    if db.cycleFlag {
+        return db.out(id)
+    }
+    // Ignores exact string contents, only depends on length parity (triggers early cutoff!)
+    return db.readInputLen(id) % 2
+}
+
+func computeOut(db: &TestDb, id: u32): !u64 {
+    var m = db.mid(id)
+    return m * 10 + 1
+}
+
+test "memoization, durability, and early cutoff" {
+    var db = TestDb()
+    db.setInput(1, String("ab"), Durability.Low)    // len 2 -> parity 0 -> out 1
+    db.setInput(2, String("xyz"), Durability.High)  // len 3 -> parity 1 -> out 11
+
+    ok!((db.out(1) catch 0) == 1)
+    ok!((db.out(2) catch 0) == 11)
+    ok!(db.mids.recomputeCount() == 2)
+    ok!(db.outs.recomputeCount() == 2)
+
+    // Same revision: memo hit, zero recomputes
+    ok!((db.out(1) catch 0) == 1)
+    ok!(db.mids.recomputeCount() == 2)
+    ok!(db.outs.recomputeCount() == 2)
+
+    // Edit input 1 with same length parity ("cd", len 2 -> parity 0):
+    // mid(1) recomputes (3), early cutoff keeps out(1) untouched (still 2)!
+    // High-durability input 2 is skipped completely!
+    db.setInput(1, String("cd"), Durability.Low)
+    ok!((db.out(1) catch 0) == 1)
+    ok!((db.out(2) catch 0) == 11)
+    ok!(db.mids.recomputeCount() == 3)
+    ok!(db.outs.recomputeCount() == 2)
+
+    // Edit input 1 changing parity ("cde", len 3 -> parity 1):
+    // mid(1) recomputes (4) and out(1) recomputes (3) -> 11
+    db.setInput(1, String("cde"), Durability.Low)
+    ok!((db.out(1) catch 0) == 11)
+    ok!(db.mids.recomputeCount() == 4)
+    ok!(db.outs.recomputeCount() == 3)
+}
+
+test "cancellation raises Cancelled" {
+    var db = TestDb()
+    db.setInput(1, String("a"), Durability.Low)
+    db.rt.cancel()
+    var hitCancel = false
+    var res = 0.u64
+    res = db.out(1) catch {
+        hitCancel = true
+        yield 0.u64
+    }
+    ok!(hitCancel)
+    ok!(res == 0)
+    db.rt.resetCancel()
+    ok!((db.out(1) catch 0) == 11)
+}
+
+test "cycle detection raises QueryCycle" {
+    var db = TestDb()
+    db.setInput(1, String("a"), Durability.Low)
+    db.cycleFlag = true
+    var hitCycle = false
+    var res = 0.u64
+    res = db.out(1) catch {
+        hitCycle = true
+        yield 0.u64
+    }
+    ok!(hitCycle)
+    ok!(res == 0)
+}

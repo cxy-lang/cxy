@@ -1,0 +1,227 @@
+module scope
+
+// Import resolution (`resolveImportSpec`), module exports (`exports(M)`),
+// and module scopes (`scope(M)`).
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Name } from "../base/interner.cxy"
+import { Hasher64 } from "../base/hash.cxy"
+import { FileId, NO_FILE, Vfs, dirName, joinPath } from "../engine/vfs.cxy"
+import { DefId, NO_DEF, DefKind, ItemTree } from "./items.cxy"
+import test { QueryRuntime, Durability } from "../engine/query.cxy"
+
+pub enum BindingKind : u8 {
+    Def,
+    ModuleNs
+}
+
+pub struct ScopeBinding {
+    kind: BindingKind = BindingKind.Def
+    defId: DefId = NO_DEF
+    defKind: DefKind = DefKind.Var
+    file: FileId = NO_FILE
+    name: Name = 0
+}
+
+pub class ModuleExports {
+    file: FileId = NO_FILE;
+    bindings = HashMap[Name, ScopeBinding]();
+    hash: u64 = 0;
+    - _keys = Vector[Name]();
+
+    func `init`(file: FileId) {
+        this.file = file
+    }
+
+    func insert(name: Name, b: ScopeBinding): void {
+        if !bindings.[name] {
+            _keys.push(name)
+        }
+        bindings.insert(name, b)
+    }
+
+    const func get(name: Name): ScopeBinding? {
+        var found = bindings.[name]
+        if found {
+            return @copy *found
+        }
+        return null
+    }
+
+    func computeHash(): void {
+        var h = Hasher64{}
+        h.writeU32(file)
+        h.writeU64(_keys.size())
+        for (const k, _: _keys) {
+            var b = bindings.[k]
+            if b {
+                h.writeU32(k)
+                h.writeByte(<u8>(*b).kind)
+                h.writeU32((*b).defId)
+                h.writeByte(<u8>(*b).defKind)
+                h.writeU32((*b).file)
+            }
+        }
+        hash = h.finish()
+    }
+}
+
+pub class ModuleScope {
+    file: FileId = NO_FILE;
+    bindings = HashMap[Name, ScopeBinding]();
+    namespaces = HashMap[Name, FileId]();
+    hash: u64 = 0;
+    - _keys = Vector[Name]();
+    - _nsKeys = Vector[Name]();
+
+    func `init`(file: FileId) {
+        this.file = file
+    }
+
+    func insert(name: Name, b: ScopeBinding): void {
+        if !bindings.[name] {
+            _keys.push(name)
+        }
+        bindings.insert(name, b)
+    }
+
+    func insertNamespace(name: Name, targetFile: FileId): void {
+        if !namespaces.[name] {
+            _nsKeys.push(name)
+        }
+        namespaces.insert(name, targetFile)
+        insert(name, ScopeBinding{
+            kind: BindingKind.ModuleNs,
+            defId: NO_DEF,
+            defKind: DefKind.Module,
+            file: targetFile,
+            name: name
+        })
+    }
+
+    const func get(name: Name): ScopeBinding? {
+        var found = bindings.[name]
+        if found {
+            return @copy *found
+        }
+        return null
+    }
+
+    const func getNamespace(name: Name): FileId? {
+        var found = namespaces.[name]
+        if found {
+            return *found
+        }
+        return null
+    }
+
+    func computeHash(): void {
+        var h = Hasher64{}
+        h.writeU32(file)
+        h.writeU64(_keys.size())
+        for (const k, _: _keys) {
+            var b = bindings.[k]
+            if b {
+                h.writeU32(k)
+                h.writeByte(<u8>(*b).kind)
+                h.writeU32((*b).defId)
+                h.writeByte(<u8>(*b).defKind)
+                h.writeU32((*b).file)
+            }
+        }
+        hash = h.finish()
+    }
+}
+
+pub func isCHeaderSpec(spec: strview): bool {
+    if spec.size() >= 2 && spec.substr(<u64>(spec.size() - 2), 2) == strview(".h") {
+        return true
+    }
+    return false
+}
+
+// Pure import path resolution mirroring stage0 `driver.c:getModuleLocation`:
+//   - `@pkg` / `@pkg/sub.cxy` -> packagesDir/<pkg>/index.cxy or packagesDir/<pkg>/sub.cxy
+//   - `./...` / `../...` -> relative to dirname(fromFile)
+//   - `...h` -> C header (ignored in P2)
+//   - otherwise -> stdlibDir/<spec>
+pub func resolveImportSpec(vfs: Vfs, fromFile: FileId, spec: strview): FileId? {
+    if spec.empty() || isCHeaderSpec(spec) {
+        return null
+    }
+
+    // @package[/subpath]
+    if spec.[0] == '@' {
+        var pkgDir = vfs.packagesDir()
+        if pkgDir.empty() {
+            return null
+        }
+        var rest = spec.substr(1, <i64>(spec.size() - 1))
+        var slash = 0.u64
+        var hasSlash = false
+        while slash < rest.size() {
+            if rest.[slash] == '/' {
+                hasSlash = true
+                break
+            }
+            slash += 1
+        }
+        var candidate = String("")
+        if hasSlash {
+            var pkgName = rest.substr(0, <i64>slash)
+            var subPath = rest.substr(slash + 1, <i64>(rest.size() - slash - 1))
+            var base = joinPath(pkgDir, pkgName)
+            candidate = joinPath(base.view(), subPath)
+        } else {
+            var base = joinPath(pkgDir, rest)
+            candidate = joinPath(base.view(), strview("index.cxy"))
+        }
+        return vfs.hasFileOnDiskOrVfs(candidate.view())
+    }
+
+    // Relative import ./ or ../
+    if (spec.size() >= 2 && spec.[0] == '.' && spec.[1] == '/') ||
+       (spec.size() >= 3 && spec.[0] == '.' && spec.[1] == '.' && spec.[2] == '/') {
+        var fromPath = vfs.pathOf(fromFile)
+        var dir = dirName(fromPath)
+        var candidate = joinPath(dir, spec)
+        return vfs.hasFileOnDiskOrVfs(candidate.view())
+    }
+
+    // Stdlib (or fallback relative to current dir if stdlibDir unset)
+    var stdDir = vfs.stdlibDir()
+    if !stdDir.empty() {
+        var candidate = joinPath(stdDir, spec)
+        var hit = vfs.hasFileOnDiskOrVfs(candidate.view())
+        if hit {
+            return hit
+        }
+    }
+    return vfs.hasFileOnDiskOrVfs(spec)
+}
+
+// ====================================================================== tests
+
+test "resolveImportSpec handles relative, stdlib, @pkg, and C headers" {
+    var rt = QueryRuntime()
+    var vfs = Vfs()
+    vfs.setStdlibDir(rt, strview("../cxy/src/cxy"))
+    vfs.setPackagesDir(rt, strview("/ws/.cxy/packages"))
+
+    var mainId = vfs.setFileText(rt, strview("/ws/src/main.cxy"), String("import \"./util.cxy\""), Durability.Low)
+    var utilId = vfs.setFileText(rt, strview("/ws/src/util.cxy"), String("pub func helper() {}"), Durability.Low)
+    var pkgIdxId = vfs.setFileText(rt, strview("/ws/.cxy/packages/json/index.cxy"), String("pub func parse() {}"), Durability.High)
+    var pkgSubId = vfs.setFileText(rt, strview("/ws/.cxy/packages/json/ast.cxy"), String("pub struct Node {}"), Durability.High)
+
+    ok!(*resolveImportSpec(vfs, mainId, strview("./util.cxy")) == utilId)
+    ok!(*resolveImportSpec(vfs, mainId, strview("../src/util.cxy")) == utilId)
+    ok!(*resolveImportSpec(vfs, mainId, strview("@json")) == pkgIdxId)
+    ok!(*resolveImportSpec(vfs, mainId, strview("@json/ast.cxy")) == pkgSubId)
+    ok!(!resolveImportSpec(vfs, mainId, strview("stdio.h")))
+    ok!(!resolveImportSpec(vfs, mainId, strview("./missing.cxy")))
+
+    // Real stdlib resolution on disk
+    var vecId = resolveImportSpec(vfs, mainId, strview("stdlib/vector.cxy"))
+    ok!(vecId)
+}

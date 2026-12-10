@@ -1,0 +1,886 @@
+module resolve
+
+// Name resolution and go-to-definition (`resolveAt`, `gotoDefinition`) over
+// immutable SyntaxTrees and CompilerDb queries (P2).
+
+import { Vector } from "stdlib/vector.cxy"
+import { TextRange, textRange } from "../base/text.cxy"
+import { Name } from "../base/interner.cxy"
+import { SyntaxKind } from "../syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
+import {
+    SyntaxNode, SyntaxToken, SourceFile, ImportDecl, ImportEntity,
+    PathExpr, PathType, PathSegment, MemberExpr, FuncDecl, StructDecl,
+    ClassDecl, InterfaceDecl, EnumDecl, EnumOption, FieldDecl, TypeAlias,
+    VarDecl, Param, GenericParam, BlockStmt, ForStmt, ForBinding,
+    ComptimeFor, CaseClause, CatchExpr, ClosureExpr, MacroDecl, ExceptionDecl,
+    TypeNode, PointerType, ReferenceType, OptionalType, ResultType, ConstType,
+    WeakType, CallExpr, Expr
+} from "../syntax/ast.cxy"
+import { FileId, NO_FILE } from "../engine/vfs.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { DefId, NO_DEF, DefKind } from "./items.cxy"
+import { BindingKind, ScopeBinding } from "./scope.cxy"
+import test { Durability } from "../engine/query.cxy"
+
+pub struct Location {
+    file: FileId = NO_FILE
+    span: TextRange = TextRange{}
+}
+
+pub struct Resolution {
+    kind: DefKind = DefKind.Var
+    defId: DefId = NO_DEF
+    file: FileId = NO_FILE
+    span: TextRange = TextRange{}
+    name: Name = 0
+    // Optional syntactic type node of a local/param/field (for `x.member` lookup)
+    typeFile: FileId = NO_FILE
+    typeAstIndex: u32 = NO_ELEMENT
+}
+
+func unquote(s: strview): String {
+    if s.size() >= 2 && s.[0] == '"' && s.[s.size() - 1] == '"' {
+        return String(s.substr(1, <i64>(s.size() - 2)))
+    }
+    return String(s)
+}
+
+func stripBackticks(s: strview): strview {
+    if s.size() >= 2 && s.[0] == '`' && s.[s.size() - 1] == '`' {
+        return s.substr(1, <i64>(s.size() - 2))
+    }
+    return s
+}
+
+func isResolvableToken(k: SyntaxKind): bool {
+    switch (k) {
+        case SyntaxKind.Ident, SyntaxKind.StringLiteral,
+             SyntaxKind.KwThis, SyntaxKind.KwThisClass, SyntaxKind.KwSuper => return true
+        ... => return false
+    }
+    return false
+}
+
+func tokenTouchingOffset(tree: SyntaxTree, offset: u32): SyntaxToken? {
+    var idx = tree.tokenAt(offset)
+    if idx != NO_ELEMENT && isResolvableToken(tree.kind(idx)) {
+        return SyntaxToken{_tree: tree, _index: idx}
+    }
+    if offset > 0 {
+        var prev = tree.tokenAt(offset - 1)
+        if prev != NO_ELEMENT && isResolvableToken(tree.kind(prev)) {
+            return SyntaxToken{_tree: tree, _index: prev}
+        }
+    }
+    return null
+}
+
+// Unwrap `&`, `^`, `?`, `!`, `const`, `@weak` to reach the underlying PathType
+func unwrapBasePathType(ty: TypeNode): PathType? {
+    var cur = ty
+    var guard = 0.u32
+    while guard < 16 {
+        guard += 1
+        switch (cur.kind()) {
+            case SyntaxKind.PathType => return cur.to[PathType]()
+            case SyntaxKind.PointerType => {
+                var p = *cur.to[PointerType]()
+                if !p.pointee() { return null }
+                cur = *p.pointee()
+            }
+            case SyntaxKind.ReferenceType => {
+                var r = *cur.to[ReferenceType]()
+                if !r.inner() { return null }
+                cur = *r.inner()
+            }
+            case SyntaxKind.OptionalType => {
+                var o = *cur.to[OptionalType]()
+                if !o.inner() { return null }
+                cur = *o.inner()
+            }
+            case SyntaxKind.ResultType => {
+                var r = *cur.to[ResultType]()
+                if !r.inner() { return null }
+                cur = *r.inner()
+            }
+            case SyntaxKind.ConstType => {
+                var c = *cur.to[ConstType]()
+                if !c.inner() { return null }
+                cur = *c.inner()
+            }
+            case SyntaxKind.WeakType => {
+                var w = *cur.to[WeakType]()
+                if !w.inner() { return null }
+                cur = *w.inner()
+            }
+            ... => return null
+        }
+    }
+    return null
+}
+
+class Resolver {
+    - _db: CompilerDb;
+    - _file: FileId;
+    - _tree: SyntaxTree;
+    - _offset: u32;
+
+    func `init`(db: CompilerDb, file: FileId, tree: SyntaxTree, offset: u32) {
+        _db = db
+        _file = file
+        _tree = tree
+        _offset = offset
+    }
+
+    func resolve(): !Resolution? {
+        var tokOpt = tokenTouchingOffset(_tree, _offset)
+        if !tokOpt {
+            return null
+        }
+        var tok = *tokOpt
+        var parentOpt = _tree.parent(tok.rawIndex())
+        if parentOpt == NO_ELEMENT {
+            return null
+        }
+        var pNode = SyntaxNode{_tree: _tree, _index: parentOpt}
+
+        // 1. ImportDecl path string or alias
+        if pNode.kind() == SyntaxKind.ImportDecl {
+            var imp = *pNode.to[ImportDecl]()
+            return resolveInImportDecl(imp, tok)
+        }
+
+        // 2. ImportEntity (`import { A as B } from "..."`)
+        if pNode.kind() == SyntaxKind.ImportEntity {
+            var ent = *pNode.to[ImportEntity]()
+            return resolveInImportEntity(ent, tok)
+        }
+
+        // 3. PathSegment inside PathExpr / PathType
+        if pNode.kind() == SyntaxKind.PathSegment {
+            var seg = *pNode.to[PathSegment]()
+            var segParentOpt = seg.parent()
+            if segParentOpt {
+                var segParent = *segParentOpt
+                if segParent.kind() == SyntaxKind.PathExpr {
+                    return resolveInPathExpr(*segParent.to[PathExpr](), seg.rawIndex())
+                }
+                if segParent.kind() == SyntaxKind.PathType {
+                    return resolveInPathType(*segParent.to[PathType](), seg.rawIndex())
+                }
+            }
+        }
+
+        // 4. Direct declaration name (resolves to itself)
+        return resolveDeclSelf(pNode, tok)
+    }
+
+    - func bindingToResolution(b: &const ScopeBinding): !Resolution {
+        if b.kind == BindingKind.ModuleNs {
+            return Resolution{
+                kind: DefKind.Module,
+                defId: NO_DEF,
+                file: b.file,
+                span: textRange(0, 0),
+                name: b.name
+            }
+        }
+        var sp = _db.defSpan(b.defId)
+        var targetSpan = sp ? (*sp).nameSpan : textRange(0, 0)
+        var astIdx = sp ? (*sp).astIndex : NO_ELEMENT
+        return Resolution{
+            kind: b.defKind,
+            defId: b.defId,
+            file: b.file,
+            span: targetSpan,
+            name: b.name,
+            typeFile: b.file,
+            typeAstIndex: astIdx
+        }
+    }
+
+    - func resolveInImportDecl(imp: ImportDecl, tok: SyntaxToken): !Resolution? {
+        if !imp.path() {
+            return null
+        }
+        var spec = unquote((*imp.path()).text())
+        var targetOpt = _db.resolveImport(_file, spec.view())
+        if !targetOpt {
+            return null
+        }
+        var target = *targetOpt
+        if tok.rawIndex() == (*imp.path()).rawIndex() ||
+           (imp.alias() && tok.rawIndex() == (*imp.alias()).rawIndex()) {
+            return Resolution{
+                kind: DefKind.Module,
+                defId: NO_DEF,
+                file: target,
+                span: textRange(0, 0),
+                name: _db.names.intern(spec.view())
+            }
+        }
+        return null
+    }
+
+    - func resolveInImportEntity(ent: ImportEntity, tok: SyntaxToken): !Resolution? {
+        var listOpt = ent.parent()
+        if !listOpt { return null }
+        var impOpt = (*listOpt).parent()
+        if !impOpt || (*impOpt).kind() != SyntaxKind.ImportDecl { return null }
+        var imp = *(*impOpt).to[ImportDecl]()
+        if !imp.path() { return null }
+        var spec = unquote((*imp.path()).text())
+        var targetOpt = _db.resolveImport(_file, spec.view())
+        if !targetOpt { return null }
+        var target = *targetOpt
+        if !ent.name() { return null }
+        var entName = _db.names.intern((*ent.name()).text())
+        var ex = _db.exports(target)
+        var found = ex.get(entName)
+        if !found { return null }
+        return bindingToResolution(&(*found))
+    }
+
+    // Resolve an identifier in local/enclosing lexical scopes, falling back to module scope.
+    - func resolveIdentFrom(startNode: SyntaxNode, name: Name, cursorPos: u32): !Resolution? {
+        var curOpt: SyntaxNode? = startNode
+        while curOpt {
+            var cur = *curOpt
+            switch (cur.kind()) {
+                case SyntaxKind.BlockStmt => {
+                    var blk = *cur.to[BlockStmt]()
+                    var found: Resolution? = null
+                    for (const st, _: blk.stmts()) {
+                        if st.span().start >= cursorPos {
+                            break
+                        }
+                        if st.kind() == SyntaxKind.VarDecl {
+                            var vd = *st.to[VarDecl]()
+                            if vd.names() {
+                                for (const idTok, _: (*vd.names()).idents()) {
+                                    if _db.names.intern(idTok.text()) == name {
+                                        found = Resolution{
+                                            kind: DefKind.LocalVar,
+                                            defId: NO_DEF,
+                                            file: _file,
+                                            span: idTok.span(),
+                                            name: name,
+                                            typeFile: _file,
+                                            typeAstIndex: vd.rawIndex()
+                                        }
+                                    }
+                                }
+                            }
+                        } else if st.kind() == SyntaxKind.FuncDecl {
+                            var fn = *st.to[FuncDecl]()
+                            if fn.name() && _db.names.intern((*fn.name()).text()) == name {
+                                found = Resolution{
+                                    kind: DefKind.Func,
+                                    defId: NO_DEF,
+                                    file: _file,
+                                    span: (*fn.name()).span(),
+                                    name: name,
+                                    typeFile: _file,
+                                    typeAstIndex: fn.rawIndex()
+                                }
+                            }
+                        }
+                    }
+                    if found { return found }
+                }
+                case SyntaxKind.ForStmt => {
+                    var fs = *cur.to[ForStmt]()
+                    var inIter = fs.iter() && (*fs.iter()).span().contains(cursorPos)
+                    if !inIter && fs.binding() {
+                        for (const idTok, _: (*fs.binding()).names()) {
+                            if _db.names.intern(idTok.text()) == name {
+                                return Resolution{
+                                    kind: DefKind.ForVar,
+                                    defId: NO_DEF,
+                                    file: _file,
+                                    span: idTok.span(),
+                                    name: name
+                                }
+                            }
+                        }
+                    }
+                }
+                case SyntaxKind.ComptimeFor => {
+                    var cf = *cur.to[ComptimeFor]()
+                    var inIter = cf.iter() && (*cf.iter()).span().contains(cursorPos)
+                    if !inIter && cf.binding() {
+                        for (const idTok, _: (*cf.binding()).names()) {
+                            if _db.names.intern(idTok.text()) == name {
+                                return Resolution{
+                                    kind: DefKind.ForVar,
+                                    defId: NO_DEF,
+                                    file: _file,
+                                    span: idTok.span(),
+                                    name: name
+                                }
+                            }
+                        }
+                    }
+                }
+                case SyntaxKind.CaseClause => {
+                    var cc = *cur.to[CaseClause]()
+                    if cc.binding() && (*cc.binding()).span().start < cursorPos {
+                        var tok = *cc.binding()
+                        if _db.names.intern(tok.text()) == name {
+                            return Resolution{
+                                kind: DefKind.LocalVar,
+                                defId: NO_DEF,
+                                file: _file,
+                                span: tok.span(),
+                                name: name
+                            }
+                        }
+                    }
+                }
+                case SyntaxKind.CatchExpr => {
+                    var ce = *cur.to[CatchExpr]()
+                    if ce.binding() && ce.handler() && (*ce.handler()).span().contains(cursorPos) {
+                        var tok = *ce.binding()
+                        if _db.names.intern(tok.text()) == name {
+                            return Resolution{
+                                kind: DefKind.CatchVar,
+                                defId: NO_DEF,
+                                file: _file,
+                                span: tok.span(),
+                                name: name
+                            }
+                        }
+                    }
+                }
+                case SyntaxKind.ClosureExpr => {
+                    var cl = *cur.to[ClosureExpr]()
+                    if cl.params() {
+                        for (const p, _: (*cl.params()).params()) {
+                            if p.name() && _db.names.intern((*p.name()).text()) == name {
+                                return Resolution{
+                                    kind: DefKind.Param,
+                                    defId: NO_DEF,
+                                    file: _file,
+                                    span: (*p.name()).span(),
+                                    name: name,
+                                    typeFile: _file,
+                                    typeAstIndex: p.rawIndex()
+                                }
+                            }
+                        }
+                    }
+                }
+                case SyntaxKind.FuncDecl => {
+                    var fn = *cur.to[FuncDecl]()
+                    if fn.params() {
+                        for (const p, _: (*fn.params()).params()) {
+                            if p.name() && _db.names.intern((*p.name()).text()) == name {
+                                return Resolution{
+                                    kind: DefKind.Param,
+                                    defId: NO_DEF,
+                                    file: _file,
+                                    span: (*p.name()).span(),
+                                    name: name,
+                                    typeFile: _file,
+                                    typeAstIndex: p.rawIndex()
+                                }
+                            }
+                        }
+                    }
+                    if fn.genericParams() {
+                        for (const gp, _: (*fn.genericParams()).params()) {
+                            if gp.name() && _db.names.intern((*gp.name()).text()) == name {
+                                return Resolution{
+                                    kind: DefKind.GenericParam,
+                                    defId: NO_DEF,
+                                    file: _file,
+                                    span: (*gp.name()).span(),
+                                    name: name
+                                }
+                            }
+                        }
+                    }
+                }
+                case SyntaxKind.StructDecl, SyntaxKind.ClassDecl, SyntaxKind.InterfaceDecl => {
+                    var gpOpt = cur.kind() == SyntaxKind.StructDecl ? (*cur.to[StructDecl]()).genericParams()
+                              : (cur.kind() == SyntaxKind.ClassDecl ? (*cur.to[ClassDecl]()).genericParams()
+                              : (*cur.to[InterfaceDecl]()).genericParams())
+                    if gpOpt {
+                        for (const gp, _: (*gpOpt).params()) {
+                            if gp.name() && _db.names.intern((*gp.name()).text()) == name {
+                                return Resolution{
+                                    kind: DefKind.GenericParam,
+                                    defId: NO_DEF,
+                                    file: _file,
+                                    span: (*gp.name()).span(),
+                                    name: name
+                                }
+                            }
+                        }
+                    }
+                    var typeDef = findEnclosingTypeDef(cur)
+                    if typeDef != NO_DEF {
+                        var mem = _db.resolveMember(_file, typeDef, name)
+                        if mem {
+                            return bindingToResolution(&(*mem))
+                        }
+                    }
+                }
+                ... => {}
+            }
+            curOpt = cur.parent()
+        }
+
+        // Fall back to module scope
+        var sc = _db.scope(_file)
+        var modBinding = sc.get(name)
+        if modBinding {
+            return bindingToResolution(&(*modBinding))
+        }
+        return null
+    }
+
+    - func findEnclosingTypeNode(startNode: SyntaxNode): SyntaxNode? {
+        var curOpt: SyntaxNode? = startNode
+        while curOpt {
+            var cur = *curOpt
+            if cur.kind() == SyntaxKind.StructDecl ||
+               cur.kind() == SyntaxKind.ClassDecl ||
+               cur.kind() == SyntaxKind.InterfaceDecl {
+                return cur
+            }
+            curOpt = cur.parent()
+        }
+        return null
+    }
+
+    - func findEnclosingTypeDef(typeNode: SyntaxNode): !DefId {
+        var it = _db.items(_file)
+        var nm = 0.u32
+        if typeNode.kind() == SyntaxKind.StructDecl {
+            var s = *typeNode.to[StructDecl]()
+            if s.name() { nm = _db.names.intern((*s.name()).text()) }
+        } else if typeNode.kind() == SyntaxKind.ClassDecl {
+            var c = *typeNode.to[ClassDecl]()
+            if c.name() { nm = _db.names.intern((*c.name()).text()) }
+        } else if typeNode.kind() == SyntaxKind.InterfaceDecl {
+            var iface = *typeNode.to[InterfaceDecl]()
+            if iface.name() { nm = _db.names.intern((*iface.name()).text()) }
+        }
+        if nm == 0 { return NO_DEF }
+        var sp = _db.itemSpans(_file)
+        for (const entry, _: it.items) {
+            if entry.name == nm &&
+               (entry.kind == DefKind.Struct || entry.kind == DefKind.Class || entry.kind == DefKind.Interface) {
+                var ds = sp.getDef(entry.defId)
+                if ds && (*ds).astIndex == typeNode.rawIndex() {
+                    return entry.defId
+                }
+            }
+        }
+        return NO_DEF
+    }
+
+    // If `res` is a Var/LocalVar/Param/Field with a syntactic TypeNode, resolve that type.
+    - func resolveValueType(res: &const Resolution): !Resolution? {
+        if res.kind == DefKind.Struct || res.kind == DefKind.Class ||
+           res.kind == DefKind.Interface || res.kind == DefKind.Enum ||
+           res.kind == DefKind.Module {
+            return @copy res
+        }
+        if res.typeFile == NO_FILE || res.typeAstIndex == NO_ELEMENT {
+            return null
+        }
+        var targetTree = _db.parse(res.typeFile)
+        var node = SyntaxNode{_tree: targetTree, _index: res.typeAstIndex}
+        var tyOpt: TypeNode? = null
+        if node.kind() == SyntaxKind.VarDecl {
+            tyOpt = (*node.to[VarDecl]()).typeNode()
+        } else if node.kind() == SyntaxKind.Param {
+            tyOpt = (*node.to[Param]()).typeNode()
+        } else if node.kind() == SyntaxKind.FieldDecl {
+            tyOpt = (*node.to[FieldDecl]()).typeNode()
+        } else if node.kind() == SyntaxKind.FuncDecl {
+            var fn = *node.to[FuncDecl]()
+            if fn.retType() { tyOpt = (*fn.retType()).typeNode() }
+        }
+        if !tyOpt { return null }
+        var ptOpt = unwrapBasePathType(*tyOpt)
+        if !ptOpt { return null }
+        var pt = *ptOpt
+        var segs = pt.segments()
+        if segs.empty() { return null }
+        var other = Resolver(_db, res.typeFile, targetTree, pt.span().start)
+        return other.resolvePathTypeSegments(pt, <u64>(segs.size() - 1))
+    }
+
+    - func stepMember(cur: &const Resolution, segName: Name): !Resolution? {
+        if cur.kind == DefKind.Module {
+            var ex = _db.exports(cur.file)
+            var found = ex.get(segName)
+            if found { return bindingToResolution(&(*found)) }
+            return null
+        }
+        if cur.kind == DefKind.TypeAlias && cur.typeAstIndex != NO_ELEMENT {
+            var targetTree = _db.parse(cur.file)
+            var node = SyntaxNode{_tree: targetTree, _index: cur.typeAstIndex}
+            if node.kind() == SyntaxKind.TypeAlias {
+                var ta = *node.to[TypeAlias]()
+                if ta.typeNode() {
+                    var ptOpt = unwrapBasePathType(*ta.typeNode())
+                    if ptOpt {
+                        var pt = *ptOpt
+                        var segs = pt.segments()
+                        if !segs.empty() {
+                            var other = Resolver(_db, cur.file, targetTree, pt.span().start)
+                            var aliased = other.resolvePathTypeSegments(pt, <u64>(segs.size() - 1))
+                            if aliased { return stepMember(&(*aliased), segName) }
+                        }
+                    }
+                }
+            }
+        }
+        var owner = resolveValueType(cur)
+        if !owner { return null }
+        if (*owner).defId != NO_DEF {
+            var mem = _db.resolveMember((*owner).file, (*owner).defId, segName)
+            if mem { return bindingToResolution(&(*mem)) }
+        }
+        return null
+    }
+
+    - func resolveFirstSegment(contextNode: SyntaxNode, seg: PathSegment): !Resolution? {
+        if !seg.name() { return null }
+        var tok = *seg.name()
+        if tok.kind() == SyntaxKind.KwThis || tok.kind() == SyntaxKind.KwThisClass {
+            var tNodeOpt = findEnclosingTypeNode(contextNode)
+            if !tNodeOpt { return null }
+            var defId = findEnclosingTypeDef(*tNodeOpt)
+            if defId == NO_DEF { return null }
+            var sp = _db.defSpan(defId)
+            return Resolution{
+                kind: (*tNodeOpt).kind() == SyntaxKind.ClassDecl ? DefKind.Class
+                    : ((*tNodeOpt).kind() == SyntaxKind.InterfaceDecl ? DefKind.Interface : DefKind.Struct),
+                defId: defId,
+                file: _file,
+                span: sp ? (*sp).nameSpan : (*tNodeOpt).span(),
+                name: 0
+            }
+        }
+        var nm = _db.names.intern(tok.text())
+        return resolveIdentFrom(contextNode, nm, tok.span().start)
+    }
+
+    - func resolveExprNode(expr: Expr): !Resolution? {
+        switch (expr.kind()) {
+            case SyntaxKind.PathExpr => {
+                var pe = *expr.to[PathExpr]()
+                var segs = pe.segments()
+                if segs.empty() { return null }
+                return resolvePathExprSegments(pe, segs.size() - 1)
+            }
+            case SyntaxKind.MemberExpr => {
+                var me = *expr.to[MemberExpr]()
+                if !me.base() || !me.member() { return null }
+                var baseRes = resolveExprNode(*me.base())
+                if !baseRes { return null }
+                var cur = *baseRes
+                for (const seg, _: (*me.member()).segments()) {
+                    if !seg.name() { return null }
+                    var nm = _db.names.intern((*seg.name()).text())
+                    var next = stepMember(&cur, nm)
+                    if !next { return null }
+                    cur = *next
+                }
+                return cur
+            }
+            case SyntaxKind.CallExpr => {
+                var ce = *expr.to[CallExpr]()
+                if !ce.callee() { return null }
+                var calleeRes = resolveExprNode(*ce.callee())
+                if !calleeRes { return null }
+                return resolveValueType(&(*calleeRes))
+            }
+            ... => return null
+        }
+        return null
+    }
+
+    - func resolvePathExprSegments(pe: PathExpr, targetIdx: u64): !Resolution? {
+        var segs = pe.segments()
+        if targetIdx >= segs.size() { return null }
+
+        // If this PathExpr is the `member` of a MemberExpr (`base.member`), start from `base`
+        var peParentOpt = pe.parent()
+        if peParentOpt && (*peParentOpt).kind() == SyntaxKind.MemberExpr {
+            var me = *(*peParentOpt).to[MemberExpr]()
+            if me.member() && (*me.member()).rawIndex() == pe.rawIndex() && me.base() {
+                var baseRes = resolveExprNode(*me.base())
+                if !baseRes { return null }
+                var cur = *baseRes
+                var j = 0.u64
+                while j <= targetIdx {
+                    var seg = segs.[<i32>j]
+                    if !seg.name() { return null }
+                    var nm = _db.names.intern((*seg.name()).text())
+                    var next = stepMember(&cur, nm)
+                    if !next { return null }
+                    cur = *next
+                    j += 1
+                }
+                return cur
+            }
+        }
+
+        var firstOpt = resolveFirstSegment(pe.syntax(), segs.[0])
+        if !firstOpt { return null }
+        var cur = *firstOpt
+        var j = 1.u64
+        while j <= targetIdx {
+            var seg = segs.[<i32>j]
+            if !seg.name() { return null }
+            var nm = _db.names.intern((*seg.name()).text())
+            var next = stepMember(&cur, nm)
+            if !next { return null }
+            cur = *next
+            j += 1
+        }
+        return cur
+    }
+
+    - func resolvePathTypeSegments(pt: PathType, targetIdx: u64): !Resolution? {
+        if pt.path() {
+            return resolvePathTypeSegments(*pt.path(), targetIdx)
+        }
+        var segs = pt.segments()
+        if targetIdx >= segs.size() { return null }
+        var firstOpt = resolveFirstSegment(pt.syntax(), segs.[0])
+        if !firstOpt { return null }
+        var cur = *firstOpt
+        var j = 1.u64
+        while j <= targetIdx {
+            var seg = segs.[<i32>j]
+            if !seg.name() { return null }
+            var nm = _db.names.intern((*seg.name()).text())
+            var next = stepMember(&cur, nm)
+            if !next { return null }
+            cur = *next
+            j += 1
+        }
+        return cur
+    }
+
+    - func resolveInPathExpr(pe: PathExpr, segRawIdx: u32): !Resolution? {
+        var segs = pe.segments()
+        var targetIdx = 0.u64
+        var found = false
+        for (const s, i: segs) {
+            if s.rawIndex() == segRawIdx {
+                targetIdx = <u64>i
+                found = true
+                break
+            }
+        }
+        if !found { return null }
+        return resolvePathExprSegments(pe, targetIdx)
+    }
+
+    - func resolveInPathType(pt: PathType, segRawIdx: u32): !Resolution? {
+        var segs = pt.segments()
+        var targetIdx = 0.u64
+        var found = false
+        for (const s, i: segs) {
+            if s.rawIndex() == segRawIdx {
+                targetIdx = <u64>i
+                found = true
+                break
+            }
+        }
+        if !found { return null }
+        return resolvePathTypeSegments(pt, targetIdx)
+    }
+
+    - func resolveDeclSelf(pNode: SyntaxNode, tok: SyntaxToken): !Resolution? {
+        switch (pNode.kind()) {
+            case SyntaxKind.FuncDecl, SyntaxKind.StructDecl, SyntaxKind.ClassDecl,
+                 SyntaxKind.InterfaceDecl, SyntaxKind.EnumDecl, SyntaxKind.EnumOption,
+                 SyntaxKind.FieldDecl, SyntaxKind.TypeAlias, SyntaxKind.MacroDecl,
+                 SyntaxKind.ExceptionDecl => {
+                var nm = _db.names.intern(stripBackticks(tok.text()))
+                return Resolution{
+                    kind: pNode.kind() == SyntaxKind.FuncDecl ? DefKind.Func
+                        : (pNode.kind() == SyntaxKind.StructDecl ? DefKind.Struct
+                        : (pNode.kind() == SyntaxKind.ClassDecl ? DefKind.Class
+                        : (pNode.kind() == SyntaxKind.InterfaceDecl ? DefKind.Interface
+                        : (pNode.kind() == SyntaxKind.EnumDecl ? DefKind.Enum
+                        : (pNode.kind() == SyntaxKind.EnumOption ? DefKind.EnumOption
+                        : (pNode.kind() == SyntaxKind.FieldDecl ? DefKind.Field
+                        : (pNode.kind() == SyntaxKind.TypeAlias ? DefKind.TypeAlias
+                        : (pNode.kind() == SyntaxKind.MacroDecl ? DefKind.Macro : DefKind.Exception)))))))),
+                    defId: NO_DEF,
+                    file: _file,
+                    span: tok.span(),
+                    name: nm
+                }
+            }
+            case SyntaxKind.Param => {
+                var nm = _db.names.intern(tok.text())
+                return Resolution{
+                    kind: DefKind.Param, defId: NO_DEF, file: _file,
+                    span: tok.span(), name: nm
+                }
+            }
+            case SyntaxKind.GenericParam => {
+                var nm = _db.names.intern(tok.text())
+                return Resolution{
+                    kind: DefKind.GenericParam, defId: NO_DEF, file: _file,
+                    span: tok.span(), name: nm
+                }
+            }
+            case SyntaxKind.VarNameList => {
+                var nm = _db.names.intern(tok.text())
+                return Resolution{
+                    kind: DefKind.Var, defId: NO_DEF, file: _file,
+                    span: tok.span(), name: nm
+                }
+            }
+            ... => return null
+        }
+        return null
+    }
+}
+
+pub func resolveAt(db: CompilerDb, file: FileId, offset: u32): !Resolution? {
+    var tree = db.parse(file)
+    var r = Resolver(db, file, tree, offset)
+    return r.resolve()
+}
+
+pub func gotoDefinition(db: CompilerDb, file: FileId, offset: u32): !Location? {
+    var res = resolveAt(db, file, offset)
+    if !res {
+        return null
+    }
+    return Location{file: (*res).file, span: (*res).span}
+}
+
+// ====================================================================== tests
+
+func findOffset(hay: strview, needle: strview): u32 {
+    var i = 0.u64
+    while i + needle.size() <= hay.size() {
+        if hay.substr(i, <i64>needle.size()) == needle {
+            return <u32>i
+        }
+        i += 1
+    }
+    return 0
+}
+
+func endsWithStr(s: strview, suffix: strview): bool {
+    if suffix.size() > s.size() { return false }
+    return s.substr(<u64>(s.size() - suffix.size()), <i64>suffix.size()) == suffix
+}
+
+func spanText(db: &CompilerDb, file: FileId, span: TextRange): !String {
+    var tree = db.parse(file)
+    return String(tree.text().substr(span.start, <i64>span.len()))
+}
+
+test "gotoDefinition across modules, imports, members, and locals" {
+    var db = CompilerDb()
+    var typesSrc = String("module types\npub enum Color { Red, Blue }\npub struct Point {\n    x: i32 = 0\n    y: i32 = 0\n    func len2(): i32 => this.x * this.x + this.y * this.y\n}\n")
+    var typesId = db.setFileText(strview("/proj/types.cxy"), &&typesSrc, Durability.Low)
+
+    var utilSrc = String("module util\npub func helper(v: i32) => v + 1\n")
+    var utilId = db.setFileText(strview("/proj/util.cxy"), &&utilSrc, Durability.Low)
+
+    var appSrc = String("import { Point, Color as Shade } from \"./types.cxy\"\nimport \"./util.cxy\" as u\nfunc run(p: Point): i32 {\n    var c = Shade.Red\n    var k = u.helper(p.x)\n    return p.len2()\n}\n")
+    var appId = db.setFileText(strview("/proj/app.cxy"), String(appSrc.view()), Durability.Low)
+    var appView = appSrc.view()
+
+    // 1. `Point` in `import { Point, ... }` -> types.cxy `Point`
+    var offImportEnt = findOffset(appView, strview("Point,"))
+    var loc1 = *gotoDefinition(db, appId, offImportEnt)
+    ok!(loc1.file == typesId)
+    ok!(spanText(&db, typesId, loc1.span) == "Point")
+
+    // 2. `"./types.cxy"` -> types.cxy
+    var offImportPath = findOffset(appView, strview("\"./types.cxy\"")) + 2
+    var loc2 = *gotoDefinition(db, appId, offImportPath)
+    ok!(loc2.file == typesId)
+
+    // 3. `Shade` in `Shade.Red` -> types.cxy `Color` (aliased import!)
+    var offShade = findOffset(appView, strview("Shade.Red"))
+    var loc3 = *gotoDefinition(db, appId, offShade)
+    ok!(loc3.file == typesId)
+    ok!(spanText(&db, typesId, loc3.span) == "Color")
+
+    // 4. `Red` in `Shade.Red` -> types.cxy `Red` (EnumOption!)
+    var offRed = findOffset(appView, strview("Red\n"))
+    var loc4 = *gotoDefinition(db, appId, offRed)
+    ok!(loc4.file == typesId)
+    ok!(spanText(&db, typesId, loc4.span) == "Red")
+
+    // 5. `helper` in `u.helper(p.x)` -> util.cxy `helper` (namespace import!)
+    var offHelper = findOffset(appView, strview("helper(p.x)"))
+    var loc5 = *gotoDefinition(db, appId, offHelper)
+    ok!(loc5.file == utilId)
+    ok!(spanText(&db, utilId, loc5.span) == "helper")
+
+    // 6. `p` in `p.x` -> local param `p` in app.cxy
+    var offP = findOffset(appView, strview("p.x"))
+    var loc6 = *gotoDefinition(db, appId, offP)
+    ok!(loc6.file == appId)
+    ok!(loc6.span.start == findOffset(appView, strview("p: Point")))
+
+    // 7. `x` in `p.x` -> `x` field in types.cxy `Point`
+    var offX = findOffset(appView, strview("p.x")) + 2
+    var loc7 = *gotoDefinition(db, appId, offX)
+    ok!(loc7.file == typesId)
+    ok!(spanText(&db, typesId, loc7.span) == "x")
+
+    // 8. `len2` in `p.len2()` -> `len2` method in types.cxy `Point`
+    var offLen2 = findOffset(appView, strview("len2()"))
+    var loc8 = *gotoDefinition(db, appId, offLen2)
+    ok!(loc8.file == typesId)
+    ok!(spanText(&db, typesId, loc8.span) == "len2")
+
+    // 9. `this.x` inside `Point.len2` in types.cxy
+    var typesView = typesSrc.view()
+    var offThisX = findOffset(typesView, strview("this.x")) + 5
+    var loc9 = *gotoDefinition(db, typesId, offThisX)
+    ok!(loc9.file == typesId)
+    ok!(loc9.span.start == findOffset(typesView, strview("x: i32")))
+}
+
+test "gotoDefinition across real stdlib modules (path.cxy -> os.cxy)" {
+    var db = CompilerDb()
+    db.setStdlibDir(strview("../cxy/src/cxy"))
+    var pathFile = db.openFile(strview("../cxy/src/cxy/stdlib/path.cxy"))
+    var text = *db.vfs.fileText(db.rt, pathFile, 1)
+    var v = text.view()
+
+    // `Stat` imported from "stdlib/os.cxy" in path.cxy
+    var offStat = findOffset(v, strview("Stat,"))
+    var loc = *gotoDefinition(db, pathFile, offStat)
+    ok!(endsWithStr(db.vfs.pathOf(loc.file), strview("stdlib/os.cxy")))
+    ok!(spanText(&db, loc.file, loc.span) == "Stat")
+}
+
+test "typing simulation: resolveAt never crashes on prefixes" {
+    var db = CompilerDb()
+    var full = strview("import { Point } from \"./types.cxy\"\nfunc f(p: Point): i32 {\n    var a = p.x\n    return a + 1\n}\n")
+    db.setFileText(strview("/sim/types.cxy"), String("pub struct Point { x: i32 = 0 }\n"), Durability.Low)
+    var fId = db.openFile(strview("/sim/f.cxy"))
+    var n = 0.u64
+    while n <= full.size() {
+        db.setFileTextById(fId, String(full.data(), n), Durability.Low)
+        if n > 0 {
+            var res: Location? = gotoDefinition(db, fId, <u32>(n - 1)) catch null
+        }
+        n += 3
+    }
+    ok!(true)
+}
