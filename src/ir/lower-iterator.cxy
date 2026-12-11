@@ -1,0 +1,261 @@
+module lower_iterator
+
+// Anonymous `iterator[T](captures...) { `()` => ..., `!!` => ... }` lowering:
+// synthesizes an IR struct type holding captured fields and two methods
+// (`__cxy_iter_next_N` and `__cxy_iter_truthy_N`).
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Name } from "../base/interner.cxy"
+import { SyntaxKind } from "../syntax/kinds.cxy"
+import { SyntaxTree } from "../syntax/tree.cxy"
+import {
+    IteratorExpr, IteratorMethod, FieldInit, Expr, PathExpr, MemberExpr, BlockStmt
+} from "../syntax/ast.cxy"
+import { TypeId, NO_TYPE, TypeKind } from "../sema/types.cxy"
+import { IrTypeId, NO_IR_TYPE, IrTypeCategory, IrField } from "./types.cxy"
+import { IrExprId, IrFuncId, NO_IR_ID, IrExprTag, IrExpr, IrStmtTag, IrStmt } from "./ir.cxy"
+import { LowerCtx, ScopeFrame, LoopFrame, ClosureCaptureInfo } from "./lower-ctx.cxy"
+
+pub func extractIteratorCaptureName(fi: FieldInit, idx: u64): String {
+    if fi.name() {
+        return String((*fi.name()).text())
+    }
+    if fi.value() {
+        var val = *fi.value()
+        if val.kind() == SyntaxKind.PathExpr {
+            var segs = (*val.to[PathExpr]()).segments()
+            if !segs.empty() && segs.[<i32>(segs.size() - 1)].name() {
+                return String((*segs.[<i32>(segs.size() - 1)].name()).text())
+            }
+        } else if val.kind() == SyntaxKind.MemberExpr {
+            var mem = *val.to[MemberExpr]()
+            if mem.member() {
+                var segs = (*mem.member()).segments()
+                if !segs.empty() && segs.[<i32>(segs.size() - 1)].name() {
+                    return String((*segs.[<i32>(segs.size() - 1)].name()).text())
+                }
+            }
+        }
+    }
+    return f"__cap_{idx}"
+}
+
+func resolveIteratorAst(ctx: &LowerCtx, iterTy: TypeId): IteratorExpr? {
+    var d = ctx._db.types.get(iterTy)
+    if d.kind != TypeKind.Iterator { return null }
+    var infoOpt = ctx._db.defs.info(d.defId)
+    if !infoOpt { return null }
+    var trOpt: SyntaxTree? = ctx._db.parse((*infoOpt).file) catch null
+    if !trOpt { return null }
+    return IteratorExpr.cast(*trOpt, <u32>d.count)
+}
+
+pub func lowerIteratorStructType(ctx: &LowerCtx, iterTy: TypeId, key: strview): IrTypeId {
+    var d = ctx._db.types.get(iterTy)
+    var ieOpt = resolveIteratorAst(ctx, iterTy)
+    var fs = Vector[IrField]()
+    if ieOpt && (*ieOpt).args() {
+        var idx = 0.u64
+        for (const fi, _: (*(*ieOpt).args()).fieldInits()) {
+            var fName = extractIteratorCaptureName(fi, idx)
+            var fCxy = idx < d.elems.size() ? d.elems.[<i32>idx] : ctx._db.types.tI64
+            var fIr = ctx.lowerTypeHook(fCxy)
+            fs.push(IrField{name: &&fName, typeId: fIr, index: <u32>idx})
+            idx += 1
+        }
+    }
+    if fs.empty() {
+        fs.push(IrField{name: String("_pad"), typeId: ctx._mod.types.tU8, index: 0})
+    }
+    var nm = f"__cxy_iter_{key}"
+    return ctx._mod.types.internStruct(IrTypeCategory.Struct, nm.view(), &&fs)
+}
+
+// Reserve `(nextFnId, truthyFnId)` shells for an iterator struct type (idempotent).
+pub func reserveIteratorMethods(
+    ctx: &LowerCtx,
+    iterTy: TypeId,
+    iterIr: IrTypeId
+): (IrFuncId, IrFuncId) {
+    var cached = ctx._iterMethods.[iterIr]
+    if cached { return @copy *cached }
+
+    var d = ctx._db.types.get(iterTy)
+    var optElemTy = ctx._db.types.optional(d.inner)
+    var nextRetIr = ctx.lowerTypeHook(optElemTy)
+    var truthyRetIr = ctx._mod.types.tBool
+    var selfPtrIr = ctx._mod.types.pointer(iterIr)
+
+    var n = ctx._iterCounter
+    ctx._iterCounter += 1
+    var nextName = f"__cxy_iter_next_{n}"
+    var truthyName = f"__cxy_iter_truthy_{n}"
+
+    var nextFnId = ctx._mod.addFunction(nextName.view(), nextRetIr)
+    var nextFn = ctx._mod.getFunction(nextFnId)
+    nextFn.addParam(strview("this"), selfPtrIr, true)
+
+    var truthyFnId = ctx._mod.addFunction(truthyName.view(), truthyRetIr)
+    var truthyFn = ctx._mod.getFunction(truthyFnId)
+    truthyFn.addParam(strview("this"), selfPtrIr, true)
+
+    var pair = (nextFnId, truthyFnId)
+    ctx._iterMethods.insert(iterIr, pair)
+    return pair
+}
+
+func emitIteratorMethodBody(
+    ctx: &LowerCtx,
+    fnId: IrFuncId,
+    ie: IteratorExpr,
+    bodyExpr: Expr,
+    retCxyTy: TypeId,
+    retIrTy: IrTypeId,
+    iterIr: IrTypeId,
+    capTypes: &const Vector[TypeId]
+): void {
+    var savedFn = ctx.b.fn
+    var savedBB = ctx.b.bb
+    var savedScopeId = ctx.b.scopeId
+    var savedRetVar = ctx._curRetVar
+    var savedRetCxyTy = ctx._curRetCxyType
+    var savedRetThrows = ctx._curRetIsThrows
+    var savedScopes = &&ctx._scopes
+    var savedLoops = &&ctx._loops
+    var savedCaps = &&ctx._closureCaptures
+
+    ctx._scopes = Vector[ScopeFrame]()
+    ctx._loops = Vector[LoopFrame]()
+    ctx.b.scopeId = 0
+    ctx._closureCaptures = HashMap[Name, ClosureCaptureInfo]()
+
+    var fn = ctx._mod.getFunction(fnId)
+    ctx.b.fn = fn
+    ctx._curRetIsThrows = false
+    ctx._curRetCxyType = retCxyTy
+
+    var entryBB = ctx.b.addBlock(strview("entry"))
+    var exitBB = ctx.b.addBlock(strview("exit"))
+    fn.entryBlock = entryBB
+    fn.exitBlock = exitBB
+    ctx.b.bb = entryBB
+    ctx.pushScope(0)
+    ctx.b.scopeEnter(0)
+
+    var selfPtrIr = ctx._mod.types.pointer(iterIr)
+    var thisParam: u32 = 0 // already added as param 0 in reserveIteratorMethods
+    if ie.args() {
+        var idx = 0.u64
+        for (const fi, _: (*ie.args()).fieldInits()) {
+            var fName = extractIteratorCaptureName(fi, idx)
+            var fNm = ctx._db.names.intern(fName.view())
+            var fCxy = idx < capTypes.size() ? capTypes.[<i32>idx] : ctx._db.types.tI64
+            var fIr = ctx.lowerTypeHook(fCxy)
+            ctx._closureCaptures.insert(fNm, ClosureCaptureInfo{
+                envPtrVar: thisParam,
+                envPtrType: selfPtrIr,
+                fieldName: &&fName,
+                fieldIrType: fIr,
+                cxyType: fCxy,
+                isRef: false
+            })
+            idx += 1
+        }
+    }
+
+    ctx._curRetVar = retIrTy != ctx._mod.types.tVoid
+        ? ctx.b.declLocal(strview("__ret"), retIrTy)
+        : NO_IR_ID
+
+    if bodyExpr.kind() == SyntaxKind.BlockStmt {
+        ctx.lowerBlockStmtHook(*bodyExpr.to[BlockStmt](), false)
+    } else {
+        var v = ctx.lowerExprHook(bodyExpr, false)
+        if ctx._curRetVar != NO_IR_ID && v != NO_IR_ID {
+            var vTy = ctx.resolveExprCxyType(bodyExpr.rawIndex(), ctx._lastExprCxyType)
+            v = ctx.wrapForExpectedHook(v, vTy, retCxyTy, false)
+            ctx.b.assignVar(ctx._curRetVar, v)
+        }
+    }
+
+    ctx.b.branchIfOpen(exitBB)
+    ctx.b.bb = exitBB
+    ctx.b.scopeExit(0)
+    if ctx._curRetVar != NO_IR_ID {
+        ctx.b.ret(ctx.b.varRef(ctx._curRetVar, retIrTy))
+    } else {
+        ctx.b.ret()
+    }
+
+    ctx.b.fn = savedFn
+    ctx.b.bb = savedBB
+    ctx.b.scopeId = savedScopeId
+    ctx._curRetVar = savedRetVar
+    ctx._curRetCxyType = savedRetCxyTy
+    ctx._curRetIsThrows = savedRetThrows
+    ctx._scopes = &&savedScopes
+    ctx._loops = &&savedLoops
+    ctx._closureCaptures = &&savedCaps
+}
+
+pub func lowerIteratorExpr(ctx: &LowerCtx, ie: IteratorExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
+    var d = ctx._db.types.get(ty)
+    var pair = reserveIteratorMethods(ctx, ty, irTy)
+
+    if !ctx._iterEmitted.[irTy] {
+        ctx._iterEmitted.insert(irTy, true)
+        var optElemTy = ctx._db.types.optional(d.inner)
+        var nextRetIr = ctx.lowerTypeHook(optElemTy)
+        var emittedNext = false
+        var emittedTruthy = false
+        for (const im, _: ie.methods()) {
+            if !im.body() { continue }
+            if im.isTruthy() {
+                emitIteratorMethodBody(ctx, pair.1, ie, *im.body(), ctx._db.types.tBool, ctx._mod.types.tBool, irTy, &d.elems)
+                emittedTruthy = true
+            } else {
+                emitIteratorMethodBody(ctx, pair.0, ie, *im.body(), optElemTy, nextRetIr, irTy, &d.elems)
+                emittedNext = true
+            }
+        }
+        // Fallback empty stubs if malformed AST omitted a method
+        if !emittedNext {
+            var fn = ctx._mod.getFunction(pair.0)
+            var bb = fn.addBlock(strview("entry"))
+            fn.entryBlock = bb
+            fn.exitBlock = bb
+            fn.emitStmt(bb, IrStmt{tag: IrStmtTag.Return, retVal: fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: nextRetIr})})
+        }
+        if !emittedTruthy {
+            var fn = ctx._mod.getFunction(pair.1)
+            var bb = fn.addBlock(strview("entry"))
+            fn.entryBlock = bb
+            fn.exitBlock = bb
+            fn.emitStmt(bb, IrStmt{tag: IrStmtTag.Return, retVal: fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx._mod.types.tBool, boolVal: false})})
+        }
+    }
+
+    var stArgs = Vector[IrExprId]()
+    if ie.args() {
+        var idx = 0.u64
+        for (const fi, _: (*ie.args()).fieldInits()) {
+            var fCxy = idx < d.elems.size() ? d.elems.[<i32>idx] : ctx._db.types.tI64
+            if fi.value() {
+                var ve = *fi.value()
+                var val = ctx.lowerExprHook(ve, false)
+                var vTy = ctx.resolveExprCxyType(ve.rawIndex(), ctx._lastExprCxyType)
+                val = ctx.wrapForExpectedHook(val, vTy, fCxy, false)
+                stArgs.push(val)
+            } else {
+                stArgs.push(ctx.b.intConst(0, ctx.lowerTypeHook(fCxy)))
+            }
+            idx += 1
+        }
+    }
+    if stArgs.empty() {
+        stArgs.push(ctx.b.intConst(0, ctx._mod.types.tU8))
+    }
+    ctx._lastExprCxyType = ty
+    return ctx.b.structConst(irTy, &&stArgs)
+}

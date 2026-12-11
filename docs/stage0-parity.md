@@ -75,7 +75,7 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 ### Phase 6 — Language, Sema & `tests/lang` Differential Parity
 | # | Feature | Stage 0 | cxy-cxy | Notes |
 |---|---|:---:|:---:|---|
-| 6.1 | `for` loop desugaring via `..` (`op__range`) & `iterator` protocol (`IteratorExpr` / `YieldStmt`) | [x] | [ ] | `shake.c:shakeForStmt`, `shakeIteratorExpr`; `IteratorExpr`/`YieldStmt` parsed only |
+| 6.1 | `for` loop desugaring via `..` (`op__range`) & `iterator` protocol (`IteratorExpr` / `YieldStmt`) | [x] | [x] | `TypeKind.Iterator`, `src/ir/lower-iterator.cxy`, custom `op__range` `for` loops (incl. `LinkedList[T]` & tuple destructuring), `iterator` decl validation, `yield` catch checks |
 | 6.2 | `ConstCheck` pass (`const` methods, mutating `const` bindings/refs) | [x] | [ ] | Dedicated stage in stage 0 |
 | 6.3 | `exception` decls + stack-trace `push` injection on `raise` | [x] | [ ] | `shake.c:shakeExceptionDecl`, `exceptionTrace` |
 | 6.4 | Auto-generated struct/class builtins (`==`, `!=`, `str`, `hash`, `copy`, `destructor`) | [x] | [ ] | `shake.c:createClassOrStructBuiltins` |

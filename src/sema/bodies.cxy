@@ -22,6 +22,7 @@ import {
     TernaryExpr, CastExpr, MemberExpr, ImplicitMemberExpr, IndexExpr, CallExpr,
     MacroCallExpr, MacroDecl, DefinedExpr, TypeinfoExpr, SubstituteExpr, XformExpr,
     ArgList, ClosureExpr, CatchExpr, RangeExpr, CopyExpr, AttributedExpr,
+    IteratorExpr, IteratorMethod,
     SpreadExpr, SymbolExpr, ComptimeWhile, MacroSdlStmt
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
@@ -186,6 +187,8 @@ pub class BodyChecker[E] {
     - _expander: MacroExpander;
     - _macroDepth: u32 = 0;
     - _speculativeDepth: u32 = 0;
+    - _inCatchBlock: bool = false;
+    - _catchExpectedTy: TypeId = NO_TYPE;
     - _narrowStack = Vector[NarrowFrame]();
 
     func `init`(
@@ -528,8 +531,42 @@ pub class BodyChecker[E] {
             _typeRes.popFrame()
             _comptime.popGenericFrame()
         }
+        if tdOpt && (*tdOpt).isIterator {
+            validateIteratorTypeDef((*spOpt).fullSpan, typeDefId, (*tdOpt).selfType)
+        }
         _out.computeHash()
         return _out
+    }
+
+    - func validateIteratorTypeDef(span: TextRange, typeDefId: DefId, selfTy: TypeId): void {
+        var callCands = findAllMembersInHierarchy(typeDefId, symName(Sym.RawOpCall))
+        var hasValidCall = false
+        for (const c, _: callCands) {
+            if c.1 != DefKind.Func { continue }
+            var fsOpt = lookupFuncSig(c.0)
+            if !fsOpt { continue }
+            var fs = *fsOpt
+            hasValidCall = true
+            if !fs.params.empty() {
+                _out.diags.error(span, f"iterator '()' call operator must take 0 parameters, got {fs.params.size()}")
+            }
+            var retTy = fs.retType
+            if retTy == _types.tAuto || retTy == NO_TYPE {
+                retTy = _env.getInferredRet(c.0)
+            }
+            if retTy != NO_TYPE && retTy != _types.tAuto && retTy != _types.tError &&
+               _types.get(_types.stripRef(retTy)).kind != TypeKind.Optional {
+                _out.diags.error(span, f"iterator '()' call operator return type must be an optional type, got '{_types.format(retTy, _names, _defs)}'")
+            }
+            break
+        }
+        if !hasValidCall {
+            _out.diags.error(span, f"iterator type '{_types.format(selfTy, _names, _defs)}' must implement the '()' call operator")
+        }
+        var truthyCands = findAllMembersInHierarchy(typeDefId, symName(Sym.RawOpTruthy))
+        if truthyCands.empty() {
+            _out.diags.error(span, f"iterator type '{_types.format(selfTy, _names, _defs)}' must implement the '!!' truthy operator")
+        }
     }
 
     // ---- local scopes
@@ -1337,7 +1374,21 @@ pub class BodyChecker[E] {
             }
             case SyntaxKind.YieldStmt => {
                 var ys = *st.to[YieldStmt]()
-                if ys.expr() { checkExpr(*ys.expr(), NO_TYPE) }
+                if !_inCatchBlock {
+                    _out.diags.error(ys.span(), String("yield statement only allowed in catch blocks"))
+                    if ys.expr() { checkExpr(*ys.expr(), NO_TYPE) }
+                } else if _catchExpectedTy == _types.tVoid {
+                    _out.diags.error(ys.span(), String("yield statement not allowed in catch for expressions that return void"))
+                    if ys.expr() { checkExpr(*ys.expr(), NO_TYPE) }
+                } else if ys.expr() {
+                    var yExpr = *ys.expr()
+                    var yTy = checkExpr(yExpr, _catchExpectedTy)
+                    if _catchExpectedTy != NO_TYPE && _catchExpectedTy != _types.tAuto &&
+                       _catchExpectedTy != _types.tError && yTy != _types.tError &&
+                       !isAssignable(_catchExpectedTy, yTy) {
+                        reportTypeMismatch(yExpr.span(), _catchExpectedTy, yTy, "catch yield value type mismatch")
+                    }
+                }
             }
             case SyntaxKind.DeferStmt => {
                 var ds = *st.to[DeferStmt]()
@@ -1502,18 +1553,59 @@ pub class BodyChecker[E] {
                     return
                 }
                 var iterTy = fs.iter() ? checkExpr(*fs.iter(), NO_TYPE) : _types.tError
-                var iterPair = inferIterElementType(iterTy)
+                var isIterConst = _types.get(iterTy).kind == TypeKind.Reference && _types.get(iterTy).flag
+                if !isIterConst && fs.iter() && (*fs.iter()).kind() == SyntaxKind.PathExpr {
+                    var segs = (*(*fs.iter()).to[PathExpr]()).segments()
+                    if segs.size() == 1 && segs.[0].name() {
+                        var loc = lookupLocal(_names.intern((*segs.[0].name()).text()))
+                        if loc && (*loc).isConst { isIterConst = true }
+                    }
+                }
                 pushLocals()
                 if fs.binding() {
                     var fb = *fs.binding()
                     var names = fb.names()
-                    if names.size() >= 1 {
-                        var nm = _names.intern(names.[0].text())
-                        addLocal(nm, iterPair.0, NO_DEF, fb.isConst())
-                    }
-                    if names.size() >= 2 {
-                        var idxNm = _names.intern(names.[1].text())
-                        addLocal(idxNm, iterPair.1, NO_DEF, true)
+                    var customElem = resolveCustomRangeElemType(iterTy, isIterConst, fs.iter() ? (*fs.iter()).span() : fs.span())
+                    if customElem {
+                        var elemTy = *customElem
+                        if names.size() == 1 {
+                            var nm = _names.intern(names.[0].text())
+                            if names.[0].text() != strview("_") {
+                                addLocal(nm, elemTy, NO_DEF, fb.isConst())
+                            }
+                        } else if names.size() >= 2 {
+                            var ed = _types.get(_types.stripRef(elemTy))
+                            if ed.kind != TypeKind.Tuple {
+                                _out.diags.error(
+                                    fs.iter() ? (*fs.iter()).span() : fs.span(),
+                                    String("multi-variable 'for' loop used with a custom iterator requires an iterator that returns a tuple")
+                                )
+                            } else if names.size() > ed.elems.size() {
+                                _out.diags.error(
+                                    fb.span(),
+                                    f"unexpected number of variables got {names.size()}, expecting at most {ed.elems.size()}"
+                                )
+                            } else {
+                                var vi = 0.u64
+                                while vi < names.size() {
+                                    var tok = names.[<i32>vi]
+                                    if tok.text() != strview("_") {
+                                        addLocal(_names.intern(tok.text()), ed.elems.[<i32>vi], NO_DEF, fb.isConst())
+                                    }
+                                    vi += 1
+                                }
+                            }
+                        }
+                    } else {
+                        var iterPair = inferIterElementType(iterTy)
+                        if names.size() >= 1 {
+                            var nm = _names.intern(names.[0].text())
+                            addLocal(nm, iterPair.0, NO_DEF, fb.isConst())
+                        }
+                        if names.size() >= 2 {
+                            var idxNm = _names.intern(names.[1].text())
+                            addLocal(idxNm, iterPair.1, NO_DEF, true)
+                        }
                     }
                 }
                 if fs.cond() { checkExpr(*fs.cond(), _types.tBool) }
@@ -1613,6 +1705,99 @@ pub class BodyChecker[E] {
             break
         }
         return &&out
+    }
+
+    - func isBuiltinCollectionNominal(defId: DefId): bool {
+        var info = _defs.info(defId)
+        if !info { return false }
+        switch (asSym((*info).name)) {
+            case Sym.Vector, Sym.AstList, Sym.HashSet, Sym.HashMap,
+                 Sym.Strview, Sym.BuiltinString, Sym.String => return true
+            ... => return false
+        }
+        return false
+    }
+
+    - func findRangeMethod(defId: DefId, preferConst: bool): (DefId, FuncSig, DefId)? {
+        var cands = findAllMembersInHierarchy(defId, symName(Sym.RawOpRange))
+        var fallback: (DefId, FuncSig, DefId)? = null
+        for (const c, _: cands) {
+            if c.1 != DefKind.Func { continue }
+            var fsOpt = lookupFuncSig(c.0)
+            if !fsOpt { continue }
+            var fs = *fsOpt
+            if !fs.params.empty() { continue }
+            if fs.isConst == preferConst {
+                return (c.0, &&fs, c.2)
+            }
+            if !fallback {
+                fallback = (c.0, &&fs, c.2)
+            }
+        }
+        return fallback
+    }
+
+    - func resolveCustomRangeElemType(iterTy: TypeId, isConst: bool, span: TextRange): TypeId? {
+        if iterTy == NO_TYPE || iterTy == _types.tError || iterTy == _types.tAuto { return null }
+        var strip = _types.stripRef(iterTy)
+        var d = _types.get(strip)
+        if d.kind != TypeKind.Nominal { return null }
+        if isBuiltinCollectionNominal(d.defId) { return null }
+        var rmOpt = findRangeMethod(d.defId, isConst)
+        if !rmOpt { return null }
+        var rangeDef = (*rmOpt).0
+        var rangeSig = (*rmOpt).1
+        var rangeOwner = (*rmOpt).2
+        var itTy = rangeSig.retType
+        if itTy == NO_TYPE || itTy == _types.tAuto {
+            itTy = _env.getInferredRet(rangeDef)
+        }
+        if itTy == NO_TYPE || itTy == _types.tAuto || itTy == _types.tError { return _types.tAuto }
+        if !d.elems.empty() {
+            itTy = _types.substitute(itTy, d.defId, &d.elems)
+            if rangeOwner != d.defId {
+                itTy = _types.substitute(itTy, rangeOwner, &d.elems)
+            }
+        }
+        var itStrip = _types.stripRef(itTy)
+        var itd = _types.get(itStrip)
+        if itd.kind == TypeKind.Iterator {
+            return itd.inner
+        }
+        if itd.kind == TypeKind.Nominal {
+            var callCands = findAllMembersInHierarchy(itd.defId, symName(Sym.RawOpCall))
+            var callSigOpt: (DefId, FuncSig)? = null
+            for (const c, _: callCands) {
+                if c.1 != DefKind.Func { continue }
+                var fsOpt = lookupFuncSig(c.0)
+                if fsOpt && (*fsOpt).params.empty() {
+                    callSigOpt = (c.0, *fsOpt)
+                    break
+                }
+            }
+            if !callSigOpt {
+                _out.diags.error(span, f"iterator type '{_types.format(itStrip, _names, _defs)}' must implement the '()' call operator")
+                return _types.tError
+            }
+            var truthyCands = findAllMembersInHierarchy(itd.defId, symName(Sym.RawOpTruthy))
+            if truthyCands.empty() {
+                _out.diags.error(span, f"iterator type '{_types.format(itStrip, _names, _defs)}' must implement the '!!' truthy operator")
+                return _types.tError
+            }
+            var callRet = (*callSigOpt).1.retType
+            if callRet == NO_TYPE || callRet == _types.tAuto {
+                callRet = _env.getInferredRet((*callSigOpt).0)
+            }
+            if !itd.elems.empty() {
+                callRet = _types.substitute(callRet, itd.defId, &itd.elems)
+            }
+            var crd = _types.get(_types.stripRef(callRet))
+            if crd.kind == TypeKind.Optional {
+                return crd.inner
+            }
+            return callRet
+        }
+        return _types.tAuto
     }
 
     - func inferIterElementType(iterTy: TypeId): (TypeId, TypeId) {
@@ -1907,6 +2092,7 @@ pub class BodyChecker[E] {
             case SyntaxKind.IndexExpr => return checkIndexExpr(*expr.to[IndexExpr]())
             case SyntaxKind.CatchExpr => return checkCatchExpr(*expr.to[CatchExpr](), expected)
             case SyntaxKind.ClosureExpr => return checkClosureExpr(*expr.to[ClosureExpr](), expected)
+            case SyntaxKind.IteratorExpr => return checkIteratorExpr(*expr.to[IteratorExpr]())
             case SyntaxKind.BlockStmt => {
                 checkBlock(*expr.to[BlockStmt]())
                 return _types.tVoid
@@ -2697,7 +2883,13 @@ pub class BodyChecker[E] {
         if c.handler() {
             var h = *c.handler()
             if h.kind() == SyntaxKind.BlockStmt {
+                var savedInCatch = _inCatchBlock
+                var savedCatchTy = _catchExpectedTy
+                _inCatchBlock = true
+                _catchExpectedTy = okTy
                 checkBlock(*h.to[BlockStmt]())
+                _inCatchBlock = savedInCatch
+                _catchExpectedTy = savedCatchTy
             } else {
                 var hTy = checkExpr(h, okTy)
                 if okTy == _types.tAuto {
@@ -2762,6 +2954,90 @@ pub class BodyChecker[E] {
         }
         popLocals()
         return _types.funcType(&&pTypes, retTy, isThrows, cl.isAsync())
+    }
+
+    - func iteratorCaptureName(fi: FieldInit, idx: u64): Name {
+        if fi.name() {
+            return _names.intern((*fi.name()).text())
+        }
+        if fi.value() {
+            var val = *fi.value()
+            if val.kind() == SyntaxKind.PathExpr {
+                var segs = (*val.to[PathExpr]()).segments()
+                if !segs.empty() && segs.[<i32>(segs.size() - 1)].name() {
+                    return _names.intern((*segs.[<i32>(segs.size() - 1)].name()).text())
+                }
+            } else if val.kind() == SyntaxKind.MemberExpr {
+                var mem = *val.to[MemberExpr]()
+                if mem.member() {
+                    var segs = (*mem.member()).segments()
+                    if !segs.empty() && segs.[<i32>(segs.size() - 1)].name() {
+                        return _names.intern((*segs.[<i32>(segs.size() - 1)].name()).text())
+                    }
+                }
+            }
+        }
+        var fb = f"__cap_{idx}"
+        return _names.intern(fb.view())
+    }
+
+    - func checkIteratorExpr(ie: IteratorExpr): TypeId {
+        var elemTy = ie.elemType() ? _typeRes.resolveTypeNode(*ie.elemType()) : _types.tError
+        var optElemTy = elemTy != _types.tError ? _types.optional(elemTy) : _types.tError
+        var capNames = Vector[Name]()
+        var capTypes = Vector[TypeId]()
+        if ie.args() {
+            var idx = 0.u64
+            for (const fi, _: (*ie.args()).fieldInits()) {
+                var cTy = fi.value() ? concretizeLiteral(unwrapResultIfThrowing(checkExpr(*fi.value(), NO_TYPE))) : _types.tError
+                capNames.push(iteratorCaptureName(fi, idx))
+                capTypes.push(cTy)
+                idx += 1
+            }
+        }
+        pushLocals()
+        var ci = 0.u64
+        while ci < capNames.size() {
+            addLocal(capNames.[<i32>ci], capTypes.[<i32>ci], NO_DEF, false)
+            ci += 1
+        }
+        var hasNext = false
+        var hasTruthy = false
+        for (const im, _: ie.methods()) {
+            if !im.body() { continue }
+            var b = *im.body()
+            var expRet = im.isTruthy() ? _types.tBool : optElemTy
+            if im.isTruthy() { hasTruthy = true }
+            if im.isNext() { hasNext = true }
+            if b.kind() == SyntaxKind.BlockStmt {
+                var savedRet = _expectedRet
+                var savedThrows = _retIsThrows
+                var savedHasRet = _hasExplicitReturn
+                var savedInferred = _out.inferredRet
+                _expectedRet = expRet
+                _retIsThrows = false
+                _hasExplicitReturn = false
+                _out.inferredRet = NO_TYPE
+                checkBlock(*b.to[BlockStmt]())
+                _expectedRet = savedRet
+                _retIsThrows = savedThrows
+                _hasExplicitReturn = savedHasRet
+                _out.inferredRet = savedInferred
+            } else {
+                var bTy = checkExpr(b, expRet)
+                if expRet != _types.tError && bTy != _types.tError && !isAssignable(expRet, bTy) {
+                    reportTypeMismatch(b.span(), expRet, bTy, "iterator method return type mismatch")
+                }
+            }
+        }
+        popLocals()
+        if !hasNext {
+            _out.diags.error(ie.span(), String("iterator expression must implement the '()' call operator"))
+        }
+        if !hasTruthy {
+            _out.diags.error(ie.span(), String("iterator expression must implement the '!!' truthy operator"))
+        }
+        return _types.iteratorType(elemTy, _out.defId, <u64>ie.rawIndex(), &&capTypes)
     }
 
     - func checkIndexExpr(idx: IndexExpr): TypeId {
@@ -3320,6 +3596,14 @@ pub class BodyChecker[E] {
             return _types.tAuto
         }
 
+        // Direct call on an anonymous `iterator[T](...) { ... }` value: `it()` -> `T?`
+        if cd.kind == TypeKind.Iterator {
+            if !argTypes.empty() {
+                _out.diags.error(ce.span(), f"iterator '()' call operator takes 0 arguments, got {argTypes.size()}")
+            }
+            return _types.optional(cd.inner)
+        }
+
         // Constructor call (`Point(1, 2)`) or `()` operator overload (`Hasher{}(k)`)
         if cd.kind == TypeKind.Nominal {
             var isTypeCtor = false
@@ -3522,7 +3806,7 @@ pub class BodyChecker[E] {
                 }
                 return true
             }
-            case TypeKind.Func => {
+            case TypeKind.Func, TypeKind.Iterator => {
                 if !isConcreteType(d.inner) { return false }
                 for (const el, _: d.elems) {
                     if !isConcreteType(el) { return false }
