@@ -1,0 +1,696 @@
+module driver_log
+
+// Stage-0-aligned console diagnostics, progress reporting, and compilation stats
+// (matches `cxy/src/cxy/core/log.c`, `core/format.h`, `driver/driver.c`, and `driver/stats.c`).
+
+import { Vector } from "stdlib/vector.cxy"
+import { getenv } from "stdlib/os.cxy"
+import { selfMemory, SelfMemory } from "stdlib/sysinfo.cxy"
+import { HashSet } from "stdlib/hash.cxy"
+import "stdlib/coro.cxy"
+import "unistd.h" as unistd
+import { Severity, Diagnostic, Diagnostics } from "../base/diagnostics.cxy"
+import { TextRange, LineCol, LineIndex, textRange } from "../base/text.cxy"
+import { DriverOptions, DumpStatsMode } from "./options.cxy"
+
+pub struct StageStat {
+    name: String = String("")
+    durationMs: u64 = 0
+    deltaBytes: i64 = 0
+    rssBytes: u64 = 0
+}
+
+pub func nowMillis(): u64 => timestamp()
+
+func sampleMemory(): SelfMemory => selfMemory() catch SelfMemory{}
+
+pub func formatBytes(os: &OutputStream, bytes: u64): void {
+    if bytes < 1000 {
+        os << bytes << " bytes"
+        return
+    }
+    if bytes < 1000000 {
+        var whole = bytes / 1000
+        var frac = (bytes % 1000) / 100
+        os << whole << "." << frac << " Kb"
+        return
+    }
+    if bytes < 1000000000 {
+        var whole = bytes / 1000000
+        var frac = (bytes % 1000000) / 10000
+        os << whole << "."
+        if frac < 10 { os << "0" }
+        os << frac << " Mb"
+        return
+    }
+    var whole = bytes / 1000000000
+    var frac = (bytes % 1000000000) / 10000000
+    os << whole << "."
+    if frac < 10 { os << "0" }
+    os << frac << " Gb"
+}
+
+pub func formatDeltaBytes(os: &OutputStream, delta: i64): void {
+    if delta == 0 {
+        os << "0 bytes"
+        return
+    }
+    if delta < 0 {
+        os << "-"
+        formatBytes(os, <u64>(-delta))
+    } else {
+        os << "+"
+        formatBytes(os, <u64>delta)
+    }
+}
+
+pub func isColorSupported(fd: i32, noColor: bool): bool {
+    if noColor { return false }
+    var envNoColor = getenv("NO_COLOR", "") catch strview("")
+    if !envNoColor.empty() { return false }
+    var envForce = getenv("FORCE_COLOR", "") catch strview("")
+    if !envForce.empty() && envForce != strview("0") { return true }
+    var envCliForce = getenv("CLICOLOR_FORCE", "") catch strview("")
+    if !envCliForce.empty() && envCliForce != strview("0") { return true }
+    return unistd.isatty(fd) != 0
+}
+
+func makeTypeKeywords(): HashSet[strview] {
+    var s = HashSet[strview]()
+    s.insert(strview("void"))
+    s.insert(strview("auto"))
+    s.insert(strview("null"))
+    s.insert(strview("bool"))
+    s.insert(strview("char"))
+    s.insert(strview("wchar"))
+    s.insert(strview("string"))
+    s.insert(strview("i8"))
+    s.insert(strview("i16"))
+    s.insert(strview("i32"))
+    s.insert(strview("i64"))
+    s.insert(strview("i128"))
+    s.insert(strview("u8"))
+    s.insert(strview("u16"))
+    s.insert(strview("u32"))
+    s.insert(strview("u64"))
+    s.insert(strview("u128"))
+    s.insert(strview("f32"))
+    s.insert(strview("f64"))
+    s.insert(strview("const"))
+    s.insert(strview("func"))
+    s.insert(strview("async"))
+    s.insert(strview("struct"))
+    s.insert(strview("class"))
+    s.insert(strview("enum"))
+    s.insert(strview("interface"))
+    s.insert(strview("union"))
+    s.insert(strview("type"))
+    s.insert(strview("module"))
+    return &&s
+}
+
+var TYPE_KEYWORDS = makeTypeKeywords()
+
+func isWordChar(c: char): bool =>
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+
+func countDigits(n: u32): u64 {
+    var d = 1.u64
+    var v = n
+    while v >= 10 {
+        v /= 10
+        d += 1
+    }
+    return d
+}
+
+func writeSpaces(os: &OutputStream, count: u64): void {
+    var i = 0.u64
+    while i < count {
+        os << ' '
+        i += 1
+    }
+}
+
+func writePaddedRight(os: &OutputStream, text: strview, width: u64): void {
+    os << text
+    if text.size() < width {
+        writeSpaces(os, width - text.size())
+    }
+}
+
+func writePaddedLeft(os: &OutputStream, text: strview, width: u64): void {
+    if text.size() < width {
+        writeSpaces(os, width - text.size())
+    }
+    os << text
+}
+
+// Checks whether a pipe-delimited list like "All" or "Warn1|Warn2" matches `code`.
+func warningListMatches(spec: strview, code: strview): bool {
+    if spec.empty() { return false }
+    var pos = 0.u64
+    var n = spec.size()
+    while pos <= n {
+        var end = pos
+        while end < n && spec.[end] != '|' { end += 1 }
+        var tok = spec.substr(pos, <i64>(end - pos)).trim()
+        if tok == strview("All") || (!code.empty() && tok == code) {
+            return true
+        }
+        if end >= n { break }
+        pos = end + 1
+    }
+    return false
+}
+
+// Checks whether a `--warnings` filter disables `code` (e.g. "None" or "~Code").
+func warningListDisables(spec: strview, code: strview): bool {
+    if spec.empty() { return false }
+    var disabled = false
+    var pos = 0.u64
+    var n = spec.size()
+    while pos <= n {
+        var end = pos
+        while end < n && spec.[end] != '|' { end += 1 }
+        var tok = spec.substr(pos, <i64>(end - pos)).trim()
+        if tok == strview("None") {
+            disabled = true
+        } else if tok == strview("All") {
+            disabled = false
+        } else if !tok.empty() && tok.[0] == '~' {
+            var inner = tok.substr(1, <i64>(tok.size() - 1))
+            if inner == strview("All") || (!code.empty() && inner == code) {
+                disabled = true
+            }
+        } else if !code.empty() && tok == code {
+            disabled = false
+        }
+        if end >= n { break }
+        pos = end + 1
+    }
+    return disabled
+}
+
+pub class ConsoleLogger {
+    useColor: bool = false
+    showProgress: bool = true
+    maxErrors: i64 = 10
+    warningsSpec: String = String("")
+    warningsAll: bool = false
+    warningAsErrorSpec: String = String("")
+    dumpStats: DumpStatsMode = DumpStatsMode.Summary
+
+    errorCount: i64 = 0
+    warningCount: i64 = 0
+    startMs: u64 = 0
+    startRss: u64 = 0
+    stageStartMs: u64 = 0
+    stageStartRss: u64 = 0
+    stages = Vector[StageStat]();
+    - _hasProgressLine: bool = false;
+
+    func `init`(
+        useColor: bool = false,
+        showProgress: bool = true,
+        maxErrors: i64 = 10,
+        dumpStats: DumpStatsMode = DumpStatsMode.Summary
+    ) {
+        this.useColor = useColor
+        this.showProgress = showProgress
+        this.maxErrors = maxErrors
+        this.dumpStats = dumpStats
+        this.startMs = nowMillis()
+        this.stageStartMs = this.startMs
+        var m = sampleMemory()
+        this.startRss = m.rss
+        this.stageStartRss = m.rss
+    }
+
+    @static func fromOptions(opts: &const DriverOptions, fd: i32 = 1, quietOutput: bool = false): ConsoleLogger {
+        var color = isColorSupported(fd, opts.noColor)
+        var progress = !opts.noProgress && !quietOutput
+        var stats = quietOutput ? DumpStatsMode.None : opts.dumpStats
+        var lg = ConsoleLogger(color, progress, opts.maxErrors, stats)
+        lg.warningsSpec = String(opts.warnings.view())
+        lg.warningsAll = opts.warningsAll
+        lg.warningAsErrorSpec = String(opts.warningAsError.view())
+        return &&lg
+    }
+
+    @private
+    const func emitAnsi(os: &OutputStream, seq: strview): void {
+        if useColor { os << seq }
+    }
+
+    @private
+    const func emitSevStyle(os: &OutputStream, sev: Severity): void {
+        switch (sev) {
+            case Severity.Error => emitAnsi(os, strview("\x1b[1;31m"))
+            case Severity.Warning => emitAnsi(os, strview("\x1b[1;33m"))
+            case Severity.Note => emitAnsi(os, strview("\x1b[1;36m"))
+        }
+    }
+
+    @private
+    const func emitKeywordStyle(os: &OutputStream): void {
+        emitAnsi(os, strview("\x1b[1;34m"))
+    }
+
+    @private
+    const func emitLocStyle(os: &OutputStream): void {
+        emitAnsi(os, strview("\x1b[1;37m"))
+    }
+
+    @private
+    const func emitReset(os: &OutputStream): void {
+        emitAnsi(os, strview("\x1b[0m"))
+    }
+
+    // Highlight stage-0 type keywords (bold blue) and `|error|` (bold red) inside `'...'` spans.
+    @private
+    const func emitQuotedSpan(os: &OutputStream, inner: strview): void {
+        var i = 0.u64
+        var n = inner.size()
+        while i < n {
+            if i + 7 <= n && inner.substr(i, 7) == strview("|error|") {
+                emitSevStyle(os, Severity.Error)
+                os << "|error|"
+                emitReset(os)
+                i += 7
+                continue
+            }
+            if isWordChar(inner.[i]) {
+                var start = i
+                while i < n && isWordChar(inner.[i]) { i += 1 }
+                var word = inner.substr(start, <i64>(i - start))
+                if TYPE_KEYWORDS.contains(word) {
+                    emitKeywordStyle(os)
+                    os << word
+                    emitReset(os)
+                } else {
+                    os << word
+                }
+                continue
+            }
+            os << inner.[i]
+            i += 1
+        }
+    }
+
+    @private
+    const func emitMessage(os: &OutputStream, msg: strview): void {
+        if !useColor {
+            os << msg
+            return
+        }
+        var i = 0.u64
+        var n = msg.size()
+        while i < n {
+            if msg.[i] == '\'' {
+                var close = i + 1
+                while close < n && msg.[close] != '\'' { close += 1 }
+                if close < n {
+                    os << '\''
+                    emitQuotedSpan(os, msg.substr(i + 1, <i64>(close - i - 1)))
+                    os << '\''
+                    i = close + 1
+                    continue
+                }
+            }
+            os << msg.[i]
+            i += 1
+        }
+    }
+
+    @private
+    const func writeCarets(os: &OutputStream, sev: Severity, count: u64): void {
+        var n = count == 0 ? 1.u64 : count
+        emitSevStyle(os, sev)
+        var i = 0.u64
+        while i < n {
+            os << '^'
+            i += 1
+        }
+        emitReset(os)
+        os << "\n"
+    }
+
+    @private
+    const func writeIndentForPrefix(os: &OutputStream, lineText: strview, colBytes: u64): void {
+        var limit = colBytes < lineText.size() ? colBytes : lineText.size()
+        var i = 0.u64
+        while i < limit {
+            os << (lineText.[i] == '\t' ? '\t' : ' ')
+            i += 1
+        }
+    }
+
+    const func formatDiagnostic(
+        os: &OutputStream,
+        path: strview,
+        src: strview,
+        lines: LineIndex,
+        diag: &const Diagnostic,
+        effectiveSev: Severity
+    ): void {
+        emitSevStyle(os, effectiveSev)
+        switch (effectiveSev) {
+            case Severity.Error => os << "error"
+            case Severity.Warning => os << "warning"
+            case Severity.Note => os << "note"
+        }
+        if !diag.code.empty() {
+            os << "[" << diag.code.view() << "]"
+        }
+        emitReset(os)
+        os << ": "
+        emitMessage(os, diag.message.view())
+        os << "\n"
+
+        if path.empty() { return }
+
+        var beginPos = lines.lineCol(diag.span.start)
+        var endPos = lines.lineCol(diag.span.end)
+        var bRow = beginPos.line + 1
+        var bCol = beginPos.col + 1
+        var eRow = endPos.line + 1
+        var eCol = endPos.col + 1
+
+        os << "  in "
+        emitLocStyle(os)
+        os << path << ":" << bRow << ":" << bCol
+        if beginPos != endPos {
+            os << " (to " << eRow << ":" << eCol << ")"
+        }
+        emitReset(os)
+        os << "\n"
+
+        if src.empty() { return }
+
+        var lineNumWidth = countDigits(eRow)
+
+        // Blank gutter line
+        writeSpaces(os, lineNumWidth + 1)
+        emitSevStyle(os, effectiveSev)
+        os << "|"
+        emitReset(os)
+        os << "\n"
+
+        // First source line
+        var bRange = lines.lineRange(beginPos.line)
+        var bLine = src.substr(bRange.start, <i64>(bRange.end - bRange.start))
+        writeSpaces(os, lineNumWidth - countDigits(bRow))
+        emitLocStyle(os)
+        os << bRow
+        emitReset(os)
+        os << " "
+        emitSevStyle(os, effectiveSev)
+        os << "|"
+        emitReset(os)
+        os << bLine << "\n"
+
+        // First caret line
+        writeSpaces(os, lineNumWidth + 1)
+        emitSevStyle(os, effectiveSev)
+        os << "|"
+        emitReset(os)
+        writeIndentForPrefix(os, bLine, <u64>beginPos.col)
+
+        if beginPos.line != endPos.line {
+            var firstLen = <u64>beginPos.col < bLine.size() ? bLine.size() - <u64>beginPos.col : 1.u64
+            writeCarets(os, effectiveSev, firstLen)
+
+            if beginPos.line + 1 < endPos.line {
+                writeSpaces(os, lineNumWidth)
+                emitLocStyle(os)
+                os << "..."
+                emitReset(os)
+                os << "\n"
+            }
+
+            var eRange = lines.lineRange(endPos.line)
+            var eLine = src.substr(eRange.start, <i64>(eRange.end - eRange.start))
+            emitLocStyle(os)
+            os << eRow
+            emitReset(os)
+            os << " "
+            emitSevStyle(os, effectiveSev)
+            os << "|"
+            emitReset(os)
+            os << eLine << "\n"
+
+            writeSpaces(os, lineNumWidth + 1)
+            emitSevStyle(os, effectiveSev)
+            os << "|"
+            emitReset(os)
+            writeCarets(os, effectiveSev, <u64>endPos.col)
+        } else {
+            var spanLen = diag.span.end > diag.span.start
+                ? <u64>(diag.span.end - diag.span.start)
+                : 1.u64
+            writeCarets(os, effectiveSev, spanLen)
+        }
+    }
+
+    func emitDiagnostics(
+        os: &OutputStream,
+        path: strview,
+        src: strview,
+        diags: Diagnostics
+    ): (i64, i64) {
+        if diags.empty() { return (0.i64, 0.i64) }
+        clearProgressLine(os)
+        var lines = LineIndex(src)
+        var emittedErrs = 0.i64
+        var emittedWarns = 0.i64
+
+        var i = 0.i32
+        while <u64>i < diags.size() {
+            var d = &diags.[i]
+            var sev = d.severity
+            if sev == Severity.Warning {
+                if !warningsAll && warningListDisables(warningsSpec.view(), d.code.view()) {
+                    i += 1
+                    continue
+                }
+                if warningListMatches(warningAsErrorSpec.view(), d.code.view()) {
+                    sev = Severity.Error
+                }
+            }
+
+            if sev == Severity.Error {
+                errorCount += 1
+                if maxErrors > 0 && errorCount > maxErrors {
+                    i += 1
+                    continue
+                }
+                emittedErrs += 1
+            } else if sev == Severity.Warning {
+                warningCount += 1
+                emittedWarns += 1
+            }
+
+            if (sev == Severity.Error || sev == Severity.Warning) &&
+               (errorCount + warningCount > 1) {
+                os << "\n"
+            }
+
+            formatDiagnostic(os, path, src, lines, d, sev)
+            i += 1
+        }
+        return (emittedErrs, emittedWarns)
+    }
+
+    func clearProgressLine(os: &OutputStream): void {
+        if _hasProgressLine && useColor {
+            os << "\r\x1b[K"
+            _hasProgressLine = false
+        }
+    }
+
+    func status(os: &OutputStream, msg: strview): void {
+        if !showProgress { return }
+        if useColor {
+            os << "\r\x1b[K" << "\x1b[37m" << msg << "\x1b[0m"
+            _hasProgressLine = true
+        } else if !msg.empty() {
+            os << msg << "\n"
+        }
+    }
+
+    func beginStage(os: &OutputStream, stageName: strview, target: strview): void {
+        stageStartMs = nowMillis()
+        stageStartRss = sampleMemory().rss
+        if !showProgress { return }
+        if stageName == strview("Parse") {
+            var msg = f"Parsing {target}..."
+            status(os, msg.view())
+        } else {
+            var msg = f"* {stageName} {target}..."
+            status(os, msg.view())
+        }
+    }
+
+    func endStage(stageName: strview): void {
+        var elapsed = nowMillis() - stageStartMs
+        var nowRss = sampleMemory().rss
+        stages.push(StageStat{
+            name: String(stageName),
+            durationMs: elapsed,
+            deltaBytes: <i64>nowRss - <i64>stageStartRss,
+            rssBytes: nowRss
+        })
+    }
+
+    func printSummary(os: &OutputStream, ok: bool): void {
+        if dumpStats == DumpStatsMode.None {
+            clearProgressLine(os)
+            return
+        }
+        clearProgressLine(os)
+        if ok {
+            emitAnsi(os, strview("\x1b[1;32m"))
+            os << "\xE2\x9C\x93"
+            emitAnsi(os, strview("\x1b[1;37m"))
+            os << " Compilation success\n"
+            emitReset(os)
+        } else {
+            emitAnsi(os, strview("\x1b[1;31m"))
+            os << "\xE2\x9C\x98"
+            emitAnsi(os, strview("\x1b[1;37m"))
+            os << " Compilation failure\n"
+            emitReset(os)
+        }
+
+        var totalMs = nowMillis() - startMs
+        var mem = sampleMemory()
+        var totalDelta = <i64>mem.rss - <i64>startRss
+
+        if dumpStats == DumpStatsMode.Full {
+            os << "+---------------+---------------+----------------+----------------+\n"
+            os << "| Stage         | Duration (ms) | Delta Memory   | RSS Memory     |\n"
+            for (const st, _: stages) {
+                os << "|---------------+---------------+----------------+----------------|\n"
+                os << "| "
+                writePaddedRight(os, st.name.view(), 13)
+                os << " | "
+                var msStr = f"{st.durationMs}"
+                writePaddedLeft(os, msStr.view(), 13)
+                os << " | "
+                var dStr = String("")
+                formatDeltaBytes(&dStr, st.deltaBytes)
+                writePaddedLeft(os, dStr.view(), 14)
+                os << " | "
+                var rStr = String("")
+                formatBytes(&rStr, st.rssBytes)
+                writePaddedLeft(os, rStr.view(), 14)
+                os << " |\n"
+            }
+            emitLocStyle(os)
+            os << "+---------------+---------------+----------------+----------------+\n"
+            os << "| Total         | "
+            var totStr = f"{totalMs}"
+            writePaddedLeft(os, totStr.view(), 13)
+            os << " | "
+            var tdStr = String("")
+            formatDeltaBytes(&tdStr, totalDelta)
+            writePaddedLeft(os, tdStr.view(), 14)
+            os << " | "
+            var pkStr = String("peak ")
+            formatBytes(&pkStr, mem.peakRss)
+            writePaddedLeft(os, pkStr.view(), 14)
+            os << " |\n"
+            os << "+---------------+---------------+----------------+----------------+\n"
+            emitReset(os)
+            return
+        }
+
+        emitLocStyle(os)
+        os << "   memory: "
+        formatBytes(os, mem.rss)
+        os << " (peak "
+        formatBytes(os, mem.peakRss)
+        os << ")\n   duration: " << totalMs << " ms\n"
+        emitReset(os)
+    }
+}
+
+test "ConsoleLogger formats single-line and multi-line diagnostics like stage 0" {
+    var src = strview("func main() {\n    var x: i32 = \"hi\"\n    return x\n}\n")
+    var diags = Diagnostics()
+    // Single-line span on `"hi"` (line 2, cols 18..22, offsets 31..35)
+    diags.error(textRange(31, 35), String("initializer type mismatch: expected 'i32', got 'string'"))
+
+    var lg = ConsoleLogger(false, false, 10, DumpStatsMode.None)
+    var out = String("")
+    var counts = lg.emitDiagnostics(&out, strview("test.cxy"), src, diags)
+    ok!(counts.0 == 1 && counts.1 == 0)
+    var ov = out.view()
+    ok!(ov.contains(strview("error: initializer type mismatch: expected 'i32', got 'string'\n")))
+    ok!(ov.contains(strview("  in test.cxy:2:18 (to 2:22)\n")))
+    ok!(ov.contains(strview("2 |    var x: i32 = \"hi\"\n")))
+    ok!(ov.contains(strview("  |                 ^^^^\n")))
+
+    // Colored mode highlights error header (bold red) and type keywords (bold blue)
+    var cLg = ConsoleLogger(true, false, 10, DumpStatsMode.None)
+    var cOut = String("")
+    cLg.emitDiagnostics(&cOut, strview("test.cxy"), src, diags)
+    var cv = cOut.view()
+    ok!(cv.contains(strview("\x1b[1;31merror\x1b[0m")))
+    ok!(cv.contains(strview("'\x1b[1;34mi32\x1b[0m'")))
+    ok!(cv.contains(strview("'\x1b[1;34mstring\x1b[0m'")))
+
+    // Multi-line span across lines 1..4
+    var mDiags = Diagnostics()
+    mDiags.warning(textRange(0, 50), String("multi-line warning"))
+    var mOut = String("")
+    var mLg = ConsoleLogger(false, false, 10, DumpStatsMode.None)
+    var mCounts = mLg.emitDiagnostics(&mOut, strview("test.cxy"), src, mDiags)
+    ok!(mCounts.0 == 0 && mCounts.1 == 1)
+    ok!(mOut.view().contains(strview("warning: multi-line warning\n")))
+    ok!(mOut.view().contains(strview("  in test.cxy:1:1 (to 4:2)\n")))
+    ok!(mOut.view().contains(strview("...\n")))
+}
+
+test "ConsoleLogger enforces warning filters, warning-as-error, and max-errors" {
+    var src = strview("var a = 1\nvar b = 2\n")
+    var diags = Diagnostics()
+    diags.warning(textRange(0, 5), String("unused variable"))
+    diags.error(textRange(10, 15), String("err 1"))
+    diags.error(textRange(10, 15), String("err 2"))
+
+    // --warnings=None suppresses warnings; --max-errors=1 caps errors at 1
+    var lg = ConsoleLogger(false, false, 1, DumpStatsMode.None)
+    lg.warningsSpec = String("None")
+    var out = String("")
+    var counts = lg.emitDiagnostics(&out, strview("a.cxy"), src, diags)
+    ok!(counts.0 == 1 && counts.1 == 0)
+    ok!(!out.view().contains(strview("unused variable")))
+    ok!(out.view().contains(strview("err 1")))
+    ok!(!out.view().contains(strview("err 2")))
+
+    // --warning-as-error=All promotes warnings to errors
+    var lg2 = ConsoleLogger(false, false, 10, DumpStatsMode.None)
+    lg2.warningAsErrorSpec = String("All")
+    var out2 = String("")
+    var counts2 = lg2.emitDiagnostics(&out2, strview("a.cxy"), src, diags)
+    ok!(counts2.0 == 3 && counts2.1 == 0)
+    ok!(out2.view().contains(strview("error: unused variable")))
+}
+
+test "ConsoleLogger prints stage progress and compilation summary" {
+    var lg = ConsoleLogger(false, true, 10, DumpStatsMode.Summary)
+    var out = String("")
+    lg.beginStage(&out, strview("Parse"), strview("hello.cxy"))
+    lg.endStage(strview("Parse"))
+    lg.beginStage(&out, strview("TypeCheck"), strview("hello.cxy"))
+    lg.endStage(strview("TypeCheck"))
+    lg.printSummary(&out, true)
+    var ov = out.view()
+    ok!(ov.contains(strview("Parsing hello.cxy...\n")))
+    ok!(ov.contains(strview("* TypeCheck hello.cxy...\n")))
+    ok!(ov.contains(strview("Compilation success\n")))
+    ok!(ov.contains(strview("   memory: ")))
+    ok!(ov.contains(strview("   duration: ")))
+}

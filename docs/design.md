@@ -1,6 +1,6 @@
 # cxy-cxy: Self-Hosted Cxy Compiler (IDE-first platform)
 
-Status: design, nothing implemented. First phase is P1 (§9).
+Status: P1–P8 core implemented with byte-for-byte Stage 2 == Stage 3 fixpoint (59/59 tests passing). Remaining stage-0 parity gaps and platform items are tracked in [stage0-parity.md](./stage0-parity.md).
 
 A Cxy compiler written in Cxy, designed from day one as a **platform**: one engine shared by
 `cxy build`, the language server and any other tool (formatter, linter, docs, bindings
