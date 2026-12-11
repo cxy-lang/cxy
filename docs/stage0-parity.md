@@ -63,14 +63,14 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 ### Phase 5 — Zero-`#include` C Codegen & C-Import Parity
 | # | Feature | Stage 0 | cxy-cxy | Notes |
 |---|---|:---:|:---:|---|
-| 5.1 | Preserve C `#define` & unnamed-enum constant values on `VarSig` and lower as IR literals | [x] | [ ] | Eliminates reliance on C headers for constants (`O_RDONLY`, `AE_READABLE`, etc.) |
-| 5.2 | Preserve C named enum option values on `EnumOptionSig` and emit `typedef` + `#define`s | [x] | [ ] | Eliminates `enum X` C-header dependency |
-| 5.3 | Propagate `isUnion`, `isPacked`, `align`, `bitWidth`, nested anonymous structs/unions through `cimport` → `IrTypeData` | [x] | [ ] | Stop flattening anonymous unions into structs |
-| 5.4 | Emit all reachable C-imported structs/unions in type graph (0-field opaque externs as forward decls) | [x] | [ ] | Remove `if !isExtern` skip in `lowerNominalType` & `if d.isExtern` skip in `c.cxy` |
-| 5.5 | Emit `extern` prototypes for all reachable C functions & globals (skip only `@hint` / `prologue.h`) | [x] | [ ] | Remove `!cHeader.empty()` skip in `c.cxy` |
-| 5.6 | Lower `errno!` without `#include <errno.h>` (`(*__error())` / `(*__errno_location())`) | [x] | [ ] | Currently injects `#include <errno.h>` in `lower-macro.cxy` |
-| 5.7 | `@cDefine` / `@cInclude` / `@cSources` (`CCodeDecl`) handling | [x] | [ ] | Parsed in `grammar.cxy`, not yet handled in `sema/` or `ir/` |
-| 5.8 | Delete all `#include` emission, `_mod.cHeaders`, and `emitCHeaderRuntimeShim` from `src/codegen/c.cxy` | [x] | [ ] | Preamble emits only embedded `prologue.h` + `mm.h` |
+| 5.1 | Preserve C `#define` & unnamed-enum constant values on `VarSig` and lower as IR literals | [x] | [x] | `ConstValKind` on `VarSig`, multi-pass macro folding, IR literal lowering for C `#define` & unnamed enums |
+| 5.2 | Preserve C named enum option values on `EnumOptionSig` and emit `typedef` + `#define`s | [x] | [x] | Real `value: i64` on `EnumOptionSig` (both C & Cxy enums), `typedef <base> <Name>` + `#define`s |
+| 5.3 | Propagate `isUnion`, `isPacked`, `align`, `bitWidth`, nested anonymous structs/unions through `cimport` → `IrTypeData` | [x] | [x] | Preserves `union`, `__attribute__((packed))`, `aligned(N)`, bitfields, inline C11 anon records, designated init |
+| 5.4 | Emit all reachable C-imported structs/unions in type graph (0-field opaque externs as forward decls) | [x] | [x] | Emits all complete C aggregates; incomplete/0-field externs stay forward-declared; C fn-ptr fields via `lowerExternType` |
+| 5.5 | Emit `extern` prototypes for all reachable C functions & globals (skip only `@hint` / `prologue.h`) | [x] | [x] | `@hint` on `FuncSig`/`IrFunction`, deduplicated extern prototypes & globals, C ABI fn-ptr params |
+| 5.6 | Lower `errno!` without `#include <errno.h>` (`(*__error())` / `(*__errno_location())`) | [x] | [x] | Deleted `lowerErrnoMacro`; expands through `builtins.cxy` `macro errno()` (macros preserved separately from namespaces) |
+| 5.7 | `@cDefine` / `@cInclude` / `@cSources` (`CCodeDecl`) handling | [x] | [x] | Feeds both `cimport` (`CToolchainConfig`) and `cc` (`IrModule.cDefines`/`cIncludeDirs`/`nativeSources`) |
+| 5.8 | Delete all `#include` emission, `_mod.cHeaders`, and `emitCHeaderRuntimeShim` from `src/codegen/c.cxy` | [x] | [x] | Preamble emits only embedded `prologue.h` + `mm.h`; `0` `#include` directives in generated C |
 
 ### Phase 6 — Language, Sema & `tests/lang` Differential Parity
 | # | Feature | Stage 0 | cxy-cxy | Notes |
@@ -127,5 +127,5 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 ### Why comptime & macros lived in `src/ir/` (resolved in Phase 3B)
 In stage 0, `Preprocess` expands user `macro`s and folds constant `#if`s before `Bind`/`TypeCheck`, and `middle/eval/` evaluates type-dependent comptime (`#const`, `#if`, `#for`, `typeof!`, `typeat!`, `require!`) during `TypeCheck` instantiation. `cxy-cxy` now implements `src/sema/expand.cxy` (Preprocess + memoized `MacroExpander`), `ComptimeTypeHooks` in `signatures.cxy`, expanded macro type checking and `require!`/`error!`/`warn!`/`info!` diagnostics in `src/sema/bodies.cxy`, and memoized `CompilerDb.bodyInstance(...)` consumed by both `checkFile` and `src/ir/lower.cxy` (removing `IrModule.diagnostics` and `emitLowerDiagnostics`).
 
-### Why C `#include`s were emitted
-Stage 0 emits zero `#include` directives: all C-imported structs, unions, enums, and extern prototypes are emitted directly into the generated C, and C macro/enum constants become IR literals. `cxy-cxy` fell back to `#include "<header>"` + `emitCHeaderRuntimeShim` because `cimport.cxy` dropped evaluated macro/enum values and `lowerNominalType`/`c.cxy` skipped `isExtern` aggregates and extern prototypes (Phase 5).
+### Why C `#include`s were emitted (resolved in Phase 5)
+Stage 0 emits zero `#include` directives: all C-imported structs, unions, enums, and extern prototypes are emitted directly into the generated C, and C macro/enum constants become IR literals. `cxy-cxy` now preserves C macro/enum values on `VarSig`/`EnumOptionSig`, propagates `union`/`packed`/`align`/`bitWidth`/inline anonymous aggregates and C function pointers (`lowerExternType`), emits all reachable C aggregates and extern prototypes directly, expands `errno!` through `builtins.cxy`, handles `@cDefine`/`@cInclude`/`@cSources`, and has deleted all `#include` emission, `cHeaders`, and `emitCHeaderRuntimeShim`.

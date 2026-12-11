@@ -21,7 +21,7 @@ import {
     ImplicitMemberExpr, IndexExpr, CallExpr, MacroCallExpr, MacroDecl, ClosureExpr,
     CatchExpr, RangeExpr, CopyExpr, AttributedExpr, ComptimeIf, ComptimeFor, ComptimeBlock,
     TypeinfoExpr, SubstituteExpr, DefinedExpr, SymbolExpr, XformExpr,
-    PathType, PointerType, ConstType, FStringExpr, CBuildDecl, ConditionalImports,
+    PathType, PointerType, ConstType, FStringExpr, CBuildDecl, CCodeDecl, ConditionalImports,
     AttributeList, Attribute, AttributeArg, EnumOption, MemberList
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE, dirName, joinPath } from "../engine/vfs.cxy"
@@ -521,88 +521,118 @@ pub class IrLowerer : LowerCtx {
         return res
     }
 
+    // Lowers a type for C-ABI extern contexts (C struct/union fields, extern function
+    // signatures): C function types become raw C function pointers rather than fat closures.
+    @private
+    func lowerExternType(ty: TypeId): IrTypeId {
+        if ty == NO_TYPE { return _mod.types.tVoid }
+        var d = _db.types.get(ty)
+        switch (d.kind) {
+            case TypeKind.Func => {
+                var ps = Vector[IrTypeId]()
+                var isVar = false
+                for (const p, _: d.elems) {
+                    if p == _db.types.tAuto { isVar = true }
+                    else { ps.push(lowerExternType(p)) }
+                }
+                var ret = lowerExternType(d.inner)
+                return _mod.types.pointer(_mod.types.funcType(&&ps, ret, isVar))
+            }
+            case TypeKind.Pointer => return _mod.types.pointer(lowerExternType(d.inner))
+            case TypeKind.Array => return _mod.types.array(lowerExternType(d.inner), d.count)
+            ... => return lowerType(ty)
+        }
+    }
+
     @private
     func lowerNominalType(defId: DefId, typeArgs: &const Vector[TypeId], key: strview): IrTypeId {
         var infoOpt = _db.defs.info(defId)
         if !infoOpt { return _mod.types.tVoid }
         var info = *infoOpt
         var isExtern = _db.isCHeaderFile(info.file)
-        if isExtern {
-            _mod.addCHeader(_db.vfs.pathOf(info.file))
-        }
         var rawName = _db.names.lookup(info.name)
-        var cName = isExtern ? String(rawName) : f"cxy_{key}_{defId}"
+        var cName = isExtern
+            ? (rawName.startswith(strview("__anon_")) ? f"{rawName}_{defId}" : String(rawName))
+            : f"cxy_{key}_{defId}"
 
+        var sigs = _db.signatures(info.file) catch ModuleSignatures(info.file)
         if info.kind == DefKind.Enum {
-            var sigs = _db.signatures(info.file) catch ModuleSignatures(info.file)
             var esOpt = sigs.getEnum(defId)
             var baseIr = _mod.types.tI32
             var opts = Vector[IrEnumOption]()
             if esOpt {
                 baseIr = lowerType((*esOpt).baseType)
-                var val = 0.i64
                 for (const o, _: (*esOpt).options) {
-                    opts.push(IrEnumOption{name: String(_db.names.lookup(o.name)), value: val})
-                    val += 1
+                    opts.push(IrEnumOption{name: String(_db.names.lookup(o.name)), value: o.value})
                 }
             }
             return _mod.types.internEnum(cName.view(), baseIr, &&opts, isExtern)
         }
 
+        var tdOpt = sigs.getTypeDef(defId)
         var isClass = info.kind == DefKind.Class || info.kind == DefKind.Exception
+        var isUnion = tdOpt ? (*tdOpt).isUnion : false
+        var isPacked = tdOpt ? (*tdOpt).isPacked : false
+        var align = tdOpt ? (*tdOpt).align : 0.u32
+        var isComplete = tdOpt ? (*tdOpt).isComplete : !isExtern
+        var aggTag = isUnion ? IrTypeTag.UntaggedUnion : IrTypeTag.Struct
         var cat = isClass ? IrTypeCategory.Class : IrTypeCategory.Struct
-        var aggId = _mod.types.declareAggregate(IrTypeTag.Struct, cat, cName.view(), isExtern)
+        var aggId = _mod.types.declareAggregate(
+            aggTag, cat, cName.view(), isExtern, isPacked, false, align, isComplete
+        )
         var outTy = isClass ? _mod.types.pointer(aggId, IrTypeCategory.Class) : aggId
         _typeCache.insert(String(key), outTy)
 
-        if !isExtern {
-            var effArgs = fillDefaultTypeArgs(defId, typeArgs)
-            var sigs = _db.signatures(info.file) catch ModuleSignatures(info.file)
-            var tdOpt = sigs.getTypeDef(defId)
-            var vSlots = isClass ? collectVirtualSlots(defId, &effArgs) : Vector[VirtualSlot]()
-            var vtStructIr = NO_IR_TYPE
-            if !vSlots.empty() {
-                var vtFields = Vector[IrField]()
-                var vi = 0.u32
-                for (const s, _: vSlots) {
-                    vtFields.push(IrField{
-                        name: String(s.nameStr.view()),
-                        typeId: s.fnPtrIr,
-                        index: vi
-                    })
-                    vi += 1
-                }
-                var vtName = f"__cxy_vt_{cName.view()}"
-                vtStructIr = _mod.types.internStruct(IrTypeCategory.Struct, vtName.view(), &&vtFields)
-                _vtableTypeByAgg.insert(aggId, vtStructIr)
+        var effArgs = isExtern ? Vector[TypeId]() : fillDefaultTypeArgs(defId, typeArgs)
+        var vSlots = (!isExtern && isClass) ? collectVirtualSlots(defId, &effArgs) : Vector[VirtualSlot]()
+        var vtStructIr = NO_IR_TYPE
+        if !vSlots.empty() {
+            var vtFields = Vector[IrField]()
+            var vi = 0.u32
+            for (const s, _: vSlots) {
+                vtFields.push(IrField{
+                    name: String(s.nameStr.view()),
+                    typeId: s.fnPtrIr,
+                    index: vi
+                })
+                vi += 1
             }
-            var fs = Vector[IrField]()
-            if vtStructIr != NO_IR_TYPE {
+            var vtName = f"__cxy_vt_{cName.view()}"
+            vtStructIr = _mod.types.internStruct(IrTypeCategory.Struct, vtName.view(), &&vtFields)
+            _vtableTypeByAgg.insert(aggId, vtStructIr)
+        }
+        var fs = Vector[IrField]()
+        if vtStructIr != NO_IR_TYPE {
+            fs.push(IrField{
+                name: String("__vptr"),
+                typeId: _mod.types.pointer(vtStructIr),
+                index: 0
+            })
+        }
+        if tdOpt {
+            var td = *tdOpt
+            // Inherited base fields first for classes
+            if !isExtern && isClass && td.baseType != NO_TYPE {
+                var subBase = _db.types.substitute(td.baseType, defId, &effArgs)
+                appendInheritedFields(&fs, subBase)
+            }
+            for (const f, _: td.fields) {
+                if f.isPromoted { continue }
+                var fTy = isExtern ? f.typeId : _db.types.substitute(f.typeId, defId, &effArgs)
+                var idx = <u32>fs.size()
+                var fNameStr = f.name != 0 ? String(_db.names.lookup(f.name)) : String("")
                 fs.push(IrField{
-                    name: String("__vptr"),
-                    typeId: _mod.types.pointer(vtStructIr),
-                    index: 0
+                    name: &&fNameStr,
+                    typeId: isExtern ? lowerExternType(fTy) : lowerType(fTy),
+                    index: idx,
+                    bitWidth: f.bitWidth,
+                    isAnonEmbed: f.isAnonEmbed
                 })
             }
-            if tdOpt {
-                var td = *tdOpt
-                // Inherited base fields first for classes
-                if isClass && td.baseType != NO_TYPE {
-                    var subBase = _db.types.substitute(td.baseType, defId, &effArgs)
-                    appendInheritedFields(&fs, subBase)
-                }
-                for (const f, _: td.fields) {
-                    var fTy = _db.types.substitute(f.typeId, defId, &effArgs)
-                    var idx = <u32>fs.size()
-                    fs.push(IrField{
-                        name: String(_db.names.lookup(f.name)),
-                        typeId: lowerType(fTy),
-                        index: idx
-                    })
-                }
-            }
-            _mod.types.setFields(aggId, &&fs)
+        }
+        _mod.types.setFields(aggId, &&fs)
 
+        if !isExtern {
             if vtStructIr != NO_IR_TYPE {
                 var vtArgs = Vector[IrExprId]()
                 for (const s, _: vSlots) {
@@ -916,7 +946,7 @@ pub class IrLowerer : LowerCtx {
         var id = _mod.addFunction(strview("__smart_ptr_drop"), _mod.types.tBool)
         var fn = _mod.getFunction(id)
         fn.isExtern = true
-        fn.cHeader = String("<mm.h>")
+        fn.isHint = true
         fn.addParam(strview("ptr"), _mod.types.tVoidPtr)
         return id
     }
@@ -1391,20 +1421,16 @@ pub class IrLowerer : LowerCtx {
 
         var fn = _mod.getFunction(irFuncId)
         fn.isExtern = isExtern
+        fn.isHint = fs.isHint
 
         if isExtern {
             var retTy = fs.isThrows ? makeResultTypeId(substType(fs.retType)) : substType(fs.retType)
-            fn.retType = lowerType(retTy)
-            if isCHdr {
-                var hdrPath = _db.vfs.pathOf(file)
-                _mod.addCHeader(hdrPath)
-                fn.cHeader = String(hdrPath)
-            }
+            fn.retType = lowerExternType(retTy)
             for (const p, _: fs.params) {
                 if p.isVariadic {
                     fn.isVariadic = true
                 } else {
-                    fn.addParam(_db.names.lookup(p.name), lowerType(substType(p.typeId)))
+                    fn.addParam(_db.names.lookup(p.name), lowerExternType(substType(p.typeId)))
                 }
             }
             _curOwnerDef = prevOwner
@@ -1680,12 +1706,34 @@ pub class IrLowerer : LowerCtx {
                         txt = txt.substr(1, <i64>(txt.size() - 2))
                     }
                     if cb.choice() {
-                        if (*cb.choice()).text() == strview("clib") {
+                        if (*cb.choice()).isSym(Sym.Clib) {
                             _mod.addLinkLib(txt)
                         }
                     } else if !txt.empty() {
                         var joined = fileDir.empty() ? String(txt) : joinPath(fileDir, txt)
                         _mod.addNativeSource(joined.view())
+                    }
+                }
+            }
+            case SyntaxKind.CCodeDecl => {
+                var cc = *node.to[CCodeDecl]()
+                if cc.directive() {
+                    var dk = (*cc.directive()).kind()
+                    for (const argTok, _: cc.args()) {
+                        var txt = argTok.text()
+                        if txt.size() >= 2 && txt.[0] == '"' && txt.[<i32>(txt.size() - 1)] == '"' {
+                            txt = txt.substr(1, <i64>(txt.size() - 2))
+                        }
+                        if txt.empty() { continue }
+                        if dk == SyntaxKind.KwCSources {
+                            var joined = (txt.[0] == '/' || fileDir.empty()) ? String(txt) : joinPath(fileDir, txt)
+                            _mod.addNativeSource(joined.view())
+                        } else if dk == SyntaxKind.KwCDefine {
+                            _mod.addCDefine(txt)
+                        } else if dk == SyntaxKind.KwCInclude {
+                            var joined = (txt.[0] == '/' || fileDir.empty()) ? String(txt) : joinPath(fileDir, txt)
+                            _mod.addCIncludeDir(joined.view())
+                        }
                     }
                 }
             }
@@ -1757,14 +1805,11 @@ pub class IrLowerer : LowerCtx {
         var isExtern = _db.isCHeaderFile(info.file)
         var rawNm = _db.names.lookup(info.name)
         var cName = isExtern ? String(rawNm) : f"g_{rawNm}_{defId}"
-        var hdr = isExtern ? String(_db.vfs.pathOf(info.file)) : String("")
-        if isExtern { _mod.addCHeader(hdr.view()) }
         var gid = _mod.addGlobal(IrGlobalVar{
             name: String(cName.view()),
             typeId: gTy,
             isConst: isConst,
-            isExtern: isExtern,
-            cHeader: &&hdr
+            isExtern: isExtern
         })
         _globalByDef.insert(defId, gid)
         if !isExtern {
@@ -3617,7 +3662,12 @@ pub class IrLowerer : LowerCtx {
                 var sigs = _db.signatures((*info).file) catch ModuleSignatures((*info).file)
                 var ts = sigs.getTypeDef(td.defId)
                 if ts {
+                    var useDesignated = (*ts).isUnion
                     for (const f, _: (*ts).fields) {
+                        if f.isAnonEmbed || f.isPromoted || f.name == 0 {
+                            useDesignated = true
+                        }
+                        if f.isAnonEmbed || f.name == 0 { continue }
                         fieldDefs.push(FieldSig{
                             defId: f.defId,
                             name: f.name,
@@ -3626,6 +3676,36 @@ pub class IrLowerer : LowerCtx {
                         })
                     }
                     nFields = fieldDefs.size()
+                    if useDesignated {
+                        var dArgs = Vector[IrExprId]()
+                        var dNames = Vector[String]()
+                        for (const init, _: sx.fields()) {
+                            if !init.name() || !init.value() { continue }
+                            var inNm = (*init.name()).interned(_db.names)
+                            var fTy = NO_TYPE
+                            for (const fd, _: fieldDefs) {
+                                if fd.name == inNm {
+                                    fTy = td.kind == TypeKind.Nominal && !td.elems.empty()
+                                        ? _db.types.substitute(fd.typeId, td.defId, &td.elems)
+                                        : fd.typeId
+                                    break
+                                }
+                            }
+                            var vExpr = *init.value()
+                            var fVal = lowerExpr(vExpr)
+                            if fTy != NO_TYPE {
+                                fVal = wrapForExpected(fVal, exprType(vExpr.rawIndex()), fTy, _db.types.get(fTy).kind == TypeKind.Reference)
+                            }
+                            dArgs.push(fVal)
+                            dNames.push(String((*init.name()).text()))
+                        }
+                        return b.fn.emitExpr(IrExpr{
+                            tag: IrExprTag.StructConst,
+                            typeId: irTy,
+                            args: &&dArgs,
+                            fieldNames: &&dNames
+                        })
+                    }
                 }
             }
         }

@@ -14,7 +14,7 @@ import { BindingKind, ScopeBinding, ModuleExports } from "../sema/scope.cxy"
 import { TypeId, NO_TYPE, TypeKind, TypeTable } from "../sema/types.cxy"
 import {
     ParamSig, FuncSig, FieldSig, TypeDefSig, EnumOptionSig, EnumSig,
-    TypeAliasSig, VarSig, ModuleSignatures
+    TypeAliasSig, ConstValKind, VarSig, ModuleSignatures
 } from "../sema/signatures.cxy"
 import { CToolchainConfig } from "./config.cxy"
 import { CPreprocessor } from "./pp.cxy"
@@ -287,7 +287,11 @@ class CLowerer {
                         kind: DefKind.Struct,
                         name: nm,
                         selfType: nomTy,
-                        fields: &&fs
+                        fields: &&fs,
+                        isUnion: ct.kind == CTypeKind.Union,
+                        isPacked: ct.isPacked,
+                        isComplete: true,
+                        align: ct.align
                     })
                     return nomTy
                 }
@@ -343,16 +347,39 @@ class CLowerer {
         var out = Vector[FieldSig]()
         for (const f, _: cFields) {
             if f.name.empty() {
-                // Promote anonymous struct/union fields into enclosing record (C11)
+                if f.bitWidth >= 0 {
+                    // Unnamed bitfield padding (`unsigned : 3;`, `int : 0;`)
+                    out.push(FieldSig{
+                        defId: NO_DEF,
+                        name: 0,
+                        typeId: lowerCType(f.typeIdx, curFile),
+                        hasDefault: true,
+                        bitWidth: f.bitWidth
+                    })
+                    continue
+                }
+                // Anonymous inner struct/union member (C11): preserve layout via `isAnonEmbed`
+                // and also expose promoted member names (`isPromoted`) for sema field lookup.
                 var ft = _mod.getType(f.typeIdx)
                 if (ft.kind == CTypeKind.Struct || ft.kind == CTypeKind.Union) && ft.isAnonRecord {
+                    var anonTy = lowerCType(f.typeIdx, curFile)
+                    out.push(FieldSig{
+                        defId: NO_DEF,
+                        name: 0,
+                        typeId: anonTy,
+                        hasDefault: true,
+                        isAnonEmbed: true
+                    })
                     var promoted = lowerRecordFields(&ft.fields, parentDef, curFile)
                     for (const pf, _: promoted) {
+                        if pf.isAnonEmbed || pf.name == 0 { continue }
                         out.push(FieldSig{
                             defId: pf.defId,
                             name: pf.name,
                             typeId: pf.typeId,
-                            hasDefault: pf.hasDefault
+                            hasDefault: pf.hasDefault,
+                            bitWidth: pf.bitWidth,
+                            isPromoted: true
                         })
                     }
                 }
@@ -365,7 +392,8 @@ class CLowerer {
                 defId: fDef,
                 name: fnm,
                 typeId: fTy,
-                hasDefault: true
+                hasDefault: true,
+                bitWidth: f.bitWidth
             })
         }
         return &&out
@@ -385,7 +413,11 @@ class CLowerer {
                 kind: DefKind.Struct,
                 name: nm,
                 selfType: selfTy,
-                fields: &&fs
+                fields: &&fs,
+                isUnion: r.isUnion,
+                isPacked: r.isPacked,
+                isComplete: r.isComplete,
+                align: r.align
             })
             _exports.insert(nm, ScopeBinding{
                 kind: BindingKind.Def,
@@ -412,7 +444,9 @@ class CLowerer {
                         defId: mDef,
                         name: onm,
                         typeId: valTy,
-                        isConst: true
+                        isConst: true,
+                        constKind: ConstValKind.Int,
+                        intVal: opt.value
                     })
                     if !_exports.get(onm) {
                         _exports.insert(onm, ScopeBinding{
@@ -434,7 +468,7 @@ class CLowerer {
                 if opt.name.empty() { continue }
                 var onm = _names.intern(opt.name.view())
                 var oDef = _defs.intern(fid, defId, DefKind.EnumOption, onm)
-                opts.push(EnumOptionSig{defId: oDef, name: onm, hasValue: true})
+                opts.push(EnumOptionSig{defId: oDef, name: onm, hasValue: true, value: opt.value})
             }
             sigsFor(fid).addEnum(EnumSig{
                 defId: defId,
@@ -581,20 +615,42 @@ class CLowerer {
             var nm = _names.intern(mc.name.view())
             var defId = _defs.intern(fid, NO_DEF, DefKind.Macro, nm)
             var ty = _types.tI32
+            var cKind = ConstValKind.Int
+            var iVal = 0.i64
+            var fVal = 0.0
+            var sVal = String("")
             switch (mc.kind) {
                 case CMacroConstKind.Int => {
                     var fits32 = mc.intVal >= -2147483648 && mc.intVal <= 2147483647
                     ty = fits32 ? _types.tI32 : _types.tI64
+                    cKind = ConstValKind.Int
+                    iVal = mc.intVal
                 }
-                case CMacroConstKind.Float => ty = _types.tF64
-                case CMacroConstKind.Str => ty = _types.tString
-                case CMacroConstKind.Char => ty = _types.tChar
+                case CMacroConstKind.Float => {
+                    ty = _types.tF64
+                    cKind = ConstValKind.Float
+                    fVal = mc.floatVal
+                }
+                case CMacroConstKind.Str => {
+                    ty = _types.tString
+                    cKind = ConstValKind.Str
+                    sVal = String(mc.strVal.view())
+                }
+                case CMacroConstKind.Char => {
+                    ty = _types.tChar
+                    cKind = ConstValKind.Char
+                    iVal = mc.intVal
+                }
             }
             sigsFor(fid).addVar(VarSig{
                 defId: defId,
                 name: nm,
                 typeId: ty,
-                isConst: true
+                isConst: true,
+                constKind: cKind,
+                intVal: iVal,
+                floatVal: fVal,
+                strVal: &&sVal
             })
             if !_exports.get(nm) {
                 _exports.insert(nm, ScopeBinding{
@@ -628,7 +684,7 @@ pub func importCHeaderFile(
     }
     for (const d, _: cfg.sysDirs) { pp.addSysDir(d.view()) }
     for (const df, _: cfg.defines) { pp.defineMacro(df.name.view(), df.value.view()) }
-    for (const df, _: cfg.extraDefines) { pp.defineMacro(df.name.view(), df.value.view()) }
+    for (const df, _: cfg.extraDefines) { pp.defineExtraMacro(df.name.view(), df.value.view()) }
 
     pp.preprocessFile(headerPath)
     var toks = pp.tokens()

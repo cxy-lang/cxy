@@ -54,6 +54,7 @@ pub struct FuncSig {
     isAsync: bool = false
     isMethod: bool = false
     isExtern: bool = false
+    isHint: bool = false
     isVirtual: bool = false
     funcType: TypeId = NO_TYPE
 }
@@ -65,6 +66,9 @@ pub struct FieldSig {
     hasDefault: bool = false
     isPrivate: bool = false
     isConst: bool = false
+    bitWidth: i32 = -1
+    isAnonEmbed: bool = false
+    isPromoted: bool = false
 }
 
 pub struct TypeDefSig {
@@ -77,12 +81,17 @@ pub struct TypeDefSig {
     interfaces: Vector[TypeId] = Vector[TypeId]()
     fields: Vector[FieldSig] = Vector[FieldSig]()
     methods: Vector[DefId] = Vector[DefId]()
+    isUnion: bool = false
+    isPacked: bool = false
+    isComplete: bool = true
+    align: u32 = 0
 }
 
 pub struct EnumOptionSig {
     defId: DefId = NO_DEF
     name: Name = 0
     hasValue: bool = false
+    value: i64 = 0
 }
 
 pub struct EnumSig {
@@ -98,11 +107,23 @@ pub struct TypeAliasSig {
     target: TypeId = NO_TYPE
 }
 
+pub enum ConstValKind : u8 {
+    None,
+    Int,
+    Float,
+    Str,
+    Char
+}
+
 pub struct VarSig {
     defId: DefId = NO_DEF
     name: Name = 0
     typeId: TypeId = NO_TYPE
     isConst: bool = false
+    constKind: ConstValKind = ConstValKind.None
+    intVal: i64 = 0
+    floatVal: f64 = 0.0
+    strVal: String = String("")
 }
 
 pub class ModuleSignatures {
@@ -202,6 +223,9 @@ pub class ModuleSignatures {
                 h.writeU32((*t).defId)
                 h.writeU32((*t).selfType)
                 h.writeU32((*t).baseType)
+                h.writeBool((*t).isUnion)
+                h.writeBool((*t).isPacked)
+                h.writeU32((*t).align)
                 for (const fld, _: (*t).fields) {
                     h.writeU32(fld.defId)
                     h.writeU32(fld.typeId)
@@ -213,6 +237,10 @@ pub class ModuleSignatures {
             if e {
                 h.writeU32((*e).defId)
                 h.writeU32((*e).baseType)
+                for (const opt, _: (*e).options) {
+                    h.writeU32(opt.defId)
+                    h.writeU64(<u64>opt.value)
+                }
             }
         }
         for (const id, _: _aliasKeys) {
@@ -227,6 +255,9 @@ pub class ModuleSignatures {
             if v {
                 h.writeU32((*v).defId)
                 h.writeU32((*v).typeId)
+                h.writeByte(<u8>(*v).constKind)
+                h.writeU64(<u64>(*v).intVal)
+                if !(*v).strVal.empty() { h.writeStr((*v).strVal.view()) }
             }
         }
         h.writeU64(diags.size())
@@ -759,50 +790,100 @@ pub class TypeResolver[E] {
         return _types.nominal(cur.defId, &&typeArgs)
     }
 
-    @private
-    func evalConstIntExpr(expr: Expr, depth: u32 = 0): u64? {
+    func evalConstI64Expr(expr: Expr, depth: u32 = 0): i64? {
         if depth > 16 { return null }
         switch (expr.kind()) {
             case SyntaxKind.Literal => {
                 var lit = *expr.to[Literal]()
-                if lit.token() { return parseIntLiteral((*lit.token()).text()) }
+                if lit.token() {
+                    var pv = parseIntLiteral((*lit.token()).text())
+                    if pv { return <i64>(*pv) }
+                }
             }
             case SyntaxKind.ParenExpr => {
                 var p = *expr.to[ParenExpr]()
-                if p.expr() { return evalConstIntExpr(*p.expr(), depth + 1) }
+                if p.expr() { return evalConstI64Expr(*p.expr(), depth + 1) }
+            }
+            case SyntaxKind.PrefixExpr => {
+                var px = *expr.to[PrefixExpr]()
+                if px.op() && px.operand() {
+                    var v = evalConstI64Expr(*px.operand(), depth + 1)
+                    if v {
+                        switch ((*px.op()).kind()) {
+                            case SyntaxKind.Minus => return -(*v)
+                            case SyntaxKind.Plus => return *v
+                            case SyntaxKind.BNot => return ~(*v)
+                            ... => {}
+                        }
+                    }
+                }
+            }
+            case SyntaxKind.CastExpr => {
+                var cx = *expr.to[CastExpr]()
+                if cx.expr() { return evalConstI64Expr(*cx.expr(), depth + 1) }
+            }
+            case SyntaxKind.TypedExpr => {
+                var tx = *expr.to[TypedExpr]()
+                if tx.expr() { return evalConstI64Expr(*tx.expr(), depth + 1) }
             }
             case SyntaxKind.SubstituteExpr => {
                 if _ctHooks != null {
                     var iv = _ctHooks.evalInt(expr)
-                    if iv && *iv >= 0 { return <u64>(*iv) }
+                    if iv { return iv }
                 }
                 var sx = *expr.to[SubstituteExpr]()
-                if sx.expr() { return evalConstIntExpr(*sx.expr(), depth + 1) }
+                if sx.expr() { return evalConstI64Expr(*sx.expr(), depth + 1) }
             }
             case SyntaxKind.MacroCallExpr => {
                 if _ctHooks != null {
                     var iv = _ctHooks.evalInt(expr)
-                    if iv && *iv >= 0 { return <u64>(*iv) }
+                    if iv { return iv }
                 }
                 var mc = *expr.to[MacroCallExpr]()
-                if _tree != null && mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+                if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
                     var segs = (*(*mc.callee()).to[PathExpr]()).segments()
                     if segs.size() == 1 && segs.[0].name() {
-                        var bOpt = _scope.get(_names.intern((*segs.[0].name()).text()))
-                        if bOpt && (*bOpt).defKind == DefKind.Macro && (*bOpt).file == _file {
-                            var spOpt = _spans.getDef((*bOpt).defId)
-                            if spOpt {
-                                var mOpt = MacroDecl.cast(_tree, (*spOpt).astIndex)
-                                if mOpt && !(*mOpt).params() {
-                                    var beOpt = (*mOpt).bodyExpr()
-                                    if !beOpt && (*mOpt).bodyStmt() && (*(*mOpt).bodyStmt()).kind() == SyntaxKind.ExprStmt {
-                                        var es = *(*(*mOpt).bodyStmt()).to[ExprStmt]()
-                                        beOpt = es.expr()
-                                    }
-                                    if beOpt {
-                                        return evalConstIntExpr(*beOpt, depth + 1)
+                        var bOpt = _scope.getMacro((*segs.[0].name()).interned(_names))
+                        if bOpt {
+                            if (*bOpt).file != _file {
+                                var cv: i64? = _env.getConstInt((*bOpt).file, (*bOpt).defId) catch null
+                                if cv { return cv }
+                            } else if _tree != null {
+                                var spOpt = _spans.getDef((*bOpt).defId)
+                                if spOpt {
+                                    var mOpt = MacroDecl.cast(_tree, (*spOpt).astIndex)
+                                    if mOpt && !(*mOpt).params() {
+                                        var beOpt = (*mOpt).bodyExpr()
+                                        if !beOpt && (*mOpt).bodyStmt() && (*(*mOpt).bodyStmt()).kind() == SyntaxKind.ExprStmt {
+                                            var es = *(*(*mOpt).bodyStmt()).to[ExprStmt]()
+                                            beOpt = es.expr()
+                                        }
+                                        if beOpt { return evalConstI64Expr(*beOpt, depth + 1) }
                                     }
                                 }
+                            }
+                        }
+                    } else if segs.size() >= 2 && segs.[0].name() {
+                        var bOpt = _scope.get((*segs.[0].name()).interned(_names))
+                        if bOpt && (*bOpt).kind == BindingKind.ModuleNs {
+                            var curFile = (*bOpt).file
+                            var si = 1.u64
+                            while si < segs.size() {
+                                if !segs.[<i32>si].name() { break }
+                                var exOpt: ModuleExports? = _env.getExports(curFile) catch null
+                                if !exOpt { break }
+                                var nextOpt = (*exOpt).get((*segs.[<i32>si].name()).interned(_names))
+                                if !nextOpt { break }
+                                if si + 1 == segs.size() {
+                                    if (*nextOpt).defKind == DefKind.Macro {
+                                        var cv: i64? = _env.getConstInt((*nextOpt).file, (*nextOpt).defId) catch null
+                                        if cv { return cv }
+                                    }
+                                    break
+                                }
+                                if (*nextOpt).kind != BindingKind.ModuleNs { break }
+                                curFile = (*nextOpt).file
+                                si += 1
                             }
                         }
                     }
@@ -811,19 +892,20 @@ pub class TypeResolver[E] {
             case SyntaxKind.PathExpr => {
                 var segs = (*expr.to[PathExpr]()).segments()
                 if segs.size() == 1 && segs.[0].name() {
-                    var nm = _names.intern((*segs.[0].name()).text())
+                    var nm = (*segs.[0].name()).interned(_names)
                     var ci = _comptimeInts.[nm]
-                    if ci && *ci >= 0 { return <u64>(*ci) }
-                }
-                if _tree != null {
-                    if segs.size() == 1 && segs.[0].name() {
-                        var bOpt = _scope.get(_names.intern((*segs.[0].name()).text()))
-                        if bOpt && (*bOpt).defKind == DefKind.Var && (*bOpt).file == _file {
+                    if ci { return *ci }
+                    var bOpt = _scope.get(nm)
+                    if bOpt && (*bOpt).defKind == DefKind.Var {
+                        if (*bOpt).file != _file {
+                            var cv: i64? = _env.getConstInt((*bOpt).file, (*bOpt).defId) catch null
+                            if cv { return cv }
+                        } else if _tree != null {
                             var spOpt = _spans.getDef((*bOpt).defId)
                             if spOpt {
                                 var vOpt = VarDecl.cast(_tree, (*spOpt).astIndex)
                                 if vOpt && (*vOpt).isConst() && (*vOpt).init() {
-                                    return evalConstIntExpr(*(*vOpt).init(), depth + 1)
+                                    return evalConstI64Expr(*(*vOpt).init(), depth + 1)
                                 }
                             }
                         }
@@ -833,14 +915,20 @@ pub class TypeResolver[E] {
             case SyntaxKind.BinaryExpr => {
                 var bx = *expr.to[BinaryExpr]()
                 if bx.lhs() && bx.rhs() && bx.op() {
-                    var l = evalConstIntExpr(*bx.lhs(), depth + 1)
-                    var r = evalConstIntExpr(*bx.rhs(), depth + 1)
+                    var l = evalConstI64Expr(*bx.lhs(), depth + 1)
+                    var r = evalConstI64Expr(*bx.rhs(), depth + 1)
                     if l && r {
                         switch ((*bx.op()).kind()) {
                             case SyntaxKind.Plus => return *l + *r
-                            case SyntaxKind.Minus => return *l >= *r ? *l - *r : 0
+                            case SyntaxKind.Minus => return *l - *r
                             case SyntaxKind.Mult => return *l * *r
                             case SyntaxKind.Div => if *r != 0 { return *l / *r }
+                            case SyntaxKind.Mod => if *r != 0 { return *l % *r }
+                            case SyntaxKind.BOr => return *l | *r
+                            case SyntaxKind.BAnd => return *l & *r
+                            case SyntaxKind.BXor => return *l ^ *r
+                            case SyntaxKind.Shl => return *l << *r
+                            case SyntaxKind.Shr => return *l >> *r
                             ... => {}
                         }
                     }
@@ -848,6 +936,13 @@ pub class TypeResolver[E] {
             }
             ... => {}
         }
+        return null
+    }
+
+    @private
+    func evalConstIntExpr(expr: Expr, depth: u32 = 0): u64? {
+        var iv = evalConstI64Expr(expr, depth)
+        if iv && *iv >= 0 { return <u64>(*iv) }
         return null
     }
 
@@ -950,12 +1045,32 @@ func blockHasReturnExpr(blk: BlockStmt): bool {
     return false
 }
 
-func hasStaticAttr(attrsOpt: AttributeList?): bool {
+func hasAttrSym(attrsOpt: AttributeList?, target: Sym): bool {
     if !attrsOpt { return false }
     for (const a, _: (*attrsOpt).attributes()) {
-        if a.name() && (*a.name()).isSym(Sym.Static) { return true }
+        if a.name() && (*a.name()).isSym(target) { return true }
     }
     return false
+}
+
+func hasStaticAttr(attrsOpt: AttributeList?): bool => hasAttrSym(attrsOpt, Sym.Static)
+
+func extractAlignAttr(attrsOpt: AttributeList?): u32 {
+    if !attrsOpt { return 0 }
+    for (const a, _: (*attrsOpt).attributes()) {
+        if a.name() && (*a.name()).isSym(Sym.Align) && a.args() {
+            for (const arg, _: (*a.args()).args()) {
+                if arg.value() && (*arg.value()).kind() == SyntaxKind.Literal {
+                    var lit = *(*arg.value()).to[Literal]()
+                    if lit.token() {
+                        var pv = parseIntLiteral((*lit.token()).text())
+                        if pv && *pv > 0 { return <u32>(*pv) }
+                    }
+                }
+            }
+        }
+    }
+    return 0
 }
 
 pub class SignatureBuilder[E] {
@@ -1127,6 +1242,7 @@ pub class SignatureBuilder[E] {
         _res.popFrame()
 
         var isStaticFn = hasStaticAttr(fn.attrs())
+        var isHintFn = hasAttrSym(fn.attrs(), Sym.Hint)
         _out.addFunc(FuncSig{
             defId: defId,
             name: nm,
@@ -1137,6 +1253,7 @@ pub class SignatureBuilder[E] {
             isAsync: fn.isAsync(),
             isMethod: isMethod && !isStaticFn,
             isExtern: fn.isExtern(),
+            isHint: isHintFn,
             isVirtual: fn.isVirtual(),
             funcType: fTy
         })
@@ -1173,7 +1290,7 @@ pub class SignatureBuilder[E] {
                 var ns = *m.to[StructDecl]()
                 buildStructOrClass(
                     ns.rawIndex(), DefKind.Struct, ns.name(),
-                    ns.genericParams(), ns.inheritance(), ns.members()
+                    ns.genericParams(), ns.inheritance(), ns.members(), ns.attrs()
                 )
             }
             case SyntaxKind.ComptimeIf => {
@@ -1225,7 +1342,8 @@ pub class SignatureBuilder[E] {
         nameTok: SyntaxToken?,
         gpOpt: GenericParamList?,
         inhOpt: InheritanceList?,
-        memListOpt: MemberList?
+        memListOpt: MemberList?,
+        attrsOpt: AttributeList? = null
     ): void {
         var defId = defForAst(rawIdx)
         if defId == NO_DEF { return }
@@ -1269,7 +1387,9 @@ pub class SignatureBuilder[E] {
             baseType: baseTy,
             interfaces: &&ifaces,
             fields: &&fields,
-            methods: &&methods
+            methods: &&methods,
+            isPacked: hasAttrSym(attrsOpt, Sym.Packed),
+            align: extractAlignAttr(attrsOpt)
         })
     }
 
@@ -1291,21 +1411,21 @@ pub class SignatureBuilder[E] {
                 var s = *it.to[StructDecl]()
                 buildStructOrClass(
                     s.rawIndex(), DefKind.Struct, s.name(),
-                    s.genericParams(), s.inheritance(), s.members()
+                    s.genericParams(), s.inheritance(), s.members(), s.attrs()
                 )
             }
             case SyntaxKind.ClassDecl => {
                 var c = *it.to[ClassDecl]()
                 buildStructOrClass(
                     c.rawIndex(), DefKind.Class, c.name(),
-                    c.genericParams(), c.inheritance(), c.members()
+                    c.genericParams(), c.inheritance(), c.members(), c.attrs()
                 )
             }
             case SyntaxKind.InterfaceDecl => {
                 var iface = *it.to[InterfaceDecl]()
                 buildStructOrClass(
                     iface.rawIndex(), DefKind.Interface, iface.name(),
-                    iface.genericParams(), null, iface.members()
+                    iface.genericParams(), null, iface.members(), iface.attrs()
                 )
             }
             case SyntaxKind.EnumDecl => {
@@ -1316,14 +1436,22 @@ pub class SignatureBuilder[E] {
                     var baseTy = e.baseType() ? _res.resolveTypeNode(*e.baseType()) : _types.tI32
                     var opts = Vector[EnumOptionSig]()
                     if e.members() {
+                        var nextVal = 0.i64
                         for (const o, _: (*e.members()).options()) {
                             var oDef = defForAst(o.rawIndex())
                             var oName = o.name() ? _names.intern((*o.name()).text()) : 0.u32
+                            var optVal = nextVal
+                            if o.value() {
+                                var ev = _res.evalConstI64Expr(*o.value())
+                                if ev { optVal = *ev }
+                            }
                             opts.push(EnumOptionSig{
                                 defId: oDef,
                                 name: oName,
-                                hasValue: !!o.value()
+                                hasValue: !!o.value(),
+                                value: optVal
                             })
+                            nextVal = optVal + 1
                         }
                     }
                     _out.addEnum(EnumSig{

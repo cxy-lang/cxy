@@ -17,6 +17,8 @@ import {
 } from "../syntax/ast.cxy"
 import { FileId } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
+import { BindingKind, ModuleExports } from "../sema/scope.cxy"
+import { ConstValKind, ModuleSignatures } from "../sema/signatures.cxy"
 import { TypeId, NO_TYPE, TypeKind } from "../sema/types.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
 import {
@@ -246,22 +248,6 @@ func lowerMkBcMacro(ctx: &LowerCtx, args: &const Vector[Expr], irTy: IrTypeId): 
     return NO_IR_ID
 }
 
-func lowerErrnoMacro(ctx: &LowerCtx): IrExprId {
-    var b = ctx.b
-    ctx._mod.addCHeader(strview("<errno.h>"))
-    if ctx._errnoGlobalId == NO_IR_ID {
-        ctx._errnoGlobalId = ctx._mod.addGlobal(IrGlobalVar{
-            name: String("errno"),
-            typeId: b.types.tI32,
-            isConst: false,
-            isExtern: true,
-            cHeader: String("<errno.h>")
-        })
-    }
-    ctx._lastExprCxyType = ctx._db.types.tI32
-    return b.globalRef(ctx._errnoGlobalId, b.types.tI32)
-}
-
 // ---- AST-level lazy user macro frames & expansion
 
 func lookupMacroArgBinding(ctx: &LowerCtx, mNm: Name): IrExprId? {
@@ -286,28 +272,29 @@ func lookupMacroArgBinding(ctx: &LowerCtx, mNm: Name): IrExprId? {
 
 func lowerCHeaderMacro(
     ctx: &LowerCtx,
-    mName: strview,
     mDef: DefId,
     mFile: FileId,
     irTy: IrTypeId
 ): IrExprId {
     var b = ctx.b
     var cMacIr = (irTy == b.types.tVoid || irTy == NO_IR_TYPE) ? b.types.tI32 : irTy
-    var gid = ctx.ensureGlobalHook(mDef)
-    if gid != 0 || ctx._globalByDef.[mDef] {
-        return b.globalRef(gid, cMacIr)
+    var sigs = ctx._db.signatures(mFile) catch ModuleSignatures(mFile)
+    var vsOpt = sigs.getVar(mDef)
+    if vsOpt {
+        var vs = *vsOpt
+        ctx._lastExprCxyType = vs.typeId
+        switch (vs.constKind) {
+            case ConstValKind.Int => {
+                var valIr = vs.typeId != NO_TYPE ? ctx.lowerTypeHook(vs.typeId) : cMacIr
+                return b.intConst(vs.intVal, valIr)
+            }
+            case ConstValKind.Float => return b.floatConst(vs.floatVal, b.types.tF64)
+            case ConstValKind.Str => return b.strConst(vs.strVal.view())
+            case ConstValKind.Char => return b.charConst(vs.intVal, b.types.tChar)
+            case ConstValKind.None => {}
+        }
     }
-    var hdr = ctx._db.vfs.pathOf(mFile)
-    ctx._mod.addCHeader(hdr)
-    var egid = ctx._mod.addGlobal(IrGlobalVar{
-        name: String(mName),
-        typeId: cMacIr,
-        isConst: true,
-        isExtern: true,
-        cHeader: String(hdr)
-    })
-    ctx._globalByDef.insert(mDef, egid)
-    return b.globalRef(egid, cMacIr)
+    return b.intConst(0, cMacIr)
 }
 
 func expandUserMacro(
@@ -506,9 +493,6 @@ pub func lowerMacroCallByName(
             }
             return b.nullConst(irTy)
         }
-        case Sym.Errno => {
-            if args.empty() { return lowerErrnoMacro(ctx) }
-        }
         case Sym.HasMember, Sym.IsBaseOf => {
             // Fallback when evaluated directly in a runtime expression
             return b.boolConst(false)
@@ -517,12 +501,12 @@ pub func lowerMacroCallByName(
     }
 
     // 3. User-defined `MacroDecl` or C `#define` constant
-    var bOpt = ctx._curScope.get(mNm)
-    if bOpt && (*bOpt).defKind == DefKind.Macro {
+    var bOpt = ctx._curScope.getMacro(mNm)
+    if bOpt {
         var mDef = (*bOpt).defId
         var mFile = (*bOpt).file
         if ctx._db.isCHeaderFile(mFile) {
-            return lowerCHeaderMacro(ctx, ctx._db.names.lookup(mNm), mDef, mFile, irTy)
+            return lowerCHeaderMacro(ctx, mDef, mFile, irTy)
         }
         var expanded = expandUserMacro(ctx, mDef, mFile, args, span, irTy)
         if expanded { return *expanded }
@@ -540,6 +524,37 @@ pub func lowerMacroCall(ctx: &LowerCtx, mc: MacroCallExpr, ty: TypeId, irTy: IrT
     var args = Vector[Expr]()
     if mc.args() {
         for (const a, _: (*mc.args()).args()) { args.push(a) }
+    }
+
+    // Qualified module/C-header macro (`fcntl.O_RDONLY!`, `limits.PATH_MAX!`)
+    if segs.size() >= 2 {
+        var sc0 = ctx._curScope.get(mNm)
+        if sc0 && (*sc0).kind == BindingKind.ModuleNs {
+            var curFile = (*sc0).file
+            var si = 1.u64
+            while si < segs.size() {
+                if !segs.[<i32>si].name() { break }
+                var exOpt: ModuleExports? = ctx._db.exports(curFile) catch null
+                if !exOpt { break }
+                var nextOpt = (*exOpt).get((*segs.[<i32>si].name()).interned(ctx._db.names))
+                if !nextOpt { break }
+                if si + 1 == segs.size() {
+                    if (*nextOpt).defKind == DefKind.Macro {
+                        var mDef = (*nextOpt).defId
+                        var mFile = (*nextOpt).file
+                        if ctx._db.isCHeaderFile(mFile) {
+                            return lowerCHeaderMacro(ctx, mDef, mFile, irTy)
+                        }
+                        var expanded = expandUserMacro(ctx, mDef, mFile, &args, mc.span(), irTy)
+                        if expanded { return *expanded }
+                    }
+                    break
+                }
+                if (*nextOpt).kind != BindingKind.ModuleNs { break }
+                curFile = (*nextOpt).file
+                si += 1
+            }
+        }
     }
 
     // Comptime bool/int intrinsics (`has_member!`, `is_base_of!`, `indexof!`)
