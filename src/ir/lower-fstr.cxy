@@ -1,171 +1,19 @@
 module ir_lower_fstr
 
 // Lowering for `f"..."` string interpolation (desugared to `String()` +
-// `OutputStream.<<[U]` matching stage 0's `shakeStringExpr`) and temporary
-// `print` / `println` lowering (scheduled for removal in Phase 3).
+// `OutputStream.<<[U]` matching stage 0's `shakeStringExpr`).
 
 import { Vector } from "stdlib/vector.cxy"
 import { SyntaxKind } from "../syntax/kinds.cxy"
 import { NO_ELEMENT } from "../syntax/tree.cxy"
 import { SyntaxNode, Expr, FStringExpr, MemberExpr, Literal, ParenExpr } from "../syntax/ast.cxy"
-import { DefId, NO_DEF, DefKind } from "../sema/items.cxy"
-import {
-    TypeId, NO_TYPE, PrimKind, TypeKind, isUnsignedIntPrim, isFloatPrim, cloneTypeIds
-} from "../sema/types.cxy"
+import { DefId, NO_DEF } from "../sema/items.cxy"
+import { TypeId, NO_TYPE, TypeKind } from "../sema/types.cxy"
 import { IrTypeId, NO_IR_TYPE } from "./types.cxy"
-import { IrExprId, IrVarId, IrFuncId, NO_IR_ID } from "./ir.cxy"
-import { IrBuilder } from "./builder.cxy"
+import { IrExprId, NO_IR_ID } from "./ir.cxy"
 import { unescapeString, unquoteString, parseCharLiteral, parseCxyInt } from "../base/strings.cxy"
 import { CtKind, LowerCtx } from "./lower-ctx.cxy"
 import { evalCtExpr } from "./lower-comptime.cxy"
-
-// ---- Temporary `print` / `println` lowering (replaced by builtins.cxy in Phase 3)
-
-func primFormatSpec(b: IrBuilder, prim: PrimKind, val: IrExprId): (strview, IrExprId) {
-    if prim == PrimKind.Char {
-        return (strview("%c"), b.cast(val, b.types.tI32))
-    }
-    if isFloatPrim(prim) {
-        return (strview("%g"), b.cast(val, b.types.tF64))
-    }
-    if isUnsignedIntPrim(prim) {
-        return (strview("%llu"), b.cast(val, b.types.tU64))
-    }
-    return (strview("%lld"), b.cast(val, b.types.tI64))
-}
-
-func emitBoolCString(b: IrBuilder, cond: IrExprId): IrExprId {
-    var sv = b.declTemp(b.types.tCString)
-    var tbb = b.addBlock(strview("b_t"))
-    var fbb = b.addBlock(strview("b_f"))
-    var mbb = b.addBlock(strview("b_m"))
-    b.branchIf(cond, tbb, fbb)
-    b.bb = tbb
-    b.assignVar(sv, b.strConst(strview("true")))
-    b.branch(mbb)
-    b.bb = fbb
-    b.assignVar(sv, b.strConst(strview("false")))
-    b.branch(mbb)
-    b.bb = mbb
-    return b.varRef(sv, b.types.tCString)
-}
-
-func appendPrintArg(
-    ctx: &LowerCtx,
-    a: Expr,
-    fmt: &String,
-    pfArgs: &Vector[IrExprId]
-): void {
-    var b = ctx.b
-    var av = ctx.lowerExprHook(a, false)
-    var aTy = ctx.substType(ctx.exprType(a.rawIndex()))
-    if !ctx.isValidCxyType(aTy) { aTy = ctx._lastExprCxyType }
-    var aStrip = ctx._db.types.stripRef(aTy)
-    var ad = ctx._db.types.get(aStrip)
-
-    if ad.kind == TypeKind.Primitive {
-        if ctx._db.types.get(aTy).kind == TypeKind.Reference {
-            av = b.deref(av, ctx.lowerTypeHook(aStrip))
-        }
-        if ad.prim == PrimKind.String {
-            fmt << "%s"
-            pfArgs.push(av)
-        } else if ad.prim == PrimKind.Bool {
-            fmt << "%s"
-            pfArgs.push(emitBoolCString(b, av))
-        } else {
-            var spec = primFormatSpec(b, ad.prim, av)
-            fmt << spec.0
-            pfArgs.push(spec.1)
-        }
-        return
-    }
-
-    if ad.kind == TypeKind.Nominal {
-        var bn = ctx.typeBaseName(aStrip)
-        if bn == strview("String") {
-            var strIr = ctx.lowerTypeHook(aStrip)
-            var sObj = b.initTemp(strIr, ctx.wrapForExpectedHook(av, aTy, aStrip, false))
-            var dataPtr = b.declTemp(b.types.tCString)
-            var lenVal = b.declTemp(b.types.tI32)
-            var nnBB = b.addBlock(strview("ps_nn"))
-            var nlBB = b.addBlock(strview("ps_nl"))
-            var endBB = b.addBlock(strview("ps_end"))
-            b.branchIf(b.isNotNull(b.varRefOf(sObj)), nnBB, nlBB)
-
-            b.bb = nnBB
-            b.assignVar(dataPtr, b.member(b.varRefOf(sObj), strview("_data"), b.types.tCString))
-            b.assignVar(lenVal, b.cast(b.member(b.varRefOf(sObj), strview("_size"), b.types.tU64), b.types.tI32))
-            b.branch(endBB)
-
-            b.bb = nlBB
-            b.assignVar(dataPtr, b.strConst(strview("")))
-            b.assignVar(lenVal, b.i32Const(0))
-            b.branch(endBB)
-
-            b.bb = endBB
-            fmt << "%.*s"
-            pfArgs.push(b.varRefOf(lenVal))
-            pfArgs.push(b.varRefOf(dataPtr))
-            return
-        }
-        if bn == strview("strview") || bn == strview("__string") {
-            var svIr = ctx.lowerTypeHook(aStrip)
-            if ctx._db.types.get(aTy).kind == TypeKind.Reference {
-                av = b.deref(av, svIr)
-            }
-            var svTmp = b.initTemp(svIr, av)
-            fmt << "%.*s"
-            pfArgs.push(b.cast(b.member(b.varRefOf(svTmp), strview("_size"), b.types.tU64), b.types.tI32))
-            pfArgs.push(b.member(b.varRefOf(svTmp), strview("s"), b.types.tCString))
-            return
-        }
-        var eInfo = ctx._db.defs.info(ad.defId)
-        if eInfo && (*eInfo).kind == DefKind.Enum {
-            var enumIr = ctx.lowerTypeHook(aStrip)
-            if ctx._db.types.get(aTy).kind == TypeKind.Reference {
-                av = b.deref(av, enumIr)
-            }
-            var esFn = ctx.ensureEnumStrFnHook(ad.defId, enumIr)
-            fmt << "%s"
-            pfArgs.push(b.call1(esFn, av, b.types.tCString))
-            return
-        }
-        var strMethod = ctx.findMethodOnDef(ad.defId, strview("str"))
-        var strClassSc = ctx._curScope.get(ctx._db.names.intern(strview("String")))
-        var osClassSc = ctx._curScope.get(ctx._db.names.intern(strview("OutputStream")))
-        if strMethod != NO_DEF && strClassSc && osClassSc {
-            var strTy2 = ctx._db.types.nominal((*strClassSc).defId)
-            var strIr2 = ctx.lowerTypeHook(strTy2)
-            var osIr2 = ctx.lowerTypeHook(ctx._db.types.nominal((*osClassSc).defId))
-            var emptyT = Vector[TypeId]()
-            var tmpStr = ctx.allocClassInstance((*strClassSc).defId, &emptyT, strIr2)
-            var recvVal = ctx.ensureMethodReceiverHook(av, aTy)
-            var mIr = ctx.enqueueFuncHook(strMethod, cloneTypeIds(&ad.elems), strview(""))
-            b.eval(b.call2(mIr, recvVal, b.cast(b.varRef(tmpStr, strIr2), osIr2), b.types.tVoid))
-            fmt << "%.*s"
-            pfArgs.push(b.cast(b.member(b.varRef(tmpStr, strIr2), strview("_size"), b.types.tU64), b.types.tI32))
-            pfArgs.push(b.member(b.varRef(tmpStr, strIr2), strview("_data"), b.types.tCString))
-            return
-        }
-    }
-
-    fmt << "%p"
-    pfArgs.push(av)
-}
-
-pub func lowerPrintCall(ctx: &LowerCtx, isLn: bool, args: &const Vector[Expr]): IrExprId {
-    var pf = ctx.ensurePrintf()
-    var fmt = String("")
-    var pfArgs = Vector[IrExprId]()
-    pfArgs.push(NO_IR_ID)
-    for (const a, _: args) {
-        appendPrintArg(ctx, @copy a, &fmt, &pfArgs)
-    }
-    if isLn { fmt << "\n" }
-    pfArgs.[0] = ctx.b.strConst(fmt.view())
-    return ctx.b.call(pf, &&pfArgs, ctx.b.types.tI32)
-}
 
 // ---- `f"..."` string interpolation (stage-0 `shakeStringExpr` equivalent)
 

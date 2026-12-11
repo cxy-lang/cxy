@@ -8,18 +8,18 @@ import { Name } from "../base/interner.cxy"
 import { SyntaxKind, demangleOpName } from "../syntax/kinds.cxy"
 import { SyntaxTree } from "../syntax/tree.cxy"
 import {
-    Expr, TypeNode, BlockStmt, FuncDecl, PathExpr, MemberExpr, CallExpr, CatchExpr
+    Expr, TypeNode, BlockStmt, FuncDecl, PathExpr, MemberExpr, CallExpr, CatchExpr,
+    PrefixExpr, SpreadExpr, MacroCallExpr
 } from "../syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
 import { BindingKind } from "../sema/scope.cxy"
-import { TypeId, NO_TYPE, TypeKind, TypeData, cloneTypeIds } from "../sema/types.cxy"
+import { TypeId, NO_TYPE, PrimKind, TypeKind, TypeData, cloneTypeIds } from "../sema/types.cxy"
 import { ModuleSignatures } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
 import { IrExprId, IrVarId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr } from "./ir.cxy"
 import { CtKind, LowerCtx } from "./lower-ctx.cxy"
-import { evalCtExpr } from "./lower-comptime.cxy"
-import { lowerPrintCall } from "./lower-fstr.cxy"
+import { evalCtExpr, findCtVar } from "./lower-comptime.cxy"
 
 struct CallRetInfo {
     isThrows: bool = false
@@ -207,6 +207,134 @@ func lowerDefaultParamValue(ctx: &LowerCtx, fnDef: DefId, paramIdx: u64, expecte
     return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: irTy, intVal: 0})
 }
 
+func normalizeVariadicArgType(ctx: &LowerCtx, aTy: TypeId): TypeId {
+    if !ctx.isValidCxyType(aTy) { return ctx._db.types.tI32 }
+    var d = ctx._db.types.get(aTy)
+    if d.kind == TypeKind.Primitive {
+        if d.prim == PrimKind.UntypedInt { return ctx._db.types.tI32 }
+        if d.prim == PrimKind.UntypedFloat { return ctx._db.types.tF64 }
+    }
+    return aTy
+}
+
+func appendLoweredCallArg(
+    ctx: &LowerCtx,
+    aVal: IrExprId,
+    aTy: TypeId,
+    ai: u64,
+    isExternFn: bool,
+    varElemTy: TypeId,
+    pSigs: &const Vector[TypeId],
+    pRefs: &const Vector[bool],
+    outArgs: &Vector[IrExprId],
+    outVarTypes: &Vector[TypeId]
+): u64 {
+    var val = aVal
+    if ai < pSigs.size() {
+        var ae = &ctx.b.fn.exprs.[<i32>val]
+        if !(isExternFn && ae.tag == IrExprTag.FuncRef) {
+            val = ctx.wrapForExpectedHook(val, aTy, pSigs.[<i32>ai], pRefs.[<i32>ai])
+        }
+    } else if !isExternFn {
+        if varElemTy != NO_TYPE {
+            var isVarRef = ctx._db.types.get(varElemTy).kind == TypeKind.Reference
+            val = ctx.wrapForExpectedHook(val, aTy, varElemTy, isVarRef)
+            outVarTypes.push(varElemTy)
+        } else {
+            outVarTypes.push(normalizeVariadicArgType(ctx, aTy))
+        }
+    }
+    outArgs.push(val)
+    return ai + 1
+}
+
+func tryExpandSpreadArg(
+    ctx: &LowerCtx,
+    sp: SpreadExpr,
+    ai: u64,
+    isExternFn: bool,
+    varElemTy: TypeId,
+    pSigs: &const Vector[TypeId],
+    pRefs: &const Vector[bool],
+    outArgs: &Vector[IrExprId],
+    outVarTypes: &Vector[TypeId]
+): u64? {
+    if !sp.inner() { return null }
+    var innNode = *sp.inner()
+    if !Expr.canCast(innNode.kind()) { return null }
+    var inn = *Expr.castNode(&innNode)
+    var isMove = false
+    var isAddrOf = false
+    if inn.kind() == SyntaxKind.PrefixExpr {
+        var px = *inn.to[PrefixExpr]()
+        if px.op() && px.operand() {
+            var ok = (*px.op()).kind()
+            if ok == SyntaxKind.LAnd {
+                isMove = true
+                inn = *px.operand()
+            } else if ok == SyntaxKind.BAnd {
+                isAddrOf = true
+                inn = *px.operand()
+            }
+        }
+    }
+    if inn.kind() != SyntaxKind.PathExpr { return null }
+    var segs = (*inn.to[PathExpr]()).segments()
+    if segs.size() != 1 || !segs.[0].name() { return null }
+    var cvOpt = findCtVar(ctx, ctx._db.names.intern((*segs.[0].name()).text()))
+    if !cvOpt || (*cvOpt).kind != CtKind.ParamPack { return null }
+    var curAi = ai
+    for (const pv, _: (*cvOpt).packVars) {
+        var vTy = pv.1
+        var vIr = ctx.lowerTypeHook(vTy)
+        var vExpr = ctx.b.varRef(pv.0, vIr)
+        if isMove {
+            vExpr = ctx.b.move(vExpr, vIr)
+        } else if isAddrOf && ctx._db.types.get(vTy).kind != TypeKind.Reference {
+            vTy = ctx._db.types.reference(vTy)
+            vExpr = ctx.b.addrOf(vExpr, ctx.lowerTypeHook(vTy))
+        }
+        curAi = appendLoweredCallArg(ctx, vExpr, vTy, curAi, isExternFn, varElemTy, pSigs, pRefs, outArgs, outVarTypes)
+    }
+    return curAi
+}
+
+func tryExpandVariadicMacroArg(
+    ctx: &LowerCtx,
+    mc: MacroCallExpr,
+    ai: u64,
+    isExternFn: bool,
+    varElemTy: TypeId,
+    pSigs: &const Vector[TypeId],
+    pRefs: &const Vector[bool],
+    outArgs: &Vector[IrExprId],
+    outVarTypes: &Vector[TypeId]
+): u64? {
+    if ctx._macroFrames.empty() || !mc.callee() || (*mc.callee()).kind() != SyntaxKind.PathExpr { return null }
+    if mc.args() && !(*mc.args()).args().empty() { return null }
+    var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+    if segs.size() != 1 || !segs.[0].name() { return null }
+    var nm = ctx._db.names.intern((*segs.[0].name()).text())
+    var top = @copy ctx._macroFrames.[<i32>(ctx._macroFrames.size() - 1)]
+    for (const bnd, _: top.bindings) {
+        if bnd.name == nm && bnd.isVariadic {
+            var curAi = ai
+            ctx._macroFrames.pop()
+            var saved = ctx.pushFileCtx(top.callFile, top.callTree, top.callSpans)
+            for (const argE, _: bnd.exprs) {
+                var aCopy = @copy argE
+                var aVal = ctx.lowerExprHook(aCopy, false)
+                var aTy = ctx.resolveExprCxyType(aCopy.rawIndex(), ctx._lastExprCxyType)
+                curAi = appendLoweredCallArg(ctx, aVal, aTy, curAi, isExternFn, varElemTy, pSigs, pRefs, outArgs, outVarTypes)
+            }
+            ctx.popFileCtx(&&saved)
+            ctx._macroFrames.push(&&top)
+            return curAi
+        }
+    }
+    return null
+}
+
 func lowerCallArgList(
     ctx: &LowerCtx,
     ce: CallExpr,
@@ -214,11 +342,13 @@ func lowerCallArgList(
     substOwner: DefId,
     substArgs: &const Vector[TypeId],
     outArgs: &Vector[IrExprId],
-    fnTArgs: &const Vector[TypeId] = &Vector[TypeId]()
+    fnTArgs: &const Vector[TypeId] = &Vector[TypeId](),
+    outVarTypes: &Vector[TypeId] = &Vector[TypeId]()
 ): void {
     var pSigs = Vector[TypeId]()
     var pRefs = Vector[bool]()
     var pHasDef = Vector[bool]()
+    var varElemTy = NO_TYPE
     var fInfo = ctx._db.defs.info(fnDef)
     var isExternFn = fInfo && ctx._db.isCHeaderFile((*fInfo).file)
     if fInfo {
@@ -226,7 +356,6 @@ func lowerCallArgList(
         if fsOpt && (*fsOpt).isExtern { isExternFn = true }
         if fsOpt {
             for (const p, _: (*fsOpt).params) {
-                if p.isVariadic { continue }
                 var pTy = p.typeId
                 if substOwner != NO_DEF && !substArgs.empty() {
                     pTy = ctx._db.types.substitute(pTy, substOwner, substArgs)
@@ -235,6 +364,12 @@ func lowerCallArgList(
                 }
                 if !fnTArgs.empty() {
                     pTy = ctx._db.types.substitute(pTy, fnDef, fnTArgs)
+                }
+                if p.isVariadic {
+                    if ctx.isValidCxyType(pTy) && ctx._db.types.get(pTy).kind != TypeKind.TypeVar {
+                        varElemTy = pTy
+                    }
+                    continue
                 }
                 pSigs.push(pTy)
                 pRefs.push(ctx._db.types.get(pTy).kind == TypeKind.Reference)
@@ -247,16 +382,29 @@ func lowerCallArgList(
     if ce.args() {
         for (const a, _: (*ce.args()).args()) {
             var aExpr = Expr{_tree: a._tree, _index: a._index}
-            var aVal = ctx.lowerExprHook(aExpr, false)
-            var aTy = ctx.resolveExprCxyType(aExpr.rawIndex(), ctx._lastExprCxyType)
-            if ai < pSigs.size() {
-                var ae = &ctx.b.fn.exprs.[<i32>aVal]
-                if !(isExternFn && ae.tag == IrExprTag.FuncRef) {
-                    aVal = ctx.wrapForExpectedHook(aVal, aTy, pSigs.[<i32>ai], pRefs.[<i32>ai])
+            if aExpr.kind() == SyntaxKind.SpreadExpr {
+                var nextAi = tryExpandSpreadArg(
+                    ctx, *aExpr.to[SpreadExpr](), ai, isExternFn, varElemTy,
+                    &pSigs, &pRefs, outArgs, outVarTypes
+                )
+                if nextAi {
+                    ai = *nextAi
+                    continue
                 }
             }
-            outArgs.push(aVal)
-            ai += 1
+            if aExpr.kind() == SyntaxKind.MacroCallExpr {
+                var nextAi = tryExpandVariadicMacroArg(
+                    ctx, *aExpr.to[MacroCallExpr](), ai, isExternFn, varElemTy,
+                    &pSigs, &pRefs, outArgs, outVarTypes
+                )
+                if nextAi {
+                    ai = *nextAi
+                    continue
+                }
+            }
+            var aVal = ctx.lowerExprHook(aExpr, false)
+            var aTy = ctx.resolveExprCxyType(aExpr.rawIndex(), ctx._lastExprCxyType)
+            ai = appendLoweredCallArg(ctx, aVal, aTy, ai, isExternFn, varElemTy, &pSigs, &pRefs, outArgs, outVarTypes)
         }
     }
     while ai < pSigs.size() {
@@ -324,14 +472,18 @@ func emitMethodCall(
 ): IrExprId {
     var mArgs = cloneTypeIds(ownerArgs)
     for (const fa, _: fnTArgs) { mArgs.push(fa) }
-    var mIr = ctx.enqueueFuncHook(methodDef, &&mArgs, strview(""))
-    if allowVirtual && fnTArgs.empty() {
+    var isVarMethod = ctx.hasVariadicCxyParam(methodDef)
+    if allowVirtual && fnTArgs.empty() && !isVarMethod {
         var vCall = tryEmitVirtualCall(ctx, recvVal, recvTy, methodDef, ce, ownerArgs, fnTArgs, ret)
         if vCall { return *vCall }
     }
     var callArgs = Vector[IrExprId]()
     callArgs.push(recvVal)
-    lowerCallArgList(ctx, ce, methodDef, ownerDef, ownerArgs, &callArgs, fnTArgs)
+    var varTypes = Vector[TypeId]()
+    lowerCallArgList(ctx, ce, methodDef, ownerDef, ownerArgs, &callArgs, fnTArgs, &varTypes)
+    var mIr = isVarMethod
+        ? ctx.enqueueVariadicFuncHook(methodDef, &&mArgs, &&varTypes, strview(""))
+        : ctx.enqueueFuncHook(methodDef, &&mArgs, strview(""))
     var cExpr = ctx.b.call(mIr, &&callArgs, ret.callRetIr)
     return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy)
 }
@@ -474,6 +626,7 @@ func resolveFallbackMethodCallee(
         return (NO_DEF, ty, irTy)
     }
     var rd = ctx._db.types.get(ctx._db.types.stripRef(dynRecvTy))
+    if rd.kind == TypeKind.Pointer { rd = ctx._db.types.get(rd.inner) }
     if rd.kind != TypeKind.Nominal {
         return (NO_DEF, ty, irTy)
     }
@@ -712,6 +865,46 @@ func tryLowerCallableNominalCall(
     return emitMethodCall(ctx, ce, *callOpDef, (*opInfo).parent, recvVal, calleeTy, &ownerArgs, &fnTArgs, &ret, false)
 }
 
+func inferTypeVarFromArg(
+    ctx: &LowerCtx,
+    fnDef: DefId,
+    paramTy: TypeId,
+    argTy: TypeId,
+    inferred: &Vector[TypeId]
+): void {
+    if paramTy == NO_TYPE || argTy == NO_TYPE || !ctx.isValidCxyType(argTy) { return }
+    var pd = ctx._db.types.get(paramTy)
+    var ad = ctx._db.types.get(argTy)
+    if pd.kind == TypeKind.TypeVar && pd.defId == fnDef && pd.count < inferred.size() {
+        if inferred.[<i32>pd.count] == NO_TYPE {
+            inferred.[<i32>pd.count] = normalizeVariadicArgType(ctx, argTy)
+        }
+        return
+    }
+    if pd.kind == TypeKind.Reference {
+        inferTypeVarFromArg(ctx, fnDef, pd.inner, ad.kind == TypeKind.Reference ? ad.inner : argTy, inferred)
+        return
+    }
+    if ad.kind == TypeKind.Reference {
+        inferTypeVarFromArg(ctx, fnDef, paramTy, ad.inner, inferred)
+        return
+    }
+    if pd.kind == ad.kind {
+        switch (pd.kind) {
+            case TypeKind.Pointer, TypeKind.Optional, TypeKind.Slice, TypeKind.Array, TypeKind.Result, TypeKind.Weak =>
+                inferTypeVarFromArg(ctx, fnDef, pd.inner, ad.inner, inferred)
+            case TypeKind.Nominal, TypeKind.Tuple, TypeKind.Union => {
+                var k = 0.u64
+                while k < pd.elems.size() && k < ad.elems.size() {
+                    inferTypeVarFromArg(ctx, fnDef, pd.elems.[<i32>k], ad.elems.[<i32>k], inferred)
+                    k += 1
+                }
+            }
+            ... => {}
+        }
+    }
+}
+
 func lowerDirectFuncCall(
     ctx: &LowerCtx,
     ce: CallExpr,
@@ -757,6 +950,64 @@ func lowerDirectFuncCall(
             }
         }
     }
+    if tArgs.empty() && rInfo.parent != NO_DEF && rInfo.parent == ctx._curOwnerDef {
+        tArgs = cloneTypeIds(&ctx._curTypeArgs)
+    }
+
+    var substOwner = rInfo.parent != NO_DEF ? rInfo.parent : fnDef
+    var isVarFn = ctx.hasVariadicCxyParam(fnDef)
+    var args = Vector[IrExprId]()
+    var varTypes = Vector[TypeId]()
+
+    // When calling a generic free function inside a comptime `#for`/`match` block,
+    // infer missing generic type args directly from the lowered call arguments.
+    var needsInfer = fsOpt && !(*fsOpt).genericParams.empty() && rInfo.parent == NO_DEF &&
+        tArgs.size() < (*fsOpt).genericParams.size() && ce.args() && !isVarFn
+    if needsInfer {
+        var rawVals = Vector[IrExprId]()
+        var rawTys = Vector[TypeId]()
+        for (const a, _: (*ce.args()).args()) {
+            var aExpr = Expr{_tree: a._tree, _index: a._index}
+            var aVal = ctx.lowerExprHook(aExpr, false)
+            var aTy = ctx.resolveExprCxyType(aExpr.rawIndex(), ctx._lastExprCxyType)
+            rawVals.push(aVal)
+            rawTys.push(aTy)
+        }
+        var inferred = Vector[TypeId]()
+        var gi = 0.u64
+        while gi < (*fsOpt).genericParams.size() {
+            inferred.push(gi < tArgs.size() ? tArgs.[<i32>gi] : NO_TYPE)
+            gi += 1
+        }
+        var pi = 0.u64
+        while pi < (*fsOpt).params.size() && pi < rawTys.size() {
+            if !(*fsOpt).params.[<i32>pi].isVariadic {
+                inferTypeVarFromArg(ctx, fnDef, (*fsOpt).params.[<i32>pi].typeId, rawTys.[<i32>pi], &inferred)
+            }
+            pi += 1
+        }
+        var allInferred = true
+        for (const it, _: inferred) {
+            if it == NO_TYPE { allInferred = false; break }
+        }
+        if allInferred { tArgs = &&inferred }
+        var ai = 0.u64
+        while ai < (*fsOpt).params.size() {
+            var p = &(*fsOpt).params.[<i32>ai]
+            if p.isVariadic { break }
+            var pTy = ctx._db.types.substitute(p.typeId, fnDef, &tArgs)
+            var isRef = ctx._db.types.get(pTy).kind == TypeKind.Reference
+            if ai < rawVals.size() {
+                args.push(ctx.wrapForExpectedHook(rawVals.[<i32>ai], rawTys.[<i32>ai], pTy, isRef))
+            } else if p.hasDefault {
+                args.push(lowerDefaultParamValue(ctx, fnDef, ai, pTy))
+            }
+            ai += 1
+        }
+    } else {
+        lowerCallArgList(ctx, ce, fnDef, substOwner, &tArgs, &args, &Vector[TypeId](), &varTypes)
+    }
+
     if !ctx.isValidCxyType(ret.okTy) && fsOpt {
         var rTy = (*fsOpt).retType
         if !tArgs.empty() { rTy = ctx._db.types.substitute(rTy, fnDef, &tArgs) }
@@ -766,14 +1017,10 @@ func lowerDirectFuncCall(
             ret.callRetIr = ret.isThrows ? ctx.lowerTypeHook(ctx._db.types.result(ret.okTy)) : ret.okIrTy
         }
     }
-    if tArgs.empty() && rInfo.parent != NO_DEF && rInfo.parent == ctx._curOwnerDef {
-        tArgs = cloneTypeIds(&ctx._curTypeArgs)
-    }
 
-    var substOwner = rInfo.parent != NO_DEF ? rInfo.parent : fnDef
-    var fIr = ctx.enqueueFuncHook(fnDef, cloneTypeIds(&tArgs), strview(""))
-    var args = Vector[IrExprId]()
-    lowerCallArgList(ctx, ce, fnDef, substOwner, &tArgs, &args)
+    var fIr = isVarFn
+        ? ctx.enqueueVariadicFuncHook(fnDef, cloneTypeIds(&tArgs), &&varTypes, strview(""))
+        : ctx.enqueueFuncHook(fnDef, cloneTypeIds(&tArgs), strview(""))
     var cExpr = ctx.b.call(fIr, &&args, ret.callRetIr)
     return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy)
 }
@@ -828,22 +1075,7 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
     if !ce.callee() { return NO_IR_ID }
     var callee = *ce.callee()
 
-    // 1. Builtin `print` / `println`
-    if callee.kind() == SyntaxKind.PathExpr {
-        var pSegs = (*callee.to[PathExpr]()).segments()
-        if pSegs.size() == 1 && pSegs.[0].name() {
-            var cNm = (*pSegs.[0].name()).text()
-            if cNm == strview("println") || cNm == strview("print") {
-                var callArgs = Vector[Expr]()
-                if ce.args() {
-                    for (const a, _: (*ce.args()).args()) { callArgs.push(a) }
-                }
-                return lowerPrintCall(ctx, cNm == strview("println"), &callArgs)
-            }
-        }
-    }
-
-    // 2. Resolve callee def (with fallback for generic receivers)
+    // 1. Resolve callee def (with fallback for generic receivers)
     var calleeRes = ctx._curBody.resolutionOf(ce.rawIndex())
     if !calleeRes { calleeRes = ctx._curBody.resolutionOf(callee.rawIndex()) }
     var calleeTy = ctx.exprType(callee.rawIndex())
@@ -864,6 +1096,9 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
                 var cSc = ctx._curScope.get(cNm)
                 if cSc && (*cSc).kind == BindingKind.Def {
                     switch ((*cSc).defKind) {
+                        case DefKind.Func => {
+                            calleeRes = (*cSc).defId
+                        }
                         case DefKind.Struct, DefKind.Class, DefKind.Exception => {
                             ty = ctx._db.types.nominal((*cSc).defId)
                             irTy = ctx.lowerTypeHook(ty)

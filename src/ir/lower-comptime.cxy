@@ -5,20 +5,23 @@ module ir_lower_comptime
 // `#if` / `#for` expansion during IR lowering.
 
 import { Vector } from "stdlib/vector.cxy"
+import { LineIndex } from "../base/text.cxy"
 import { Name } from "../base/interner.cxy"
 import { parseCxyInt, unquoteString } from "../base/strings.cxy"
-import { SyntaxKind, demangleOpName } from "../syntax/kinds.cxy"
+import { SyntaxKind, mangleOpName, demangleOpName } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
     SyntaxNode, Stmt, Expr, TypeNode, BlockStmt, StructDecl, ClassDecl,
-    EnumDecl, FieldDecl, Literal, PathExpr, ParenExpr, PrefixExpr, BinaryExpr,
+    EnumDecl, FieldDecl, VarDecl, Literal, PathExpr, ParenExpr, PrefixExpr, BinaryExpr,
     AssignExpr, MemberExpr, IndexExpr, MacroCallExpr, RangeExpr, ComptimeFor,
-    ComptimeBlock, TypeinfoExpr, SubstituteExpr, PathType, PointerType, ConstType,
+    ComptimeWhile, ComptimeBlock, TypeinfoExpr, SubstituteExpr, DefinedExpr, SymbolExpr,
+    PathType, PointerType, ConstType, ReferenceType, OptionalType, FuncType,
     AttributeList, ForBinding, MemberList
 } from "../syntax/ast.cxy"
-import { DefId, NO_DEF, DefKind, ItemSpans, evalStaticCond } from "../sema/items.cxy"
+import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans, evalStaticCond } from "../sema/items.cxy"
 import {
-    TypeId, NO_TYPE, PrimKind, TypeKind, isIntPrim, isFloatPrim
+    TypeId, NO_TYPE, PrimKind, TypeKind, isIntPrim, isSignedIntPrim,
+    isUnsignedIntPrim, isFloatPrim, isNumericPrim
 } from "../sema/types.cxy"
 import { ModuleSignatures } from "../sema/signatures.cxy"
 import { CtAttr, CtKind, CtVal, LowerCtx } from "./lower-ctx.cxy"
@@ -73,6 +76,14 @@ pub func resolveNamedComptimeType(ctx: &LowerCtx, txt: strview): TypeId {
         switch ((*sc).defKind) {
             case DefKind.Struct, DefKind.Class, DefKind.Enum, DefKind.Interface, DefKind.Exception =>
                 return ctx._db.types.nominal((*sc).defId)
+            case DefKind.TypeAlias => {
+                var aInfo = ctx._db.defs.info((*sc).defId)
+                if aInfo {
+                    var aSigs = ctx._db.signatures((*aInfo).file) catch ModuleSignatures((*aInfo).file)
+                    var taOpt = aSigs.getAlias((*sc).defId)
+                    if taOpt && (*taOpt).target != NO_TYPE { return (*taOpt).target }
+                }
+            }
             ... => {}
         }
     }
@@ -97,6 +108,7 @@ func cloneCtVal(val: &const CtVal): CtVal {
     copyV.strVal = String(val.strVal.view())
     copyV.typeVal = val.typeVal
     copyV.memberDef = val.memberDef
+    copyV.varId = val.varId
     copyV.isField = val.isField
     copyV.isFunction = val.isFunction
     for (const a, _: val.attrs) {
@@ -106,6 +118,9 @@ func cloneCtVal(val: &const CtVal): CtVal {
     }
     for (const s, _: val.attrArgs) {
         copyV.attrArgs.push(String(s.view()))
+    }
+    for (const pv, _: val.packVars) {
+        copyV.packVars.push((pv.0, pv.1))
     }
     return &&copyV
 }
@@ -150,6 +165,10 @@ pub func resolveAstTypeNodeCt(ctx: &LowerCtx, tn: TypeNode): TypeId {
             var cv = evalCtExpr(ctx, Expr{_tree: tn._tree, _index: tn._index})
             if cv.kind == CtKind.Type && cv.typeVal != NO_TYPE { return cv.typeVal }
         }
+        case SyntaxKind.MacroCallExpr => {
+            var cv = evalCtExpr(ctx, Expr{_tree: tn._tree, _index: tn._index})
+            if cv.kind == CtKind.Type && cv.typeVal != NO_TYPE { return cv.typeVal }
+        }
         case SyntaxKind.PrimitiveType => {
             var prim = ctx._db.types.primFromName(tn.text())
             if prim { return *prim }
@@ -165,12 +184,62 @@ pub func resolveAstTypeNodeCt(ctx: &LowerCtx, tn: TypeNode): TypeId {
             var ctn = *tn.to[ConstType]()
             if ctn.inner() { return resolveAstTypeNodeCt(ctx, *ctn.inner()) }
         }
+        case SyntaxKind.ReferenceType => {
+            var rtn = *tn.to[ReferenceType]()
+            if rtn.inner() {
+                var inn = resolveAstTypeNodeCt(ctx, *rtn.inner())
+                if ctx.isValidCxyType(inn) { return ctx._db.types.reference(inn, rtn.isConst()) }
+            }
+        }
+        case SyntaxKind.OptionalType => {
+            var otn = *tn.to[OptionalType]()
+            if otn.inner() {
+                var inn = resolveAstTypeNodeCt(ctx, *otn.inner())
+                if ctx.isValidCxyType(inn) { return ctx._db.types.optional(inn) }
+            }
+        }
+        case SyntaxKind.FuncType => {
+            var ftn = *tn.to[FuncType]()
+            var pTypes = Vector[TypeId]()
+            if ftn.params() {
+                for (const p, _: (*ftn.params()).params()) {
+                    if p.typeNode() {
+                        var pt = resolveAstTypeNodeCt(ctx, *p.typeNode())
+                        pTypes.push(pt != NO_TYPE ? pt : ctx._db.types.tAuto)
+                    } else {
+                        pTypes.push(ctx._db.types.tAuto)
+                    }
+                }
+            }
+            var retTy = ctx._db.types.tVoid
+            var isThrows = false
+            if ftn.retType() {
+                isThrows = (*ftn.retType()).isThrows()
+                if (*ftn.retType()).typeNode() {
+                    var rt = resolveAstTypeNodeCt(ctx, *(*ftn.retType()).typeNode())
+                    if rt != NO_TYPE { retTy = rt }
+                }
+            }
+            return ctx._db.types.funcType(&&pTypes, retTy, isThrows)
+        }
         case SyntaxKind.PathType => {
             var pt = *tn.to[PathType]()
             var segs = pt.segments()
             if segs.size() == 1 && segs.[0].name() {
                 var rt = resolveNamedComptimeType(ctx, (*segs.[0].name()).text())
-                if rt != NO_TYPE { return rt }
+                if rt != NO_TYPE {
+                    if segs.[0].genericArgs() && ctx._db.types.get(rt).kind == TypeKind.Nominal {
+                        var gArgs = Vector[TypeId]()
+                        for (const ga, _: (*segs.[0].genericArgs()).typeArgs()) {
+                            var gat = resolveAstTypeNodeCt(ctx, ga)
+                            if gat != NO_TYPE { gArgs.push(gat) }
+                        }
+                        if !gArgs.empty() {
+                            return ctx._db.types.nominal(ctx._db.types.get(rt).defId, &&gArgs)
+                        }
+                    }
+                    return rt
+                }
             }
             var rt2 = resolveNamedComptimeType(ctx, tn.text())
             if rt2 != NO_TYPE { return rt2 }
@@ -200,6 +269,34 @@ pub func resolveComptimeTypeinfo(ctx: &LowerCtx, e: Expr): TypeId {
             }
         }
     }
+    if e.kind() == SyntaxKind.MacroCallExpr {
+        var mc = *e.to[MacroCallExpr]()
+        if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+            var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+            if segs.size() == 1 && segs.[0].name() {
+                var mn = (*segs.[0].name()).text()
+                var hasArgs = mc.args() && !(*mc.args()).args().empty()
+                if !hasArgs && !ctx._macroFrames.empty() {
+                    var nm = ctx._db.names.intern(mn)
+                    var top = @copy ctx._macroFrames.[<i32>(ctx._macroFrames.size() - 1)]
+                    for (const bnd, _: top.bindings) {
+                        if bnd.name == nm && !bnd.exprs.empty() {
+                            var argE = @copy bnd.exprs.[0]
+                            ctx._macroFrames.pop()
+                            var saved = ctx.pushFileCtx(top.callFile, top.callTree, top.callSpans)
+                            var rTy = resolveComptimeTypeinfo(ctx, argE)
+                            if rTy == NO_TYPE { rTy = resolveAstTypeNodeCt(ctx, TypeNode{_tree: argE._tree, _index: argE._index}) }
+                            ctx.popFileCtx(&&saved)
+                            ctx._macroFrames.push(&&top)
+                            return rTy
+                        }
+                    }
+                }
+                var cv = evalCtExpr(ctx, e)
+                if cv.kind == CtKind.Type && cv.typeVal != NO_TYPE { return cv.typeVal }
+            }
+        }
+    }
     if e.kind() == SyntaxKind.PathExpr {
         var segs = (*e.to[PathExpr]()).segments()
         if segs.size() == 1 && segs.[0].name() {
@@ -225,11 +322,26 @@ pub func resolveCtType(ctx: &LowerCtx, e: Expr): TypeId {
     return resolveComptimeTypeinfo(ctx, e)
 }
 
-func hasMemberOnType(ctx: &LowerCtx, ty: TypeId, memberName: strview): bool {
+func sigTypesMatch(ctx: &LowerCtx, actualTy: TypeId, expectedTy: TypeId): bool {
+    if expectedTy == NO_TYPE || expectedTy == ctx._db.types.tAuto { return true }
+    if actualTy == NO_TYPE || actualTy == ctx._db.types.tAuto { return true }
+    if ctx.sameCxyType(actualTy, expectedTy) { return true }
+    var ad = ctx._db.types.get(actualTy)
+    var ed = ctx._db.types.get(expectedTy)
+    if ad.kind == TypeKind.Reference && ed.kind == TypeKind.Reference {
+        return ctx.sameCxyType(ad.inner, ed.inner)
+    }
+    return ctx.sameCxyType(ctx._db.types.stripRef(actualTy), ctx._db.types.stripRef(expectedTy))
+}
+
+func hasMemberOnType(ctx: &LowerCtx, ty: TypeId, memberName: strview, sigTy: TypeId = NO_TYPE): bool {
     var d = ctx._db.types.get(ctx._db.types.stripRef(ty))
     if d.kind != TypeKind.Nominal { return false }
     var unm = demangleOpName(memberName)
+    var hasSig = sigTy != NO_TYPE && ctx.isValidCxyType(sigTy)
+    var sigD = hasSig ? ctx._db.types.get(sigTy) : ctx._db.types.get(ctx._db.types.tVoid)
     var cur = d.defId
+    var curArgs = d.elems
     var depth = 0.u32
     while cur != NO_DEF && depth < 16 {
         depth += 1
@@ -239,11 +351,41 @@ func hasMemberOnType(ctx: &LowerCtx, ty: TypeId, memberName: strview): bool {
             var mInfo = ctx._db.defs.info(mDef)
             if mInfo {
                 var mn = ctx._db.names.lookup((*mInfo).name)
-                if mn == memberName || (unm && mn == *unm) { return true }
+                if mn == memberName || (unm && mn == *unm) {
+                    if !hasSig { return true }
+                    if sigD.kind == TypeKind.Func {
+                        var fsOpt = ctx.lookupFuncSig(mDef)
+                        if fsOpt && (*fsOpt).params.size() == sigD.elems.size() {
+                            var allOk = true
+                            var pi = 0.u64
+                            while pi < (*fsOpt).params.size() {
+                                var pTy = (*fsOpt).params.[<i32>pi].typeId
+                                if !curArgs.empty() { pTy = ctx._db.types.substitute(pTy, cur, &curArgs) }
+                                if !sigTypesMatch(ctx, pTy, sigD.elems.[<i32>pi]) {
+                                    allOk = false
+                                    break
+                                }
+                                pi += 1
+                            }
+                            if allOk {
+                                var rTy = (*fsOpt).retType
+                                if !curArgs.empty() { rTy = ctx._db.types.substitute(rTy, cur, &curArgs) }
+                                if sigTypesMatch(ctx, rTy, sigD.inner) { return true }
+                            }
+                        }
+                    }
+                }
             }
         }
         for (const f, _: (*tdOpt).fields) {
-            if ctx._db.names.lookup(f.name) == memberName { return true }
+            if ctx._db.names.lookup(f.name) == memberName {
+                if !hasSig { return true }
+                if sigD.kind != TypeKind.Func {
+                    var fTy = f.typeId
+                    if !curArgs.empty() { fTy = ctx._db.types.substitute(fTy, cur, &curArgs) }
+                    if sigTypesMatch(ctx, fTy, sigTy) { return true }
+                }
+            }
         }
         cur = ctx.baseClassDefOf(&(*tdOpt))
     }
@@ -333,6 +475,82 @@ func collectFieldAttrs(ctx: &LowerCtx, typeDef: DefId, fieldName: Name): Vector[
     return Vector[CtAttr]()
 }
 
+func collectTypeAnnotations(ctx: &LowerCtx, typeDef: DefId): Vector[CtAttr] {
+    var out = Vector[CtAttr]()
+    var info = ctx._db.defs.info(typeDef)
+    if !info { return &&out }
+    var file = (*info).file
+    var treeOpt: SyntaxTree? = ctx._db.parse(file) catch null
+    var spansOpt: ItemSpans? = ctx._db.itemSpans(file) catch null
+    var spOpt = spansOpt ? (*spansOpt).getDef(typeDef) : null
+    if !treeOpt || !spansOpt || !spOpt { return &&out }
+    var nNode = SyntaxNode{_tree: *treeOpt, _index: (*spOpt).astIndex}
+    var mlOpt: MemberList? = null
+    if nNode.kind() == SyntaxKind.StructDecl { mlOpt = (*nNode.to[StructDecl]()).members() }
+    else if nNode.kind() == SyntaxKind.ClassDecl { mlOpt = (*nNode.to[ClassDecl]()).members() }
+    if mlOpt {
+        for (const ann, _: (*mlOpt).annotations()) {
+            if !ann.name() { continue }
+            var anm = String((*ann.name()).text())
+            var sArgs = Vector[String]()
+            if ann.value() {
+                var av = evalCtExpr(ctx, *ann.value())
+                if av.kind == CtKind.Bool && !av.boolVal { continue }
+                if av.kind == CtKind.Str { sArgs.push(String(av.strVal.view())) }
+            }
+            out.push(CtAttr(&&anm, &&sArgs))
+        }
+    }
+    return &&out
+}
+
+func lookupTypeAnnotationVal(ctx: &LowerCtx, typeDef: DefId, propName: strview): CtVal? {
+    var cleanName = (!propName.empty() && propName.[0] == '`')
+        ? propName.substr(1, <i64>(propName.size() - 1))
+        : propName
+    var info = ctx._db.defs.info(typeDef)
+    if !info { return null }
+    var file = (*info).file
+    var treeOpt: SyntaxTree? = ctx._db.parse(file) catch null
+    var spansOpt: ItemSpans? = ctx._db.itemSpans(file) catch null
+    var spOpt = spansOpt ? (*spansOpt).getDef(typeDef) : null
+    if !treeOpt || !spansOpt || !spOpt { return null }
+    var nNode = SyntaxNode{_tree: *treeOpt, _index: (*spOpt).astIndex}
+    var mlOpt: MemberList? = null
+    if nNode.kind() == SyntaxKind.StructDecl { mlOpt = (*nNode.to[StructDecl]()).members() }
+    else if nNode.kind() == SyntaxKind.ClassDecl { mlOpt = (*nNode.to[ClassDecl]()).members() }
+    if mlOpt {
+        for (const ann, _: (*mlOpt).annotations()) {
+            if ann.name() && (*ann.name()).text() == cleanName {
+                if ann.value() { return evalCtExpr(ctx, *ann.value()) }
+                return CtVal.makeBool(true)
+            }
+        }
+    }
+    return null
+}
+
+func lookupMemberTypeAlias(ctx: &LowerCtx, typeDef: DefId, typeArgs: &const Vector[TypeId], propName: strview): TypeId {
+    var info = ctx._db.defs.info(typeDef)
+    if !info { return NO_TYPE }
+    var file = (*info).file
+    var itOpt: ItemTree? = ctx._db.items(file) catch null
+    var sigsOpt: ModuleSignatures? = ctx._db.signatures(file) catch null
+    if !itOpt || !sigsOpt { return NO_TYPE }
+    var pNm = ctx._db.names.intern(propName)
+    for (const item, _: (*itOpt).items) {
+        if item.kind == DefKind.TypeAlias && item.name == pNm {
+            var di = ctx._db.defs.info(item.defId)
+            if !di || (*di).parent != typeDef { continue }
+            var taOpt = (*sigsOpt).getAlias(item.defId)
+            if taOpt && (*taOpt).target != NO_TYPE {
+                return typeArgs.empty() ? (*taOpt).target : ctx._db.types.substitute((*taOpt).target, typeDef, typeArgs)
+            }
+        }
+    }
+    return NO_TYPE
+}
+
 func collectTypeMembersCt(ctx: &LowerCtx, targetTy: TypeId, items: &Vector[CtVal]): void {
     if targetTy == NO_TYPE { return }
     var td = ctx._db.types.get(ctx._db.types.stripRef(targetTy))
@@ -369,7 +587,7 @@ func collectTypeMembersCt(ctx: &LowerCtx, targetTy: TypeId, items: &Vector[CtVal
         }
         for (const mDef, _: (*tds).methods) {
             var mi = ctx._db.defs.info(mDef)
-            var mStr = mi ? String(ctx._db.names.lookup((*mi).name)) : String("")
+            var mStr = mi ? String(mangleOpName(ctx._db.names.lookup((*mi).name))) : String("")
             items.push(CtVal.makeMember(&&mStr, mDef, NO_TYPE, false, true, Vector[CtAttr]()))
         }
     }
@@ -412,7 +630,7 @@ func evalCtProperty(ctx: &LowerCtx, base: CtVal, prop: strview): CtVal {
     if prop == strview("name") {
         return CtVal.makeStr(ctx._db.types.format(ty, ctx._db.names, ctx._db.defs))
     }
-    if prop == strview("targetType") {
+    if prop == strview("targetType") || prop == strview("pointedType") || prop == strview("elementType") {
         switch (td.kind) {
             case TypeKind.Optional, TypeKind.Pointer, TypeKind.Reference,
                  TypeKind.Result, TypeKind.Slice, TypeKind.Array, TypeKind.Weak =>
@@ -445,10 +663,27 @@ func evalCtProperty(ctx: &LowerCtx, base: CtVal, prop: strview): CtVal {
         return CtVal.makeBool(bn == strview("String") || bn == strview("strview") || bn == strview("__string"))
     }
     if prop == strview("isInteger") { return CtVal.makeBool(td.kind == TypeKind.Primitive && isIntPrim(td.prim)) }
+    if prop == strview("isSigned") { return CtVal.makeBool(td.kind == TypeKind.Primitive && isSignedIntPrim(td.prim)) }
+    if prop == strview("isUnsigned") { return CtVal.makeBool(td.kind == TypeKind.Primitive && isUnsignedIntPrim(td.prim)) }
     if prop == strview("isFloat") { return CtVal.makeBool(td.kind == TypeKind.Primitive && isFloatPrim(td.prim)) }
+    if prop == strview("isNumber") { return CtVal.makeBool(td.kind == TypeKind.Primitive && isNumericPrim(td.prim)) }
+    if prop == strview("isPrimitive") { return CtVal.makeBool(td.kind == TypeKind.Primitive) }
+    if prop == strview("isVoid") { return CtVal.makeBool(td.kind == TypeKind.Primitive && td.prim == PrimKind.Void) }
     if prop == strview("isBoolean") { return CtVal.makeBool(td.kind == TypeKind.Primitive && td.prim == PrimKind.Bool) }
     if prop == strview("isChar") { return CtVal.makeBool(td.kind == TypeKind.Primitive && (td.prim == PrimKind.Char || td.prim == PrimKind.Wchar)) }
     if prop == strview("isOptional") { return CtVal.makeBool(td.kind == TypeKind.Optional) }
+    if prop == strview("isResult") { return CtVal.makeBool(td.kind == TypeKind.Result) }
+    if prop == strview("isReference") { return CtVal.makeBool(ctx._db.types.get(ty).kind == TypeKind.Reference) }
+    if prop == strview("isDestructible") {
+        if td.kind == TypeKind.Nominal {
+            var ni = ctx._db.defs.info(td.defId)
+            if ni && ((*ni).kind == DefKind.Class || (*ni).kind == DefKind.Exception) { return CtVal.makeBool(true) }
+            if hasMemberOnType(ctx, ty, strview("op__destructor")) || hasMemberOnType(ctx, ty, strview("op__deinit")) {
+                return CtVal.makeBool(true)
+            }
+        }
+        return CtVal.makeBool(false)
+    }
     if prop == strview("isTuple") { return CtVal.makeBool(td.kind == TypeKind.Tuple) }
     if prop == strview("isUnion") { return CtVal.makeBool(td.kind == TypeKind.Union) }
     if prop == strview("isPointer") { return CtVal.makeBool(td.kind == TypeKind.Pointer) }
@@ -471,6 +706,16 @@ func evalCtProperty(ctx: &LowerCtx, base: CtVal, prop: strview): CtVal {
         var ni = td.kind == TypeKind.Nominal ? ctx._db.defs.info(td.defId) : null
         return CtVal.makeBool(!!ni && (*ni).kind == DefKind.Enum)
     }
+    if prop == strview("annotations") || prop == strview("attributes") {
+        var anns = td.kind == TypeKind.Nominal ? collectTypeAnnotations(ctx, td.defId) : Vector[CtAttr]()
+        return CtVal.makeAttrMap(&anns)
+    }
+    if td.kind == TypeKind.Nominal {
+        var annVal = lookupTypeAnnotationVal(ctx, td.defId, prop)
+        if annVal { return *annVal }
+        var memAlias = lookupMemberTypeAlias(ctx, td.defId, &td.elems, prop)
+        if memAlias != NO_TYPE { return CtVal.makeType(memAlias) }
+    }
     return CtVal.makeNone()
 }
 
@@ -490,6 +735,24 @@ pub func evalCtExpr(ctx: &LowerCtx, e: Expr): CtVal {
                         if lSegs.size() == 1 && lSegs.[0].name() {
                             var nm = ctx._db.names.intern((*lSegs.[0].name()).text())
                             var rv = evalCtExpr(ctx, *ax.rhs())
+                            var opK = ax.op() ? (*ax.op()).kind() : SyntaxKind.Assign
+                            if opK != SyntaxKind.Assign {
+                                var curOpt = findCtVar(ctx, nm)
+                                if curOpt && (*curOpt).kind == CtKind.Int && rv.kind == CtKind.Int {
+                                    var lhsInt = (*curOpt).intVal
+                                    var rhsInt = rv.intVal
+                                    var resInt = rhsInt
+                                    switch (opK) {
+                                        case SyntaxKind.PlusEqual => resInt = lhsInt + rhsInt
+                                        case SyntaxKind.MinusEqual => resInt = lhsInt - rhsInt
+                                        case SyntaxKind.MultEqual => resInt = lhsInt * rhsInt
+                                        case SyntaxKind.DivEqual => if rhsInt != 0 { resInt = lhsInt / rhsInt }
+                                        case SyntaxKind.ModEqual => if rhsInt != 0 { resInt = lhsInt % rhsInt }
+                                        ... => {}
+                                    }
+                                    rv = CtVal.makeInt(resInt)
+                                }
+                            }
                             updateCtVar(ctx, nm, &rv)
                             return rv
                         }
@@ -497,6 +760,18 @@ pub func evalCtExpr(ctx: &LowerCtx, e: Expr): CtVal {
                 }
                 return evalCtExpr(ctx, *sx.expr())
             }
+        }
+        case SyntaxKind.DefinedExpr => {
+            var de = *e.to[DefinedExpr]()
+            if de.name() {
+                var nm = ctx._db.names.intern((*de.name()).text())
+                return CtVal.makeBool(ctx._db.defines.contains(nm))
+            }
+            return CtVal.makeBool(false)
+        }
+        case SyntaxKind.SymbolExpr => {
+            var se = *e.to[SymbolExpr]()
+            if se.name() { return CtVal.makeStr(String((*se.name()).text())) }
         }
         case SyntaxKind.Literal => {
             var lit = *e.to[Literal]()
@@ -528,8 +803,32 @@ pub func evalCtExpr(ctx: &LowerCtx, e: Expr): CtVal {
                     if gTy != NO_TYPE {
                         cur = CtVal.makeType(gTy)
                     } else {
-                        var rTy = resolveNamedComptimeType(ctx, (*segs.[0].name()).text())
-                        if rTy != NO_TYPE { cur = CtVal.makeType(rTy) }
+                        var scOpt = ctx._curScope.get(nm0)
+                        if scOpt && (*scOpt).defKind == DefKind.Var {
+                            var vInfo = ctx._db.defs.info((*scOpt).defId)
+                            if vInfo {
+                                var vFile = (*vInfo).file
+                                var vTreeOpt: SyntaxTree? = vFile == ctx._curFile ? ctx._curTree : (ctx._db.parse(vFile) catch null)
+                                var vSpansOpt: ItemSpans? = vFile == ctx._curFile ? ctx._curSpans : (ctx._db.itemSpans(vFile) catch null)
+                                var vSp = vSpansOpt ? (*vSpansOpt).getDef((*scOpt).defId) : null
+                                if vTreeOpt && vSp {
+                                    var vdOpt = VarDecl.cast(*vTreeOpt, (*vSp).astIndex)
+                                    if vdOpt && (*vdOpt).isComptime() && (*vdOpt).init() {
+                                        if vFile == ctx._curFile {
+                                            cur = evalCtExpr(ctx, *(*vdOpt).init())
+                                        } else {
+                                            var savedF = ctx.pushFileCtx(vFile, *vTreeOpt, *vSpansOpt)
+                                            cur = evalCtExpr(ctx, *(*vdOpt).init())
+                                            ctx.popFileCtx(&&savedF)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if cur.kind == CtKind.None {
+                            var rTy = resolveNamedComptimeType(ctx, (*segs.[0].name()).text())
+                            if rTy != NO_TYPE { cur = CtVal.makeType(rTy) }
+                        }
                     }
                 }
                 if cur.kind == CtKind.None { return cur }
@@ -583,12 +882,68 @@ pub func evalCtExpr(ctx: &LowerCtx, e: Expr): CtVal {
         }
         case SyntaxKind.MacroCallExpr => {
             var mc = *e.to[MacroCallExpr]()
-            if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr && mc.args() {
+            if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
                 var segs = (*(*mc.callee()).to[PathExpr]()).segments()
                 if segs.size() == 1 && segs.[0].name() {
                     var mn = (*segs.[0].name()).text()
                     var argList = Vector[Expr]()
-                    for (const a, _: (*mc.args()).args()) { argList.push(a) }
+                    if mc.args() {
+                        for (const a, _: (*mc.args()).args()) { argList.push(a) }
+                    }
+                    if argList.empty() && !ctx._macroFrames.empty() {
+                        var nm = ctx._db.names.intern(mn)
+                        var top = @copy ctx._macroFrames.[<i32>(ctx._macroFrames.size() - 1)]
+                        for (const bnd, _: top.bindings) {
+                            if bnd.name == nm && !bnd.exprs.empty() {
+                                var argE = @copy bnd.exprs.[0]
+                                ctx._macroFrames.pop()
+                                var saved = ctx.pushFileCtx(top.callFile, top.callTree, top.callSpans)
+                                var av = evalCtExpr(ctx, argE)
+                                if av.kind == CtKind.None {
+                                    var rt = resolveComptimeTypeinfo(ctx, argE)
+                                    if rt != NO_TYPE { av = CtVal.makeType(rt) }
+                                }
+                                ctx.popFileCtx(&&saved)
+                                ctx._macroFrames.push(&&top)
+                                return av
+                            }
+                        }
+                    }
+                    if mn == strview("line") && argList.empty() {
+                        var locFile = !ctx._macroFrames.empty()
+                            ? ctx._macroFrames.[<i32>(ctx._macroFrames.size() - 1)].callFile
+                            : ctx._curFile
+                        var locOff = !ctx._macroFrames.empty()
+                            ? ctx._macroFrames.[<i32>(ctx._macroFrames.size() - 1)].callSpan.start
+                            : mc.span().start
+                        var trOpt: SyntaxTree? = locFile == ctx._curFile ? ctx._curTree : (ctx._db.parse(locFile) catch null)
+                        var src = trOpt ? (*trOpt).text() : strview("")
+                        var li = LineIndex(src)
+                        return CtVal.makeInt(<i64>(li.lineCol(locOff).line + 1))
+                    }
+                    if mn == strview("column") && argList.empty() {
+                        var locFile = !ctx._macroFrames.empty()
+                            ? ctx._macroFrames.[<i32>(ctx._macroFrames.size() - 1)].callFile
+                            : ctx._curFile
+                        var locOff = !ctx._macroFrames.empty()
+                            ? ctx._macroFrames.[<i32>(ctx._macroFrames.size() - 1)].callSpan.start
+                            : mc.span().start
+                        var trOpt: SyntaxTree? = locFile == ctx._curFile ? ctx._curTree : (ctx._db.parse(locFile) catch null)
+                        var src = trOpt ? (*trOpt).text() : strview("")
+                        var li = LineIndex(src)
+                        return CtVal.makeInt(<i64>(li.lineCol(locOff).col + 1))
+                    }
+                    if mn == strview("file") && argList.empty() {
+                        var locFile = !ctx._macroFrames.empty()
+                            ? ctx._macroFrames.[<i32>(ctx._macroFrames.size() - 1)].callFile
+                            : ctx._curFile
+                        return CtVal.makeStr(String(ctx._db.vfs.pathOf(locFile)))
+                    }
+                    if mn == strview("func") && argList.empty() {
+                        var fi = ctx._curFuncDef != NO_DEF ? ctx._db.defs.info(ctx._curFuncDef) : null
+                        var fnm = fi ? ctx._db.names.lookup((*fi).name) : strview("")
+                        return CtVal.makeStr(String(fnm))
+                    }
                     if mn == strview("mk_ident") && !argList.empty() {
                         var av = evalCtExpr(ctx, @copy argList.[0])
                         if av.kind == CtKind.Str || av.kind == CtKind.Ident {
@@ -596,17 +951,79 @@ pub func evalCtExpr(ctx: &LowerCtx, e: Expr): CtVal {
                         }
                     }
                     if mn == strview("typeof") && !argList.empty() {
+                        var av = evalCtExpr(ctx, @copy argList.[0])
+                        if av.kind == CtKind.Type && av.typeVal != NO_TYPE { return av }
                         var aTy = ctx.substType(ctx.exprType(argList.[0].rawIndex()))
                         if ctx.isValidCxyType(aTy) { return CtVal.makeType(aTy) }
+                    }
+                    if mn == strview("typeat") && argList.size() >= 2 {
+                        var tTy = resolveCtType(ctx, @copy argList.[0])
+                        var iv = evalCtExpr(ctx, @copy argList.[1])
+                        if tTy != NO_TYPE && iv.kind == CtKind.Int && iv.intVal >= 0 {
+                            var td = ctx._db.types.get(ctx._db.types.stripRef(tTy))
+                            if (td.kind == TypeKind.Union || td.kind == TypeKind.Tuple) && <u64>iv.intVal < td.elems.size() {
+                                return CtVal.makeType(td.elems.[<i32>iv.intVal])
+                            }
+                        }
+                    }
+                    if mn == strview("indexof") && argList.size() >= 2 {
+                        var uTy = resolveCtType(ctx, @copy argList.[0])
+                        var mTy = resolveCtType(ctx, @copy argList.[1])
+                        if uTy != NO_TYPE && mTy != NO_TYPE {
+                            var td = ctx._db.types.get(ctx._db.types.stripRef(uTy))
+                            if td.kind == TypeKind.Union || td.kind == TypeKind.Tuple {
+                                var k = 0.i64
+                                for (const el, _: td.elems) {
+                                    if ctx.sameCxyType(el, mTy) { return CtVal.makeInt(k) }
+                                    k += 1
+                                }
+                            }
+                        }
+                        return CtVal.makeInt(-1)
+                    }
+                    if mn == strview("has_member") && argList.size() >= 2 {
+                        var targetTy = resolveCtType(ctx, @copy argList.[0])
+                        var memVal = evalCtExpr(ctx, @copy argList.[1])
+                        var sigTy = argList.size() >= 3 ? resolveCtType(ctx, @copy argList.[2]) : NO_TYPE
+                        if targetTy != NO_TYPE && (memVal.kind == CtKind.Str || memVal.kind == CtKind.Ident) && !memVal.strVal.empty() {
+                            return CtVal.makeBool(hasMemberOnType(ctx, targetTy, memVal.strVal.view(), sigTy))
+                        }
+                        return CtVal.makeBool(false)
+                    }
+                    if mn == strview("is_base_of") && argList.size() >= 2 {
+                        var bTy = resolveCtType(ctx, @copy argList.[0])
+                        var dTy = resolveCtType(ctx, @copy argList.[1])
+                        if bTy != NO_TYPE && dTy != NO_TYPE {
+                            return CtVal.makeBool(isBaseOfType(ctx, bTy, dTy))
+                        }
+                        return CtVal.makeBool(false)
+                    }
+                    if mn == strview("len") && !argList.empty() {
+                        var av = evalCtExpr(ctx, @copy argList.[0])
+                        if av.kind == CtKind.ParamPack {
+                            return CtVal.makeInt(<i64>av.packVars.size())
+                        }
+                        var aTy = ctx.substType(ctx.exprType(argList.[0].rawIndex()))
+                        var ad = ctx._db.types.get(ctx._db.types.stripRef(aTy))
+                        if ad.kind == TypeKind.Array {
+                            return CtVal.makeInt(<i64>ad.count)
+                        }
                     }
                 }
             }
         }
         case SyntaxKind.PrefixExpr => {
             var px = *e.to[PrefixExpr]()
-            if px.op() && (*px.op()).kind() == SyntaxKind.LNot && px.operand() {
+            if px.op() && px.operand() {
+                var ok = (*px.op()).kind()
                 var v = evalCtExpr(ctx, *px.operand())
-                if v.kind != CtKind.None { return CtVal.makeBool(!isCtTruthy(v)) }
+                if v.kind != CtKind.None {
+                    if ok == SyntaxKind.LNot { return CtVal.makeBool(!isCtTruthy(v)) }
+                    if v.kind == CtKind.Int {
+                        if ok == SyntaxKind.Minus { return CtVal.makeInt(-v.intVal) }
+                        if ok == SyntaxKind.BNot { return CtVal.makeInt(~v.intVal) }
+                    }
+                }
             }
         }
         case SyntaxKind.BinaryExpr => {
@@ -622,7 +1039,18 @@ pub func evalCtExpr(ctx: &LowerCtx, e: Expr): CtVal {
                         switch (opK) {
                             case SyntaxKind.Plus => return CtVal.makeInt(l.intVal + r.intVal)
                             case SyntaxKind.Minus => return CtVal.makeInt(l.intVal - r.intVal)
+                            case SyntaxKind.Mult => return CtVal.makeInt(l.intVal * r.intVal)
+                            case SyntaxKind.Div => if r.intVal != 0 { return CtVal.makeInt(l.intVal / r.intVal) }
+                            case SyntaxKind.Mod => if r.intVal != 0 { return CtVal.makeInt(l.intVal % r.intVal) }
+                            case SyntaxKind.BAnd => return CtVal.makeInt(l.intVal & r.intVal)
+                            case SyntaxKind.BOr => return CtVal.makeInt(l.intVal | r.intVal)
+                            case SyntaxKind.BXor => return CtVal.makeInt(l.intVal ^ r.intVal)
+                            case SyntaxKind.Shl => return CtVal.makeInt(l.intVal << r.intVal)
+                            case SyntaxKind.Shr => return CtVal.makeInt(l.intVal >> r.intVal)
                             case SyntaxKind.Less => return CtVal.makeBool(l.intVal < r.intVal)
+                            case SyntaxKind.LessEqual => return CtVal.makeBool(l.intVal <= r.intVal)
+                            case SyntaxKind.Greater => return CtVal.makeBool(l.intVal > r.intVal)
+                            case SyntaxKind.GreaterEqual => return CtVal.makeBool(l.intVal >= r.intVal)
                             case SyntaxKind.Equal => return CtVal.makeBool(l.intVal == r.intVal)
                             case SyntaxKind.NotEqual => return CtVal.makeBool(l.intVal != r.intVal)
                             ... => {}
@@ -631,6 +1059,11 @@ pub func evalCtExpr(ctx: &LowerCtx, e: Expr): CtVal {
                     if l.kind == CtKind.Str && r.kind == CtKind.Str {
                         if opK == SyntaxKind.Equal { return CtVal.makeBool(l.strVal.view() == r.strVal.view()) }
                         if opK == SyntaxKind.NotEqual { return CtVal.makeBool(l.strVal.view() != r.strVal.view()) }
+                        if opK == SyntaxKind.Plus {
+                            var cat = String(l.strVal.view())
+                            cat << r.strVal.view()
+                            return CtVal.makeStr(&&cat)
+                        }
                     }
                     if l.kind == CtKind.Type && r.kind == CtKind.Type {
                         if opK == SyntaxKind.Equal { return CtVal.makeBool(ctx.sameCxyType(l.typeVal, r.typeVal)) }
@@ -800,7 +1233,14 @@ pub func evalComptimeForItems(ctx: &LowerCtx, iterExpr: Expr): Vector[CtVal] {
     switch (iterExpr.kind()) {
         case SyntaxKind.PathExpr => {
             var pSegs = (*iterExpr.to[PathExpr]()).segments()
-            if pSegs.size() >= 2 && pSegs.[<i32>(pSegs.size() - 1)].name() &&
+            if pSegs.size() == 1 && pSegs.[0].name() {
+                var cvOpt = findCtVar(ctx, ctx._db.names.intern((*pSegs.[0].name()).text()))
+                if cvOpt && (*cvOpt).kind == CtKind.ParamPack {
+                    for (const pv, _: (*cvOpt).packVars) {
+                        items.push(CtVal.makeVarRef(pv.0, pv.1))
+                    }
+                }
+            } else if pSegs.size() >= 2 && pSegs.[<i32>(pSegs.size() - 1)].name() &&
                (*pSegs.[<i32>(pSegs.size() - 1)].name()).text() == strview("members") &&
                pSegs.[0].name() {
                 var targetTy = resolveNamedComptimeType(ctx, (*pSegs.[0].name()).text())
@@ -909,6 +1349,79 @@ pub func lowerComptimeFor(ctx: &LowerCtx, cf: ComptimeFor): void {
     var bn: SyntaxNode? = null
     if cf.body() { bn = (*cf.body()).syntax() }
     lowerComptimeForParts(ctx, cf.binding(), cf.iter(), cf.cond(), bn)
+}
+
+pub func lowerComptimeWhileParts(
+    ctx: &LowerCtx,
+    condOpt: SyntaxNode?,
+    bodyOpt: SyntaxNode?
+): void {
+    if !condOpt || !bodyOpt || !Expr.canCast((*condOpt).kind()) { return }
+    var condExpr = *Expr.castNode(&(*condOpt))
+    var bodyNode = *bodyOpt
+    var iters = 0.u32
+    while iters < 10000 {
+        var resOpt = evalComptimeTypeCond(ctx, condExpr)
+        var ok = resOpt ? *resOpt : isCtTruthy(evalCtExpr(ctx, condExpr))
+        if !ok { break }
+        iters += 1
+        if bodyNode.kind() == SyntaxKind.ComptimeBlock {
+            var cb = *bodyNode.to[ComptimeBlock]()
+            for (const itemNode, _: cb.items()) {
+                ctx.lowerStmtHook(Stmt{_tree: itemNode._tree, _index: itemNode._index})
+            }
+        } else {
+            ctx.lowerStmtHook(Stmt{_tree: bodyNode._tree, _index: bodyNode._index})
+        }
+    }
+}
+
+pub func lowerComptimeWhile(ctx: &LowerCtx, cw: ComptimeWhile): void {
+    var bn: SyntaxNode? = null
+    if cw.body() { bn = (*cw.body()).syntax() }
+    lowerComptimeWhileParts(ctx, cw.cond(), bn)
+}
+
+pub func formatComptimeDiag(ctx: &LowerCtx, fmtExpr: Expr, extraArgs: &const Vector[Expr], startIdx: u64): String {
+    var fv = evalCtExpr(ctx, fmtExpr)
+    var tmpl = fv.kind == CtKind.Str ? fv.strVal.view() : fmtExpr.text()
+    var out = String("")
+    var ai = startIdx
+    var i = 0.u64
+    var n = tmpl.size()
+    while i < n {
+        if tmpl.[i] == '{' {
+            var close = i + 1
+            while close < n && tmpl.[close] != '}' { close += 1 }
+            if close < n && ai < extraArgs.size() {
+                var spec = tmpl.substr(i + 1, <i64>(close - (i + 1)))
+                var argExpr = @copy extraArgs.[<i32>ai]
+                ai += 1
+                if spec == strview("t") {
+                    var ty = resolveCtType(ctx, argExpr)
+                    if ty != NO_TYPE {
+                        out << ctx._db.types.format(ty, ctx._db.names, ctx._db.defs, true)
+                    } else {
+                        out << argExpr.text()
+                    }
+                } else {
+                    var av = evalCtExpr(ctx, argExpr)
+                    switch (av.kind) {
+                        case CtKind.Str, CtKind.Ident => out << av.strVal
+                        case CtKind.Int => out << av.intVal
+                        case CtKind.Bool => out << (av.boolVal ? "true" : "false")
+                        case CtKind.Type => out << ctx._db.types.format(av.typeVal, ctx._db.names, ctx._db.defs, true)
+                        ... => out << argExpr.text()
+                    }
+                }
+                i = close + 1
+                continue
+            }
+        }
+        out << tmpl.[i]
+        i += 1
+    }
+    return &&out
 }
 
 pub func lowerComptimeBranch(ctx: &LowerCtx, node: SyntaxNode): void {

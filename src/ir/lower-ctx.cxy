@@ -5,6 +5,7 @@ module ir_lower_ctx
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
+import { TextRange } from "../base/text.cxy"
 import { Name } from "../base/interner.cxy"
 import { SyntaxTree } from "../syntax/tree.cxy"
 import { Expr, Stmt, BlockStmt, Literal, PathExpr, TypeNode } from "../syntax/ast.cxy"
@@ -50,6 +51,8 @@ pub class SavedFileCtx {
 pub struct LowerWorkItem {
     defId: DefId = NO_DEF
     typeArgs: Vector[TypeId] = Vector[TypeId]()
+    variadicTypes: Vector[TypeId] = Vector[TypeId]()
+    hasVariadic: bool = false
     mangledName: String = String("")
     irFuncId: IrFuncId = NO_IR_ID
 }
@@ -64,7 +67,7 @@ pub class CtAttr {
     }
 }
 
-pub enum CtKind : u8 { None, Bool, Int, Str, Ident, Type, Member, AttrMap, AttrArgs }
+pub enum CtKind : u8 { None, Bool, Int, Str, Ident, Type, Member, AttrMap, AttrArgs, VarRef, ParamPack }
 
 pub class CtVal {
     kind: CtKind = CtKind.None;
@@ -73,10 +76,12 @@ pub class CtVal {
     strVal: String = String("");
     typeVal: TypeId = NO_TYPE;
     memberDef: DefId = NO_DEF;
+    varId: IrVarId = NO_IR_ID;
     isField: bool = false;
     isFunction: bool = false;
     attrs: Vector[CtAttr] = Vector[CtAttr]();
     attrArgs: Vector[String] = Vector[String]();
+    packVars: Vector[(IrVarId, TypeId)] = Vector[(IrVarId, TypeId)]();
 
     func `init`(k: CtKind = CtKind.None) { kind = k }
 
@@ -86,6 +91,17 @@ pub class CtVal {
     @static func makeStr(s: String): CtVal { var v = CtVal(CtKind.Str); v.strVal = &&s; return &&v }
     @static func makeIdent(s: String): CtVal { var v = CtVal(CtKind.Ident); v.strVal = &&s; return &&v }
     @static func makeType(t: TypeId): CtVal { var v = CtVal(CtKind.Type); v.typeVal = t; return &&v }
+    @static func makeVarRef(vid: IrVarId, ty: TypeId): CtVal {
+        var v = CtVal(CtKind.VarRef)
+        v.varId = vid
+        v.typeVal = ty
+        return &&v
+    }
+    @static func makeParamPack(vars: Vector[(IrVarId, TypeId)]): CtVal {
+        var v = CtVal(CtKind.ParamPack)
+        v.packVars = &&vars
+        return &&v
+    }
     @static func makeMember(
         nm: String, defId: DefId, ty: TypeId, isField: bool, isFn: bool, attrs: Vector[CtAttr]
     ): CtVal {
@@ -154,6 +170,34 @@ pub struct VirtualSlot {
     fnPtrIr: IrTypeId = NO_IR_TYPE
 }
 
+pub struct MacroArgBinding {
+    name: Name = 0
+    isVariadic: bool = false
+    exprs: Vector[Expr] = Vector[Expr]()
+}
+
+pub class MacroFrame {
+    callFile: FileId = NO_FILE;
+    callTree: SyntaxTree = null;
+    callSpans: ItemSpans = null;
+    callSpan: TextRange = TextRange{start: 0, end: 0};
+    bindings: Vector[MacroArgBinding] = Vector[MacroArgBinding]();
+
+    func `init`(
+        callFile: FileId,
+        callTree: SyntaxTree,
+        callSpans: ItemSpans,
+        callSpan: TextRange,
+        bindings: Vector[MacroArgBinding]
+    ) {
+        this.callFile = callFile
+        this.callTree = callTree
+        this.callSpans = callSpans
+        this.callSpan = callSpan
+        this.bindings = &&bindings
+    }
+}
+
 pub struct DefaultsInitWorkItem {
     defId: DefId = NO_DEF
     typeArgs: Vector[TypeId] = Vector[TypeId]()
@@ -186,6 +230,7 @@ pub class LowerCtx {
     _assertId: IrFuncId = NO_IR_ID;
     _panicId: IrFuncId = NO_IR_ID;
     _strlenId: IrFuncId = NO_IR_ID;
+    _memsetId: IrFuncId = NO_IR_ID;
     _errnoGlobalId: IrGlobalId = NO_IR_ID;
     _closureCounter: u32 = 0;
 
@@ -212,7 +257,7 @@ pub class LowerCtx {
     _loops = Vector[LoopFrame]();
     _closureCaptures = HashMap[Name, ClosureCaptureInfo]();
     _ctFrames = Vector[Vector[(Name, CtVal)]]();
-    _macroArgFrames = Vector[Vector[(Name, IrExprId, TypeId)]]();
+    _macroFrames = Vector[MacroFrame]();
     _enumStrFuncs = HashMap[DefId, IrFuncId]();
 
     func initCtx(db: CompilerDb): void {
@@ -228,6 +273,12 @@ pub class LowerCtx {
     virtual func lowerTypeHook(ty: TypeId): IrTypeId => NO_IR_TYPE
     virtual func wrapForExpectedHook(val: IrExprId, srcTy: TypeId, dstTy: TypeId, isRefSlot: bool): IrExprId => val
     virtual func enqueueFuncHook(defId: DefId, typeArgs: Vector[TypeId], overrideName: strview): IrFuncId => NO_IR_ID
+    virtual func enqueueVariadicFuncHook(
+        defId: DefId,
+        typeArgs: Vector[TypeId],
+        variadicTypes: Vector[TypeId],
+        overrideName: strview
+    ): IrFuncId => NO_IR_ID
     virtual func ensureDefaultsInitHook(defId: DefId, typeArgs: &const Vector[TypeId], aggIr: IrTypeId, isClass: bool): IrFuncId => NO_IR_ID
     virtual func ensureMethodReceiverHook(val: IrExprId, ty: TypeId): IrExprId => val
     virtual func ensureEnumStrFnHook(enumDef: DefId, enumIr: IrTypeId): IrFuncId => NO_IR_ID
@@ -237,6 +288,13 @@ pub class LowerCtx {
     virtual func resolvePathPrefixTypeHook(pe: PathExpr, count: u64): TypeId => NO_TYPE
     virtual func lowerPathPrefixHook(pe: PathExpr, count: u64, fullTy: TypeId): (IrExprId, TypeId) => (NO_IR_ID, NO_TYPE)
     virtual func resolveAstTypeNodeCtHook(tn: TypeNode): TypeId => NO_TYPE
+    virtual func lowerMacroCallByNameHook(
+        mName: strview,
+        args: &const Vector[Expr],
+        span: TextRange,
+        ty: TypeId,
+        irTy: IrTypeId
+    ): IrExprId => NO_IR_ID
 
     // ---- File & Scope context helpers
 
@@ -447,6 +505,17 @@ pub class LowerCtx {
 
     // ---- Shared runtime extern declarations & class allocation
 
+    func hasVariadicCxyParam(defId: DefId): bool {
+        var infoOpt = _db.defs.info(defId)
+        if !infoOpt || _db.isCHeaderFile((*infoOpt).file) { return false }
+        var fsOpt = lookupFuncSig(defId)
+        if !fsOpt || (*fsOpt).isExtern { return false }
+        for (const p, _: (*fsOpt).params) {
+            if p.isVariadic { return true }
+        }
+        return false
+    }
+
     func ensurePrintf(): IrFuncId {
         if _printfId != NO_IR_ID { return _printfId }
         var id = _mod.addFunction(strview("printf"), _mod.types.tI32)
@@ -495,6 +564,20 @@ pub class LowerCtx {
         fn.isExtern = true
         fn.addParam(strview("s"), _mod.types.tCString)
         _strlenId = id
+        return id
+    }
+
+    func ensureMemsetFn(): IrFuncId {
+        if _memsetId != NO_IR_ID { return _memsetId }
+        var existing = _mod.findFunction(strview("memset"))
+        if existing { _memsetId = *existing; return *existing }
+        var id = _mod.addFunction(strview("memset"), _mod.types.tVoidPtr)
+        var fn = _mod.getFunction(id)
+        fn.isExtern = true
+        fn.addParam(strview("ptr"), _mod.types.tVoidPtr)
+        fn.addParam(strview("val"), _mod.types.tI32)
+        fn.addParam(strview("n"), _mod.types.tU64)
+        _memsetId = id
         return id
     }
 

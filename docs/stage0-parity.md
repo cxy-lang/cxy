@@ -28,18 +28,29 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 ### Phase 3 — Variadic Args, Comptime & Macros
 | # | Feature | Stage 0 | cxy-cxy | Notes |
 |---|---|:---:|:---:|---|
-| 3.1 | Variadic `...args: auto` generic parameter packs & per-call-site instantiation | [x] | [ ] | Needed to lower `builtins.cxy:println` |
-| 3.2 | `#for (const x: args)` over variadic packs + `#{x}` parameter forwarding | [x] | [ ] | Needed for `println(...args: auto)` and `alloc[T](...args)` |
-| 3.3 | Route `println` & `print` through `builtins.cxy` (delete `lowerPrintCall` specialization) | [x] | [ ] | Removes `printf` shortcut in `src/ir/lower-call.cxy` & `lower-fstr.cxy` |
+| 3.1 | Variadic `...args: auto` generic parameter packs & per-call-site instantiation | [x] | [x] | `enqueueVariadicFunc` + `CtKind.ParamPack` in `src/ir/lower.cxy` & `lower-call.cxy` |
+| 3.2 | `#for (const x: args)` over variadic packs + `#{x}` parameter forwarding | [x] | [x] | `CtKind.VarRef` + `len!(args)` in `lower-comptime.cxy` & `lower-macro.cxy` |
+| 3.3 | Route `println` & `print` through `builtins.cxy` (delete `lowerPrintCall` specialization) | [x] | [x] | Deleted `lowerPrintCall`/`appendPrintArg`/`primFormatSpec` from `lower-fstr.cxy` |
 | 3.4 | `#for` / `#if` inside `switch` (`U.#{mk_ident!(V.name)}`) | [x] | [x] | Done in `src/ir/lower-stmt.cxy` |
-| 3.5 | `#for` / `#if` inside `match` (unions: `case #{typeat!(U, i)} as y => ...`) | [x] | [ ] | Required by `OutputStream.<<` and `hash` for unions |
-| 3.6 | Mutable `#const` updates (`#{first = false}`) & `#while` (`ComptimeWhile`) | [x] | [ ] | `updateCtVar` done for `#{first = false}`; `ComptimeWhile` still missing in `sema`/`ir` |
-| 3.7 | `SpreadExpr` (`...args` / `...&&args`), `XformExpr`/`XformType`, `SymbolExpr` (`:name`), `MacroSdlStmt` | [x] | [ ] | Parsed in `grammar.cxy`, missing in `ir/` (`SymbolExpr`/`MacroSdlStmt` missing in `sema/` too) |
-| 3.8 | Comptime intrinsics: `typeat!`, `has_member!` (signature match), `require!`, `error!`, `warn!`, `info!`, `DefinedExpr` | [x] | [ ] | Partial `has_member!` exists; `typeat!`/`require!`/`error!` missing |
-| 3.9 | Low-level intrinsics: `mk_bc!`, `init_defaults!`, `zero!`, `ptreq!`, `offsetof!`, `alignof!`, `typeof!` | [x] | [ ] | `typeof!`/`sizeof!`/`alloca!` partial; rest missing |
-| 3.10 | Location intrinsics: `line!`, `file!`, `column!`, `func!`, accurate `assert!` line/col | [x] | [ ] | `assert!` currently hardcodes line `1`, col `1` |
-| 3.11 | Full `macro` declarations (variadic `...ARGS`, decl/stmt/expr expansion, hygiene) | [x] | [ ] | Only basic expr/`BlockStmt` macros in `lower-macro.cxy` |
-| 3.12 | Builtin `OutputStream.<<[U]` & `hash[T]` complete for all types (structs, tuples, unions, slices, `i128`/`u128`, `wchar`) | [x] | [ ] | Unblocks deleting `lower-fstr.cxy` entirely |
+| 3.5 | `#for` / `#if` inside `match` (unions: `case #{typeat!(U, i)} as y => ...`) | [x] | [x] | `MatchBuild` + `lowerMatchItems` + `resolveMatchCaseType` in `lower-stmt.cxy` |
+| 3.6 | Mutable `#const` updates (`#{first = false}`, `#{k += 1}`) & `#while` (`ComptimeWhile`) | [x] | [x] | `updateCtVar` + compound assigns + `lowerComptimeWhile` in `lower-comptime.cxy` |
+| 3.7 | `SpreadExpr` (`...args` / `...&&args`), `XformExpr`, `SymbolExpr` (`:name`), `MacroSdlStmt` | [x] | [x] | `tryExpandSpreadArg` in `lower-call.cxy`; `SymbolExpr`/`XformExpr`/`MacroSdlStmt` in `sema`/`ir` |
+| 3.8 | Comptime intrinsics: `typeat!`, `has_member!` (signature match), `require!`, `error!`, `warn!`, `info!`, `DefinedExpr` | [x] | [x] | `IrModule.diagnostics` + `emitLowerDiagnostics` + 3-arg `has_member!` |
+| 3.9 | Low-level intrinsics: `mk_bc!`, `init_defaults!`, `zero!`, `ptreq!`, `offsetof!`, `alignof!`, `typeof!` | [x] | [x] | `IrExprTag.Alignof`/`Offsetof` + `lower-macro.cxy` + generic-safe `sizeof!` |
+| 3.10 | Location intrinsics: `line!`, `file!`, `column!`, `func!`, accurate `assert!` line/col | [x] | [x] | Call-site `LineIndex` lookup respecting active user-macro `MacroFrame` |
+| 3.11 | Full `macro` declarations (variadic `...ARGS`, stmt/expr expansion, call-site context) | [x] | [x] | AST-level lazy `MacroFrame` + `tryExpandVariadicMacroArg` in `lower-macro.cxy` & `lower-call.cxy` |
+| 3.12 | Builtin `OutputStream.<<[U]` & `hash[T]` complete for all types (structs, tuples, unions, arrays/slices, pointers, `op__str`/`op__hash`) | [x] | [x] | Verified 0-diff vs stage 0 across all types; `lower-fstr.cxy` holds only `f"..."` |
+
+### Phase 3B — Sema Comptime, Preprocessing & Macro Expansion (Architectural Cleanup)
+| # | Feature | Stage 0 | cxy-cxy | Notes |
+|---|---|:---:|:---:|---|
+| 3B.1 | Shared comptime value & evaluator module in `src/sema/comptime.cxy` (`CtVal`, `evalCtExpr`, `evalStaticCond`, constant folding) | [x] | [ ] | Replaces duplicated `evalStaticCond` (`items.cxy`) and IR-only `lower-comptime.cxy` |
+| 3B.2 | Preprocess / expansion query layer in `src/sema/expand.cxy` (macro registration, arity/override diagnostics, memoized macro expansion + early `#if`/numeric folding) | [x] | [ ] | Replaces stage 0 `Preprocess` stage (`preprocessor.c`) without mutating lossless CSTs (`design.md §5.4`) |
+| 3B.3 | Sema `#const` / `typeof!` / `#{...}` resolution in expressions & `TypeResolver` (`#const T = typeof!(y); var x: (#{T}, i32)`) | [x] | [ ] | Lets `bodies.cxy`, `cxy check`, and `cxy-lsp` resolve exact types through comptime bindings |
+| 3B.4 | Type-check expanded user `macro` bodies in `src/sema/bodies.cxy` (catching errors inside `ok!(...)`, `assert!(...)`, custom macros during `TypeCheck`) | [x] | [ ] | Eliminates silent `tAuto` returns for user macro calls in `bodies.cxy` |
+| 3B.5 | Move `require!` / `error!` / `warn!` / `info!` diagnostics into `sema` (`TypeCheck` / instantiated body checks) | [x] | [ ] | Fires during `cxy check` & LSP diagnostics instead of only during `Lower` |
+| 3B.6 | Memoized instantiated generic/variadic body checking in `sema` (`bodyInstance(defId, typeArgs, variadicTypes)`) | [x] | [ ] | Evaluates type-dependent `#if`/`#for`/`#while`/`typeat!`/`has_member!` inside `sema` |
+| 3B.7 | Thin `src/ir/lower*.cxy` to consume `sema` comptime/expansion results & delete IR fallback type/method resolution hacks | [x] | [ ] | Removes `IrModule.diagnostics` & IR-side fallback resolution once `sema` owns comptime |
 
 ### Phase 4 — `cxy test` Command & Test Harness
 | # | Feature | Stage 0 | cxy-cxy | Notes |
@@ -107,11 +118,14 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 
 ## Architectural Notes on Key Shortcuts
 
-### Why `println` / `print` was specialized
-In stage 0 (`builtins.cxy`), `println(...args: auto)` and `print[T]` are regular generic functions lowered through `stdout << #{x}` (`OutputStream.<<[U]`). `cxy-cxy` currently intercepts `print`/`println` in `src/ir/lower-call.cxy` and lowers them to `printf(...)` in `src/ir/lower-fstr.cxy` because variadic `...args: auto` packs (3.1–3.2) and full `OutputStream.<<[U]` comptime features (3.5–3.7) are not implemented yet.
+### Why `println` / `print` was specialized (resolved in Phase 3)
+`println(...args: auto)` and `print[T]` now lower directly through `builtins.cxy` via variadic parameter packs (`CtKind.ParamPack`), `#for (const x: args)` / `#{x}`, and `OutputStream.<<[U]`. The temporary `lowerPrintCall` / `printf` shortcut has been deleted.
 
-### Why `f"..."` was lowered via `snprintf` instead of shaken
-Stage 0's `shakeStringExpr` (`shake.c:1406-1467`) rewrites `f"a {x} b"` into `var __sb = String(); __sb << "a " << x << " b"; &&__sb` (keeping `__sb` borrowed when used as a receiver like `f"...".s()`). Because `cxy-cxy` uses immutable syntax trees (no AST-mutating `Shake` pass), `lowerFString` manually emitted `snprintf` and `String.append` calls. Once `OutputStream.<<[U]` is complete, `lowerFString` can emit `String()` + `OutputStream.<<[T]` directly and delete `lower-fstr.cxy`'s formatting logic.
+### Why `f"..."` was lowered via `snprintf` instead of shaken (resolved in Phase 2)
+`lowerFString` in `src/ir/lower-fstr.cxy` now folds adjacent constant segments into single `strview{data, len}` shifts (preserving `String` type) and emits `String()` + `OutputStream.<<[U]` directly, matching stage 0's `shakeStringExpr` with borrowed receiver lifetime for `f"...".s()` / `f"...".view()`.
+
+### Why comptime & macros currently live in `src/ir/` (scheduled for Phase 3B)
+In stage 0, `Preprocess` expands user `macro`s and folds constant `#if`s before `Bind`/`TypeCheck`, and `middle/eval/` evaluates type-dependent comptime (`#const`, `#if`, `#for`, `typeof!`, `typeat!`, `require!`) during `TypeCheck` instantiation. `cxy-cxy` initially checked generic bodies once un-instantiated in `src/sema/bodies.cxy` and placed comptime/macro evaluation in `src/ir/lower-comptime.cxy` and `src/ir/lower-macro.cxy` where concrete `typeArgs` existed. Phase 3B moves preprocessing, macro expansion, and comptime evaluation into `src/sema/` so `cxy check` and `cxy-lsp` resolve types like `#const T = typeof!(y); var x: (#{T}, i32)` and report `require!`/`error!` diagnostics during `TypeCheck`.
 
 ### Why C `#include`s were emitted
 Stage 0 emits zero `#include` directives: all C-imported structs, unions, enums, and extern prototypes are emitted directly into the generated C, and C macro/enum constants become IR literals. `cxy-cxy` fell back to `#include "<header>"` + `emitCHeaderRuntimeShim` because `cimport.cxy` dropped evaluated macro/enum values and `lowerNominalType`/`c.cxy` skipped `isExtern` aggregates and extern prototypes (Phase 5).

@@ -13,7 +13,7 @@ import {
     ForStmt, SwitchStmt, MatchStmt, CaseClause, DeferStmt, ReturnStmt, RaiseStmt,
     AsmStmt, AsmOperand, AttributeList,
     Literal, TypedExpr, ParenExpr, PrefixExpr, BinaryExpr, CastExpr, MemberExpr,
-    ImplicitMemberExpr, RangeExpr, ComptimeIf, ComptimeFor, ComptimeBlock
+    ImplicitMemberExpr, RangeExpr, ComptimeIf, ComptimeFor, ComptimeWhile, ComptimeBlock, MacroSdlStmt
 } from "../syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind } from "../sema/items.cxy"
 import { TypeId, NO_TYPE, PrimKind, TypeKind } from "../sema/types.cxy"
@@ -26,8 +26,9 @@ import {
 import { CtKind, CtVal, LoopFrame, LowerCtx } from "./lower-ctx.cxy"
 import {
     setCtVar, collectEnumOptionAttrs, isCtTruthy, evalCtExpr, evalComptimeTypeCond,
-    resolveComptimeEnumOption, evalComptimeForItems,
-    lowerComptimeForParts, lowerComptimeFor, lowerComptimeBranch
+    resolveAstTypeNodeCt, resolveComptimeEnumOption, evalComptimeForItems,
+    lowerComptimeForParts, lowerComptimeFor, lowerComptimeWhileParts, lowerComptimeWhile,
+    lowerComptimeBranch
 } from "./lower-comptime.cxy"
 
 // ---- Condition, throws-wrapping, and scope/defer helpers
@@ -363,7 +364,19 @@ pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
             }
         }
         case SyntaxKind.ComptimeFor => lowerComptimeFor(ctx, *st.to[ComptimeFor]())
+        case SyntaxKind.ComptimeWhile => lowerComptimeWhile(ctx, *st.to[ComptimeWhile]())
         case SyntaxKind.ComptimeBlock => lowerComptimeBranch(ctx, st.syntax())
+        case SyntaxKind.MacroSdlStmt => {
+            var ms = *st.to[MacroSdlStmt]()
+            if ms.name() {
+                var mArgs = Vector[Expr]()
+                for (const a, _: ms.args()) { mArgs.push(a) }
+                var res = ctx.lowerMacroCallByNameHook((*ms.name()).text(), &mArgs, ms.span(), ctx._db.types.tVoid, ctx._mod.types.tVoid)
+                if res != NO_IR_ID {
+                    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: res})
+                }
+            }
+        }
         case SyntaxKind.ComptimeIf => {
             var ci = *st.to[ComptimeIf]()
             var take = false
@@ -588,6 +601,12 @@ func lowerIfStmt(ctx: &LowerCtx, ifs: IfStmt): void {
 }
 
 func lowerWhileStmt(ctx: &LowerCtx, ws: WhileStmt): void {
+    if ws.isComptime() {
+        var bn: SyntaxNode? = null
+        if ws.body() { bn = (*ws.body()).syntax() }
+        lowerComptimeWhileParts(ctx, ws.cond(), bn)
+        return
+    }
     var condBB = ctx.b.fn.addBlock(strview("while_cond"))
     var bodyBB = ctx.b.fn.addBlock(strview("while_body"))
     var endBB = ctx.b.fn.addBlock(strview("while_end"))
@@ -1142,7 +1161,8 @@ func collectSwitchChildren(ctx: &LowerCtx, parentIdx: u32): Vector[SyntaxNode] {
     var ch = ctx._curTree.firstChild(parentIdx)
     while ch != NO_ELEMENT {
         switch (ctx._curTree.kind(ch)) {
-            case SyntaxKind.CaseClause, SyntaxKind.ComptimeFor, SyntaxKind.ComptimeIf, SyntaxKind.VarDecl =>
+            case SyntaxKind.CaseClause, SyntaxKind.ComptimeFor, SyntaxKind.ComptimeIf,
+                 SyntaxKind.ComptimeWhile, SyntaxKind.VarDecl =>
                 out.push(SyntaxNode{_tree: ctx._curTree, _index: ch})
             ... => {}
         }
@@ -1256,6 +1276,22 @@ func lowerSwitchItems(
                 }
                 i += 1
             }
+            case SyntaxKind.ComptimeWhile => {
+                var cw = *node.to[ComptimeWhile]()
+                if cw.cond() && Expr.canCast((*cw.cond()).kind()) && cw.body() {
+                    var cExpr = *Expr.castNode(&(*cw.cond()))
+                    var subItems = collectSwitchItemChildren(ctx, (*cw.body()).syntax())
+                    var iters = 0.u32
+                    while iters < 10000 {
+                        var resOpt = evalComptimeTypeCond(ctx, cExpr)
+                        var ok = resOpt ? *resOpt : isCtTruthy(evalCtExpr(ctx, cExpr))
+                        if !ok { break }
+                        iters += 1
+                        lowerSwitchItems(ctx, &subItems, swCondTy, mergeBB, sb)
+                    }
+                }
+                i += 1
+            }
             case SyntaxKind.VarDecl => {
                 var vd = *node.to[VarDecl]()
                 if vd.isComptime() { lowerVarDecl(ctx, vd) }
@@ -1291,9 +1327,201 @@ func lowerSwitchStmt(ctx: &LowerCtx, sw: SwitchStmt): void {
     ctx.b.bb = mergeBB
 }
 
+struct MatchBuild {
+    cases = Vector[IrSwitchCase]()
+    defaultBB: IrBlockId = 0
+    tmpV: IrVarId = NO_IR_ID
+    scrutBaseTy: TypeId = NO_TYPE
+    scrutIr: IrTypeId = NO_IR_TYPE
+    scrutBaseIr: IrTypeId = NO_IR_TYPE
+    mergeBB: IrBlockId = 0
+}
+
+func resolveMatchCaseType(ctx: &LowerCtx, c: CaseClause): TypeId {
+    var ch = ctx._curTree.firstChild(c.rawIndex())
+    while ch != NO_ELEMENT {
+        var ck = ctx._curTree.kind(ch)
+        if ck == SyntaxKind.KwAs || ck == SyntaxKind.FatArrow { break }
+        if ck == SyntaxKind.SubstituteExpr {
+            var subNode = SyntaxNode{_tree: ctx._curTree, _index: ch}
+            var cv = evalCtExpr(ctx, *Expr.castNode(&subNode))
+            if cv.kind == CtKind.Type && cv.typeVal != NO_TYPE { return cv.typeVal }
+        }
+        ch = ctx._curTree.nextSibling(ch)
+    }
+    if c.typeNode() {
+        var rt = resolveAstTypeNodeCt(ctx, *c.typeNode())
+        if rt != NO_TYPE { return rt }
+    }
+    return ctx.substType(ctx.exprType(c.rawIndex()))
+}
+
+func lowerMatchItems(
+    ctx: &LowerCtx,
+    items: &const Vector[SyntaxNode],
+    mb: &MatchBuild
+): void {
+    var sd = ctx._db.types.get(mb.scrutBaseTy)
+    var scrutBaseData = ctx._mod.types.get(mb.scrutBaseIr)
+    var n = items.size()
+    var i = 0.u64
+    while i < n {
+        var node = items.[<i32>i]
+        switch (node.kind()) {
+            case SyntaxKind.CaseClause => {
+                var cbb = ctx.b.fn.addBlock(strview("match_case"))
+                var bodyIdx = i
+                while bodyIdx + 1 < n && items.[<i32>(bodyIdx + 1)].kind() == SyntaxKind.CaseClause &&
+                      !(*items.[<i32>bodyIdx].to[CaseClause]()).body() {
+                    bodyIdx += 1
+                }
+                var firstArmIdx = 0.u32
+                var j = i
+                while j <= bodyIdx {
+                    var c = *items.[<i32>j].to[CaseClause]()
+                    if c.isDefault() {
+                        mb.defaultBB = cbb
+                    } else {
+                        var armIdx = <u32>j
+                        if sd.kind == TypeKind.Union {
+                            var caseTy = resolveMatchCaseType(ctx, c)
+                            var ei = 0.u32
+                            for (const el, _: sd.elems) {
+                                if ctx.sameCxyType(el, caseTy) { armIdx = ei; break }
+                                ei += 1
+                            }
+                        }
+                        if j == i { firstArmIdx = armIdx }
+                        mb.cases.push(IrSwitchCase{value: <i64>armIdx, target: cbb})
+                    }
+                    j += 1
+                }
+                ctx.b.bb = cbb
+                var mBc = *items.[<i32>bodyIdx].to[CaseClause]()
+                var pushedBindScope = false
+                var armSid = 0.u32
+                if mBc.binding() && sd.kind == TypeKind.Union && <u64>firstArmIdx < sd.elems.size() &&
+                   scrutBaseData.fields.size() >= 2 {
+                    ctx.b.fn.nextScopeId += 1
+                    armSid = ctx.b.fn.nextScopeId
+                    ctx.pushScope(armSid)
+                    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: armSid})
+                    pushedBindScope = true
+
+                    var armTy = sd.elems.[<i32>firstArmIdx]
+                    var armIr = ctx.lowerTypeHook(armTy)
+                    var bTok = *mBc.binding()
+                    var cNm = f"v{ctx.b.fn.vars.size()}_{bTok.text()}"
+                    var bv = ctx.b.fn.addLocal(cNm.view(), armIr, armSid)
+                    ctx.b.fn.vars.[<i32>bv].isRefParam = true
+                    ctx.bindLocal(ctx._db.names.intern(bTok.text()), bv, armTy)
+                    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: bv, scopeId: armSid})
+                    var unionFieldIr = scrutBaseData.fields.[1].typeId
+                    var valUnion = ctx.b.fn.emitExpr(IrExpr{
+                        tag: IrExprTag.Member,
+                        typeId: unionFieldIr,
+                        lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: mb.scrutIr, varId: mb.tmpV}),
+                        memberIdx: 1,
+                        memberName: String("val")
+                    })
+                    var payload = ctx.b.fn.emitExpr(IrExpr{
+                        tag: IrExprTag.Member,
+                        typeId: armIr,
+                        lhs: valUnion,
+                        memberIdx: firstArmIdx,
+                        memberName: f"_{firstArmIdx}"
+                    })
+                    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                        tag: IrStmtTag.Assign,
+                        lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: armIr, varId: bv}),
+                        rhs: payload
+                    })
+                }
+                if mBc.body() { lowerStmt(ctx, *mBc.body()) }
+                if pushedBindScope {
+                    if !ctx.b.fn.blockHasTerminator(ctx.b.bb) {
+                        emitScopeDefers(ctx, armSid)
+                        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: armSid})
+                    }
+                    ctx.popScope()
+                }
+                if !ctx.b.fn.blockHasTerminator(ctx.b.bb) {
+                    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: mb.mergeBB})
+                }
+                i = bodyIdx + 1
+            }
+            case SyntaxKind.ComptimeFor => {
+                var cf = *node.to[ComptimeFor]()
+                if cf.binding() && cf.iter() && cf.body() {
+                    var idents = (*cf.binding()).names()
+                    if !idents.empty() {
+                        var varNm = ctx._db.names.intern(idents.[0].text())
+                        var ctItems = evalComptimeForItems(ctx, *cf.iter())
+                        var subItems = collectSwitchItemChildren(ctx, (*cf.body()).syntax())
+                        ctx._ctFrames.push(Vector[(Name, CtVal)]())
+                        var idx = 0.i32
+                        while <u64>idx < ctItems.size() {
+                            var it = ctItems.[idx]
+                            idx += 1
+                            setCtVar(ctx, varNm, it)
+                            if cf.cond() && !isCtTruthy(evalCtExpr(ctx, *cf.cond())) { continue }
+                            lowerMatchItems(ctx, &subItems, mb)
+                        }
+                        if !ctx._ctFrames.empty() { ctx._ctFrames.pop() }
+                    }
+                }
+                i += 1
+            }
+            case SyntaxKind.ComptimeIf => {
+                var ci = *node.to[ComptimeIf]()
+                var take = false
+                if ci.cond() && Expr.canCast((*ci.cond()).kind()) {
+                    var resOpt = evalComptimeTypeCond(ctx, *Expr.castNode(&(*ci.cond())))
+                    take = resOpt ? *resOpt : false
+                }
+                if take && ci.thenBlock() {
+                    var subItems = collectSwitchItemChildren(ctx, (*ci.thenBlock()).syntax())
+                    lowerMatchItems(ctx, &subItems, mb)
+                } else if !take {
+                    if ci.elseIf() {
+                        var subItems = collectSwitchItemChildren(ctx, (*ci.elseIf()).syntax())
+                        lowerMatchItems(ctx, &subItems, mb)
+                    } else if ci.elseBlock() {
+                        var subItems = collectSwitchItemChildren(ctx, (*ci.elseBlock()).syntax())
+                        lowerMatchItems(ctx, &subItems, mb)
+                    }
+                }
+                i += 1
+            }
+            case SyntaxKind.ComptimeWhile => {
+                var cw = *node.to[ComptimeWhile]()
+                if cw.cond() && Expr.canCast((*cw.cond()).kind()) && cw.body() {
+                    var cExpr = *Expr.castNode(&(*cw.cond()))
+                    var subItems = collectSwitchItemChildren(ctx, (*cw.body()).syntax())
+                    var iters = 0.u32
+                    while iters < 10000 {
+                        var resOpt = evalComptimeTypeCond(ctx, cExpr)
+                        var ok = resOpt ? *resOpt : isCtTruthy(evalCtExpr(ctx, cExpr))
+                        if !ok { break }
+                        iters += 1
+                        lowerMatchItems(ctx, &subItems, mb)
+                    }
+                }
+                i += 1
+            }
+            case SyntaxKind.VarDecl => {
+                var vd = *node.to[VarDecl]()
+                if vd.isComptime() { lowerVarDecl(ctx, vd) }
+                i += 1
+            }
+            ... => { i += 1 }
+        }
+    }
+}
+
 func lowerMatchStmt(ctx: &LowerCtx, ms: MatchStmt): void {
     if !ms.cond() { return }
-    var scrutTy = ctx.exprType((*ms.cond()).rawIndex())
+    var scrutTy = ctx.substType(ctx.exprType((*ms.cond()).rawIndex()))
     var scrutBaseTy = ctx._db.types.stripRef(scrutTy)
     var scrutIr = ctx.lowerTypeHook(scrutTy)
     var scrutBaseIr = ctx.lowerTypeHook(scrutBaseTy)
@@ -1316,87 +1544,20 @@ func lowerMatchStmt(ctx: &LowerCtx, ms: MatchStmt): void {
         memberIdx: 0,
         memberName: String("tag")
     })
+    var headerBB = ctx.b.bb
     var mergeBB = ctx.b.fn.addBlock(strview("match_end"))
-    var defaultBB = mergeBB
-    var cases = Vector[IrSwitchCase]()
-    var caseInfos = Vector[(IrBlockId, u64, u32)]()
-
-    var sd = ctx._db.types.get(scrutBaseTy)
-    var mCaseList = Vector[CaseClause]()
-    for (const c, _: ms.cases()) { mCaseList.push(c) }
-    var nmCases = mCaseList.size()
-    var ci = 0.u64
-    while ci < nmCases {
-        var cbb = ctx.b.fn.addBlock(strview("match_case"))
-        var bodyIdx = ci
-        while bodyIdx + 1 < nmCases && !mCaseList.[<i32>bodyIdx].body() {
-            bodyIdx += 1
-        }
-        var firstArmIdx = <u32>ci
-        var j = ci
-        while j <= bodyIdx {
-            var c = mCaseList.[<i32>j]
-            if c.isDefault() {
-                defaultBB = cbb
-            } else {
-                var armIdx = <u32>j
-                if sd.kind == TypeKind.Union {
-                    var caseTy = ctx.exprType(c.rawIndex())
-                    var ei = 0.u32
-                    for (const el, _: sd.elems) {
-                        if ctx.sameCxyType(el, caseTy) { armIdx = ei; break }
-                        ei += 1
-                    }
-                }
-                if j == ci { firstArmIdx = armIdx }
-                cases.push(IrSwitchCase{value: <i64>armIdx, target: cbb})
-            }
-            j += 1
-        }
-        caseInfos.push((cbb, bodyIdx, firstArmIdx))
-        ci = bodyIdx + 1
+    var mb = MatchBuild{
+        defaultBB: mergeBB,
+        tmpV: tmpV,
+        scrutBaseTy: scrutBaseTy,
+        scrutIr: scrutIr,
+        scrutBaseIr: scrutBaseIr,
+        mergeBB: mergeBB
     }
-    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Switch, cond: tagVal, cases: &&cases, target: defaultBB})
 
-    var scrutBaseData = ctx._mod.types.get(scrutBaseIr)
-    for (const info, _: caseInfos) {
-        ctx.b.bb = info.0
-        var mBc = mCaseList.[<i32>info.1]
-        if mBc.binding() && sd.kind == TypeKind.Union && <u64>info.2 < sd.elems.size() &&
-           scrutBaseData.fields.size() >= 2 {
-            var armTy = sd.elems.[<i32>info.2]
-            var armIr = ctx.lowerTypeHook(armTy)
-            var bTok = *mBc.binding()
-            var cNm = f"v{ctx.b.fn.vars.size()}_{bTok.text()}"
-            var bv = ctx.b.fn.addLocal(cNm.view(), armIr, sid)
-            ctx.bindLocal(ctx._db.names.intern(bTok.text()), bv, armTy)
-            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: bv, scopeId: sid})
-            var unionFieldIr = scrutBaseData.fields.[1].typeId
-            var valUnion = ctx.b.fn.emitExpr(IrExpr{
-                tag: IrExprTag.Member,
-                typeId: unionFieldIr,
-                lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: scrutIr, varId: tmpV}),
-                memberIdx: 1,
-                memberName: String("val")
-            })
-            var payload = ctx.b.fn.emitExpr(IrExpr{
-                tag: IrExprTag.Member,
-                typeId: armIr,
-                lhs: valUnion,
-                memberIdx: info.2,
-                memberName: f"_{info.2}"
-            })
-            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
-                tag: IrStmtTag.Assign,
-                lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: armIr, varId: bv}),
-                rhs: payload
-            })
-        }
-        if mBc.body() { lowerStmt(ctx, *mBc.body()) }
-        if !ctx.b.fn.blockHasTerminator(ctx.b.bb) {
-            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
-        }
-    }
+    var topItems = collectSwitchChildren(ctx, ms.rawIndex())
+    lowerMatchItems(ctx, &topItems, &mb)
+    ctx.b.fn.emitStmt(headerBB, IrStmt{tag: IrStmtTag.Switch, cond: tagVal, cases: &&mb.cases, target: mb.defaultBB})
     ctx.b.bb = mergeBB
 }
 

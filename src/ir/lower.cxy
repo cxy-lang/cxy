@@ -6,6 +6,7 @@ module ir_lower
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
+import { TextRange } from "../base/text.cxy"
 import { Name, Interner } from "../base/interner.cxy"
 import { SyntaxKind, mangleOpName, demangleOpName } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
@@ -19,7 +20,8 @@ import {
     BinaryExpr, AssignExpr, TernaryExpr, CastExpr, MemberExpr,
     ImplicitMemberExpr, IndexExpr, CallExpr, MacroCallExpr, MacroDecl, ClosureExpr,
     CatchExpr, RangeExpr, CopyExpr, AttributedExpr, ComptimeIf, ComptimeFor, ComptimeBlock,
-    TypeinfoExpr, SubstituteExpr, PathType, PointerType, ConstType, FStringExpr, CBuildDecl, ConditionalImports,
+    TypeinfoExpr, SubstituteExpr, DefinedExpr, SymbolExpr, XformExpr,
+    PathType, PointerType, ConstType, FStringExpr, CBuildDecl, ConditionalImports,
     AttributeList, Attribute, AttributeArg, EnumOption, MemberList
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE, dirName, joinPath } from "../engine/vfs.cxy"
@@ -51,10 +53,12 @@ import {
     VirtualSlot, DefaultsInitWorkItem, LowerCtx
 } from "./lower-ctx.cxy"
 import {
-    lowerPrintCall as lowerPrintCallImpl,
     lowerFString as lowerFStringImpl
 } from "./lower-fstr.cxy"
-import { lowerMacroCall as lowerMacroCallImpl } from "./lower-macro.cxy"
+import {
+    lowerMacroCall as lowerMacroCallImpl,
+    lowerMacroCallByName as lowerMacroCallByNameImpl
+} from "./lower-macro.cxy"
 import { lowerClosureExpr as lowerClosureExprImpl } from "./lower-closure.cxy"
 import {
     lowerCallExpr as lowerCallExprImpl,
@@ -62,7 +66,7 @@ import {
 } from "./lower-call.cxy"
 import {
     resolveAstTypeNodeCt, resolveComptimeTypeinfo, resolveCtType, evalCtExpr,
-    resolveComptimeEnumOption
+    resolveComptimeEnumOption, evalComptimeForItems, isCtTruthy, setCtVar
 } from "./lower-comptime.cxy"
 import {
     wrapTruthyCond, wrapThrowsOk, emitScopeDefers, emitScopeExitsDownTo,
@@ -85,6 +89,13 @@ pub class IrLowerer : LowerCtx {
         wrapForExpected(val, srcTy, dstTy, isRefSlot)
     func enqueueFuncHook(defId: DefId, typeArgs: Vector[TypeId], overrideName: strview): IrFuncId =>
         enqueueFunc(defId, &&typeArgs, overrideName)
+    func enqueueVariadicFuncHook(
+        defId: DefId,
+        typeArgs: Vector[TypeId],
+        variadicTypes: Vector[TypeId],
+        overrideName: strview
+    ): IrFuncId =>
+        enqueueVariadicFunc(defId, &&typeArgs, &&variadicTypes, overrideName)
     func ensureDefaultsInitHook(defId: DefId, typeArgs: &const Vector[TypeId], aggIr: IrTypeId, isClass: bool): IrFuncId =>
         ensureDefaultsInit(defId, typeArgs, aggIr, isClass)
     func ensureMethodReceiverHook(val: IrExprId, ty: TypeId): IrExprId => ensureMethodReceiver(val, ty)
@@ -96,6 +107,13 @@ pub class IrLowerer : LowerCtx {
     func lowerPathPrefixHook(pe: PathExpr, count: u64, fullTy: TypeId): (IrExprId, TypeId) =>
         lowerPathPrefix(pe, count, fullTy)
     func resolveAstTypeNodeCtHook(tn: TypeNode): TypeId => resolveAstTypeNodeCt(this, tn)
+    func lowerMacroCallByNameHook(
+        mName: strview,
+        args: &const Vector[Expr],
+        span: TextRange,
+        ty: TypeId,
+        irTy: IrTypeId
+    ): IrExprId => lowerMacroCallByNameImpl(this, mName, args, span, ty, irTy)
 
     func lowerEntry(entryFile: FileId): !IrModule {
         collectFileCBuilds(entryFile)
@@ -224,7 +242,12 @@ pub class IrLowerer : LowerCtx {
     }
 
     @private
-    func mangleDefName(defId: DefId, typeArgs: &const Vector[TypeId]): String {
+    func mangleDefName(
+        defId: DefId,
+        typeArgs: &const Vector[TypeId],
+        variadicTypes: &const Vector[TypeId] = &Vector[TypeId](),
+        hasVariadic: bool = false
+    ): String {
         var infoOpt = _db.defs.info(defId)
         if !infoOpt { return f"__fn_{defId}" }
         var info = *infoOpt
@@ -241,7 +264,14 @@ pub class IrLowerer : LowerCtx {
             var ak = mangleTypeKey(a)
             s << "__" << ak.view()
         }
-        if !_db.isCHeaderFile(info.file) && info.parent == NO_DEF && typeArgs.empty() {
+        if hasVariadic {
+            s << "__V" << variadicTypes.size()
+            for (const vt, _: variadicTypes) {
+                var vk = mangleTypeKey(vt)
+                s << "__" << vk.view()
+            }
+        }
+        if !_db.isCHeaderFile(info.file) && info.parent == NO_DEF && typeArgs.empty() && !hasVariadic {
             // Avoid collisions across modules while keeping main readable
             if nm != strview("main") {
                 s << "_" << defId
@@ -785,7 +815,26 @@ pub class IrLowerer : LowerCtx {
     // ---- Function queueing & lowering
 
     @private
-    func enqueueFunc(defId: DefId, typeArgs: Vector[TypeId], explicitName: strview = strview("")): IrFuncId {
+    func enqueueFunc(defId: DefId, typeArgs: Vector[TypeId], explicitName: strview = strview("")): IrFuncId =>
+        enqueueVariadicFuncImpl(defId, &&typeArgs, Vector[TypeId](), false, explicitName)
+
+    @private
+    func enqueueVariadicFunc(
+        defId: DefId,
+        typeArgs: Vector[TypeId],
+        variadicTypes: Vector[TypeId],
+        explicitName: strview = strview("")
+    ): IrFuncId =>
+        enqueueVariadicFuncImpl(defId, &&typeArgs, &&variadicTypes, true, explicitName)
+
+    @private
+    func enqueueVariadicFuncImpl(
+        defId: DefId,
+        typeArgs: Vector[TypeId],
+        variadicTypes: Vector[TypeId],
+        hasVariadic: bool,
+        explicitName: strview
+    ): IrFuncId {
         var infoOpt = _db.defs.info(defId)
         var isExtern = infoOpt ? _db.isCHeaderFile((*infoOpt).file) : false
         if !isExtern && infoOpt {
@@ -793,7 +842,9 @@ pub class IrLowerer : LowerCtx {
             var fsOpt = sg.getFunc(defId)
             if fsOpt && (*fsOpt).isExtern { isExtern = true }
         }
-        var mangled = explicitName.empty() ? mangleDefName(defId, &typeArgs) : String(explicitName)
+        var mangled = explicitName.empty()
+            ? mangleDefName(defId, &typeArgs, &variadicTypes, hasVariadic && !isExtern)
+            : String(explicitName)
         if isExtern && infoOpt {
             mangled = String(_db.names.lookup((*infoOpt).name))
         }
@@ -806,6 +857,8 @@ pub class IrLowerer : LowerCtx {
         _worklist.push(LowerWorkItem{
             defId: defId,
             typeArgs: &&typeArgs,
+            variadicTypes: &&variadicTypes,
+            hasVariadic: hasVariadic && !isExtern,
             mangledName: &&mangled,
             irFuncId: fid
         })
@@ -910,10 +963,10 @@ pub class IrLowerer : LowerCtx {
                 var item = &_worklist.[<i32>wi]
                 var dId = item.defId
                 var fId = item.irFuncId
-                var tArgs = Vector[TypeId]()
-                for (const a, _: item.typeArgs) { tArgs.push(a) }
+                var tArgs = cloneTypeIds(&item.typeArgs)
+                var vTypes = cloneTypeIds(&item.variadicTypes)
                 wi += 1
-                lowerOneFunc(dId, fId, &&tArgs)
+                lowerOneFunc(dId, fId, &&tArgs, &&vTypes)
             }
             while di < _pendingDefaultsInits.size() {
                 var ditem = &_pendingDefaultsInits.[<i32>di]
@@ -1173,7 +1226,12 @@ pub class IrLowerer : LowerCtx {
     }
 
     @private
-    func lowerOneFunc(defId: DefId, irFuncId: IrFuncId, typeArgs: Vector[TypeId]): !void {
+    func lowerOneFunc(
+        defId: DefId,
+        irFuncId: IrFuncId,
+        typeArgs: Vector[TypeId],
+        variadicTypes: Vector[TypeId] = Vector[TypeId]()
+    ): !void {
         var infoOpt = _db.defs.info(defId)
         if !infoOpt { return }
         var info = *infoOpt
@@ -1274,6 +1332,8 @@ pub class IrLowerer : LowerCtx {
         _curRetIsThrows = fs.isThrows
         _curRetCxyType = baseRet
         _curCatchExVar = NO_IR_ID
+        var savedCtFrames = &&_ctFrames
+        _ctFrames = Vector[Vector[(Name, CtVal)]]()
         clearScopes()
         _loops.clear()
 
@@ -1298,7 +1358,23 @@ pub class IrLowerer : LowerCtx {
         }
 
         for (const p, _: fs.params) {
-            if p.isVariadic { continue }
+            if p.isVariadic {
+                var packVars = Vector[(IrVarId, TypeId)]()
+                var pBase = _db.names.lookup(p.name)
+                var vi = 0.u64
+                while vi < variadicTypes.size() {
+                    var vTy = variadicTypes.[<i32>vi]
+                    var vIr = lowerType(vTy)
+                    var isRef = _db.types.get(vTy).kind == TypeKind.Reference
+                    var pNm = f"{pBase}_{vi}"
+                    var pVid = fn.addParam(pNm.view(), vIr, isRef)
+                    packVars.push((pVid, vTy))
+                    vi += 1
+                }
+                var packCv = CtVal.makeParamPack(&&packVars)
+                setCtVar(this, p.name, &packCv)
+                continue
+            }
             var pTy = substType(p.typeId)
             var pIr = lowerType(pTy)
             var isRef = _db.types.get(pTy).kind == TypeKind.Reference
@@ -1319,6 +1395,7 @@ pub class IrLowerer : LowerCtx {
             if fNode {
                 if (*fNode).isExtern() {
                     fn.isExtern = true
+                    _ctFrames = &&savedCtFrames
                     _curOwnerDef = prevOwner
                     _curFuncDef = prevFuncDef
                     _curTypeArgs = &&prevArgs
@@ -1353,6 +1430,7 @@ pub class IrLowerer : LowerCtx {
         }
 
         popScope()
+        _ctFrames = &&savedCtFrames
         _curOwnerDef = prevOwner
         _curFuncDef = prevFuncDef
         _curTypeArgs = &&prevArgs
@@ -1619,6 +1697,10 @@ pub class IrLowerer : LowerCtx {
                     typeId: refIr,
                     lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: baseIr, varId: rTmp})
                 })
+            }
+            if srcKind == TypeKind.Reference && sd.kind == TypeKind.Pointer &&
+               (sameCxyType(sd.inner, dstBase) || (dd.kind == TypeKind.Primitive && dd.prim == PrimKind.Void)) {
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lowerType(srcBase), lhs: val})
             }
             return val
         }
@@ -2123,16 +2205,28 @@ pub class IrLowerer : LowerCtx {
                 var t = lowerExpr(*ix.base())
                 var idx = lowerExpr(*ix.index())
                 var targetTy = exprType((*ix.base()).rawIndex())
-                if _db.types.get(_db.types.stripRef(targetTy)).kind == TypeKind.Slice {
+                if !isValidCxyType(targetTy) { targetTy = _lastExprCxyType }
+                var targetStripTy = _db.types.stripRef(targetTy)
+                var targetStrip = _db.types.get(targetStripTy)
+                var elemCxyTy = (targetStrip.kind == TypeKind.Array || targetStrip.kind == TypeKind.Slice || targetStrip.kind == TypeKind.Pointer)
+                    ? targetStrip.inner
+                    : NO_TYPE
+                var elemIrTy = isValidCxyType(elemCxyTy) ? lowerType(elemCxyTy) : irTy
+                if _db.types.get(targetTy).kind == TypeKind.Reference &&
+                   (targetStrip.kind == TypeKind.Array || targetStrip.kind == TypeKind.Pointer) {
+                    t = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lowerType(targetStripTy), lhs: t})
+                }
+                if targetStrip.kind == TypeKind.Slice {
                     t = b.fn.emitExpr(IrExpr{
                         tag: IrExprTag.Member,
-                        typeId: _mod.types.pointer(irTy),
+                        typeId: _mod.types.pointer(elemIrTy),
                         lhs: t,
                         memberIdx: 0,
                         memberName: String("data")
                     })
                 }
-                return b.fn.emitExpr(IrExpr{tag: IrExprTag.Index, typeId: irTy, lhs: t, rhs: idx})
+                if isValidCxyType(elemCxyTy) { _lastExprCxyType = elemCxyTy }
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.Index, typeId: elemIrTy, lhs: t, rhs: idx})
             }
             case SyntaxKind.PrefixExpr => return lowerPrefixExpr(*e.to[PrefixExpr](), irTy)
             case SyntaxKind.PostfixExpr => return lowerPostfixExpr(*e.to[PostfixExpr](), irTy)
@@ -2204,12 +2298,57 @@ pub class IrLowerer : LowerCtx {
                     _lastExprCxyType = _db.types.tBool
                     return b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: _mod.types.tBool, boolVal: cv.boolVal})
                 }
+                if cv.kind == CtKind.VarRef && cv.varId != NO_IR_ID {
+                    _lastExprCxyType = cv.typeVal
+                    return b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: lowerType(cv.typeVal), varId: cv.varId})
+                }
                 var sx = *e.to[SubstituteExpr]()
                 if sx.expr() { return lowerExpr(*sx.expr(), isDirectInit) }
                 return NO_IR_ID
             }
             case SyntaxKind.ClosureExpr => return lowerClosureExpr(*e.to[ClosureExpr](), ty, irTy)
             case SyntaxKind.BlockStmt => return lowerBlockExpr(this, *e.to[BlockStmt]())
+            case SyntaxKind.DefinedExpr => {
+                var de = *e.to[DefinedExpr]()
+                var isDef = de.name() ? _db.defines.contains(_db.names.intern((*de.name()).text())) : false
+                _lastExprCxyType = _db.types.tBool
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: _mod.types.tBool, boolVal: isDef})
+            }
+            case SyntaxKind.SymbolExpr => {
+                var se = *e.to[SymbolExpr]()
+                var sTxt = se.name() ? (*se.name()).text() : strview("")
+                _lastExprCxyType = _db.types.tString
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.StringConst, typeId: _mod.types.tCString, strVal: String(sTxt)})
+            }
+            case SyntaxKind.XformExpr => {
+                var xf = *e.to[XformExpr]()
+                var elems = Vector[IrExprId]()
+                var elemCxyTy = NO_TYPE
+                if xf.varName() && xf.iter() && xf.body() {
+                    var varNm = _db.names.intern((*xf.varName()).text())
+                    var ctItems = evalComptimeForItems(this, *xf.iter())
+                    _ctFrames.push(Vector[(Name, CtVal)]())
+                    var xi = 0.i32
+                    while <u64>xi < ctItems.size() {
+                        var it = ctItems.[xi]
+                        xi += 1
+                        setCtVar(this, varNm, it)
+                        if xf.cond() && !isCtTruthy(evalCtExpr(this, *xf.cond())) { continue }
+                        var ev = lowerExpr(*xf.body())
+                        if elemCxyTy == NO_TYPE {
+                            elemCxyTy = resolveExprCxyType((*xf.body()).rawIndex(), _lastExprCxyType)
+                        }
+                        elems.push(ev)
+                    }
+                    if !_ctFrames.empty() { _ctFrames.pop() }
+                }
+                var arrTy = isValidCxyType(elemCxyTy)
+                    ? _db.types.array(elemCxyTy, elems.size())
+                    : ty
+                var arrIr = isValidCxyType(arrTy) ? lowerType(arrTy) : irTy
+                if isValidCxyType(arrTy) { _lastExprCxyType = arrTy }
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.ArrayConst, typeId: arrIr, args: &&elems})
+            }
             ... => return b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: irTy, intVal: 0})
         }
         return NO_IR_ID
@@ -2232,11 +2371,18 @@ pub class IrLowerer : LowerCtx {
                 }
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: irTy})
             }
-            case SyntaxKind.KwTrue => return b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: _mod.types.tBool, boolVal: true})
-            case SyntaxKind.KwFalse => return b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: _mod.types.tBool, boolVal: false})
+            case SyntaxKind.KwTrue => {
+                _lastExprCxyType = _db.types.tBool
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: _mod.types.tBool, boolVal: true})
+            }
+            case SyntaxKind.KwFalse => {
+                _lastExprCxyType = _db.types.tBool
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: _mod.types.tBool, boolVal: false})
+            }
             case SyntaxKind.IntLiteral => {
                 var v = parseCxyInt(tok.text())
                 var effIr = (irTy == _mod.types.tVoid || irTy == NO_IR_TYPE) ? _mod.types.tI32 : irTy
+                _lastExprCxyType = _db.types.tI32
                 if _mod.types.isUnsignedInt(effIr) {
                     return b.fn.emitExpr(IrExpr{tag: IrExprTag.UIntConst, typeId: effIr, uintVal: <u64>v})
                 }
@@ -2245,14 +2391,17 @@ pub class IrLowerer : LowerCtx {
             case SyntaxKind.FloatLiteral => {
                 var fOwned = String(tok.text())
                 var fv = strtod(fOwned.str() !: ^const char, null)
-                return b.fn.emitExpr(IrExpr{tag: IrExprTag.FloatConst, typeId: irTy, floatVal: fv})
+                _lastExprCxyType = _db.types.tF64
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.FloatConst, typeId: (irTy == _mod.types.tVoid || irTy == NO_IR_TYPE) ? _mod.types.tF64 : irTy, floatVal: fv})
             }
             case SyntaxKind.CharLiteral => {
                 var ch = parseCharLiteral(tok.text())
+                _lastExprCxyType = _db.types.tChar
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.CharConst, typeId: _mod.types.tChar, uintVal: <u64>ch})
             }
             case SyntaxKind.StringLiteral => {
                 var unq = unquoteString(tok.text())
+                _lastExprCxyType = _db.types.tString
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.StringConst, typeId: _mod.types.tCString, strVal: &&unq})
             }
             ... => {}
@@ -2983,7 +3132,14 @@ pub class IrLowerer : LowerCtx {
             var rTy = resolveFallbackExprType(rhsExpr)
             var opInfo0 = _db.defs.info(*opOverloadDef)
             var ownerDef0 = opInfo0 ? (*opInfo0).parent : lStrip.defId
-            var fnTypeArgs = _curBody.callTypeArgsOf(bx.rawIndex()) ?? Vector[TypeId]()
+            var rawFnTypeArgs = _curBody.callTypeArgsOf(bx.rawIndex()) ?? Vector[TypeId]()
+            var fnTypeArgs = Vector[TypeId]()
+            for (const fa, _: rawFnTypeArgs) {
+                var subFa = substType(fa)
+                if isValidCxyType(subFa) && _db.types.get(subFa).kind != TypeKind.TypeVar {
+                    fnTypeArgs.push(subFa)
+                }
+            }
             if fnTypeArgs.empty() && opInfo0 {
                 var sg0 = _db.signatures((*opInfo0).file) catch ModuleSignatures((*opInfo0).file)
                 var fs0 = sg0.getFunc(*opOverloadDef)
@@ -3372,10 +3528,6 @@ pub class IrLowerer : LowerCtx {
     @private
     func lowerMacroCall(mc: MacroCallExpr, ty: TypeId, irTy: IrTypeId): IrExprId =>
         lowerMacroCallImpl(this, mc, ty, irTy)
-
-    @private
-    func lowerPrintCall(isLn: bool, args: &const Vector[Expr]): IrExprId =>
-        lowerPrintCallImpl(this, isLn, args)
 
     @private
     func lowerFString(fs: FStringExpr, ty: TypeId, irTy: IrTypeId): IrExprId =>
