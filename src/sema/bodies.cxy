@@ -176,6 +176,7 @@ pub class BodyChecker[E] {
     - _locals = Vector[LocalScopeFrame]();
     - _expectedRet: TypeId = NO_TYPE;
     - _retIsThrows: bool = false;
+    - _curFuncIsConst: bool = false;
     - _enclosingType: TypeId = NO_TYPE;
     - _hasExplicitReturn: bool = false;
     - _inferredFields = HashMap[DefId, TypeId]();
@@ -286,6 +287,7 @@ pub class BodyChecker[E] {
 
         _expectedRet = sig.retType
         _retIsThrows = sig.isThrows
+        _curFuncIsConst = sig.isConst
 
         if fn.bodyExpr() {
             var expr = *fn.bodyExpr()
@@ -406,6 +408,7 @@ pub class BodyChecker[E] {
         }
         _expectedRet = retTy
         _retIsThrows = sig.isThrows
+        _curFuncIsConst = sig.isConst
 
         if fn.bodyExpr() {
             var expr = *fn.bodyExpr()
@@ -744,8 +747,9 @@ pub class BodyChecker[E] {
         if sd.kind == TypeKind.Reference && dd.kind != TypeKind.Reference {
             return isAssignable(dst, sd.inner)
         }
-        // Mutable reference coerces to &const reference; derived ref coerces to base ref
+        // Mutable reference coerces to &const reference; &const reference cannot bind to &T
         if dd.kind == TypeKind.Reference && sd.kind == TypeKind.Reference {
+            if !dd.flag && sd.flag { return false }
             if dd.inner == sd.inner || dd.inner == _types.tAuto || sd.inner == _types.tAuto {
                 return true
             }
@@ -1628,14 +1632,19 @@ pub class BodyChecker[E] {
             }
             case SyntaxKind.MatchStmt => {
                 var ms = *st.to[MatchStmt]()
-                if ms.cond() { checkExpr(*ms.cond(), NO_TYPE) }
+                var isCondConst = false
+                if ms.cond() {
+                    var mc = *ms.cond()
+                    checkExpr(mc, NO_TYPE)
+                    isCondConst = isExprConst(mc)
+                }
                 for (const c, _: ms.cases()) {
                     pushLocals()
                     var caseTy = c.typeNode() ? _typeRes.resolveTypeNode(*c.typeNode()) : _types.tAuto
                     _out.setExprType(c.rawIndex(), caseTy)
                     if c.binding() {
                         var bTok = *c.binding()
-                        addLocal(_names.intern(bTok.text()), caseTy, NO_DEF, true)
+                        addLocal(_names.intern(bTok.text()), caseTy, NO_DEF, isCondConst)
                     }
                     if c.body() { checkStmt(*c.body()) }
                     popLocals()
@@ -2079,10 +2088,18 @@ pub class BodyChecker[E] {
             case SyntaxKind.PostfixExpr => {
                 var p = *expr.to[PostfixExpr]()
                 if !p.operand() { return _types.tError }
-                var opTy = checkExpr(*p.operand(), expected)
-                if opTy != _types.tError && opTy != _types.tAuto && !_types.isNumeric(opTy) {
-                    _out.diags.error(p.span(), String("postfix ++/-- requires numeric operand"))
-                    return _types.tError
+                var opExpr = *p.operand()
+                var opTy = checkExpr(opExpr, expected)
+                if opTy != _types.tError && opTy != _types.tAuto {
+                    if _speculativeDepth == 0 && isExprConst(opExpr) {
+                        var opTxt = p.op() ? (*p.op()).text() : strview("++")
+                        _out.diags.error(p.span(), f"postfix operation '{opTxt}' cannot be performed on a constant")
+                        return _types.tError
+                    }
+                    if !_types.isNumeric(opTy) {
+                        _out.diags.error(p.span(), String("postfix ++/-- requires numeric operand"))
+                        return _types.tError
+                    }
                 }
                 return _types.stripRef(opTy)
             }
@@ -2530,8 +2547,9 @@ pub class BodyChecker[E] {
         if !p.operand() { return _types.tError }
         var op = p.op() ? (*p.op()).kind() : SyntaxKind.Tombstone
         if op == SyntaxKind.BAnd {
-            var inner = checkExpr(*p.operand(), NO_TYPE)
-            return _types.reference(_types.stripRef(inner), false)
+            var opExpr = *p.operand()
+            var inner = checkExpr(opExpr, NO_TYPE)
+            return _types.reference(_types.stripRef(inner), isExprConst(opExpr))
         }
         if op == SyntaxKind.LAnd {
             // `&&x` move preserves type
@@ -2565,7 +2583,15 @@ pub class BodyChecker[E] {
             var inner = _types.stripRef(checkExpr(*p.operand(), NO_TYPE))
             return _types.pointer(inner)
         }
-        var opTy = checkExpr(*p.operand(), expected)
+        var opExpr = *p.operand()
+        var opTy = checkExpr(opExpr, expected)
+        if (op == SyntaxKind.MinusMinus || op == SyntaxKind.PlusPlus) &&
+           _speculativeDepth == 0 && opTy != _types.tError && opTy != _types.tAuto &&
+           isExprConst(opExpr) {
+            var opTxt = p.op() ? (*p.op()).text() : strview("++")
+            _out.diags.error(p.span(), f"prefix operation '{opTxt}' cannot be performed on a constant")
+            return _types.tError
+        }
         if (op == SyntaxKind.Minus || op == SyntaxKind.Plus || op == SyntaxKind.BNot ||
             op == SyntaxKind.MinusMinus || op == SyntaxKind.PlusPlus) &&
            opTy != _types.tError && opTy != _types.tAuto && !isNumericWithNarrowing(opTy) {
@@ -2821,6 +2847,295 @@ pub class BodyChecker[E] {
         return res
     }
 
+    // ---- constness analysis (mirrors stage0 path.c / member.c / assign.c / unary.c)
+
+    - func lookupFieldSigInHierarchy(ownerDef: DefId, fieldName: Name): (TypeId, bool)? {
+        var curDef = ownerDef
+        var depth = 0.u32
+        while curDef != NO_DEF && depth < 16 {
+            depth += 1
+            var tdOpt = lookupTypeDefSig(curDef)
+            if !tdOpt { break }
+            var td = *tdOpt
+            for (const f, _: td.fields) {
+                if f.name == fieldName { return (f.typeId, f.isConst) }
+            }
+            if td.baseType != NO_TYPE {
+                var bd = _types.get(td.baseType)
+                if bd.kind == TypeKind.Nominal {
+                    curDef = bd.defId
+                    continue
+                }
+            }
+            break
+        }
+        return null
+    }
+
+    - func isTypeConstPointee(ty: TypeId): bool {
+        if ty == NO_TYPE || ty == _types.tError || ty == _types.tAuto { return false }
+        var d = _types.get(ty)
+        if d.kind == TypeKind.Reference || d.kind == TypeKind.Pointer { return d.flag }
+        return false
+    }
+
+    - func isPathPrefixConst(pe: PathExpr, count: u64): bool {
+        var segs = pe.segments()
+        if count == 0 || segs.empty() || !segs.[0].name() { return false }
+        var tok0 = *segs.[0].name()
+        var curConst = false
+        var curTy = NO_TYPE
+        var isNs = false
+        var curFile = _file
+
+        if tok0.kind() == SyntaxKind.KwThis {
+            curConst = _curFuncIsConst
+            curTy = _enclosingType
+        } else if tok0.kind() == SyntaxKind.KwSuper {
+            curConst = _curFuncIsConst
+            if _enclosingType != NO_TYPE {
+                var tdOpt = lookupTypeDefSig(_types.get(_enclosingType).defId)
+                if tdOpt { curTy = (*tdOpt).baseType }
+            }
+        } else if tok0.kind() == SyntaxKind.KwThisClass {
+            return false
+        } else {
+            var nm0 = _names.intern(tok0.text())
+            var locOpt = lookupLocal(nm0)
+            if locOpt {
+                var loc = *locOpt
+                curTy = loc.typeId
+                var td0 = _types.get(curTy)
+                if count == 1 {
+                    return loc.isConst || (td0.kind == TypeKind.Reference && td0.flag)
+                }
+                // Traversing through a non-const pointer `^T` allows mutating the pointee
+                if td0.kind == TypeKind.Pointer {
+                    curConst = td0.flag
+                } else if td0.kind == TypeKind.Reference {
+                    curConst = td0.flag || loc.isConst
+                } else {
+                    curConst = loc.isConst
+                }
+            } else {
+                var handledSelf = false
+                if _enclosingType != NO_TYPE {
+                    var selfD = _types.get(_enclosingType)
+                    if selfD.kind == TypeKind.Nominal {
+                        var fOpt = lookupFieldSigInHierarchy(selfD.defId, nm0)
+                        if fOpt {
+                            var f = *fOpt
+                            curTy = _types.substitute(f.0, selfD.defId, &selfD.elems)
+                            curConst = _curFuncIsConst || f.1
+                            var fd0 = _types.get(curTy)
+                            if count == 1 {
+                                return curConst || (fd0.kind == TypeKind.Reference && fd0.flag)
+                            }
+                            if fd0.kind == TypeKind.Pointer {
+                                curConst = fd0.flag
+                            } else if fd0.kind == TypeKind.Reference {
+                                curConst = fd0.flag
+                            }
+                            handledSelf = true
+                        }
+                    }
+                }
+                if !handledSelf {
+                    var scOpt = _scope.get(nm0)
+                    if !scOpt { return false }
+                    var b = *scOpt
+                    if b.kind == BindingKind.ModuleNs {
+                        isNs = true
+                        curFile = b.file
+                    } else if b.kind == BindingKind.Def && b.defKind == DefKind.Var {
+                        var vsOpt = lookupVarSig(b.defId)
+                        if vsOpt {
+                            curTy = (*vsOpt).typeId
+                            curConst = (*vsOpt).isConst
+                            var vd0 = _types.get(curTy)
+                            if count == 1 {
+                                return curConst || (vd0.kind == TypeKind.Reference && vd0.flag)
+                            }
+                            if vd0.kind == TypeKind.Pointer { curConst = vd0.flag }
+                        }
+                    } else {
+                        return false
+                    }
+                }
+            }
+        }
+
+        var i = 1.u64
+        while i < count && i < segs.size() {
+            if !segs.[<i32>i].name() { break }
+            var nm = _names.intern((*segs.[<i32>i].name()).text())
+            if isNs {
+                var exOpt: ModuleExports? = _env.getExports(curFile) catch null
+                if !exOpt { return false }
+                var found = (*exOpt).get(nm)
+                if !found { return false }
+                var b = *found
+                if b.kind == BindingKind.ModuleNs {
+                    curFile = b.file
+                } else if b.kind == BindingKind.Def && b.defKind == DefKind.Var {
+                    isNs = false
+                    var vsOpt = lookupVarSig(b.defId)
+                    if vsOpt {
+                        curTy = (*vsOpt).typeId
+                        curConst = (*vsOpt).isConst
+                    }
+                } else {
+                    return false
+                }
+                i += 1
+                continue
+            }
+            if curTy == NO_TYPE || curTy == _types.tError || curTy == _types.tAuto { break }
+            var base = _types.stripRef(curTy)
+            var bd = _types.get(base)
+            if bd.kind == TypeKind.Pointer || bd.kind == TypeKind.Optional {
+                if bd.kind == TypeKind.Pointer { curConst = bd.flag }
+                base = bd.inner
+                bd = _types.get(base)
+            }
+            if bd.kind != TypeKind.Nominal { break }
+            var fOpt = lookupFieldSigInHierarchy(bd.defId, nm)
+            if !fOpt { break }
+            var f = *fOpt
+            if f.1 { curConst = true }
+            var fTy = _types.substitute(f.0, bd.defId, &bd.elems)
+            var fd = _types.get(fTy)
+            if i + 1 < count {
+                if fd.kind == TypeKind.Pointer {
+                    curConst = fd.flag
+                } else if fd.kind == TypeKind.Reference {
+                    curConst = fd.flag
+                }
+            } else if fd.kind == TypeKind.Reference && fd.flag {
+                curConst = true
+            }
+            curTy = fTy
+            i += 1
+        }
+        return curConst
+    }
+
+    - func isExprConst(e: Expr): bool {
+        switch (e.kind()) {
+            case SyntaxKind.ParenExpr => {
+                var p = *e.to[ParenExpr]()
+                return p.expr() ? isExprConst(*p.expr()) : false
+            }
+            case SyntaxKind.PathExpr => {
+                var pe = *e.to[PathExpr]()
+                return isPathPrefixConst(pe, pe.segments().size())
+            }
+            case SyntaxKind.PrefixExpr => {
+                var p = *e.to[PrefixExpr]()
+                if !p.operand() || !p.op() { return false }
+                if (*p.op()).kind() == SyntaxKind.Mult {
+                    var opExpr = *p.operand()
+                    var opTy = _out.typeOf(opExpr.rawIndex()) ?? NO_TYPE
+                    if opTy != NO_TYPE && opTy != _types.tError && opTy != _types.tAuto {
+                        var od = _types.get(opTy)
+                        if od.kind == TypeKind.Pointer { return od.flag }
+                        if od.kind == TypeKind.Reference { return od.flag }
+                        if od.kind == TypeKind.Optional {
+                            var inD = _types.get(od.inner)
+                            if inD.kind == TypeKind.Reference { return inD.flag }
+                            return isExprConst(opExpr)
+                        }
+                    }
+                    return isExprConst(opExpr)
+                }
+                return false
+            }
+            case SyntaxKind.IndexExpr => {
+                var ix = *e.to[IndexExpr]()
+                if !ix.base() { return false }
+                var baseExpr = *ix.base()
+                var baseTy = _out.typeOf(baseExpr.rawIndex()) ?? NO_TYPE
+                if baseTy != NO_TYPE && baseTy != _types.tError && baseTy != _types.tAuto {
+                    var bd0 = _types.get(baseTy)
+                    var refConst = bd0.kind == TypeKind.Reference && bd0.flag
+                    var stripped = _types.stripRef(baseTy)
+                    var sd = _types.get(stripped)
+                    if sd.kind == TypeKind.Pointer { return sd.flag }
+                    if sd.kind == TypeKind.Nominal {
+                        var resTy = _out.typeOf(e.rawIndex()) ?? NO_TYPE
+                        if resTy != NO_TYPE && _types.get(resTy).kind == TypeKind.Reference {
+                            return _types.get(resTy).flag
+                        }
+                        return refConst || isExprConst(baseExpr)
+                    }
+                    return refConst || isExprConst(baseExpr)
+                }
+                return isExprConst(baseExpr)
+            }
+            case SyntaxKind.MemberExpr => {
+                var me = *e.to[MemberExpr]()
+                if !me.base() { return false }
+                var baseExpr = *me.base()
+                var baseTy = _out.typeOf(baseExpr.rawIndex()) ?? NO_TYPE
+                var curConst = isExprConst(baseExpr)
+                if baseTy != NO_TYPE && baseTy != _types.tError && baseTy != _types.tAuto {
+                    var bd0 = _types.get(baseTy)
+                    if bd0.kind == TypeKind.Pointer {
+                        curConst = bd0.flag
+                    } else if bd0.kind == TypeKind.Reference {
+                        curConst = bd0.flag
+                    }
+                }
+                if me.member() {
+                    var curTy = baseTy
+                    var segs = (*me.member()).segments()
+                    var si = 0.u64
+                    while si < segs.size() {
+                        if !segs.[<i32>si].name() { break }
+                        var nm = _names.intern((*segs.[<i32>si].name()).text())
+                        if curTy == NO_TYPE || curTy == _types.tError || curTy == _types.tAuto { break }
+                        var base = _types.stripRef(curTy)
+                        var bd = _types.get(base)
+                        if bd.kind == TypeKind.Pointer || bd.kind == TypeKind.Optional {
+                            if bd.kind == TypeKind.Pointer { curConst = bd.flag }
+                            base = bd.inner
+                            bd = _types.get(base)
+                        }
+                        if bd.kind != TypeKind.Nominal { break }
+                        var fOpt = lookupFieldSigInHierarchy(bd.defId, nm)
+                        if !fOpt { break }
+                        var f = *fOpt
+                        if f.1 { curConst = true }
+                        var fTy = _types.substitute(f.0, bd.defId, &bd.elems)
+                        var fd = _types.get(fTy)
+                        if si + 1 < segs.size() {
+                            if fd.kind == TypeKind.Pointer { curConst = fd.flag }
+                            else if fd.kind == TypeKind.Reference { curConst = fd.flag }
+                        } else if fd.kind == TypeKind.Reference && fd.flag {
+                            curConst = true
+                        }
+                        curTy = fTy
+                        si += 1
+                    }
+                }
+                return curConst
+            }
+            ... => return false
+        }
+        return false
+    }
+
+    // Constness of a method call receiver expression `recv` in `recv.method(...)`.
+    - func isCallReceiverConst(recv: Expr): bool {
+        var rTy = _out.typeOf(recv.rawIndex()) ?? NO_TYPE
+        if rTy != NO_TYPE && rTy != _types.tError && rTy != _types.tAuto {
+            var rd = _types.get(rTy)
+            if rd.kind == TypeKind.Pointer { return rd.flag }
+            if rd.kind == TypeKind.Reference { return rd.flag }
+        }
+        return isExprConst(recv)
+    }
+
     - func checkAssignExpr(a: AssignExpr): TypeId {
         if !a.lhs() || !a.rhs() { return _types.tError }
         var lhsExpr = *a.lhs()
@@ -2837,17 +3152,29 @@ pub class BodyChecker[E] {
                     var opAssignNm = symName(Sym.RawOpIndexAssign)
                     var cands = findAllMembersInHierarchy(bd.defId, opAssignNm)
                     if !cands.empty() {
+                        var recvConst = isCallReceiverConst(*ix.base())
                         var mArgs = Vector[TypeId]()
                         mArgs.push(_types.stripRef(iTy))
                         mArgs.push(_types.stripRef(rhsTy))
-                        var matched = matchOverload(&cands, &bd.elems, &mArgs)
+                        var matched = matchOverload(&cands, &bd.elems, &mArgs, recvConst)
                         if matched {
                             _out.setResolution(a.rawIndex(), (*matched).0)
                             return target
                         }
+                        if recvConst && _speculativeDepth == 0 {
+                            var anyMatch = matchOverload(&cands, &bd.elems, &mArgs, false)
+                            if anyMatch {
+                                _out.diags.error(a.span(), String("cannot call non-const method '[]=' on a const receiver"))
+                                return _types.tError
+                            }
+                        }
                     }
                 }
             }
+        }
+        if _speculativeDepth == 0 && lhsTy != _types.tError && lhsTy != _types.tAuto && isExprConst(lhsExpr) {
+            _out.diags.error(a.span(), String("lhs of assignment expression is a constant"))
+            return _types.tError
         }
         if !isAssignable(target, rhsTy) {
             reportTypeMismatch((*a.rhs()).span(), target, rhsTy, "assignment type mismatch")
@@ -2929,10 +3256,12 @@ pub class BodyChecker[E] {
             if b.kind() == SyntaxKind.BlockStmt {
                 var savedRet = _expectedRet
                 var savedThrows = _retIsThrows
+                var savedConst = _curFuncIsConst
                 var savedHasRet = _hasExplicitReturn
                 var savedInferred = _out.inferredRet
                 _expectedRet = retTy
                 _retIsThrows = isThrows
+                _curFuncIsConst = false
                 _hasExplicitReturn = false
                 _out.inferredRet = NO_TYPE
                 checkBlock(*b.to[BlockStmt]())
@@ -2941,6 +3270,7 @@ pub class BodyChecker[E] {
                 }
                 _expectedRet = savedRet
                 _retIsThrows = savedThrows
+                _curFuncIsConst = savedConst
                 _hasExplicitReturn = savedHasRet
                 _out.inferredRet = savedInferred
             } else {
@@ -3012,15 +3342,18 @@ pub class BodyChecker[E] {
             if b.kind() == SyntaxKind.BlockStmt {
                 var savedRet = _expectedRet
                 var savedThrows = _retIsThrows
+                var savedConst = _curFuncIsConst
                 var savedHasRet = _hasExplicitReturn
                 var savedInferred = _out.inferredRet
                 _expectedRet = expRet
                 _retIsThrows = false
+                _curFuncIsConst = false
                 _hasExplicitReturn = false
                 _out.inferredRet = NO_TYPE
                 checkBlock(*b.to[BlockStmt]())
                 _expectedRet = savedRet
                 _retIsThrows = savedThrows
+                _curFuncIsConst = savedConst
                 _hasExplicitReturn = savedHasRet
                 _out.inferredRet = savedInferred
             } else {
@@ -3511,13 +3844,17 @@ pub class BodyChecker[E] {
         candidates: &const Vector[(DefId, DefKind, DefId)],
         ownerArgs: &const Vector[TypeId],
         argTypes: &const Vector[TypeId],
-        allowImplicit: bool
+        allowImplicit: bool,
+        requireConst: bool = false,
+        preferNonConst: bool = false
     ): (DefId, FuncSig, Vector[TypeId])? {
         for (const cand, _: candidates) {
             if cand.1 != DefKind.Func { continue }
             var fsOpt = lookupFuncSig(cand.0)
             if !fsOpt { continue }
             var fs = *fsOpt
+            if requireConst && fs.isMethod && !fs.isConst { continue }
+            if preferNonConst && fs.isMethod && fs.isConst { continue }
             var hasVariadic = !fs.params.empty() && fs.params.[<i32>(fs.params.size() - 1)].isVariadic
             var minArgs = 0.u64
             for (const p, _: fs.params) {
@@ -3555,11 +3892,20 @@ pub class BodyChecker[E] {
     - func matchOverload(
         candidates: &const Vector[(DefId, DefKind, DefId)],
         ownerArgs: &const Vector[TypeId],
-        argTypes: &const Vector[TypeId]
+        argTypes: &const Vector[TypeId],
+        requireConst: bool = false
     ): (DefId, FuncSig, Vector[TypeId])? {
-        var exact = matchOverloadPass(candidates, ownerArgs, argTypes, false)
+        if !requireConst {
+            var exactMut = matchOverloadPass(candidates, ownerArgs, argTypes, false, false, true)
+            if exactMut { return exactMut }
+        }
+        var exact = matchOverloadPass(candidates, ownerArgs, argTypes, false, requireConst, false)
         if exact { return exact }
-        return matchOverloadPass(candidates, ownerArgs, argTypes, true)
+        if !requireConst {
+            var impMut = matchOverloadPass(candidates, ownerArgs, argTypes, true, false, true)
+            if impMut { return impMut }
+        }
+        return matchOverloadPass(candidates, ownerArgs, argTypes, true, requireConst, false)
     }
 
     - func checkCallExpr(ce: CallExpr, expected: TypeId): TypeId {
@@ -3678,13 +4024,32 @@ pub class BodyChecker[E] {
             return _types.tError
         }
 
+        // Determine whether a method call's receiver is const (e.g. `const x; x.f()`, `&const T`, `this` in `const func`)
+        var isRecvConst = false
+        if savedRecvTy != NO_TYPE && savedMemName != 0 {
+            if callee.kind() == SyntaxKind.MemberExpr {
+                var me = *callee.to[MemberExpr]()
+                if me.base() {
+                    isRecvConst = isCallReceiverConst(*me.base())
+                }
+            } else if callee.kind() == SyntaxKind.PathExpr {
+                var pe = *callee.to[PathExpr]()
+                var segs = pe.segments()
+                if segs.size() >= 2 {
+                    isRecvConst = isPathPrefixConst(pe, segs.size() - 1)
+                } else {
+                    isRecvConst = _curFuncIsConst
+                }
+            }
+        }
+
         // Overloaded method call?
         if savedRecvTy != NO_TYPE && savedMemName != 0 {
             var rd = _types.get(_types.stripRef(savedRecvTy))
             if rd.kind == TypeKind.Nominal {
                 var cands = findAllMembersInHierarchy(rd.defId, savedMemName)
                 if cands.size() > 1 {
-                    var matched = matchOverload(&cands, &rd.elems, &argTypes)
+                    var matched = matchOverload(&cands, &rd.elems, &argTypes, isRecvConst)
                     if matched {
                         calleeDef = (*matched).0
                         _out.setResolution(ce.rawIndex(), calleeDef)
@@ -3692,6 +4057,16 @@ pub class BodyChecker[E] {
                         var retTy = _types.substitute(fs.retType, rd.defId, &rd.elems)
                         if fs.isThrows { return _types.result(retTy) }
                         return retTy
+                    }
+                    if isRecvConst && _speculativeDepth == 0 {
+                        var mutMatch = matchOverload(&cands, &rd.elems, &argTypes, false)
+                        if mutMatch && (*mutMatch).1.isMethod && !(*mutMatch).1.isConst {
+                            _out.diags.error(
+                                callee.span(),
+                                f"cannot call non-const method '{_names.lookup(savedMemName)}' on a const receiver"
+                            )
+                            return _types.tError
+                        }
                     }
                 }
             }
@@ -3730,6 +4105,14 @@ pub class BodyChecker[E] {
         var fsOpt = lookupFuncSig(calleeDef)
         if fsOpt {
             var fs = *fsOpt
+            if isRecvConst && fs.isMethod && !fs.isConst && _speculativeDepth == 0 &&
+               savedRecvTy != NO_TYPE && savedMemName != 0 &&
+               savedMemName != symName(Sym.Init) && savedMemName != symName(Sym.OpInit) {
+                _out.diags.error(
+                    callee.span(),
+                    f"cannot call non-const method '{_names.lookup(savedMemName)}' on a const receiver"
+                )
+            }
             var retTy = cd.inner
             if !fs.genericParams.empty() {
                 var inferred = Vector[TypeId]()
@@ -3891,7 +4274,13 @@ pub class BodyChecker[E] {
         while i < argTypes.size() && i < paramTypes.size() {
             var pTy = paramTypes.[<i32>i]
             var aTy = argTypes.[<i32>i]
-            if !isAssignable(pTy, aTy) && !isImplicitlyConstructible(pTy, aTy) {
+            var pd = _types.get(pTy)
+            var ad = _types.get(aTy)
+            if pd.kind == TypeKind.Reference && !pd.flag &&
+               ad.kind != TypeKind.Reference && ad.kind != TypeKind.Error && ad.kind != TypeKind.Primitive &&
+               _speculativeDepth == 0 && isExprConst(@copy argNodes.[<i32>i]) {
+                _out.diags.error(argNodes.[<i32>i].span(), String("cannot pass const value to mutable reference parameter"))
+            } else if !isAssignable(pTy, aTy) && !isImplicitlyConstructible(pTy, aTy) {
                 reportTypeMismatch(argNodes.[<i32>i].span(), pTy, aTy, "argument type mismatch")
             }
             i += 1
