@@ -9,7 +9,7 @@ import { TextRange } from "../base/text.cxy"
 import { Name, Sym, Interner, symName, isSym } from "../base/interner.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
 import { Hasher64 } from "../base/hash.cxy"
-import { parseIntLiteral } from "../base/strings.cxy"
+import { parseIntLiteral, parseCharLiteral, unquoteString } from "../base/strings.cxy"
 import { SyntaxKind } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
@@ -21,12 +21,58 @@ import {
     ConstType, Literal, ComptimeIf, ComptimeBlock, BlockStmt, ExprStmt, ReturnStmt, IfStmt, ForStmt,
     WhileStmt, Expr, CallExpr, StructExpr, PathExpr, PathSegment, SuffixExpr,
     PrefixExpr, CastExpr, TypedExpr, ParenExpr, TernaryExpr, BinaryExpr,
+    MemberExpr, TypeinfoExpr,
     MacroDecl, MacroCallExpr, ArrayExpr, SubstituteExpr
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans, evalStaticCond } from "./items.cxy"
 import { BindingKind, ScopeBinding, ModuleExports, ModuleScope } from "./scope.cxy"
-import { TypeId, NO_TYPE, TypeKind, TypeTable } from "./types.cxy"
+import { TypeId, NO_TYPE, PrimKind, TypeKind, TypeTable } from "./types.cxy"
+
+// Decode a literal syntax node (with optional unary negation) into a compile-time `TypeKind.Literal`.
+pub func decodeLiteralType(lit: Literal, negate: bool, types: TypeTable, names: Interner): TypeId {
+    if !lit.token() { return types.tError }
+    var tok = *lit.token()
+    switch (tok.kind()) {
+        case SyntaxKind.IntLiteral => {
+            var pv = parseIntLiteral(tok.text())
+            if pv {
+                var iv = <i64>(*pv)
+                return types.literalInt(negate ? -iv : iv)
+            }
+        }
+        case SyntaxKind.FloatLiteral => {
+            var fOwned = String(tok.text())
+            var f = strtod(fOwned.str() !: ^const char, null)
+            return types.literalFloat(negate ? -f : f)
+        }
+        case SyntaxKind.KwTrue => return types.literalBool(true)
+        case SyntaxKind.KwFalse => return types.literalBool(false)
+        case SyntaxKind.KwNull => return types.literalNull()
+        case SyntaxKind.CharLiteral => return types.literalChar(parseCharLiteral(tok.text()))
+        case SyntaxKind.StringLiteral => {
+            var unq = unquoteString(tok.text())
+            return types.literalString(names.intern(unq.view()))
+        }
+        ... => {}
+    }
+    return types.tError
+}
+
+// Decode a generic argument node if it is a literal (or unary `-literal`), returning null for normal type nodes.
+pub func decodeGenericArgLiteral(node: SyntaxNode, types: TypeTable, names: Interner): TypeId? {
+    if node.kind() == SyntaxKind.Literal {
+        return decodeLiteralType(Literal{_tree: node._tree, _index: node._index}, false, types, names)
+    }
+    if node.kind() == SyntaxKind.PrefixExpr {
+        var px = PrefixExpr{_tree: node._tree, _index: node._index}
+        if px.op() && (*px.op()).kind() == SyntaxKind.Minus &&
+           px.operand() && (*px.operand()).kind() == SyntaxKind.Literal {
+            return decodeLiteralType(*(*px.operand()).to[Literal](), true, types, names)
+        }
+    }
+    return null
+}
 
 pub struct GenericParamSig {
     name: Name = 0
@@ -437,6 +483,8 @@ pub class TypeResolver[E] {
             var defTy = NO_TYPE
             if gp.defaultType() {
                 defTy = resolvePathType(*gp.defaultType())
+            } else if gp.defaultLit() {
+                defTy = decodeLiteralType(*gp.defaultLit(), false, _types, _names)
             }
             out.[<i32>j] = GenericParamSig{
                 name: cur.name,
@@ -449,6 +497,71 @@ pub class TypeResolver[E] {
         }
         popFrame()
         return &&out
+    }
+
+    func resolveGenericArgNode(node: SyntaxNode): TypeId {
+        var litTy = decodeGenericArgLiteral(node, _types, _names)
+        if litTy { return *litTy }
+        if TypeNode.canCast(node.kind()) {
+            return resolveTypeNode(TypeNode{_tree: node._tree, _index: node._index})
+        }
+        return _types.tError
+    }
+
+    @private
+    func resolveSymbolicArrayLen(expr: Expr): TypeId? {
+        switch (expr.kind()) {
+            case SyntaxKind.ParenExpr => {
+                var p = *expr.to[ParenExpr]()
+                if p.expr() { return resolveSymbolicArrayLen(*p.expr()) }
+            }
+            case SyntaxKind.SubstituteExpr => {
+                var s = *expr.to[SubstituteExpr]()
+                if s.expr() { return resolveSymbolicArrayLen(*s.expr()) }
+            }
+            case SyntaxKind.PathExpr => {
+                var segs = (*expr.to[PathExpr]()).segments()
+                if segs.size() == 1 && segs.[0].name() {
+                    var gv = lookupGenericVar((*segs.[0].name()).interned(_names))
+                    if gv {
+                        var gd = _types.get(*gv)
+                        if gd.kind == TypeKind.TypeVar ||
+                           (gd.kind == TypeKind.Literal && gd.prim == PrimKind.I64) {
+                            return gv
+                        }
+                    }
+                } else if segs.size() == 2 && segs.[0].name() && segs.[1].name() &&
+                          isSym((*segs.[1].name()).interned(_names), Sym.PropValue) {
+                    var gv = lookupGenericVar((*segs.[0].name()).interned(_names))
+                    if gv {
+                        var gd = _types.get(*gv)
+                        if gd.kind == TypeKind.TypeVar ||
+                           (gd.kind == TypeKind.Literal && gd.prim == PrimKind.I64) {
+                            return gv
+                        }
+                    }
+                }
+            }
+            case SyntaxKind.MemberExpr => {
+                var me = *expr.to[MemberExpr]()
+                if me.base() && me.member() {
+                    var mSegs = (*me.member()).segments()
+                    if mSegs.size() == 1 && mSegs.[0].name() &&
+                       isSym((*mSegs.[0].name()).interned(_names), Sym.PropValue) {
+                        var base = *me.base()
+                        if base.kind() == SyntaxKind.TypeinfoExpr {
+                            var ti = *base.to[TypeinfoExpr]()
+                            if ti.path() {
+                                return resolveSymbolicArrayLen(Expr{_tree: (*ti.path())._tree, _index: (*ti.path())._index})
+                            }
+                        }
+                        return resolveSymbolicArrayLen(base)
+                    }
+                }
+            }
+            ... => {}
+        }
+        return null
     }
 
     func resolveTypeNode(node: TypeNode): TypeId {
@@ -507,6 +620,8 @@ pub class TypeResolver[E] {
                 }
                 var szOpt = evalConstIntExpr(*a.sizeExpr())
                 if szOpt { return _types.array(elem, *szOpt) }
+                var symLen = resolveSymbolicArrayLen(*a.sizeExpr())
+                if symLen { return _types.arrayWithLenType(elem, *symLen) }
                 return _types.array(elem, 0)
             }
             case SyntaxKind.TupleType => {
@@ -629,8 +744,8 @@ pub class TypeResolver[E] {
                     }
                     var tArgs = Vector[TypeId]()
                     if seg0.genericArgs() {
-                        for (const ta, _: (*seg0.genericArgs()).typeArgs()) {
-                            tArgs.push(resolveTypeNode(ta))
+                        for (const ga, _: (*seg0.genericArgs()).args()) {
+                            tArgs.push(resolveGenericArgNode(ga))
                         }
                     }
                     return _types.nominal((*memOpt).defId, &&tArgs)
@@ -675,8 +790,8 @@ pub class TypeResolver[E] {
                 ownerDefForAlias = cur.defId
                 ownerArgsForAlias = Vector[TypeId]()
                 if prevSeg.genericArgs() {
-                    for (const ta, _: (*prevSeg.genericArgs()).typeArgs()) {
-                        ownerArgsForAlias.push(resolveTypeNode(ta))
+                    for (const ga, _: (*prevSeg.genericArgs()).args()) {
+                        ownerArgsForAlias.push(resolveGenericArgNode(ga))
                     }
                 }
                 var nextOpt: ScopeBinding? = _env.getMember(cur.file, cur.defId, segName) catch null
@@ -699,8 +814,8 @@ pub class TypeResolver[E] {
         var typeArgs = Vector[TypeId]()
         if lastSeg.genericArgs() {
             var gal = *lastSeg.genericArgs()
-            for (const ta, _: gal.typeArgs()) {
-                typeArgs.push(resolveTypeNode(ta))
+            for (const ga, _: gal.args()) {
+                typeArgs.push(resolveGenericArgNode(ga))
             }
         }
 
@@ -783,8 +898,8 @@ pub class TypeResolver[E] {
         var lastSeg = segs.[<i32>(segs.size() - 1)]
         var typeArgs = Vector[TypeId]()
         if lastSeg.genericArgs() {
-            for (const ta, _: (*lastSeg.genericArgs()).typeArgs()) {
-                typeArgs.push(resolveTypeNode(ta))
+            for (const ga, _: (*lastSeg.genericArgs()).args()) {
+                typeArgs.push(resolveGenericArgNode(ga))
             }
         }
         if cur.defKind == DefKind.TypeAlias {
@@ -796,6 +911,81 @@ pub class TypeResolver[E] {
             return NO_TYPE
         }
         return _types.nominal(cur.defId, &&typeArgs)
+    }
+
+    // Resolve the longest leading prefix of `pe` that names a type (e.g. `User[42]` in `User[42].`Value`
+    // or `mod.User[42]` in `mod.User[42].`Value`), returning `(typeId, nextSegmentIndex)`.
+    func tryResolveExprPathPrefixAsType(pe: PathExpr): (TypeId, u64) {
+        var segs = pe.segments()
+        if segs.empty() { return (NO_TYPE, 0.u64) }
+        var seg0 = segs.[0]
+        if !seg0.name() { return (NO_TYPE, 0.u64) }
+        var tok0 = *seg0.name()
+        var name0 = _names.intern(tok0.text())
+        var curOpt = _scope.get(name0)
+        if !curOpt { return (NO_TYPE, 0.u64) }
+        var cur = *curOpt
+        if cur.kind == BindingKind.CImportNs { return (_types.tAuto, 1.u64) }
+
+        var lastTypeDef = cur
+        var lastTypeIdx = 0.u64
+        var hasType = cur.kind != BindingKind.ModuleNs &&
+            (cur.defKind == DefKind.Struct || cur.defKind == DefKind.Class ||
+             cur.defKind == DefKind.Interface || cur.defKind == DefKind.Enum ||
+             cur.defKind == DefKind.Exception || cur.defKind == DefKind.TypeAlias)
+
+        var i = 1.u64
+        while i < segs.size() {
+            var seg = segs.[<i32>i]
+            if !seg.name() { break }
+            var segName = _names.intern((*seg.name()).text())
+            if cur.kind == BindingKind.CImportNs {
+                return (_types.tAuto, i)
+            } else if cur.kind == BindingKind.ModuleNs {
+                var exOpt: ModuleExports? = _env.getExports(cur.file) catch null
+                if !exOpt { break }
+                var nextOpt = (*exOpt).get(segName)
+                if !nextOpt { break }
+                cur = *nextOpt
+                if cur.kind == BindingKind.CImportNs { return (_types.tAuto, i + 1) }
+            } else {
+                var nextOpt: ScopeBinding? = _env.getMember(cur.file, cur.defId, segName) catch null
+                if !nextOpt { break }
+                var nk = (*nextOpt).defKind
+                if nk != DefKind.Struct && nk != DefKind.Class && nk != DefKind.Interface &&
+                   nk != DefKind.Enum && nk != DefKind.Exception && nk != DefKind.TypeAlias {
+                    break
+                }
+                cur = *nextOpt
+            }
+            if cur.kind != BindingKind.ModuleNs &&
+               (cur.defKind == DefKind.Struct || cur.defKind == DefKind.Class ||
+                cur.defKind == DefKind.Interface || cur.defKind == DefKind.Enum ||
+                cur.defKind == DefKind.Exception || cur.defKind == DefKind.TypeAlias) {
+                lastTypeDef = cur
+                lastTypeIdx = i
+                hasType = true
+            }
+            i += 1
+        }
+        if !hasType { return (NO_TYPE, 0.u64) }
+
+        var typeSeg = segs.[<i32>lastTypeIdx]
+        var typeArgs = Vector[TypeId]()
+        if typeSeg.genericArgs() {
+            for (const ga, _: (*typeSeg.genericArgs()).args()) {
+                typeArgs.push(resolveGenericArgNode(ga))
+            }
+        }
+        if lastTypeDef.defKind == DefKind.TypeAlias {
+            var alOpt: TypeId? = _env.getAliasTarget(lastTypeDef.file, lastTypeDef.defId) catch null
+            if alOpt && *alOpt != NO_TYPE {
+                var res = !typeArgs.empty() ? _types.substitute(*alOpt, lastTypeDef.defId, &typeArgs) : *alOpt
+                return (res, lastTypeIdx + 1)
+            }
+            return (NO_TYPE, 0.u64)
+        }
+        return (_types.nominal(lastTypeDef.defId, &&typeArgs), lastTypeIdx + 1)
     }
 
     func evalConstI64Expr(expr: Expr, depth: u32 = 0): i64? {
@@ -903,6 +1093,13 @@ pub class TypeResolver[E] {
                     var nm = (*segs.[0].name()).interned(_names)
                     var ci = _comptimeInts.[nm]
                     if ci { return *ci }
+                    var gv = lookupGenericVar(nm)
+                    if gv {
+                        var gd = _types.get(*gv)
+                        if gd.kind == TypeKind.Literal && gd.prim == PrimKind.I64 {
+                            return <i64>gd.count
+                        }
+                    }
                     var bOpt = _scope.get(nm)
                     if bOpt && (*bOpt).defKind == DefKind.Var {
                         if (*bOpt).file != _file {
@@ -917,6 +1114,32 @@ pub class TypeResolver[E] {
                                 }
                             }
                         }
+                    }
+                } else if segs.size() == 2 && segs.[0].name() && segs.[1].name() &&
+                          isSym((*segs.[1].name()).interned(_names), Sym.PropValue) {
+                    var gv = lookupGenericVar((*segs.[0].name()).interned(_names))
+                    if gv {
+                        var gd = _types.get(*gv)
+                        if gd.kind == TypeKind.Literal && gd.prim == PrimKind.I64 {
+                            return <i64>gd.count
+                        }
+                    }
+                }
+            }
+            case SyntaxKind.MemberExpr => {
+                var me = *expr.to[MemberExpr]()
+                if me.base() && me.member() {
+                    var mSegs = (*me.member()).segments()
+                    if mSegs.size() == 1 && mSegs.[0].name() &&
+                       isSym((*mSegs.[0].name()).interned(_names), Sym.PropValue) {
+                        var base = *me.base()
+                        if base.kind() == SyntaxKind.TypeinfoExpr {
+                            var ti = *base.to[TypeinfoExpr]()
+                            if ti.path() {
+                                return evalConstI64Expr(Expr{_tree: (*ti.path())._tree, _index: (*ti.path())._index}, depth + 1)
+                            }
+                        }
+                        return evalConstI64Expr(base, depth + 1)
                     }
                 }
             }

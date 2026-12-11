@@ -16,14 +16,15 @@ import {
     SyntaxNode, Expr, TypeNode, Literal, SuffixExpr, TypedExpr, BinaryExpr,
     PrefixExpr, ParenExpr, TernaryExpr, CastExpr, CallExpr, MacroCallExpr,
     MemberExpr, PathExpr, PathSegment, ArrayExpr, TupleExpr, DefinedExpr,
-    TypeinfoExpr, SubstituteExpr, SymbolExpr, AssignExpr, FStringExpr, IndexExpr, RangeExpr
+    TypeinfoExpr, SubstituteExpr, SymbolExpr, AssignExpr, FStringExpr, IndexExpr, RangeExpr,
+    StructDecl, ClassDecl, MemberList
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
-import { DefId, NO_DEF, DefKind, DefTable } from "./items.cxy"
+import { DefId, NO_DEF, DefKind, DefTable, ItemSpans } from "./items.cxy"
 import { BindingKind, ScopeBinding, ModuleExports, ModuleScope } from "./scope.cxy"
 import {
-    TypeId, NO_TYPE, PrimKind, TypeKind, TypeTable,
-    isIntPrim, isSignedIntPrim, isUnsignedIntPrim, isFloatPrim, primSizeBytes
+    TypeId, NO_TYPE, PrimKind, TypeKind, TypeTable, cloneTypeIds,
+    isIntPrim, isSignedIntPrim, isUnsignedIntPrim, isFloatPrim, primSizeBytes, bitsToFloat
 } from "./types.cxy"
 import {
     ModuleSignatures, TypeDefSig, EnumSig, GenericParamSig, ComptimeTypeHooks, TypeResolver
@@ -415,7 +416,8 @@ pub class ComptimeEvaluator[E] {
                 return ComptimeVal.makeError()
             }
             case SyntaxKind.FloatLiteral => {
-                var f = strtod(String(tok.text()).str() !: ^const char, null)
+                var fOwned = String(tok.text())
+                var f = strtod(fOwned.str() !: ^const char, null)
                 return ComptimeVal.makeFloat(f)
             }
             case SyntaxKind.CharLiteral => return ComptimeVal.makeChar(<i64>parseCharLiteral(tok.text()))
@@ -455,9 +457,36 @@ pub class ComptimeEvaluator[E] {
     }
 
     @private
+    func unwrapLiteralType(v: ComptimeVal): ComptimeVal {
+        if v.kind == ComptimeKind.Type && v.typeVal != NO_TYPE {
+            var d = _types.get(v.typeVal)
+            if d.kind == TypeKind.Literal {
+                return literalTypeToComptimeVal(v.typeVal)
+            }
+        }
+        return v
+    }
+
+    @private
+    func literalTypeToComptimeVal(ty: TypeId): ComptimeVal {
+        var d = _types.get(ty)
+        if d.kind != TypeKind.Literal { return ComptimeVal.makeError() }
+        switch (d.prim) {
+            case PrimKind.I64 => return ComptimeVal.makeInt(<i64>d.count)
+            case PrimKind.Bool => return ComptimeVal.makeBool(d.count != 0)
+            case PrimKind.Char => return ComptimeVal.makeChar(<i64>d.count)
+            case PrimKind.F64 => return ComptimeVal.makeFloat(bitsToFloat(d.count))
+            case PrimKind.String => return ComptimeVal.makeStr(String(_names.lookup(d.defId)))
+            case PrimKind.Null => return ComptimeVal.makeVoid()
+            ... => return ComptimeVal.makeError()
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
     func evalPrefix(p: PrefixExpr): ComptimeVal {
         if !p.operand() { return ComptimeVal.makeError() }
-        var v = evalExpr(*p.operand())
+        var v = unwrapLiteralType(evalExpr(*p.operand()))
         if v.kind == ComptimeKind.Error { return v }
         var op = p.op() ? (*p.op()).kind() : SyntaxKind.Tombstone
         switch (op) {
@@ -505,7 +534,8 @@ pub class ComptimeEvaluator[E] {
         }
 
         // Type equality `#T == #U` / `#T != #U`
-        if l.kind == ComptimeKind.Type && r.kind == ComptimeKind.Type {
+        if l.kind == ComptimeKind.Type && r.kind == ComptimeKind.Type &&
+           (op == SyntaxKind.Equal || op == SyntaxKind.NotEqual) {
             if l.typeVal == NO_TYPE || r.typeVal == NO_TYPE ||
                l.typeVal == _types.tError || r.typeVal == _types.tError ||
                l.typeVal == _types.tAuto || r.typeVal == _types.tAuto {
@@ -520,6 +550,8 @@ pub class ComptimeEvaluator[E] {
             if op == SyntaxKind.NotEqual { return ComptimeVal.makeBool(l.typeVal != r.typeVal) }
             return ComptimeVal.makeError()
         }
+        l = unwrapLiteralType(l)
+        r = unwrapLiteralType(r)
 
         // String comparisons / concatenation
         if l.kind == ComptimeKind.Str && r.kind == ComptimeKind.Str {
@@ -601,23 +633,26 @@ pub class ComptimeEvaluator[E] {
 
         var curOpt = _cenv.get(nm0)
         var cur = ComptimeVal.makeError()
+        var startIdx = 1.u64
         if curOpt {
             cur = *curOpt
         } else {
-            // Check generic var or nominal type in scope
+            // Check generic var or nominal type prefix in scope (e.g. `User[42].`Value`)
             var gv = _typeRes.lookupGenericVar(nm0)
             if gv {
                 cur = ComptimeVal.makeType(*gv)
             } else {
-                var ty = _typeRes.tryResolveExprPathAsType(pe)
-                if ty != NO_TYPE {
-                    return ComptimeVal.makeType(ty)
+                var pref = _typeRes.tryResolveExprPathPrefixAsType(pe)
+                if pref.0 != NO_TYPE {
+                    cur = ComptimeVal.makeType(pref.0)
+                    startIdx = pref.1
+                } else {
+                    return ComptimeVal.makeError()
                 }
-                return ComptimeVal.makeError()
             }
         }
 
-        var i = 1.u64
+        var i = startIdx
         while i < segs.size() {
             if !segs.[<i32>i].name() { return ComptimeVal.makeError() }
             var prop = (*segs.[<i32>i].name()).interned(_names)
@@ -630,8 +665,11 @@ pub class ComptimeEvaluator[E] {
 
     @private
     func evalMember(me: MemberExpr): ComptimeVal {
-        if !me.base() || !me.member() { return ComptimeVal.makeError() }
+        if !me.base() || (!me.member() && !me.attr()) { return ComptimeVal.makeError() }
         var cur = evalExpr(*me.base())
+        if me.attr() {
+            return evalProperty(cur, (*me.attr()).interned(_names))
+        }
         for (const seg, _: (*me.member()).segments()) {
             if !seg.name() { return ComptimeVal.makeError() }
             cur = evalProperty(cur, (*seg.name()).interned(_names))
@@ -718,6 +756,11 @@ pub class ComptimeEvaluator[E] {
         var info = d.kind == TypeKind.Nominal ? _defs.info(d.defId) : null
 
         switch (asSym(prop)) {
+            case Sym.IsLiteral => return ComptimeVal.makeBool(d.kind == TypeKind.Literal)
+            case Sym.PropValue => {
+                if d.kind == TypeKind.Literal { return literalTypeToComptimeVal(ty) }
+                return ComptimeVal.makeError()
+            }
             case Sym.IsPrimitive => return ComptimeVal.makeBool(d.kind == TypeKind.Primitive)
             case Sym.IsInteger =>
                 return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && isIntPrim(d.prim))
@@ -840,7 +883,7 @@ pub class ComptimeEvaluator[E] {
             }
             ... => {}
         }
-        // Member type alias lookup (e.g. `T.ElementType`)
+        // Member type alias or struct/class `Annotation` lookup (e.g. `T.ElementType`, `User[42].`Value`)
         if d.kind == TypeKind.Nominal {
             var ownerFile = _env.defFile(d.defId)
             var mOpt: ScopeBinding? = _env.getMember(ownerFile, d.defId, prop) catch null
@@ -848,6 +891,42 @@ pub class ComptimeEvaluator[E] {
                 var alTy: TypeId? = _env.getAliasTarget(ownerFile, (*mOpt).defId) catch null
                 if alTy && *alTy != NO_TYPE {
                     return ComptimeVal.makeType(_types.substitute(*alTy, d.defId, &d.elems))
+                }
+            }
+            var propStr = _names.lookup(prop)
+            var cleanName = (!propStr.empty() && propStr.[0] == '`')
+                ? propStr.substr(1, <i64>(propStr.size() - 1))
+                : propStr
+            var treeOpt: SyntaxTree? = _env.getTree(ownerFile) catch null
+            var spansOpt: ItemSpans? = _env.getItemSpans(ownerFile) catch null
+            var spOpt = spansOpt ? (*spansOpt).getDef(d.defId) : null
+            if treeOpt && spOpt {
+                var nNode = SyntaxNode{_tree: *treeOpt, _index: (*spOpt).astIndex}
+                var mlOpt: MemberList? = null
+                if nNode.kind() == SyntaxKind.StructDecl { mlOpt = (*nNode.to[StructDecl]()).members() }
+                else if nNode.kind() == SyntaxKind.ClassDecl { mlOpt = (*nNode.to[ClassDecl]()).members() }
+                if mlOpt {
+                    for (const ann, _: (*mlOpt).annotations()) {
+                        if ann.name() && (*ann.name()).text() == cleanName {
+                            if !ann.value() { return ComptimeVal.makeBool(true) }
+                            var tdSigOpt = lookupTypeDefSig(d.defId)
+                            var pushed = false
+                            if tdSigOpt && !(*tdSigOpt).genericParams.empty() {
+                                var effArgs = cloneTypeIds(&d.elems)
+                                var gps = &(*tdSigOpt).genericParams
+                                while effArgs.size() < gps.size() {
+                                    var defTy = gps.[<i32>effArgs.size()].defaultType
+                                    if defTy == NO_TYPE { break }
+                                    effArgs.push(_types.substitute(defTy, d.defId, &effArgs))
+                                }
+                                _typeRes.pushInstantiatedFrame(d.defId, ty, gps, &effArgs)
+                                pushed = true
+                            }
+                            var av = unwrapLiteralType(evalExpr(*ann.value()))
+                            if pushed { _typeRes.popFrame() }
+                            return av
+                        }
+                    }
                 }
             }
         }
@@ -1191,7 +1270,7 @@ pub class ComptimeEvaluator[E] {
     }
 
     func evalIntExpr(expr: Expr): i64? {
-        var v = evalExpr(expr)
+        var v = unwrapLiteralType(evalExpr(expr))
         if v.kind == ComptimeKind.Int { return v.intVal }
         return null
     }
