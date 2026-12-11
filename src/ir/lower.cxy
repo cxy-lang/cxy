@@ -12,7 +12,7 @@ import { SyntaxKind, mangleOpName, demangleOpName } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
     SyntaxNode, SyntaxToken, AstList, SourceFile, Item, Member, Stmt, Expr, TypeNode,
-    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl, FieldDecl, Param, TestDecl,
+    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl, ExceptionDecl, FieldDecl, Param, TestDecl,
     VarDecl, BlockStmt, ExprStmt, IfStmt, WhileStmt, ForStmt, ForBinding,
     SwitchStmt, MatchStmt, CaseClause, DeferStmt, ReturnStmt, RaiseStmt,
     Literal, SuffixExpr, TypedExpr, PathExpr, PathSegment, ParenExpr,
@@ -144,6 +144,15 @@ pub class IrLowerer : LowerCtx {
         if mainDef != NO_DEF {
             var fid = enqueueFunc(mainDef, Vector[TypeId](), strview("main"))
             _mod.entryFunc = fid
+            var entrySigs = _db.signatures(entryFile)
+            var mainSig = entrySigs.getFunc(mainDef)
+            if mainSig && (*mainSig).isThrows {
+                var entrySc = _db.scope(entryFile)
+                var panicSc = entrySc.get(symName(Sym.PanicOnUnhandledException))
+                if panicSc {
+                    _mod.panicExFunc = enqueueFunc((*panicSc).defId, Vector[TypeId]())
+                }
+            }
         } else {
             // Lower all non-generic top-level functions if library module
             for (const idx, _: it.topItems) {
@@ -673,18 +682,39 @@ pub class IrLowerer : LowerCtx {
                 _vtableSlotsByAgg.insert(aggId, &&vSlots)
             }
 
-            // Check for `deinit` method to synthesize class/struct destructor hook
+            // Check for `deinit` methods along class hierarchy to synthesize destructor hook
             if tdOpt {
+                var deinitChain = Vector[IrFuncId]()
                 var deinitNm = symName(Sym.Deinit)
-                for (const mDef, _: (*tdOpt).methods) {
-                    var mInfo = _db.defs.info(mDef)
-                    if mInfo && (*mInfo).name == deinitNm {
-                        var dtorIr = enqueueFunc(mDef, cloneTypeIds(&effArgs))
-                        _mod.types.getMut(aggId).deinitFunc = dtorIr
-                        break
+                var curDDef = defId
+                var curDArgs = cloneTypeIds(&effArgs)
+                var dDepth = 0.u32
+                while curDDef != NO_DEF && dDepth < 16 {
+                    dDepth += 1
+                    var cInf = _db.defs.info(curDDef)
+                    if !cInf { break }
+                    var cSigs = _db.signatures((*cInf).file) catch ModuleSignatures((*cInf).file)
+                    var cTdOpt = cSigs.getTypeDef(curDDef)
+                    if !cTdOpt { break }
+                    for (const mDef, _: (*cTdOpt).methods) {
+                        var mInfo = _db.defs.info(mDef)
+                        if mInfo && (*mInfo).name == deinitNm {
+                            var dtorIr = enqueueFunc(mDef, cloneTypeIds(&curDArgs))
+                            deinitChain.push(dtorIr)
+                            break
+                        }
                     }
+                    if !isClass || (*cTdOpt).baseType == NO_TYPE { break }
+                    var subBase = _db.types.substitute((*cTdOpt).baseType, curDDef, &curDArgs)
+                    var bd = _db.types.get(subBase)
+                    if bd.kind != TypeKind.Nominal { break }
+                    curDDef = bd.defId
+                    curDArgs = cloneTypeIds(&bd.elems)
                 }
-                synthesizeDtorIfNeeded(aggId, isClass)
+                if !deinitChain.empty() {
+                    _mod.types.getMut(aggId).deinitFunc = deinitChain.[0]
+                }
+                synthesizeDtorIfNeeded(aggId, isClass, &deinitChain)
                 synthesizeCopyIfNeeded(aggId, isClass)
             }
         }
@@ -804,13 +834,13 @@ pub class IrLowerer : LowerCtx {
     }
 
     @private
-    func synthesizeDtorIfNeeded(aggId: IrTypeId, isClass: bool): void {
+    func synthesizeDtorIfNeeded(aggId: IrTypeId, isClass: bool, deinitChain: &const Vector[IrFuncId]): void {
         var td = _mod.types.get(aggId)
         var hasDestructibleField = false
         for (const f, _: td.fields) {
             if _mod.types.isDestructible(f.typeId) { hasDestructibleField = true; break }
         }
-        if td.deinitFunc == NO_IR_ID && !hasDestructibleField { return }
+        if deinitChain.empty() && !hasDestructibleField { return }
 
         var dtorName = f"__dtor_{td.name.view()}"
         var dtorId = _mod.addFunction(dtorName.view(), _mod.types.tVoid)
@@ -833,10 +863,13 @@ pub class IrLowerer : LowerCtx {
         var vSelfRef = dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: vSelf})
         dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Assign, lhs: vSelfRef, rhs: selfExpr})
 
-        if td.deinitFunc != NO_IR_ID {
+        for (const dfId, _: deinitChain) {
             var aSelf = dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: vSelf})
+            if isClass {
+                aSelf = dfn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: _mod.types.tVoidPtr, lhs: aSelf})
+            }
             var cA = dfn.allocArgs1(aSelf)
-            var fnRef = dfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: td.deinitFunc})
+            var fnRef = dfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: dfId})
             var cExpr = dfn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: _mod.types.tVoid, lhs: fnRef, args: cA.0, argsLen: cA.1})
             dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Eval, lhs: cExpr})
         }
@@ -1554,6 +1587,31 @@ pub class IrLowerer : LowerCtx {
             if tNode {
                 if (*tNode).body() {
                     lowerBlockStmt(this, *(*tNode).body(), false)
+                }
+            } else if ExceptionDecl.cast(tree, (*spOpt).astIndex) {
+                var exNode = *ExceptionDecl.cast(tree, (*spOpt).astIndex)
+                if exNode.bodyBlock() {
+                    lowerBlockStmt(this, *exNode.bodyBlock(), false)
+                } else if exNode.bodyExpr() {
+                    var bExpr = *exNode.bodyExpr()
+                    var val = lowerExpr(bExpr)
+                    if _curRetVar != NO_IR_ID && val != NO_IR_ID {
+                        val = wrapForExpected(val, exprType(bExpr.rawIndex()), _curRetCxyType, false)
+                        var lhs = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: fn.retType, varId: _curRetVar})
+                        fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: val})
+                    }
+                } else if exNode.body() {
+                    var bNode = *exNode.body()
+                    if bNode.kind() == SyntaxKind.BlockStmt {
+                        lowerBlockStmt(this, *bNode.to[BlockStmt](), false)
+                    } else {
+                        var val = lowerExpr(bNode)
+                        if _curRetVar != NO_IR_ID && val != NO_IR_ID {
+                            val = wrapForExpected(val, exprType(bNode.rawIndex()), _curRetCxyType, false)
+                            var lhs = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: fn.retType, varId: _curRetVar})
+                            fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: val})
+                        }
+                    }
                 }
             } else {
                 var fNode = FuncDecl.cast(tree, (*spOpt).astIndex)

@@ -77,7 +77,7 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 |---|---|:---:|:---:|---|
 | 6.1 | `for` loop desugaring via `..` (`op__range`) & `iterator` protocol (`IteratorExpr` / `YieldStmt`) | [x] | [x] | `TypeKind.Iterator`, `src/ir/lower-iterator.cxy`, custom `op__range` `for` loops (incl. `LinkedList[T]` & tuple destructuring), `iterator` decl validation, `yield` catch checks |
 | 6.2 | `ConstCheck` pass (`const` methods, mutating `const` bindings/refs) | [x] | [x] | `^const T` on `TypeTable.pointer`, `_curFuncIsConst`, `isExprConst`/`isPathPrefixConst`, const-aware overload selection, assignment/`++`/`--`/non-const method/`&const -> &` checks in `src/sema/bodies.cxy` |
-| 6.3 | `exception` decls + stack-trace `push` injection on `raise` | [x] | [ ] | `shake.c:shakeExceptionDecl`, `exceptionTrace` |
+| 6.3 | `exception` decls + stack-trace `push` injection on `raise` | [x] | [x] | Synthetic `what()` virtual override + field items, default-param ordering/type/lowering checks, inherited `deinit` chain, `Exception.push` on `raise` & `!T` propagation, `main(): !T` unhandled-exception panic, `raise`/`ex!` sema checks |
 | 6.4 | Auto-generated struct/class builtins (`==`, `!=`, `str`, `hash`, `copy`, `destructor`) | [x] | [ ] | `shake.c:createClassOrStructBuiltins` |
 | 6.5 | Coroutines & async: `async { ... }` (`AsyncExpr`), `@async call(...)` (`AsyncTaskExpr`), `launch` (`LaunchExpr`), `async func` task wrappers | [x] | [ ] | Parsed in `grammar.cxy`, not yet checked/lowered in `sema/` or `ir/` (`shake.c:shakeFuncDecl`, `takeTaskWrappers`) |
 | 6.6 | `TopLevelBlock` (`{ ... }` module init) & `ModulePathExpr` (`module.x`) | [x] | [ ] | Parsed in `grammar.cxy`, not yet checked/lowered in `sema/` or `ir/` |

@@ -4,11 +4,12 @@ module ir_lower_call
 // auto-propagation, and `catch` expression lowering.
 
 import { Vector } from "stdlib/vector.cxy"
+import { TextRange } from "../base/text.cxy"
 import { Name, Sym, symName } from "../base/interner.cxy"
 import { SyntaxKind, demangleOpName } from "../syntax/kinds.cxy"
 import { SyntaxTree } from "../syntax/tree.cxy"
 import {
-    Expr, TypeNode, BlockStmt, FuncDecl, PathExpr, MemberExpr, CallExpr, CatchExpr,
+    Expr, TypeNode, BlockStmt, FuncDecl, ExceptionDecl, ParamList, PathExpr, MemberExpr, CallExpr, CatchExpr,
     PrefixExpr, SpreadExpr, MacroCallExpr
 } from "../syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
@@ -52,7 +53,8 @@ pub func maybeUnwrapThrows(
     callId: IrExprId,
     isThrowsCallee: bool,
     okTy: TypeId,
-    okIrTy: IrTypeId
+    okIrTy: IrTypeId,
+    callSpan: TextRange = TextRange{}
 ): IrExprId {
     if !isThrowsCallee || ctx._suppressThrowsUnwrap || !ctx._curRetIsThrows || ctx._curRetVar == NO_IR_ID {
         ctx._lastExprCxyType = isThrowsCallee ? ctx._db.types.result(okTy) : okTy
@@ -71,6 +73,7 @@ pub func maybeUnwrapThrows(
     var resUnionIr = ctx._mod.types.get(resIr).fields.[1].typeId
     var errU = ctx.b.member(ctx.b.varRef(resVar, resIr), strview("val"), resUnionIr, 1)
     var errPtr = ctx.b.member(errU, strview("_1"), ctx._mod.types.tVoidPtr, 1)
+    ctx.emitExceptionTracePush(errPtr, callSpan)
 
     var retUnionIr = ctx._mod.types.get(ctx.b.fn.retType).fields.[1].typeId
     var ruA = ctx.b.fn.allocArgs1(errPtr)
@@ -205,10 +208,17 @@ func lowerDefaultParamValue(ctx: &LowerCtx, fnDef: DefId, paramIdx: u64, expecte
         var spansOpt: ItemSpans? = ctx._db.itemSpans(file) catch null
         var spOpt = spansOpt ? (*spansOpt).getDef(fnDef) : null
         if treeOpt && spansOpt && spOpt {
+            var paramsOpt: ParamList? = null
             var fNode = FuncDecl.cast(*treeOpt, (*spOpt).astIndex)
-            if fNode && (*fNode).params() {
+            if fNode {
+                paramsOpt = (*fNode).params()
+            } else {
+                var exNode = ExceptionDecl.cast(*treeOpt, (*spOpt).astIndex)
+                if exNode { paramsOpt = (*exNode).params() }
+            }
+            if paramsOpt {
                 var pi = 0.u64
-                for (const p, _: (*(*fNode).params()).params()) {
+                for (const p, _: (*paramsOpt).params()) {
                     if pi == paramIdx && p.defaultExpr() {
                         var defExpr = *p.defaultExpr()
                         var savedFile = ctx.pushFileCtx(file, *treeOpt, *spansOpt)
@@ -482,7 +492,7 @@ func tryEmitVirtualCall(
     callArgs.push(ctx.b.cast(recvVal, ctx._mod.types.tVoidPtr))
     lowerCallArgList(ctx, ce, methodDef, (*rInfo).parent, ownerArgs, &callArgs, fnTArgs)
     var cExpr = ctx.b.callExpr(fnPtr, &&callArgs, ret.callRetIr)
-    return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy)
+    return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy, ce.span())
 }
 
 func emitMethodCall(
@@ -512,7 +522,7 @@ func emitMethodCall(
         ? ctx.enqueueVariadicFuncHook(methodDef, &&mArgs, &&varTypes, strview(""))
         : ctx.enqueueFuncHook(methodDef, &&mArgs, strview(""))
     var cExpr = ctx.b.call(mIr, &&callArgs, ret.callRetIr)
-    return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy)
+    return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy, ce.span())
 }
 
 // ---- Fallback method resolution & overload matching
@@ -735,24 +745,39 @@ func lowerConstructorCall(
         var nameMem = ctx.b.member(ctx.b.varRef(objVar, irTy), strview("name"), ctx._mod.types.tCString)
         ctx.b.assign(nameMem, ctx.b.strConst(exName))
         var exTd = ctx.lookupTypeDefSig(td.defId)
-        if exTd && ce.args() {
+        if exTd {
             var ai = 0.u64
-            for (const a, _: (*ce.args()).args()) {
-                if ai < (*exTd).fields.size() {
-                    var fSig = &(*exTd).fields.[<i32>ai]
-                    var aExpr = Expr{_tree: a._tree, _index: a._index}
-                    var aVal = ctx.wrapForExpectedHook(
-                        ctx.lowerExprHook(aExpr, false),
-                        ctx.exprType(aExpr.rawIndex()),
-                        fSig.typeId,
-                        false
-                    )
+            if ce.args() {
+                for (const a, _: (*ce.args()).args()) {
+                    if ai < (*exTd).fields.size() {
+                        var fSig = &(*exTd).fields.[<i32>ai]
+                        var aExpr = Expr{_tree: a._tree, _index: a._index}
+                        var aVal = ctx.wrapForExpectedHook(
+                            ctx.lowerExprHook(aExpr, false),
+                            ctx.exprType(aExpr.rawIndex()),
+                            fSig.typeId,
+                            false
+                        )
+                        var fMem = ctx.b.member(
+                            ctx.b.varRef(objVar, irTy),
+                            ctx._db.names.lookup(fSig.name),
+                            ctx.lowerTypeHook(fSig.typeId)
+                        )
+                        ctx.b.assign(fMem, aVal)
+                    }
+                    ai += 1
+                }
+            }
+            while ai < (*exTd).fields.size() {
+                var fSig = &(*exTd).fields.[<i32>ai]
+                if fSig.hasDefault {
+                    var defVal = lowerDefaultParamValue(ctx, td.defId, ai, fSig.typeId)
                     var fMem = ctx.b.member(
                         ctx.b.varRef(objVar, irTy),
                         ctx._db.names.lookup(fSig.name),
                         ctx.lowerTypeHook(fSig.typeId)
                     )
-                    ctx.b.assign(fMem, aVal)
+                    ctx.b.assign(fMem, defVal)
                 }
                 ai += 1
             }
@@ -1088,7 +1113,7 @@ func lowerDirectFuncCall(
         ? ctx.enqueueVariadicFuncHook(fnDef, cloneTypeIds(&tArgs), &&varTypes, strview(""))
         : ctx.enqueueFuncHook(fnDef, cloneTypeIds(&tArgs), strview(""))
     var cExpr = ctx.b.call(fIr, &&args, ret.callRetIr)
-    return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy)
+    return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy, ce.span())
 }
 
 func lowerIndirectOrClosureCall(
@@ -1126,7 +1151,7 @@ func lowerIndirectOrClosureCall(
             }
         }
         var cExpr = ctx.b.callExpr(fnPtr, &&args, ret.callRetIr)
-        return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy)
+        return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy, ce.span())
     }
 
     if ce.args() {
