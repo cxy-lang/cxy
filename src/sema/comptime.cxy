@@ -10,7 +10,7 @@ import { HashMap } from "stdlib/hash.cxy"
 import { Name, Interner } from "../base/interner.cxy"
 import { parseIntLiteral, parseCharLiteral, unquoteString } from "../base/strings.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
-import { SyntaxKind } from "../syntax/kinds.cxy"
+import { SyntaxKind, mangleOpName, demangleOpName } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
     SyntaxNode, Expr, TypeNode, Literal, SuffixExpr, TypedExpr, BinaryExpr,
@@ -41,6 +41,7 @@ pub enum ComptimeKind : u8 {
     Array,
     Ident,
     MemberMeta,
+    VarRef,
     Error
 }
 
@@ -104,6 +105,13 @@ pub class ComptimeVal {
     @static func makeIdent(s: String): ComptimeVal {
         var v = ComptimeVal(ComptimeKind.Ident)
         v.strVal = &&s
+        return &&v
+    }
+
+    @static func makeVarRef(name: String, ty: TypeId): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.VarRef)
+        v.strVal = &&name
+        v.typeVal = ty
         return &&v
     }
 
@@ -272,6 +280,15 @@ pub class ComptimeEvaluator[E] {
 
     func addGenericFrame(ownerDef: DefId, selfType: TypeId, gps: &const Vector[GenericParamSig]): void {
         _typeRes.pushFrame(ownerDef, selfType, gps)
+    }
+
+    func addInstantiatedGenericFrame(
+        ownerDef: DefId,
+        selfType: TypeId,
+        gps: &const Vector[GenericParamSig],
+        args: &const Vector[TypeId]
+    ): void {
+        _typeRes.pushInstantiatedFrame(ownerDef, selfType, gps, args)
     }
 
     func popGenericFrame(): void {
@@ -669,10 +686,13 @@ pub class ComptimeEvaluator[E] {
         }
         if val.kind == ComptimeKind.MemberMeta {
             var m = val.meta
-            if prop == strview("name") { return ComptimeVal.makeStr(String(_names.lookup(m.name))) }
+            if prop == strview("name") {
+                var raw = _names.lookup(m.name)
+                return ComptimeVal.makeStr(String(m.isFunction ? mangleOpName(raw) : raw))
+            }
             if prop == strview("isFunction") { return ComptimeVal.makeBool(m.isFunction) }
             if prop == strview("isField") { return ComptimeVal.makeBool(m.isField) }
-            if prop == strview("type") || prop == strview("T") {
+            if prop == strview("type") || prop == strview("T") || prop == strview("Tinfo") {
                 return m.typeId != NO_TYPE ? ComptimeVal.makeType(m.typeId) : ComptimeVal.makeError()
             }
             return ComptimeVal.makeError()
@@ -733,7 +753,9 @@ pub class ComptimeEvaluator[E] {
             if d.kind == TypeKind.Primitive && d.prim == PrimKind.String { return ComptimeVal.makeBool(true) }
             if info {
                 var nm = _names.lookup((*info).name)
-                return ComptimeVal.makeBool(nm == strview("String") || nm == strview("strview"))
+                return ComptimeVal.makeBool(
+                    nm == strview("String") || nm == strview("strview") || nm == strview("__string")
+                )
             }
             return ComptimeVal.makeBool(false)
         }
@@ -759,7 +781,13 @@ pub class ComptimeEvaluator[E] {
             return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Enum)
         }
         if prop == strview("isDestructible") {
-            return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Class)
+            if info && (*info).kind == DefKind.Class { return ComptimeVal.makeBool(true) }
+            if info && (*info).kind == DefKind.Struct {
+                var dNm = _names.intern(strview("destructor"))
+                var mOpt: ScopeBinding? = _env.getMember(_env.defFile(d.defId), d.defId, dNm) catch null
+                return ComptimeVal.makeBool(!!mOpt)
+            }
+            return ComptimeVal.makeBool(false)
         }
         if prop == strview("name") {
             return ComptimeVal.makeStr(_types.format(ty, _names, _defs))
@@ -822,6 +850,18 @@ pub class ComptimeEvaluator[E] {
             }
             return ComptimeVal.makeArray(&&out)
         }
+        // Member type alias lookup (e.g. `T.ElementType`)
+        if d.kind == TypeKind.Nominal {
+            var pNm = _names.intern(prop)
+            var ownerFile = _env.defFile(d.defId)
+            var mOpt: ScopeBinding? = _env.getMember(ownerFile, d.defId, pNm) catch null
+            if mOpt && (*mOpt).defKind == DefKind.TypeAlias {
+                var alTy: TypeId? = _env.getAliasTarget(ownerFile, (*mOpt).defId) catch null
+                if alTy && *alTy != NO_TYPE {
+                    return ComptimeVal.makeType(_types.substitute(*alTy, d.defId, &d.elems))
+                }
+            }
+        }
         return ComptimeVal.makeError()
     }
 
@@ -862,7 +902,6 @@ pub class ComptimeEvaluator[E] {
         return 0
     }
 
-    @private
     func evalMacroCall(mc: MacroCallExpr): ComptimeVal {
         if !mc.callee() || (*mc.callee()).kind() != SyntaxKind.PathExpr {
             return ComptimeVal.makeError()
@@ -958,9 +997,64 @@ pub class ComptimeEvaluator[E] {
                     return ComptimeVal.makeError()
                 }
                 if d.kind == TypeKind.Nominal {
-                    var nm = _names.intern(nv.strVal.view())
-                    var mOpt: ScopeBinding? = _env.getMember(_env.defFile(d.defId), d.defId, nm) catch null
-                    return ComptimeVal.makeBool(!!mOpt)
+                    var rawName = nv.strVal.view()
+                    var demOpt = demangleOpName(rawName)
+                    var lookupStr = demOpt ? *demOpt : rawName
+                    var nm = _names.intern(lookupStr)
+                    var ownerFile = _env.defFile(d.defId)
+                    var mOpt: ScopeBinding? = _env.getMember(ownerFile, d.defId, nm) catch null
+                    if !mOpt && demOpt {
+                        nm = _names.intern(rawName)
+                        mOpt = _env.getMember(ownerFile, d.defId, nm) catch null
+                    }
+                    if !mOpt { return ComptimeVal.makeBool(false) }
+                    if args.size() < 3 { return ComptimeVal.makeBool(true) }
+                    // 3-arg signature match: has_member!(#T, "name", #func(...) -> R) or field type
+                    var sigEv = evalExpr(@copy args.[2])
+                    if sigEv.kind != ComptimeKind.Type { return ComptimeVal.makeBool(true) }
+                    var wantD = _types.get(sigEv.typeVal)
+                    var ownerSigs: ModuleSignatures? = ownerFile == _file ? _sigs : (_env.getSignatures(ownerFile) catch null)
+                    if !ownerSigs { return ComptimeVal.makeBool(true) }
+                    var tdOpt = (*ownerSigs).getTypeDef(d.defId)
+                    if !tdOpt { return ComptimeVal.makeBool(true) }
+                    if wantD.kind != TypeKind.Func {
+                        for (const f, _: (*tdOpt).fields) {
+                            if f.name == nm {
+                                var fSub = _types.substitute(f.typeId, d.defId, &d.elems)
+                                return ComptimeVal.makeBool(
+                                    _types.stripRef(fSub) == _types.stripRef(sigEv.typeVal)
+                                )
+                            }
+                        }
+                        return ComptimeVal.makeBool(false)
+                    }
+                    for (const mDef, _: (*tdOpt).methods) {
+                        var mInfo = _defs.info(mDef)
+                        if !mInfo || (*mInfo).name != nm { continue }
+                        var fsOpt = (*ownerSigs).getFunc(mDef)
+                        if !fsOpt { continue }
+                        var fs = *fsOpt
+                        if fs.params.size() != wantD.elems.size() { continue }
+                        var retSub = _types.substitute(fs.retType, d.defId, &d.elems)
+                        if wantD.inner != NO_TYPE && wantD.inner != _types.tAuto &&
+                           retSub != _types.tAuto && retSub != wantD.inner {
+                            continue
+                        }
+                        var matchAll = true
+                        var pi = 0.u64
+                        while pi < fs.params.size() {
+                            var pSub = _types.substitute(fs.params.[<i32>pi].typeId, d.defId, &d.elems)
+                            var wP = wantD.elems.[<i32>pi]
+                            if wP != NO_TYPE && wP != _types.tAuto && pSub != _types.tAuto &&
+                               _types.stripRef(pSub) != _types.stripRef(wP) {
+                                matchAll = false
+                                break
+                            }
+                            pi += 1
+                        }
+                        if matchAll { return ComptimeVal.makeBool(true) }
+                    }
+                    return ComptimeVal.makeBool(false)
                 }
                 return ComptimeVal.makeBool(false)
             }

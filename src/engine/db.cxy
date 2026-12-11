@@ -19,11 +19,12 @@ import {
     BindingKind, ScopeBinding, ModuleExports, ModuleScope, resolveImportSpec,
     isCHeaderSpec
 } from "../sema/scope.cxy"
-import { TypeId, NO_TYPE, TypeTable } from "../sema/types.cxy"
+import { TypeId, NO_TYPE, TypeTable, cloneTypeIds } from "../sema/types.cxy"
 import {
     ModuleSignatures, SignatureBuilder
 } from "../sema/signatures.cxy"
-import { BodyResult, BodyChecker } from "../sema/bodies.cxy"
+import { InstantiationReq, BodyResult, BodyChecker } from "../sema/bodies.cxy"
+import { TextRange } from "../base/text.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
 import { CToolchainConfig } from "../cimport/config.cxy"
 import { resolveCHeaderPath, importCHeaderFile } from "../cimport/cimport.cxy"
@@ -55,6 +56,10 @@ pub class CompilerDb {
     - _scopeMemo = MemoTable[ModuleScope](Q_SCOPE);
     - _sigMemo = MemoTable[ModuleSignatures](Q_SIGNATURES);
     - _bodyMemo = MemoTable[BodyResult](Q_BODY);
+    - _bodyInstCache = HashMap[String, BodyResult]();
+    - _bodyInstActive = HashMap[String, bool]();
+    - _bodyInstRev: u64 = 0;
+    - _bodyInstComputes: u64 = 0;
     _cHeaderFiles = HashMap[FileId, bool]();
     _cHeaderConfigHash = HashMap[FileId, u64]();
     _cExportsCache = HashMap[FileId, ModuleExports]();
@@ -223,13 +228,69 @@ pub class CompilerDb {
     func body(fnDefId: DefId): !BodyResult =>
         _bodyMemo.get[CompilerDb](rt, fnDefId, this, computeBody, hashBodyResult)
 
-    - func appendDiags(dst: &Diagnostics, src: &const Diagnostics): void {
-        var i = 0.i32
-        while <u64>i < src.size() {
-            var d = src.[i]
-            dst.error(d.span, String(d.message.view()))
-            i += 1
+    - func makeBodyInstKey(
+        fnDefId: DefId,
+        ownerTypeArgs: &const Vector[TypeId],
+        typeArgs: &const Vector[TypeId],
+        variadicTypes: &const Vector[TypeId]
+    ): String {
+        var k = String("")
+        k << fnDefId << "|"
+        for (const t, _: ownerTypeArgs) { k << t << "," }
+        k << "|"
+        for (const t, _: typeArgs) { k << t << "," }
+        k << "|"
+        for (const t, _: variadicTypes) { k << t << "," }
+        return &&k
+    }
+
+    func bodyInstance(
+        fnDefId: DefId,
+        ownerTypeArgs: &const Vector[TypeId],
+        typeArgs: &const Vector[TypeId],
+        variadicTypes: &const Vector[TypeId]
+    ): !BodyResult {
+        var curRev = rt.revision()
+        if _bodyInstRev != curRev {
+            _bodyInstCache.clear()
+            _bodyInstRev = curRev
         }
+        var key = makeBodyInstKey(fnDefId, ownerTypeArgs, typeArgs, variadicTypes)
+        var cached = _bodyInstCache.[key]
+        if cached {
+            return @copy *cached
+        }
+        var infoOpt = defs.info(fnDefId)
+        if !infoOpt {
+            return BodyResult(fnDefId, NO_FILE)
+        }
+        var file = (*infoOpt).file
+        if !!_bodyInstActive.[key] {
+            return BodyResult(fnDefId, file)
+        }
+        _bodyInstActive.insert(String(key.view()), true)
+        _bodyInstComputes += 1
+
+        var tree = parse(file)
+        var it = items(file)
+        var spans = itemSpans(file)
+        var sc = scope(file)
+        var sigs = signatures(file)
+        var env = DbBodyEnv(@copy this)
+        var definesCopy = @copy defines
+        var checker = BodyChecker[DbBodyEnv](
+            file, tree, it, spans, names, defs, types, sc, sigs, &&env, fnDefId, &&definesCopy
+        )
+        var res = checker.checkFuncInstantiated(fnDefId, ownerTypeArgs, typeArgs, variadicTypes)
+        _bodyInstActive.remove(key)
+        _bodyInstCache.insert(&&key, @copy res)
+        return res
+    }
+
+    @inline const func bodyInstanceCount(): u64 => _bodyInstComputes
+
+    - func appendDiags(dst: &Diagnostics, src: &const Diagnostics): void {
+        dst.append(src)
     }
 
     func checkFile(file: FileId): !Diagnostics {
@@ -239,10 +300,64 @@ pub class CompilerDb {
         var sigs = signatures(file)
         appendDiags(&out, &sigs.diags)
         var it = items(file)
+        var worklist = Vector[(InstantiationReq, TextRange)]()
+        var seenInst = HashMap[String, bool]()
         for (const entry, _: it.items) {
             if entry.kind == DefKind.Func {
                 var br = body(entry.defId)
                 appendDiags(&out, &br.diags)
+                for (const req, _: br.instantiations) {
+                    var key = makeBodyInstKey(req.defId, &req.ownerTypeArgs, &req.typeArgs, &req.variadicTypes)
+                    if !seenInst.[key] {
+                        seenInst.insert(&&key, true)
+                        worklist.push((
+                            InstantiationReq{
+                                defId: req.defId,
+                                ownerTypeArgs: cloneTypeIds(&req.ownerTypeArgs),
+                                typeArgs: cloneTypeIds(&req.typeArgs),
+                                variadicTypes: cloneTypeIds(&req.variadicTypes),
+                                callSpan: req.callSpan
+                            },
+                            req.callSpan
+                        ))
+                    }
+                }
+            }
+        }
+        var wi = 0.u64
+        while wi < worklist.size() && wi < 512 {
+            var req = InstantiationReq{
+                defId: worklist.[<i32>wi].0.defId,
+                ownerTypeArgs: cloneTypeIds(&worklist.[<i32>wi].0.ownerTypeArgs),
+                typeArgs: cloneTypeIds(&worklist.[<i32>wi].0.typeArgs),
+                variadicTypes: cloneTypeIds(&worklist.[<i32>wi].0.variadicTypes),
+                callSpan: worklist.[<i32>wi].0.callSpan
+            }
+            var rootSpan = worklist.[<i32>wi].1
+            wi += 1
+            var instBr = bodyInstance(req.defId, &req.ownerTypeArgs, &req.typeArgs, &req.variadicTypes)
+            if !instBr.diags.empty() {
+                var prevN = out.size()
+                appendDiags(&out, &instBr.diags)
+                if instBr.file != file {
+                    out.remapSpanFrom(prevN, rootSpan)
+                }
+            }
+            for (const sub, _: instBr.instantiations) {
+                var key = makeBodyInstKey(sub.defId, &sub.ownerTypeArgs, &sub.typeArgs, &sub.variadicTypes)
+                if !seenInst.[key] {
+                    seenInst.insert(&&key, true)
+                    worklist.push((
+                        InstantiationReq{
+                            defId: sub.defId,
+                            ownerTypeArgs: cloneTypeIds(&sub.ownerTypeArgs),
+                            typeArgs: cloneTypeIds(&sub.typeArgs),
+                            variadicTypes: cloneTypeIds(&sub.variadicTypes),
+                            callSpan: sub.callSpan
+                        },
+                        rootSpan
+                    ))
+                }
             }
         }
         return out
@@ -543,6 +658,22 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
                     sc.insert(k, @copy b)
                 }
             }
+            var bitOpt = tryItems(db, bFid)
+            if bitOpt {
+                var bit = *bitOpt
+                for (const idx, _: bit.topItems) {
+                    var entry = &bit.items.[<i32>idx]
+                    if entry.kind == DefKind.Macro && !entry.isPrivate {
+                        sc.insert(entry.name, ScopeBinding{
+                            kind: BindingKind.Def,
+                            defId: entry.defId,
+                            defKind: DefKind.Macro,
+                            file: bFid,
+                            name: entry.name
+                        })
+                    }
+                }
+            }
         }
     }
     if !db.vfs.stdlibDir().empty() {
@@ -714,6 +845,7 @@ class DbBodyEnv {
 
     func getTree(file: FileId): !SyntaxTree => _db.parse(file)
     func getItems(file: FileId): !ItemTree => _db.items(file)
+    func getItemSpans(file: FileId): !ItemSpans => _db.itemSpans(file)
     func getExports(file: FileId): !ModuleExports => _db.exports(file)
     func getScope(file: FileId): !ModuleScope => _db.scope(file)
     func getSignatures(file: FileId): !ModuleSignatures => _db.signatures(file)
