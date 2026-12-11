@@ -9,16 +9,19 @@ import { TextRange } from "../base/text.cxy"
 import { Name, Interner } from "../base/interner.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
 import { Hasher64 } from "../base/hash.cxy"
+import { parseIntLiteral } from "../base/strings.cxy"
 import { SyntaxKind } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
     SyntaxNode, SyntaxToken, SourceFile, Item, Member, MemberList, ImportDecl,
     FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl, ExceptionDecl, FieldDecl,
-    TypeAlias, VarDecl, Param, GenericParam, GenericParamList, InheritanceList,
+    AttributeList, TypeAlias, VarDecl, Param, GenericParam, GenericParamList, InheritanceList,
     RetType, TypeNode, PrimitiveType, PathType, TupleType, ArrayType, FuncType,
     PointerType, ReferenceType, OptionalType, ResultType, UnionType, WeakType,
-    ConstType, Literal, ComptimeIf, ComptimeBlock, BlockStmt, ReturnStmt, IfStmt, ForStmt,
-    WhileStmt, Expr, CallExpr, StructExpr, PathExpr, PathSegment, SuffixExpr
+    ConstType, Literal, ComptimeIf, ComptimeBlock, BlockStmt, ExprStmt, ReturnStmt, IfStmt, ForStmt,
+    WhileStmt, Expr, CallExpr, StructExpr, PathExpr, PathSegment, SuffixExpr,
+    PrefixExpr, CastExpr, TypedExpr, ParenExpr, TernaryExpr, BinaryExpr,
+    MacroDecl, MacroCallExpr, ArrayExpr
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans, evalStaticCond } from "./items.cxy"
@@ -50,6 +53,8 @@ pub struct FuncSig {
     isThrows: bool = false
     isAsync: bool = false
     isMethod: bool = false
+    isExtern: bool = false
+    isVirtual: bool = false
     funcType: TypeId = NO_TYPE
 }
 
@@ -235,38 +240,6 @@ struct GenericEnvFrame {
     vars: HashMap[Name, TypeId] = HashMap[Name, TypeId]()
 }
 
-// Parse an unsigned decimal/hex integer literal (for `[T, N]` array dimensions).
-func parseIntLitValue(s: strview): u64? {
-    if s.empty() { return null }
-    var val = 0.u64
-    var i = 0.u64
-    var base = 10.u64
-    if s.size() >= 2 && s.[0] == '0' && (s.[1] == 'x' || s.[1] == 'X') {
-        base = 16
-        i = 2
-    }
-    var hasDigit = false
-    while i < s.size() {
-        var c = s.[i]
-        if c == '_' { i += 1; continue }
-        var d = 0.u64
-        if c >= '0' && c <= '9' {
-            d = <u64>(c - '0')
-        } else if base == 16 && c >= 'a' && c <= 'f' {
-            d = <u64>(c - 'a') + 10
-        } else if base == 16 && c >= 'A' && c <= 'F' {
-            d = <u64>(c - 'A') + 10
-        } else {
-            break
-        }
-        val = val * base + d
-        hasDigit = true
-        i += 1
-    }
-    if !hasDigit { return null }
-    return val
-}
-
 pub class TypeResolver[E] {
     - _file: FileId;
     - _names: Interner;
@@ -274,6 +247,8 @@ pub class TypeResolver[E] {
     - _scope: ModuleScope;
     - _env: E;
     - _diags: Diagnostics;
+    - _tree: SyntaxTree;
+    - _spans: ItemSpans;
     - _genStack = Vector[GenericEnvFrame]();
     - _localAliases = HashMap[DefId, TypeId]();
     - _comptimeTypes = HashMap[Name, TypeId]();
@@ -284,7 +259,9 @@ pub class TypeResolver[E] {
         types: TypeTable,
         scope: ModuleScope,
         env: E,
-        diags: Diagnostics
+        diags: Diagnostics,
+        tree: SyntaxTree = null,
+        spans: ItemSpans = ItemSpans()
     ) {
         _file = file
         _names = names
@@ -292,6 +269,8 @@ pub class TypeResolver[E] {
         _scope = scope
         _env = env
         _diags = diags
+        _tree = tree
+        _spans = spans
     }
 
     func addLocalAlias(defId: DefId, target: TypeId): void {
@@ -443,14 +422,8 @@ pub class TypeResolver[E] {
                 if !a.sizeExpr() {
                     return _types.sliceType(elem)
                 }
-                var szExpr = *a.sizeExpr()
-                if szExpr.kind() == SyntaxKind.Literal {
-                    var lit = *szExpr.to[Literal]()
-                    if lit.token() {
-                        var nOpt = parseIntLitValue((*lit.token()).text())
-                        if nOpt { return _types.array(elem, *nOpt) }
-                    }
-                }
+                var szOpt = evalConstIntExpr(*a.sizeExpr())
+                if szOpt { return _types.array(elem, *szOpt) }
                 return _types.array(elem, 0)
             }
             case SyntaxKind.TupleType => {
@@ -724,8 +697,100 @@ pub class TypeResolver[E] {
         return _types.nominal(cur.defId, &&typeArgs)
     }
 
+    @private
+    func evalConstIntExpr(expr: Expr, depth: u32 = 0): u64? {
+        if depth > 16 { return null }
+        switch (expr.kind()) {
+            case SyntaxKind.Literal => {
+                var lit = *expr.to[Literal]()
+                if lit.token() { return parseIntLiteral((*lit.token()).text()) }
+            }
+            case SyntaxKind.ParenExpr => {
+                var p = *expr.to[ParenExpr]()
+                if p.expr() { return evalConstIntExpr(*p.expr(), depth + 1) }
+            }
+            case SyntaxKind.MacroCallExpr => {
+                var mc = *expr.to[MacroCallExpr]()
+                if _tree != null && mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+                    var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+                    if segs.size() == 1 && segs.[0].name() {
+                        var bOpt = _scope.get(_names.intern((*segs.[0].name()).text()))
+                        if bOpt && (*bOpt).defKind == DefKind.Macro && (*bOpt).file == _file {
+                            var spOpt = _spans.getDef((*bOpt).defId)
+                            if spOpt {
+                                var mOpt = MacroDecl.cast(_tree, (*spOpt).astIndex)
+                                if mOpt && !(*mOpt).params() {
+                                    var beOpt = (*mOpt).bodyExpr()
+                                    if !beOpt && (*mOpt).bodyStmt() && (*(*mOpt).bodyStmt()).kind() == SyntaxKind.ExprStmt {
+                                        var es = *(*(*mOpt).bodyStmt()).to[ExprStmt]()
+                                        beOpt = es.expr()
+                                    }
+                                    if beOpt {
+                                        return evalConstIntExpr(*beOpt, depth + 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            case SyntaxKind.PathExpr => {
+                if _tree != null {
+                    var segs = (*expr.to[PathExpr]()).segments()
+                    if segs.size() == 1 && segs.[0].name() {
+                        var bOpt = _scope.get(_names.intern((*segs.[0].name()).text()))
+                        if bOpt && (*bOpt).defKind == DefKind.Var && (*bOpt).file == _file {
+                            var spOpt = _spans.getDef((*bOpt).defId)
+                            if spOpt {
+                                var vOpt = VarDecl.cast(_tree, (*spOpt).astIndex)
+                                if vOpt && (*vOpt).isConst() && (*vOpt).init() {
+                                    return evalConstIntExpr(*(*vOpt).init(), depth + 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            case SyntaxKind.BinaryExpr => {
+                var bx = *expr.to[BinaryExpr]()
+                if bx.lhs() && bx.rhs() && bx.op() {
+                    var l = evalConstIntExpr(*bx.lhs(), depth + 1)
+                    var r = evalConstIntExpr(*bx.rhs(), depth + 1)
+                    if l && r {
+                        switch ((*bx.op()).kind()) {
+                            case SyntaxKind.Plus => return *l + *r
+                            case SyntaxKind.Minus => return *l >= *r ? *l - *r : 0
+                            case SyntaxKind.Mult => return *l * *r
+                            case SyntaxKind.Div => if *r != 0 { return *l / *r }
+                            ... => {}
+                        }
+                    }
+                }
+            }
+            ... => {}
+        }
+        return null
+    }
+
     func inferFieldInitType(initExpr: Expr): TypeId {
         switch (initExpr.kind()) {
+            case SyntaxKind.ParenExpr => {
+                var p = *initExpr.to[ParenExpr]()
+                if p.expr() { return inferFieldInitType(*p.expr()) }
+            }
+            case SyntaxKind.PrefixExpr => {
+                var px = *initExpr.to[PrefixExpr]()
+                if px.op() && (*px.op()).kind() == SyntaxKind.LNot { return _types.tBool }
+                if px.operand() { return inferFieldInitType(*px.operand()) }
+            }
+            case SyntaxKind.CastExpr => {
+                var cx = *initExpr.to[CastExpr]()
+                if cx.typeNode() { return resolveTypeNode(*cx.typeNode()) }
+            }
+            case SyntaxKind.TypedExpr => {
+                var tx = *initExpr.to[TypedExpr]()
+                if tx.typeNode() { return resolveTypeNode(*tx.typeNode()) }
+            }
             case SyntaxKind.CallExpr => {
                 var ce = *initExpr.to[CallExpr]()
                 if ce.callee() && (*ce.callee()).kind() == SyntaxKind.PathExpr {
@@ -806,6 +871,14 @@ func blockHasReturnExpr(blk: BlockStmt): bool {
     return false
 }
 
+func hasStaticAttr(attrsOpt: AttributeList?): bool {
+    if !attrsOpt { return false }
+    for (const a, _: (*attrsOpt).attributes()) {
+        if a.name() && (*a.name()).text() == strview("static") { return true }
+    }
+    return false
+}
+
 pub class SignatureBuilder[E] {
     - _file: FileId;
     - _tree: SyntaxTree;
@@ -813,6 +886,7 @@ pub class SignatureBuilder[E] {
     - _spans: ItemSpans;
     - _names: Interner;
     - _types: TypeTable;
+    - _scope: ModuleScope;
     - _res: TypeResolver[E];
     - _out: ModuleSignatures;
     - _byAst = HashMap[u32, DefId]();
@@ -835,9 +909,10 @@ pub class SignatureBuilder[E] {
         _spans = spans
         _names = names
         _types = types
+        _scope = scope
         _defines = &&defines
         _out = ModuleSignatures(file)
-        _res = TypeResolver[E](file, names, types, scope, env, _out.diags)
+        _res = TypeResolver[E](file, names, types, scope, env, _out.diags, tree, spans)
         for (const entry, _: it.items) {
             var spOpt = spans.getDef(entry.defId)
             if spOpt {
@@ -866,7 +941,59 @@ pub class SignatureBuilder[E] {
         return NO_DEF
     }
 
-    - func buildFunc(fn: FuncDecl, isMethod: bool): DefId {
+    - func inferBodyExprRetType(e: Expr, fields: &const Vector[FieldSig]): TypeId {
+        switch (e.kind()) {
+            case SyntaxKind.ParenExpr => {
+                var p = *e.to[ParenExpr]()
+                if p.expr() { return inferBodyExprRetType(*p.expr(), fields) }
+            }
+            case SyntaxKind.TernaryExpr => {
+                var tx = *e.to[TernaryExpr]()
+                if tx.thenExpr() {
+                    var tt = inferBodyExprRetType(*tx.thenExpr(), fields)
+                    if tt != NO_TYPE && tt != _types.tNull { return tt }
+                }
+                if tx.elseExpr() { return inferBodyExprRetType(*tx.elseExpr(), fields) }
+            }
+            case SyntaxKind.CastExpr => {
+                var cx = *e.to[CastExpr]()
+                if cx.typeNode() { return _res.resolveTypeNode(*cx.typeNode()) }
+            }
+            case SyntaxKind.TypedExpr => {
+                var tx = *e.to[TypedExpr]()
+                if tx.typeNode() { return _res.resolveTypeNode(*tx.typeNode()) }
+            }
+            case SyntaxKind.BinaryExpr => {
+                var bx = *e.to[BinaryExpr]()
+                if bx.op() {
+                    var ok = (*bx.op()).kind()
+                    if ok == SyntaxKind.Equal || ok == SyntaxKind.NotEqual ||
+                       ok == SyntaxKind.Less || ok == SyntaxKind.LessEqual ||
+                       ok == SyntaxKind.Greater || ok == SyntaxKind.GreaterEqual ||
+                       ok == SyntaxKind.LAnd || ok == SyntaxKind.LOr || ok == SyntaxKind.KwIs {
+                        return _types.tBool
+                    }
+                }
+            }
+            case SyntaxKind.PathExpr => {
+                var pe = *e.to[PathExpr]()
+                var segs = pe.segments()
+                if segs.size() == 1 && segs.[0].name() {
+                    var nm = _names.intern((*segs.[0].name()).text())
+                    for (const f, _: fields) {
+                        if f.name == nm && f.typeId != NO_TYPE { return f.typeId }
+                    }
+                }
+            }
+            ... => {
+                var it = _res.inferFieldInitType(e)
+                if it != NO_TYPE { return it }
+            }
+        }
+        return _types.tAuto
+    }
+
+    - func buildFunc(fn: FuncDecl, isMethod: bool, fields: &const Vector[FieldSig] = &Vector[FieldSig]()): DefId {
         var defId = defForAst(fn.rawIndex())
         if defId == NO_DEF { return NO_DEF }
         var nm = 0.u32
@@ -905,12 +1032,15 @@ pub class SignatureBuilder[E] {
             if rt.typeNode() {
                 retTy = _res.resolveTypeNode(*rt.typeNode())
             }
+        } else if fn.bodyExpr() {
+            retTy = inferBodyExprRetType(*fn.bodyExpr(), fields)
         } else if fn.bodyBlock() && !blockHasReturnExpr(*fn.bodyBlock()) {
             retTy = _types.tVoid
         }
         var fTy = _types.funcType(&&paramTypes, retTy, isThrows, fn.isAsync())
         _res.popFrame()
 
+        var isStaticFn = hasStaticAttr(fn.attrs())
         _out.addFunc(FuncSig{
             defId: defId,
             name: nm,
@@ -919,7 +1049,9 @@ pub class SignatureBuilder[E] {
             retType: retTy,
             isThrows: isThrows,
             isAsync: fn.isAsync(),
-            isMethod: isMethod,
+            isMethod: isMethod && !isStaticFn,
+            isExtern: fn.isExtern(),
+            isVirtual: fn.isVirtual(),
             funcType: fTy
         })
         return defId
@@ -947,7 +1079,7 @@ pub class SignatureBuilder[E] {
                 })
             }
             case SyntaxKind.FuncDecl => {
-                var mDef = buildFunc(*m.to[FuncDecl](), true)
+                var mDef = buildFunc(*m.to[FuncDecl](), true, fields)
                 if mDef != NO_DEF { methods.push(mDef) }
             }
             case SyntaxKind.TypeAlias => buildTypeAlias(*m.to[TypeAlias]())
@@ -1124,6 +1256,7 @@ pub class SignatureBuilder[E] {
                     var nm = ex.name() ? _names.intern((*ex.name()).text()) : 0.u32
                     var params = Vector[ParamSig]()
                     var paramTypes = Vector[TypeId]()
+                    var exFields = Vector[FieldSig]()
                     if ex.params() {
                         for (const p, _: (*ex.params()).params()) {
                             var pName = p.name() ? _names.intern((*p.name()).text()) : 0.u32
@@ -1136,8 +1269,30 @@ pub class SignatureBuilder[E] {
                                 isVariadic: p.isVariadic()
                             })
                             paramTypes.push(pTy)
+                            exFields.push(FieldSig{
+                                defId: NO_DEF,
+                                name: pName,
+                                typeId: pTy,
+                                hasDefault: !!p.defaultExpr(),
+                                isPrivate: false,
+                                isConst: false
+                            })
                         }
                     }
+                    var baseExTy = NO_TYPE
+                    var baseExScope = _scope.get(_names.intern(strview("Exception")))
+                    if baseExScope { baseExTy = _types.nominal((*baseExScope).defId) }
+                    _out.addTypeDef(TypeDefSig{
+                        defId: defId,
+                        kind: DefKind.Exception,
+                        name: nm,
+                        genericParams: Vector[GenericParamSig](),
+                        selfType: _types.nominal(defId),
+                        baseType: baseExTy,
+                        interfaces: Vector[TypeId](),
+                        fields: &&exFields,
+                        methods: Vector[DefId]()
+                    })
                     var retTy = _types.nominal(defId)
                     var fTy = _types.funcType(&&paramTypes, retTy, false, false)
                     _out.addFunc(FuncSig{
@@ -1157,6 +1312,12 @@ pub class SignatureBuilder[E] {
                 var v = *it.to[VarDecl]()
                 var vTy = v.typeNode() ? _res.resolveTypeNode(*v.typeNode())
                       : (v.init() ? _res.inferFieldInitType(*v.init()) : NO_TYPE)
+                if vTy != NO_TYPE && _types.get(vTy).kind == TypeKind.Array && _types.get(vTy).count == 0 && v.init() {
+                    if (*v.init()).kind() == SyntaxKind.ArrayExpr {
+                        var ae = *(*v.init()).to[ArrayExpr]()
+                        vTy = _types.array(_types.get(vTy).inner, ae.elems().size())
+                    }
+                }
                 if v.names() {
                     for (const idTok, _: (*v.names()).idents()) {
                         var nm = _names.intern(idTok.text())

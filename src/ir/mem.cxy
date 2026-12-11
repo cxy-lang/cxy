@@ -35,6 +35,7 @@ class FuncMemPass {
     _destructible = Vector[bool]();
     _scopeLocals = HashMap[u32, Vector[IrVarId]]();
     _dropFlags = HashMap[IrVarId, IrVarId]();
+    _multiBlockTemps = HashMap[IrVarId, bool]();
     _flagCounter: u32 = 0;
 
     func `init`(fn: IrFunction, types: IrTypeTable) {
@@ -49,7 +50,7 @@ class FuncMemPass {
         var vi = 0.u64
         while vi < nVars {
             var v = &_fn.vars.[<i32>vi]
-            var d = !v.isRefParam && !v.isDropFlag && _types.isDestructible(v.typeId)
+            var d = !v.isRefParam && !v.isDropFlag && v.name.view() != strview("__ret") && _types.isDestructible(v.typeId)
             _destructible.push(d)
             if v.isParam && d {
                 addScopeLocal(0, v.id)
@@ -57,12 +58,53 @@ class FuncMemPass {
             vi += 1
         }
 
+        // Identify temps referenced across multiple basic blocks so they are
+        // managed by scope lifetime rather than dropped mid-block.
+        var firstBlockSeen = HashMap[IrVarId, IrBlockId]()
+        var fbi = 0.u64
+        while fbi < _fn.blocks.size() {
+            var fbb = &_fn.blocks.[<i32>fbi]
+            var fst = 0.u64
+            while fst < fbb.stmts.size() {
+                var sRef = &fbb.stmts.[<i32>fst]
+                var used = Vector[IrVarId]()
+                if sRef.tag == IrStmtTag.VarDecl {
+                    var vid = sRef.varId
+                    if <u64>vid < _fn.vars.size() && _fn.vars.[<i32>vid].isTemp && _destructible.[<i32>vid] {
+                        used.push(vid)
+                    }
+                } else if sRef.tag == IrStmtTag.Assign {
+                    collectTempUsesInExpr(sRef.lhs, &used)
+                    collectTempUsesInExpr(sRef.rhs, &used)
+                } else if sRef.tag == IrStmtTag.Eval {
+                    collectTempUsesInExpr(sRef.lhs, &used)
+                } else if sRef.tag == IrStmtTag.BranchIf || sRef.tag == IrStmtTag.Switch {
+                    collectTempUsesInExpr(sRef.cond, &used)
+                } else if sRef.tag == IrStmtTag.Return {
+                    collectTempUsesInExpr(sRef.retVal, &used)
+                } else if sRef.tag == IrStmtTag.InlineAsm {
+                    for (const o, _: sRef.asmOutputs) { collectTempUsesInExpr(o.expr, &used) }
+                    for (const i, _: sRef.asmInputs) { collectTempUsesInExpr(i.expr, &used) }
+                }
+                for (const tv, _: used) {
+                    var prevOpt = firstBlockSeen.[tv]
+                    if !prevOpt {
+                        firstBlockSeen.insert(tv, <IrBlockId>fbi)
+                    } else if *prevOpt != <IrBlockId>fbi {
+                        _multiBlockTemps.insert(tv, true)
+                    }
+                }
+                fst += 1
+            }
+            fbi += 1
+        }
+
         // Collect scope -> locals order from VarDecl statements
         for (const bb, _: _fn.blocks) {
             for (const st, _: bb.stmts) {
                 if st.tag == IrStmtTag.VarDecl {
                     var v = &_fn.vars.[<i32>st.varId]
-                    if !v.isTemp && !v.isDropFlag && _destructible.[<i32>st.varId] {
+                    if (!v.isTemp || _multiBlockTemps.contains(st.varId)) && !v.isDropFlag && _destructible.[<i32>st.varId] {
                         addScopeLocal(st.scopeId, st.varId)
                     }
                 }
@@ -94,7 +136,7 @@ class FuncMemPass {
                     continue
                 }
                 var cur = copyState(&inStates.[<i32>bi])
-                simulateBlock(&cur, &_fn.blocks.[<i32>bi])
+                stepBlock(&cur, &_fn.blocks.[<i32>bi], false)
                 if !statesEqual(&cur, &outStates.[<i32>bi]) {
                     outStates.[<i32>bi] = &&cur
                     changed = true
@@ -118,7 +160,7 @@ class FuncMemPass {
         bi = 0
         while bi < nBlocks {
             var cur = copyState(&inStates.[<i32>bi])
-            detectNeededDropFlags(&cur, &_fn.blocks.[<i32>bi])
+            stepBlock(&cur, &_fn.blocks.[<i32>bi], true)
             bi += 1
         }
 
@@ -266,36 +308,6 @@ class FuncMemPass {
     }
 
     @private
-    func simulateBlock(state: &Vector[OwnState], bb: &const IrBasicBlock): void {
-        for (const st, _: bb.stmts) {
-            if st.tag == IrStmtTag.VarDecl {
-                if <u64>st.varId < state.size() { state.[<i32>st.varId] = OwnState.Uninit }
-                continue
-            }
-            var moved = Vector[IrVarId]()
-            if st.tag == IrStmtTag.Assign {
-                collectMovesInExpr(st.rhs, &moved)
-                for (const m, _: moved) { state.[<i32>m] = OwnState.Moved }
-                var av = assignedVarOf(st.lhs)
-                if av != NO_IR_ID && <u64>av < _destructible.size() && _destructible.[<i32>av] {
-                    state.[<i32>av] = OwnState.Owned
-                }
-            } else if st.tag == IrStmtTag.Eval {
-                collectMovesInExpr(st.lhs, &moved)
-                for (const m, _: moved) { state.[<i32>m] = OwnState.Moved }
-            } else if st.tag == IrStmtTag.Return {
-                collectMovesInExpr(st.retVal, &moved)
-                for (const m, _: moved) { state.[<i32>m] = OwnState.Moved }
-            } else if st.tag == IrStmtTag.ScopeExit {
-                var locOpt = _scopeLocals.[st.scopeId]
-                if locOpt {
-                    for (const vid, _: *locOpt) { state.[<i32>vid] = OwnState.Uninit }
-                }
-            }
-        }
-    }
-
-    @private
     func ensureDropFlag(varId: IrVarId): IrVarId {
         var existing = _dropFlags.[varId]
         if existing { return *existing }
@@ -308,7 +320,7 @@ class FuncMemPass {
     }
 
     @private
-    func detectNeededDropFlags(state: &Vector[OwnState], bb: &const IrBasicBlock): void {
+    func stepBlock(state: &Vector[OwnState], bb: &const IrBasicBlock, recordFlags: bool): void {
         for (const st, _: bb.stmts) {
             if st.tag == IrStmtTag.VarDecl {
                 if <u64>st.varId < state.size() { state.[<i32>st.varId] = OwnState.Uninit }
@@ -320,7 +332,7 @@ class FuncMemPass {
                 for (const m, _: moved) { state.[<i32>m] = OwnState.Moved }
                 var av = assignedVarOf(st.lhs)
                 if av != NO_IR_ID && <u64>av < _destructible.size() && _destructible.[<i32>av] {
-                    if state.[<i32>av] == OwnState.MaybeOwned {
+                    if recordFlags && state.[<i32>av] == OwnState.MaybeOwned {
                         ensureDropFlag(av)
                     }
                     state.[<i32>av] = OwnState.Owned
@@ -335,7 +347,7 @@ class FuncMemPass {
                 var locOpt = _scopeLocals.[st.scopeId]
                 if locOpt {
                     for (const vid, _: *locOpt) {
-                        if state.[<i32>vid] == OwnState.MaybeOwned {
+                        if recordFlags && state.[<i32>vid] == OwnState.MaybeOwned {
                             ensureDropFlag(vid)
                         }
                         state.[<i32>vid] = OwnState.Uninit
@@ -372,6 +384,9 @@ class FuncMemPass {
                 collectTempUsesInExpr(sRef.cond, &used)
             } else if sRef.tag == IrStmtTag.Return {
                 collectTempUsesInExpr(sRef.retVal, &used)
+            } else if sRef.tag == IrStmtTag.InlineAsm {
+                for (const o, _: sRef.asmOutputs) { collectTempUsesInExpr(o.expr, &used) }
+                for (const i, _: sRef.asmInputs) { collectTempUsesInExpr(i.expr, &used) }
             }
             for (const tv, _: used) { lastTempUse.insert(tv, scanIdx) }
             scanIdx += 1
@@ -454,13 +469,7 @@ class FuncMemPass {
                     }
                 }
 
-                for (const tv, _: usedTemps) {
-                    var lu = lastTempUse.[tv]
-                    if lu && *lu == curStmtIdx && <u64>tv < state.size() && state.[<i32>tv] == OwnState.Owned {
-                        out.push(IrStmt{tag: IrStmtTag.Drop, varId: tv})
-                        state.[<i32>tv] = OwnState.Uninit
-                    }
-                }
+                dropLastUseTemps(&out, &state, &usedTemps, &lastTempUse, curStmtIdx)
                 continue
             }
 
@@ -481,13 +490,7 @@ class FuncMemPass {
                 for (const m, _: moved) {
                     out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: m})
                 }
-                for (const tv, _: usedTemps) {
-                    var lu = lastTempUse.[tv]
-                    if lu && *lu == curStmtIdx && <u64>tv < state.size() && state.[<i32>tv] == OwnState.Owned {
-                        out.push(IrStmt{tag: IrStmtTag.Drop, varId: tv})
-                        state.[<i32>tv] = OwnState.Uninit
-                    }
-                }
+                dropLastUseTemps(&out, &state, &usedTemps, &lastTempUse, curStmtIdx)
                 continue
             }
 
@@ -495,6 +498,25 @@ class FuncMemPass {
         }
 
         _fn.blocks.[<i32>bid].stmts = &&out
+    }
+
+    @private
+    func dropLastUseTemps(
+        out: &Vector[IrStmt],
+        state: &Vector[OwnState],
+        usedTemps: &const Vector[IrVarId],
+        lastTempUse: &const HashMap[IrVarId, i32],
+        curStmtIdx: i32
+    ): void {
+        for (const tv, _: usedTemps) {
+            if _multiBlockTemps.contains(tv) { continue }
+            var lu = lastTempUse.[tv]
+            if lu && *lu == curStmtIdx && <u64>tv < state.size() && state.[<i32>tv] == OwnState.Owned {
+                out.push(IrStmt{tag: IrStmtTag.Drop, varId: tv})
+                emitFlagSet(out, tv, false)
+                state.[<i32>tv] = OwnState.Uninit
+            }
+        }
     }
 
     @private

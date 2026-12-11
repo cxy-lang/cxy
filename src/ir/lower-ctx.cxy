@@ -1,0 +1,527 @@
+module ir_lower_ctx
+
+// Shared lowering context, state types, literal decoders, and runtime-decl helpers
+// used across all IR lowering modules (`lower-*.cxy`).
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Name } from "../base/interner.cxy"
+import { SyntaxTree } from "../syntax/tree.cxy"
+import { Expr, Stmt, BlockStmt, Literal, PathExpr, TypeNode } from "../syntax/ast.cxy"
+import { FileId, NO_FILE } from "../engine/vfs.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans } from "../sema/items.cxy"
+import { ModuleScope } from "../sema/scope.cxy"
+import { TypeId, NO_TYPE, PrimKind, TypeKind, cloneTypeIds } from "../sema/types.cxy"
+import { ModuleSignatures, TypeDefSig, FuncSig } from "../sema/signatures.cxy"
+import { BodyResult } from "../sema/bodies.cxy"
+import { IrTypeId, NO_IR_TYPE, IrTypeTable } from "./types.cxy"
+import {
+    IrExprId, IrVarId, IrBlockId, IrFuncId, IrGlobalId, NO_IR_ID,
+    IrExprTag, IrExpr, IrModule
+} from "./ir.cxy"
+import { IrBuilder } from "./builder.cxy"
+
+pub class SavedFileCtx {
+    file: FileId = NO_FILE;
+    tree: SyntaxTree = null;
+    it: ItemTree = null;
+    spans: ItemSpans = null;
+    scope: ModuleScope = null;
+    sigs: ModuleSignatures = null;
+
+    func `init`(
+        file: FileId,
+        tree: SyntaxTree,
+        it: ItemTree,
+        spans: ItemSpans,
+        scope: ModuleScope,
+        sigs: ModuleSignatures
+    ) {
+        this.file = file
+        this.tree = tree
+        this.it = it
+        this.spans = spans
+        this.scope = scope
+        this.sigs = sigs
+    }
+}
+
+pub struct LowerWorkItem {
+    defId: DefId = NO_DEF
+    typeArgs: Vector[TypeId] = Vector[TypeId]()
+    mangledName: String = String("")
+    irFuncId: IrFuncId = NO_IR_ID
+}
+
+pub class CtAttr {
+    name: String = String("");
+    strArgs: Vector[String] = Vector[String]();
+
+    func `init`(name: String, strArgs: Vector[String]) {
+        this.name = &&name
+        this.strArgs = &&strArgs
+    }
+}
+
+pub enum CtKind : u8 { None, Bool, Int, Str, Ident, Type, Member, AttrMap, AttrArgs }
+
+pub class CtVal {
+    kind: CtKind = CtKind.None;
+    boolVal: bool = false;
+    intVal: i64 = 0;
+    strVal: String = String("");
+    typeVal: TypeId = NO_TYPE;
+    memberDef: DefId = NO_DEF;
+    isField: bool = false;
+    isFunction: bool = false;
+    attrs: Vector[CtAttr] = Vector[CtAttr]();
+    attrArgs: Vector[String] = Vector[String]();
+
+    func `init`(k: CtKind = CtKind.None) { kind = k }
+
+    @static func makeNone() => CtVal(CtKind.None)
+    @static func makeBool(b: bool): CtVal { var v = CtVal(CtKind.Bool); v.boolVal = b; return &&v }
+    @static func makeInt(i: i64): CtVal { var v = CtVal(CtKind.Int); v.intVal = i; return &&v }
+    @static func makeStr(s: String): CtVal { var v = CtVal(CtKind.Str); v.strVal = &&s; return &&v }
+    @static func makeIdent(s: String): CtVal { var v = CtVal(CtKind.Ident); v.strVal = &&s; return &&v }
+    @static func makeType(t: TypeId): CtVal { var v = CtVal(CtKind.Type); v.typeVal = t; return &&v }
+    @static func makeMember(
+        nm: String, defId: DefId, ty: TypeId, isField: bool, isFn: bool, attrs: Vector[CtAttr]
+    ): CtVal {
+        var v = CtVal(CtKind.Member)
+        v.strVal = &&nm
+        v.memberDef = defId
+        v.typeVal = ty
+        v.isField = isField
+        v.isFunction = isFn
+        v.attrs = &&attrs
+        return &&v
+    }
+    @static func makeAttrMap(attrs: &const Vector[CtAttr]): CtVal {
+        var v = CtVal(CtKind.AttrMap)
+        for (const a, _: attrs) {
+            var sa = Vector[String]()
+            for (const s, _: a.strArgs) { sa.push(String(s.view())) }
+            v.attrs.push(CtAttr(String(a.name.view()), &&sa))
+        }
+        return &&v
+    }
+    @static func makeAttrArgs(found: bool, args: &const Vector[String]): CtVal {
+        var v = CtVal(CtKind.AttrArgs)
+        v.boolVal = found
+        for (const s, _: args) { v.attrArgs.push(String(s.view())) }
+        return &&v
+    }
+}
+
+pub struct ScopeFrame {
+    scopeId: u32 = 0
+    vars: Vector[(Name, IrVarId, TypeId)] = Vector[(Name, IrVarId, TypeId)]()
+    defers: Vector[Expr] = Vector[Expr]()
+}
+
+pub struct LoopFrame {
+    breakBlock: IrBlockId = NO_IR_ID
+    continueBlock: IrBlockId = NO_IR_ID
+    scopeDepth: u64 = 0
+}
+
+pub struct ClosureCaptureInfo {
+    envPtrVar: IrVarId = NO_IR_ID
+    envPtrType: IrTypeId = NO_IR_TYPE
+    fieldName: String = String("")
+    fieldIrType: IrTypeId = NO_IR_TYPE
+    cxyType: TypeId = NO_TYPE
+    isRef: bool = false
+}
+
+pub struct CapturedItem {
+    nm: Name = 0
+    outerVid: IrVarId = NO_IR_ID
+    outerTy: TypeId = NO_TYPE
+    isRef: bool = false
+    isMove: bool = false
+    nameStr: String = String("")
+}
+
+pub struct VirtualSlot {
+    name: Name = 0
+    nameStr: String = String("")
+    sigDef: DefId = NO_DEF
+    implDef: DefId = NO_DEF
+    ownerArgs: Vector[TypeId] = Vector[TypeId]()
+    fnPtrIr: IrTypeId = NO_IR_TYPE
+}
+
+pub struct DefaultsInitWorkItem {
+    defId: DefId = NO_DEF
+    typeArgs: Vector[TypeId] = Vector[TypeId]()
+    aggId: IrTypeId = NO_IR_TYPE
+    isClass: bool = false
+    irFuncId: IrFuncId = NO_IR_ID
+}
+
+// Base class holding shared lowering state, common utilities, and virtual dispatch hooks
+// so extracted lowering modules (`lower-*.cxy`) stay concrete and cycle-free.
+pub class LowerCtx {
+    _db: CompilerDb;
+    _mod = IrModule();
+
+    _typeCache = HashMap[String, IrTypeId]();
+    _funcByMangled = HashMap[String, IrFuncId]();
+    _worklist = Vector[LowerWorkItem]();
+    _globalByDef = HashMap[DefId, IrGlobalId]();
+    _pendingGlobals = Vector[(DefId, IrGlobalId)]();
+    _pendingDefaultsInits = Vector[DefaultsInitWorkItem]();
+    _defaultsInitByAgg = HashMap[IrTypeId, IrFuncId]();
+    _externFuncByDef = HashMap[DefId, IrFuncId]();
+    _visitedCxyFiles = HashMap[FileId, bool]();
+    _vtableTypeByAgg = HashMap[IrTypeId, IrTypeId]();
+    _vtableGlobalByAgg = HashMap[IrTypeId, IrGlobalId]();
+    _vtableSlotsByAgg = HashMap[IrTypeId, Vector[VirtualSlot]]();
+
+    _printfId: IrFuncId = NO_IR_ID;
+    _snprintfId: IrFuncId = NO_IR_ID;
+    _assertId: IrFuncId = NO_IR_ID;
+    _panicId: IrFuncId = NO_IR_ID;
+    _strlenId: IrFuncId = NO_IR_ID;
+    _errnoGlobalId: IrGlobalId = NO_IR_ID;
+    _closureCounter: u32 = 0;
+
+    // Active function lowering state (single source of truth via `b`)
+    b: IrBuilder = IrBuilder(IrTypeTable());
+    _curFile: FileId = NO_FILE;
+    _curTree: SyntaxTree = null;
+    _curIt: ItemTree = ItemTree(NO_FILE);
+    _curSpans: ItemSpans = ItemSpans();
+    _curScope: ModuleScope = ModuleScope(NO_FILE);
+    _curSigs: ModuleSignatures = ModuleSignatures(NO_FILE);
+    _curBody: BodyResult = BodyResult(NO_DEF, NO_FILE);
+    _curOwnerDef: DefId = NO_DEF;
+    _curFuncDef: DefId = NO_DEF;
+    _curTypeArgs: Vector[TypeId] = Vector[TypeId]();
+    _curFuncTypeArgs: Vector[TypeId] = Vector[TypeId]();
+    _curRetVar: IrVarId = NO_IR_ID;
+    _curRetCxyType: TypeId = NO_TYPE;
+    _curRetIsThrows: bool = false;
+    _suppressThrowsUnwrap: bool = false;
+    _curCatchExVar: IrVarId = NO_IR_ID;
+    _lastExprCxyType: TypeId = NO_TYPE;
+    _scopes = Vector[ScopeFrame]();
+    _loops = Vector[LoopFrame]();
+    _closureCaptures = HashMap[Name, ClosureCaptureInfo]();
+    _ctFrames = Vector[Vector[(Name, CtVal)]]();
+    _macroArgFrames = Vector[Vector[(Name, IrExprId, TypeId)]]();
+    _enumStrFuncs = HashMap[DefId, IrFuncId]();
+
+    func initCtx(db: CompilerDb): void {
+        _db = db
+        b = IrBuilder(_mod.types)
+    }
+
+    // ---- Virtual dispatch hooks (overridden by `IrLowerer`)
+
+    virtual func lowerExprHook(e: Expr, isDirectInit: bool): IrExprId => NO_IR_ID
+    virtual func lowerStmtHook(st: Stmt): void {}
+    virtual func lowerBlockStmtHook(blk: BlockStmt, emitScopeMarkers: bool): void {}
+    virtual func lowerTypeHook(ty: TypeId): IrTypeId => NO_IR_TYPE
+    virtual func wrapForExpectedHook(val: IrExprId, srcTy: TypeId, dstTy: TypeId, isRefSlot: bool): IrExprId => val
+    virtual func enqueueFuncHook(defId: DefId, typeArgs: Vector[TypeId], overrideName: strview): IrFuncId => NO_IR_ID
+    virtual func ensureDefaultsInitHook(defId: DefId, typeArgs: &const Vector[TypeId], aggIr: IrTypeId, isClass: bool): IrFuncId => NO_IR_ID
+    virtual func ensureMethodReceiverHook(val: IrExprId, ty: TypeId): IrExprId => val
+    virtual func ensureEnumStrFnHook(enumDef: DefId, enumIr: IrTypeId): IrFuncId => NO_IR_ID
+    virtual func ensureGlobalHook(defId: DefId): IrGlobalId => 0
+    virtual func lowerLiteralHook(lit: Literal, irTy: IrTypeId): IrExprId => NO_IR_ID
+    virtual func emitScopeExitsDownToHook(minDepth: u64): void {}
+    virtual func resolvePathPrefixTypeHook(pe: PathExpr, count: u64): TypeId => NO_TYPE
+    virtual func lowerPathPrefixHook(pe: PathExpr, count: u64, fullTy: TypeId): (IrExprId, TypeId) => (NO_IR_ID, NO_TYPE)
+    virtual func resolveAstTypeNodeCtHook(tn: TypeNode): TypeId => NO_TYPE
+
+    // ---- File & Scope context helpers
+
+    func pushFileCtx(file: FileId, tree: SyntaxTree, spans: ItemSpans): SavedFileCtx {
+        var saved = SavedFileCtx(_curFile, _curTree, _curIt, _curSpans, _curScope, _curSigs)
+        _curFile = file
+        _curTree = tree
+        _curIt = _db.items(file) catch _curIt
+        _curSpans = spans
+        _curScope = _db.scope(file) catch _curScope
+        _curSigs = _db.signatures(file) catch _curSigs
+        return &&saved
+    }
+
+    func popFileCtx(saved: SavedFileCtx): void {
+        _curFile = saved.file
+        _curTree = saved.tree
+        _curIt = saved.it
+        _curSpans = saved.spans
+        _curScope = saved.scope
+        _curSigs = saved.sigs
+    }
+
+    func clearScopes(): void {
+        _scopes.clear()
+        b.scopeId = 0
+    }
+
+    func pushScope(sid: u32): void {
+        _scopes.push(ScopeFrame{scopeId: sid})
+        b.scopeId = sid
+    }
+
+    func popScope(): void {
+        if !_scopes.empty() { _scopes.pop() }
+        b.scopeId = _scopes.empty() ? 0.u32 : _scopes.[<i32>(_scopes.size() - 1)].scopeId
+    }
+
+    func bindLocal(nm: Name, vid: IrVarId, ty: TypeId): void {
+        if _scopes.empty() { return }
+        var idx = <i32>(_scopes.size() - 1)
+        _scopes.[idx].vars.push((nm, vid, ty))
+    }
+
+    func lookupLocal(nm: Name): (IrVarId, TypeId)? {
+        var i = _scopes.size()
+        while i > 0 {
+            i -= 1
+            var frame = &_scopes.[<i32>i]
+            var j = frame.vars.size()
+            while j > 0 {
+                j -= 1
+                var entry = &frame.vars.[<i32>j]
+                if entry.0 == nm { return (entry.1, entry.2) }
+            }
+        }
+        return null
+    }
+
+    // ---- Common type & lookup helpers
+
+    func substType(ty: TypeId): TypeId {
+        if ty == NO_TYPE { return ty }
+        var out = ty
+        if !_curTypeArgs.empty() && _curOwnerDef != NO_DEF {
+            out = _db.types.substitute(out, _curOwnerDef, &_curTypeArgs)
+        }
+        if !_curFuncTypeArgs.empty() && _curFuncDef != NO_DEF {
+            out = _db.types.substitute(out, _curFuncDef, &_curFuncTypeArgs)
+        }
+        return out
+    }
+
+    func exprType(astIdx: u32): TypeId {
+        var tOpt = _curBody.typeOf(astIdx)
+        if !tOpt { return _db.types.tError }
+        var t = substType(*tOpt)
+        if _db.types.get(t).kind == TypeKind.Primitive {
+            var p = _db.types.get(t).prim
+            if p == PrimKind.UntypedInt { return _db.types.tI32 }
+            if p == PrimKind.UntypedFloat { return _db.types.tF64 }
+        }
+        return t
+    }
+
+    func isValidCxyType(ty: TypeId): bool {
+        return ty != NO_TYPE && ty != _db.types.tError && ty != _db.types.tAuto
+    }
+
+    func isClassType(ty: TypeId): bool {
+        var sd = _db.types.get(_db.types.stripRef(ty))
+        if sd.kind != TypeKind.Nominal { return false }
+        var info = _db.defs.info(sd.defId)
+        return !!info && ((*info).kind == DefKind.Class || (*info).kind == DefKind.Exception)
+    }
+
+    func resolveExprCxyType(astIdx: u32, fallback: TypeId): TypeId {
+        var t = exprType(astIdx)
+        if isValidCxyType(t) && t != _db.types.tNull { return t }
+        return isValidCxyType(fallback) ? fallback : t
+    }
+
+    func typeBaseName(ty: TypeId): strview {
+        var d = _db.types.get(_db.types.stripRef(ty))
+        if d.kind != TypeKind.Nominal { return strview("") }
+        var info = _db.defs.info(d.defId)
+        if !info { return strview("") }
+        return _db.names.lookup((*info).name)
+    }
+
+    func lookupTypeDefSig(defId: DefId): TypeDefSig? {
+        var info = _db.defs.info(defId)
+        if !info { return null }
+        var sigs = _db.signatures((*info).file) catch ModuleSignatures((*info).file)
+        return sigs.getTypeDef(defId)
+    }
+
+    func lookupFuncSig(defId: DefId): FuncSig? {
+        var info = _db.defs.info(defId)
+        if !info { return null }
+        var sigs = _db.signatures((*info).file) catch ModuleSignatures((*info).file)
+        return sigs.getFunc(defId)
+    }
+
+    func baseClassDefOf(td: &const TypeDefSig): DefId {
+        if td.baseType != NO_TYPE {
+            var bd = _db.types.get(td.baseType)
+            if bd.kind == TypeKind.Nominal { return bd.defId }
+        }
+        return NO_DEF
+    }
+
+    func fillDefaultTypeArgs(defId: DefId, args: &const Vector[TypeId]): Vector[TypeId] {
+        var out = cloneTypeIds(args)
+        var tdOpt = lookupTypeDefSig(defId)
+        if !tdOpt { return &&out }
+        var gps = &(*tdOpt).genericParams
+        while out.size() < gps.size() {
+            var defTy = gps.[<i32>out.size()].defaultType
+            if defTy == NO_TYPE { break }
+            out.push(_db.types.substitute(defTy, defId, &out))
+        }
+        return &&out
+    }
+
+    func resolveOwnerTypeArgs(recvTy: TypeId, ownerDef: DefId): Vector[TypeId] {
+        var sd = _db.types.get(_db.types.stripRef(recvTy))
+        if sd.kind != TypeKind.Nominal { return Vector[TypeId]() }
+        var curDef = sd.defId
+        var curArgs = fillDefaultTypeArgs(curDef, &sd.elems)
+        if ownerDef == NO_DEF { return &&curArgs }
+        var depth = 0.u32
+        while curDef != NO_DEF && depth < 16 {
+            if curDef == ownerDef { return &&curArgs }
+            depth += 1
+            var tdOpt = lookupTypeDefSig(curDef)
+            if !tdOpt || (*tdOpt).baseType == NO_TYPE { break }
+            var subBase = _db.types.substitute((*tdOpt).baseType, curDef, &curArgs)
+            var bd = _db.types.get(subBase)
+            if bd.kind != TypeKind.Nominal { break }
+            curDef = bd.defId
+            curArgs = fillDefaultTypeArgs(curDef, &bd.elems)
+        }
+        return &&curArgs
+    }
+
+    func sameCxyType(a: TypeId, b: TypeId): bool {
+        if a == b { return true }
+        var da = _db.types.get(a)
+        var db = _db.types.get(b)
+        if da.kind != TypeKind.Nominal || db.kind != TypeKind.Nominal || da.defId != db.defId {
+            return false
+        }
+        var ea = fillDefaultTypeArgs(da.defId, &da.elems)
+        var eb = fillDefaultTypeArgs(db.defId, &db.elems)
+        if ea.size() != eb.size() { return false }
+        var i = 0.u64
+        while i < ea.size() {
+            if !sameCxyType(ea.[<i32>i], eb.[<i32>i]) { return false }
+            i += 1
+        }
+        return true
+    }
+
+    func findMethodOnDef(defId: DefId, methodName: strview, zeroArgOnly: bool = false): DefId {
+        var nm = _db.names.intern(methodName)
+        var cur = defId
+        var depth = 0.u32
+        while cur != NO_DEF && depth < 16 {
+            depth += 1
+            var info = _db.defs.info(cur)
+            if !info { break }
+            var sigs = _db.signatures((*info).file) catch ModuleSignatures((*info).file)
+            var tdOpt = sigs.getTypeDef(cur)
+            if !tdOpt { break }
+            for (const mDef, _: (*tdOpt).methods) {
+                var mInfo = _db.defs.info(mDef)
+                if mInfo && (*mInfo).name == nm {
+                    if !zeroArgOnly { return mDef }
+                    var fs = sigs.getFunc(mDef)
+                    if fs && (*fs).params.empty() { return mDef }
+                }
+            }
+            cur = baseClassDefOf(&(*tdOpt))
+        }
+        return NO_DEF
+    }
+
+    // ---- Shared runtime extern declarations & class allocation
+
+    func ensurePrintf(): IrFuncId {
+        if _printfId != NO_IR_ID { return _printfId }
+        var id = _mod.addFunction(strview("printf"), _mod.types.tI32)
+        var fn = _mod.getFunction(id)
+        fn.isExtern = true
+        fn.isVariadic = true
+        fn.addParam(strview("fmt"), _mod.types.tCString)
+        _printfId = id
+        return id
+    }
+
+    func ensureAssertFn(): IrFuncId {
+        if _assertId != NO_IR_ID { return _assertId }
+        var id = _mod.addFunction(strview("__cxy_assert"), _mod.types.tVoid)
+        var fn = _mod.getFunction(id)
+        fn.isExtern = true
+        fn.addParam(strview("cond"), _mod.types.tBool)
+        fn.addParam(strview("file"), _mod.types.tCString)
+        fn.addParam(strview("line"), _mod.types.tU64)
+        fn.addParam(strview("col"), _mod.types.tU64)
+        _assertId = id
+        return id
+    }
+
+    func ensureSnprintfFn(): IrFuncId {
+        if _snprintfId != NO_IR_ID { return _snprintfId }
+        var existing = _mod.findFunction(strview("snprintf"))
+        if existing { _snprintfId = *existing; return *existing }
+        var id = _mod.addFunction(strview("snprintf"), _mod.types.tI32)
+        var fn = _mod.getFunction(id)
+        fn.isExtern = true
+        fn.isVariadic = true
+        fn.addParam(strview("str"), _mod.types.tCString)
+        fn.addParam(strview("size"), _mod.types.tU64)
+        fn.addParam(strview("fmt"), _mod.types.tCString)
+        _snprintfId = id
+        return id
+    }
+
+    func ensureStrlenFn(): IrFuncId {
+        if _strlenId != NO_IR_ID { return _strlenId }
+        var existing = _mod.findFunction(strview("strlen"))
+        if existing { _strlenId = *existing; return *existing }
+        var id = _mod.addFunction(strview("strlen"), _mod.types.tU64)
+        var fn = _mod.getFunction(id)
+        fn.isExtern = true
+        fn.addParam(strview("s"), _mod.types.tCString)
+        _strlenId = id
+        return id
+    }
+
+    // Allocates a class instance on the heap, attaches its vtable, and optionally runs field default-init.
+    func allocClassInstance(
+        defId: DefId,
+        typeArgs: &const Vector[TypeId],
+        clsIr: IrTypeId,
+        runDefaultsInit: bool = true
+    ): IrVarId {
+        var elemIr = _mod.types.get(clsIr).inner
+        var objVar = b.initTemp(clsIr, b.fn.emitExpr(IrExpr{tag: IrExprTag.Malloc, typeId: clsIr, elemType: elemIr}))
+        var vtS = _vtableTypeByAgg.[elemIr]
+        var vtG = _vtableGlobalByAgg.[elemIr]
+        if vtS && vtG {
+            var vtPtr = _mod.types.pointer(*vtS)
+            b.assign(
+                b.member(b.varRef(objVar, clsIr), strview("__vptr"), vtPtr, 0),
+                b.addrOf(b.globalRef(*vtG, *vtS), vtPtr)
+            )
+        }
+        if runDefaultsInit {
+            var dInit = ensureDefaultsInitHook(defId, typeArgs, elemIr, true)
+            if dInit != NO_IR_ID {
+                b.eval(b.call1(dInit, b.varRef(objVar, clsIr), _mod.types.tVoid))
+            }
+        }
+        return objVar
+    }
+}

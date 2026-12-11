@@ -27,6 +27,7 @@ import { BodyResult, BodyChecker } from "../sema/bodies.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
 import { CToolchainConfig } from "../cimport/config.cxy"
 import { resolveCHeaderPath, importCHeaderFile } from "../cimport/cimport.cxy"
+import { embeddedBuiltinsSource } from "../runtime/embedded.cxy"
 
 const Q_FILE: u16 = 1
 const Q_CONFIG: u16 = 2
@@ -58,6 +59,8 @@ pub class CompilerDb {
     _cHeaderConfigHash = HashMap[FileId, u64]();
     _cExportsCache = HashMap[FileId, ModuleExports]();
     _cSigsCache = HashMap[FileId, ModuleSignatures]();
+    - _builtinsFile: FileId = NO_FILE;
+    - _withoutBuiltins: bool = false;
 
     func `init`() {
         #if (defined MACOS) {
@@ -76,6 +79,7 @@ pub class CompilerDb {
             defines.insert(names.intern(strview("__x86_64")), true)
             defines.insert(names.intern(strview("__x86_64__")), true)
         }
+        ensureBuiltinsFile()
     }
 
     // ---- inputs / config
@@ -84,9 +88,26 @@ pub class CompilerDb {
         vfs.setStdlibDir(rt, dir)
     }
 
+    func ensureBuiltinsFile(): FileId {
+        if _builtinsFile != NO_FILE { return _builtinsFile }
+        _builtinsFile = vfs.setFileText(
+            rt, strview("__builtins.cxy"), String(embeddedBuiltinsSource()), Durability.High
+        )
+        return _builtinsFile
+    }
+
     func setPackagesDir(dir: strview): void {
         vfs.setPackagesDir(rt, dir)
     }
+
+    func setWithoutBuiltins(disable: bool): void {
+        if _withoutBuiltins != disable {
+            _withoutBuiltins = disable
+            rt.bumpRevision(Durability.High)
+        }
+    }
+
+    @inline const func withoutBuiltins(): bool => _withoutBuiltins
 
     func setCToolchainConfig(cfg: CToolchainConfig): void {
         cConfig = cfg
@@ -511,12 +532,11 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
     var it = db.items(file)
     var sc = ModuleScope(file)
 
-    // 0. Implicit builtins (runtime/builtins.cxy and coro override builtins)
-    if !db.vfs.stdlibDir().empty() {
-        var bPath = joinPath(db.vfs.stdlibDir(), strview("runtime/builtins.cxy"))
-        var bOpt = db.vfs.hasFileOnDiskOrVfs(bPath.view())
-        if bOpt && *bOpt != file {
-            var bexOpt = tryExports(db, *bOpt)
+    // 0. Implicit builtins (embedded `__builtins.cxy`, matching stage 0, plus coro overrides)
+    if !db.withoutBuiltins() {
+        var bFid = db.ensureBuiltinsFile()
+        if bFid != file {
+            var bexOpt = tryExports(db, bFid)
             if bexOpt {
                 var bex = *bexOpt
                 for (const k, b: bex.bindings) {
@@ -524,6 +544,8 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
                 }
             }
         }
+    }
+    if !db.vfs.stdlibDir().empty() {
         var cPath = joinPath(db.vfs.stdlibDir(), strview("stdlib/coro.cxy"))
         var cOpt = db.vfs.hasFileOnDiskOrVfs(cPath.view())
         if cOpt && *cOpt != file {
@@ -716,6 +738,10 @@ class DbBodyEnv {
         if al { return (*al).target }
         return null
     }
+    func getInferredRet(defId: DefId): TypeId {
+        var res = _db.body(defId) catch { return _db.types.tAuto }
+        return res.inferredRet != NO_TYPE ? res.inferredRet : _db.types.tAuto
+    }
     func defFile(defId: DefId): FileId {
         var info = _db.defs.info(defId)
         if info { return (*info).file }
@@ -739,6 +765,12 @@ func computeBody(db: &CompilerDb, fnDefId: u32): !BodyResult {
     var checker = BodyChecker[DbBodyEnv](
         file, tree, it, spans, db.names, db.defs, db.types, sc, sigs, &&env, fnDefId, &&definesCopy
     )
+    if (*infoOpt).kind == DefKind.Var {
+        return checker.checkVarInit(fnDefId)
+    }
+    if (*infoOpt).kind == DefKind.Struct || (*infoOpt).kind == DefKind.Class || (*infoOpt).kind == DefKind.Exception {
+        return checker.checkTypeFields(fnDefId)
+    }
     return checker.checkFunc(fnDefId)
 }
 
@@ -767,19 +799,20 @@ test "CompilerDb early cutoff on body edit and lazy import namespace" {
         Durability.Low
     )
 
-    // Query scope(app): parses app and lib, builds exports(lib) and scope(app)
+    // Query scope(app): parses app, lib, and embedded __builtins.cxy once
     var sc = db.scope(appId) catch { ok!(false); return }
     var wBind = sc.get(db.names.intern(strview("Widget")))
     ok!(wBind && (*wBind).file == libId && (*wBind).defKind == DefKind.Struct)
-    ok!(db.parseCount() == 2)
-    ok!(db.exportsCount() == 1)
+    ok!(!!sc.get(db.names.intern(strview("String"))))
+    ok!(db.parseCount() == 3)
+    ok!(db.exportsCount() == 2)
     ok!(db.scopeCount() == 1)
 
     // Opening ns.cxy with `import "./unused_heavy.cxy" as uh` does NOT parse unused_heavy.cxy
     var scNs = db.scope(nsId) catch { ok!(false); return }
     var uhNs = scNs.getNamespace(db.names.intern(strview("uh")))
     ok!(uhNs && *uhNs == heavyId)
-    ok!(db.parseCount() == 3) // only ns.cxy was parsed, not unused_heavy.cxy
+    ok!(db.parseCount() == 4) // only ns.cxy was parsed, not unused_heavy.cxy
 
     // Body-only edit in lib.cxy: parse(lib) and items(lib) recompute,
     // early cutoff keeps exports(lib) and scope(app) cached!
@@ -790,9 +823,9 @@ test "CompilerDb early cutoff on body edit and lazy import namespace" {
     )
     var sc2 = db.scope(appId) catch { ok!(false); return }
     ok!(sc2.get(db.names.intern(strview("Widget"))))
-    ok!(db.parseCount() == 4)   // lib reparsed
-    ok!(db.itemsCount() == 4)   // items(lib) recomputed, same hash -> early cutoff!
-    ok!(db.exportsCount() == 1) // exports(lib) NOT recomputed
+    ok!(db.parseCount() == 5)   // lib reparsed
+    ok!(db.itemsCount() == 5)   // items(lib) recomputed, same hash -> early cutoff!
+    ok!(db.exportsCount() == 2) // exports(lib) NOT recomputed
     ok!(db.scopeCount() == 2)   // scope(app) NOT recomputed
 }
 

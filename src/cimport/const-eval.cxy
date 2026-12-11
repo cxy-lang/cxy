@@ -1,0 +1,350 @@
+module c_const_eval
+
+// Shared C token model and constant integer expression evaluator used by both
+// the C preprocessor (`#if`/`#elif`) and the C declaration parser (enums, bitfields,
+// array bounds, and macro constants).
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap, HashSet } from "stdlib/hash.cxy"
+import { parseCInt, parseCharLiteral } from "../base/strings.cxy"
+
+pub enum CTokKind : u8 {
+    Ident,
+    Number,
+    StringLit,
+    CharLit,
+    HeaderName,
+    Punct,
+    Eof
+}
+
+pub struct CToken {
+    kind: CTokKind = CTokKind.Eof
+    text: String = String("")
+    line: u32 = 1
+    fileId: u32 = 0
+    atLineStart: bool = false
+    spaceBefore: bool = false
+    // Optional macro hide-set marker for simple recursion avoidance
+    hideName: String = String("")
+
+    const func copyTok(): CToken {
+        return CToken{
+            kind: kind,
+            text: String(text.view()),
+            line: line,
+            fileId: fileId,
+            atLineStart: atLineStart,
+            spaceBefore: spaceBefore,
+            hideName: String(hideName.view())
+        }
+    }
+}
+
+func makeCastKeywords(): HashSet[strview] {
+    var s = HashSet[strview]()
+    s.insert(strview("int"))
+    s.insert(strview("unsigned"))
+    s.insert(strview("signed"))
+    s.insert(strview("long"))
+    s.insert(strview("short"))
+    s.insert(strview("char"))
+    s.insert(strview("uint8_t"))
+    s.insert(strview("uint16_t"))
+    s.insert(strview("uint32_t"))
+    s.insert(strview("uint64_t"))
+    s.insert(strview("int8_t"))
+    s.insert(strview("int16_t"))
+    s.insert(strview("int32_t"))
+    s.insert(strview("int64_t"))
+    s.insert(strview("size_t"))
+    return &&s
+}
+
+var CAST_KEYWORDS = makeCastKeywords()
+
+pub func isFloatTok(raw: strview): bool {
+    if raw.size() >= 2 && raw.[0] == '0' && (raw.[1] == 'x' || raw.[1] == 'X') {
+        for (const c, _: raw) {
+            if c == '.' || c == 'p' || c == 'P' { return true }
+        }
+        return false
+    }
+    for (const c, _: raw) {
+        if c == '.' || c == 'e' || c == 'E' || c == 'f' || c == 'F' { return true }
+    }
+    return false
+}
+
+pub class CConstExprEval {
+    _toks: Vector[CToken];
+    _pos: u64 = 0;
+    _ppMode: bool = false;
+    ok: bool = true;
+
+    func `init`(toks: Vector[CToken]) {
+        _toks = &&toks
+    }
+
+    // Preprocessor `#if` mode: unexpanded identifiers evaluate to 0 (`true` -> 1).
+    func evalPp(): i64 {
+        if _toks.empty() { return 0 }
+        _ppMode = true
+        var empty = HashMap[String, i64]()
+        return evalTernary(&empty)
+    }
+
+    // Declaration/macro-constant mode: resolves known constants, skips C casts,
+    // and sets `ok = false` on unknown identifiers, floats, div-by-zero, or trailing tokens.
+    func evalConst(consts: &const HashMap[String, i64]): i64 {
+        if _toks.empty() { ok = false; return 0 }
+        _ppMode = false
+        var v = evalTernary(consts)
+        if _pos < _toks.size() { ok = false }
+        return v
+    }
+
+    @private
+    func peek(): strview {
+        if _pos >= _toks.size() { return strview("") }
+        return _toks.[<i32>_pos].text.view()
+    }
+
+    @private
+    func matchTok(s: strview): bool {
+        if peek() == s {
+            _pos += 1
+            return true
+        }
+        return false
+    }
+
+    @private
+    func skipBalancedParens(): void {
+        var depth = 1.u32
+        while _pos < _toks.size() && depth > 0 {
+            var p = peek()
+            if p == strview("(") { depth += 1 }
+            else if p == strview(")") { depth -= 1 }
+            _pos += 1
+        }
+    }
+
+    @private
+    func evalTernary(consts: &const HashMap[String, i64]): i64 {
+        var c = evalLOr(consts)
+        if matchTok(strview("?")) {
+            var t = evalTernary(consts)
+            if !matchTok(strview(":")) && !_ppMode { ok = false; return 0 }
+            var e = evalTernary(consts)
+            return c != 0 ? t : e
+        }
+        return c
+    }
+
+    @private
+    func evalLOr(consts: &const HashMap[String, i64]): i64 {
+        var v = evalLAnd(consts)
+        while matchTok(strview("||")) {
+            var r = evalLAnd(consts)
+            v = (v != 0 || r != 0) ? 1 : 0
+        }
+        return v
+    }
+
+    @private
+    func evalLAnd(consts: &const HashMap[String, i64]): i64 {
+        var v = evalBOr(consts)
+        while matchTok(strview("&&")) {
+            var r = evalBOr(consts)
+            v = (v != 0 && r != 0) ? 1 : 0
+        }
+        return v
+    }
+
+    @private
+    func evalBOr(consts: &const HashMap[String, i64]): i64 {
+        var v = evalBXor(consts)
+        while matchTok(strview("|")) { v = v | evalBXor(consts) }
+        return v
+    }
+
+    @private
+    func evalBXor(consts: &const HashMap[String, i64]): i64 {
+        var v = evalBAnd(consts)
+        while matchTok(strview("^")) { v = v ^ evalBAnd(consts) }
+        return v
+    }
+
+    @private
+    func evalBAnd(consts: &const HashMap[String, i64]): i64 {
+        var v = evalEq(consts)
+        while matchTok(strview("&")) { v = v & evalEq(consts) }
+        return v
+    }
+
+    @private
+    func evalEq(consts: &const HashMap[String, i64]): i64 {
+        var v = evalRel(consts)
+        while true {
+            if matchTok(strview("==")) { v = (v == evalRel(consts)) ? 1 : 0 }
+            else if matchTok(strview("!=")) { v = (v != evalRel(consts)) ? 1 : 0 }
+            else { break }
+        }
+        return v
+    }
+
+    @private
+    func evalRel(consts: &const HashMap[String, i64]): i64 {
+        var v = evalShift(consts)
+        while true {
+            if matchTok(strview("<")) { v = (v < evalShift(consts)) ? 1 : 0 }
+            else if matchTok(strview("<=")) { v = (v <= evalShift(consts)) ? 1 : 0 }
+            else if matchTok(strview(">")) { v = (v > evalShift(consts)) ? 1 : 0 }
+            else if matchTok(strview(">=")) { v = (v >= evalShift(consts)) ? 1 : 0 }
+            else { break }
+        }
+        return v
+    }
+
+    @private
+    func evalShift(consts: &const HashMap[String, i64]): i64 {
+        var v = evalAdd(consts)
+        while true {
+            if matchTok(strview("<<")) { v = v << evalAdd(consts) }
+            else if matchTok(strview(">>")) { v = v >> evalAdd(consts) }
+            else { break }
+        }
+        return v
+    }
+
+    @private
+    func evalAdd(consts: &const HashMap[String, i64]): i64 {
+        var v = evalMul(consts)
+        while true {
+            if matchTok(strview("+")) { v = v + evalMul(consts) }
+            else if matchTok(strview("-")) { v = v - evalMul(consts) }
+            else { break }
+        }
+        return v
+    }
+
+    @private
+    func evalMul(consts: &const HashMap[String, i64]): i64 {
+        var v = evalUnary(consts)
+        while true {
+            if matchTok(strview("*")) {
+                v = v * evalUnary(consts)
+            } else if matchTok(strview("/")) {
+                var r = evalUnary(consts)
+                if r == 0 {
+                    if !_ppMode { ok = false; return 0 }
+                    v = 0
+                } else {
+                    v = v / r
+                }
+            } else if matchTok(strview("%")) {
+                var r = evalUnary(consts)
+                if r == 0 {
+                    if !_ppMode { ok = false; return 0 }
+                    v = 0
+                } else {
+                    v = v % r
+                }
+            } else {
+                break
+            }
+        }
+        return v
+    }
+
+    @private
+    func evalUnary(consts: &const HashMap[String, i64]): i64 {
+        if matchTok(strview("!")) { return evalUnary(consts) == 0 ? 1 : 0 }
+        if matchTok(strview("~")) { return ~evalUnary(consts) }
+        if matchTok(strview("-")) { return -evalUnary(consts) }
+        if matchTok(strview("+")) { return evalUnary(consts) }
+        return evalPrimary(consts)
+    }
+
+    @private
+    func evalPrimary(consts: &const HashMap[String, i64]): i64 {
+        if matchTok(strview("(")) {
+            if !_ppMode && _pos < _toks.size() && CAST_KEYWORDS.contains(peek()) {
+                skipBalancedParens()
+                return evalUnary(consts)
+            }
+            var v = evalTernary(consts)
+            if !matchTok(strview(")")) && !_ppMode { ok = false }
+            return v
+        }
+        if _pos >= _toks.size() {
+            if !_ppMode { ok = false }
+            return 0
+        }
+        var tok = _toks.[<i32>_pos].copyTok()
+        _pos += 1
+        if tok.kind == CTokKind.Number {
+            if !_ppMode && isFloatTok(tok.text.view()) {
+                ok = false
+                return 0
+            }
+            return parseCInt(tok.text.view())
+        }
+        if tok.kind == CTokKind.CharLit {
+            return <i64>parseCharLiteral(tok.text.view())
+        }
+        if tok.kind == CTokKind.Ident {
+            if _ppMode {
+                if tok.text.view() == strview("true") { return 1 }
+                if peek() == strview("(") {
+                    _pos += 1
+                    skipBalancedParens()
+                }
+                return 0
+            }
+            var found = consts.[tok.text]
+            if found { return *found }
+        }
+        if !_ppMode { ok = false }
+        return 0
+    }
+}
+
+// ====================================================================== tests
+
+func mkTok(kind: CTokKind, text: strview): CToken =>
+    CToken{kind: kind, text: String(text)}
+
+test "CConstExprEval handles preprocessor and constant expressions" {
+    // (1 << 4) | 3 == 19
+    var toks = Vector[CToken]()
+    toks.push(mkTok(CTokKind.Punct, strview("(")))
+    toks.push(mkTok(CTokKind.Number, strview("1")))
+    toks.push(mkTok(CTokKind.Punct, strview("<<")))
+    toks.push(mkTok(CTokKind.Number, strview("4")))
+    toks.push(mkTok(CTokKind.Punct, strview(")")))
+    toks.push(mkTok(CTokKind.Punct, strview("|")))
+    toks.push(mkTok(CTokKind.Number, strview("3")))
+    var ev1 = CConstExprEval(&&toks)
+    ok!(ev1.evalPp() == 19)
+
+    // (uint32_t)FOO + 2 == 42
+    var toks2 = Vector[CToken]()
+    toks2.push(mkTok(CTokKind.Punct, strview("(")))
+    toks2.push(mkTok(CTokKind.Ident, strview("uint32_t")))
+    toks2.push(mkTok(CTokKind.Punct, strview(")")))
+    toks2.push(mkTok(CTokKind.Ident, strview("FOO")))
+    toks2.push(mkTok(CTokKind.Punct, strview("+")))
+    toks2.push(mkTok(CTokKind.Number, strview("2")))
+    var consts = HashMap[String, i64]()
+    consts.insert(String("FOO"), 40)
+    var ev2 = CConstExprEval(&&toks2)
+    ok!(ev2.evalConst(&consts) == 42 && ev2.ok)
+
+    // Unknown identifier fails in const mode, evaluates to 0 in pp mode
+    var toks3 = Vector[CToken]()
+    toks3.push(mkTok(CTokKind.Ident, strview("UNKNOWN")))
+    var ev3 = CConstExprEval(&&toks3)
+    ok!(ev3.evalConst(&consts) == 0 && !ev3.ok)
+}

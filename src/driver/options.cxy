@@ -1,0 +1,318 @@
+module driver_options
+
+// Stage-0-aligned compiler driver options (`cxy` global & build/dev flags).
+// Registers persistent CLI flags on `Command`, extracts `DriverOptions`, and
+// configures `CompilerDb` and C-compiler invocations consistently.
+
+import { Vector } from "stdlib/vector.cxy"
+import { Command, Flag, FlagValues } from "stdlib/args.cxy"
+import "stdlib.h" as clib
+import { parseEnum, parseEnumOr } from "../base/enum.cxy"
+import { joinPath } from "../engine/vfs.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { CCompileOptions } from "../codegen/c.cxy"
+
+pub enum OptLevel : u8 {
+    @str("0") O0,
+    @str("d") Od,
+    @str("1") O1,
+    @str("2") O2,
+    @str("3") O3,
+    @str("s") Os
+}
+
+pub func optLevelCFlag(level: OptLevel): strview {
+    switch (level) {
+        case OptLevel.O0, OptLevel.Od => return strview("-O0")
+        case OptLevel.O1 => return strview("-O1")
+        case OptLevel.O2 => return strview("-O2")
+        case OptLevel.O3 => return strview("-O3")
+        case OptLevel.Os => return strview("-Os")
+    }
+    return strview("-O0")
+}
+
+pub enum DumpStatsMode : u8 {
+    @str("NONE") None,
+    @str("SUMMARY") Summary,
+    @str("FULL") Full
+}
+
+pub enum CompileStage : u8 {
+    Lex,
+    Parse,
+    Check,
+    Lower,
+    Codegen,
+    Compile
+}
+
+pub enum DumpMode : u8 {
+    @str("NONE") None,
+    @str("TREE") Tree,
+    @str("SEXP") Sexp,
+    @str("IR") Ir
+}
+
+pub func resolveStdlibDir(flagVal: strview): String {
+    if !flagVal.empty() { return String(flagVal) }
+    var envStd = clib.getenv("CXY_STDLIB_DIR" !: ^const char)
+    if envStd != null {
+        var sv = strview(envStd !: string)
+        if !sv.empty() { return String(sv) }
+    }
+    var rootPtr = clib.getenv("CXY_ROOT" !: ^const char)
+    if rootPtr != null {
+        var rootView = strview(rootPtr !: string)
+        if !rootView.empty() {
+            return joinPath(rootView, strview("lib/cxy/std"))
+        }
+    }
+    return String("")
+}
+
+pub func resolveMemoryTraceLibDir(): String {
+    var envDir = clib.getenv("CXY_MEMORY_TRACE_LIB_DIR" !: ^const char)
+    if envDir != null {
+        var sv = strview(envDir !: string)
+        if !sv.empty() { return String(sv) }
+    }
+    var rootPtr = clib.getenv("CXY_ROOT" !: ^const char)
+    if rootPtr != null {
+        var rootView = strview(rootPtr !: string)
+        if !rootView.empty() {
+            return joinPath(rootView, strview("lib"))
+        }
+    }
+    return String("")
+}
+
+pub struct DriverOptions {
+    stdlibDir: String = String("")
+    depsDir: String = String(".cxy/packages")
+    pluginsDir: String = String("./plugins")
+    maxErrors: i64 = 10
+    warnings: String = String("")
+    warningsAll: bool = false
+    warningAsError: String = String("")
+    noColor: bool = false
+    noProgress: bool = false
+    withoutBuiltins: bool = false
+    withoutMm: bool = false
+    noPie: bool = false
+    debug: bool = false
+    memoryTrace: bool = false
+    optLevel: OptLevel = OptLevel.Od
+    dumpStats: DumpStatsMode = DumpStatsMode.Summary
+
+    defines: Vector[String] = Vector[String]()
+    cflags: Vector[String] = Vector[String]()
+    cDefines: Vector[String] = Vector[String]()
+    cHeaderDirs: Vector[String] = Vector[String]()
+    cLibDirs: Vector[String] = Vector[String]()
+    cLibs: Vector[String] = Vector[String]()
+
+    func applyToDb(db: &CompilerDb): void {
+        if !stdlibDir.empty() { db.setStdlibDir(stdlibDir.view()) }
+        if !depsDir.empty() { db.setPackagesDir(depsDir.view()) }
+        if withoutBuiltins { db.setWithoutBuiltins(true) }
+
+        for (const def, _: defines) {
+            var dv = def.view()
+            var eqOpt = dv.indexOf('=')
+            var nm = eqOpt ? dv.substr(0, <i64>(*eqOpt)) : dv
+            if !nm.empty() {
+                db.defines.insert(db.names.intern(nm), true)
+            }
+        }
+        if memoryTrace {
+            db.defines.insert(db.names.intern(strview("TRACE_MEMORY")), true)
+        }
+
+        var cChanged = false
+        for (const cf, _: cflags) {
+            db.cConfig.addCFlag(cf.view())
+            cChanged = true
+        }
+        for (const hd, _: cHeaderDirs) {
+            db.cConfig.addIncludeDir(hd.view())
+            cChanged = true
+        }
+        for (const cd, _: cDefines) {
+            var cv = cd.view()
+            var eqOpt = cv.indexOf('=')
+            if eqOpt {
+                var k = cv.substr(0, <i64>(*eqOpt))
+                var v = cv.substr(*eqOpt + 1, <i64>(cv.size() - *eqOpt - 1))
+                db.cConfig.addDefine(k, v)
+            } else {
+                db.cConfig.addDefine(cv, strview("1"))
+            }
+            cChanged = true
+        }
+        if cChanged {
+            db.cConfig.computeHash()
+        }
+    }
+
+    const func toCCompileOptions(): CCompileOptions {
+        var opts = CCompileOptions{
+            optFlag: String(optLevelCFlag(optLevel)),
+            debug: debug || memoryTrace,
+            noPie: noPie,
+            withoutMm: withoutMm,
+            memoryTrace: memoryTrace
+        }
+        for (const cf, _: cflags) { opts.cflags.push(String(cf.view())) }
+        for (const cd, _: cDefines) { opts.cDefines.push(String(cd.view())) }
+        for (const hd, _: cHeaderDirs) { opts.cHeaderDirs.push(String(hd.view())) }
+        for (const ld, _: cLibDirs) { opts.cLibDirs.push(String(ld.view())) }
+        for (const l, _: cLibs) { opts.cLibs.push(String(l.view())) }
+        if memoryTrace {
+            var traceDir = resolveMemoryTraceLibDir()
+            if !traceDir.empty() {
+                opts.cLibDirs.push(&&traceDir)
+            }
+            opts.cLibs.push(String("cxy-trace"))
+        }
+        return &&opts
+    }
+}
+
+func addListFlag(root: &Command, name: strview, shorthand: char, usage: strview): void {
+    var fl = shorthand != '\0' ? Flag(name, shorthand, usage, "".s) : Flag(name, usage, "".s)
+    fl.defaultValue = Vector[strview]()
+    fl.multiple = true
+    root.addPersistentFlag(&&fl) catch discard
+}
+
+// Register all stage-0-aligned global persistent flags on `root`.
+pub func registerGlobalFlags(root: &Command): void {
+    var stdlibFlag = Flag("stdlib", 's', "Root directory where Cxy standard library is installed", "".s, "CXY_STDLIB_DIR".s)
+    root.addPersistentFlag(&&stdlibFlag) catch discard
+
+    var depsFlag = Flag("deps-dir", "Directory containing installed package dependencies", ".cxy/packages".s)
+    root.addPersistentFlag(&&depsFlag) catch discard
+
+    var pluginsFlag = Flag("plugins-dir", "Directory where compiler plugins are installed", "./plugins".s)
+    root.addPersistentFlag(&&pluginsFlag) catch discard
+
+    var maxErrFlag = Flag("max-errors", "Maximum number of errors before aborting", 10.i64)
+    root.addPersistentFlag(&&maxErrFlag) catch discard
+
+    var optFlag = Flag("optimization", 'O', "Code optimization level ('0', 'd', '1', '2', '3', 's')", "d".s)
+    root.addPersistentFlag(&&optFlag) catch discard
+
+    var dbgFlag = Flag("debug", 'g', "Produce debug information for the program", false)
+    root.addPersistentFlag(&&dbgFlag) catch discard
+
+    var noPieFlag = Flag("no-pie", "Disable position independent executable", false)
+    root.addPersistentFlag(&&noPieFlag) catch discard
+
+    var noBuiltinsFlag = Flag("without-builtins", "Disable loading implicit builtins", false)
+    root.addPersistentFlag(&&noBuiltinsFlag) catch discard
+
+    var noMmFlag = Flag("without-mm", "Compile program without builtin RC memory manager", false)
+    root.addPersistentFlag(&&noMmFlag) catch discard
+
+    var memTraceFlag = Flag("memory-trace", "Build with memory tracing (implies --debug, defines TRACE_MEMORY)", false)
+    root.addPersistentFlag(&&memTraceFlag) catch discard
+
+    var noColorFlag = Flag("no-color", "Disable colored diagnostic output", false)
+    root.addPersistentFlag(&&noColorFlag) catch discard
+
+    var noProgFlag = Flag("no-progress", "Do not print progress messages during compilation", false)
+    root.addPersistentFlag(&&noProgFlag) catch discard
+
+    var warnFlag = Flag("warnings", "Enable/disable compiler warnings (e.g. '~Warn1|Warn2')", "".s)
+    root.addPersistentFlag(&&warnFlag) catch discard
+
+    var warnAllFlag = Flag("warnings-all", "Enable all compiler warnings", false)
+    root.addPersistentFlag(&&warnAllFlag) catch discard
+
+    var werrFlag = Flag("warning-as-error", "Treat listed warnings as errors", "".s)
+    root.addPersistentFlag(&&werrFlag) catch discard
+
+    var statsFlag = Flag("dump-stats", "Dump compilation statistics (NONE|SUMMARY|FULL)", "NONE".s)
+    root.addPersistentFlag(&&statsFlag) catch discard
+
+    addListFlag(root, "define".s, 'D', "Add a compiler definition (e.g. -DDISABLE_ASSERT)")
+    addListFlag(root, "cflags".s, '\0', "Extra C compiler flags passed to cc")
+    addListFlag(root, "c-define".s, '\0', "C preprocessor definition for C importer and cc")
+    addListFlag(root, "c-header-dir".s, '\0', "Directory to search for C header files")
+    addListFlag(root, "c-lib-dir".s, '\0', "Directory to search for C libraries")
+    addListFlag(root, "c-lib".s, '\0', "C library to link against")
+}
+
+func copyFlagList(fv: &FlagValues, name: strview): Vector[String] {
+    var out = Vector[String]()
+    var items = fv.getList(name)
+    if items == null { return &&out }
+    for (const s, _: items) {
+        if !s.empty() { out.push(String(s)) }
+    }
+    return &&out
+}
+
+pub func extractDriverOptions(fv: &FlagValues): DriverOptions {
+    var opts = DriverOptions{}
+    opts.stdlibDir = resolveStdlibDir(fv.getString("stdlib".s))
+    opts.depsDir = String(fv.getString("deps-dir".s))
+    opts.pluginsDir = String(fv.getString("plugins-dir".s))
+    opts.maxErrors = fv.getInt("max-errors".s)
+    if opts.maxErrors <= 0 { opts.maxErrors = 10 }
+    opts.warnings = String(fv.getString("warnings".s))
+    opts.warningsAll = fv.getBool("warnings-all".s)
+    opts.warningAsError = String(fv.getString("warning-as-error".s))
+    opts.noColor = fv.getBool("no-color".s)
+    opts.noProgress = fv.getBool("no-progress".s)
+    opts.withoutBuiltins = fv.getBool("without-builtins".s)
+    opts.withoutMm = fv.getBool("without-mm".s)
+    opts.noPie = fv.getBool("no-pie".s)
+    opts.memoryTrace = fv.getBool("memory-trace".s)
+    opts.debug = fv.getBool("debug".s) || opts.memoryTrace
+    opts.optLevel = parseEnumOr[OptLevel](fv.getString("optimization".s), OptLevel.Od)
+    opts.dumpStats = parseEnumOr[DumpStatsMode](fv.getString("dump-stats".s), DumpStatsMode.None)
+
+    opts.defines = copyFlagList(fv, "define".s)
+    opts.cflags = copyFlagList(fv, "cflags".s)
+    opts.cDefines = copyFlagList(fv, "c-define".s)
+    opts.cHeaderDirs = copyFlagList(fv, "c-header-dir".s)
+    opts.cLibDirs = copyFlagList(fv, "c-lib-dir".s)
+    opts.cLibs = copyFlagList(fv, "c-lib".s)
+    return &&opts
+}
+
+test "DriverOptions maps optimization levels and defines cleanly" {
+    ok!(optLevelCFlag(parseEnumOr[OptLevel](strview("0"), OptLevel.Od)) == strview("-O0"))
+    ok!(optLevelCFlag(parseEnumOr[OptLevel](strview("d"), OptLevel.Od)) == strview("-O0"))
+    ok!(optLevelCFlag(parseEnumOr[OptLevel](strview("2"), OptLevel.Od)) == strview("-O2"))
+    ok!(optLevelCFlag(parseEnumOr[OptLevel](strview("3"), OptLevel.Od)) == strview("-O3"))
+    ok!(optLevelCFlag(parseEnumOr[OptLevel](strview("s"), OptLevel.Od)) == strview("-Os"))
+    ok!(parseEnumOr[DumpStatsMode](strview("FULL"), DumpStatsMode.None) == DumpStatsMode.Full)
+    ok!(parseEnumOr[DumpStatsMode](strview("NONE"), DumpStatsMode.Summary) == DumpStatsMode.None)
+    ok!(parseEnumOr[CompileStage](strview("Lex"), CompileStage.Compile) == CompileStage.Lex)
+    ok!(parseEnumOr[CompileStage](strview("Check"), CompileStage.Compile) == CompileStage.Check)
+    ok!(parseEnumOr[CompileStage](strview("Lower"), CompileStage.Compile) == CompileStage.Lower)
+    ok!(parseEnumOr[CompileStage](strview("Codegen"), CompileStage.Compile) == CompileStage.Codegen)
+    ok!(parseEnumOr[DumpMode](strview("TREE"), DumpMode.None) == DumpMode.Tree)
+    ok!(parseEnumOr[DumpMode](strview("SEXP"), DumpMode.None) == DumpMode.Sexp)
+    ok!(parseEnumOr[DumpMode](strview("IR"), DumpMode.None) == DumpMode.Ir)
+
+    var opts = DriverOptions{optLevel: OptLevel.O2, debug: true, noPie: true}
+    opts.defines.push(String("MY_FLAG=1"))
+    opts.cDefines.push(String("FOO=42"))
+    opts.cHeaderDirs.push(String("/tmp/inc"))
+    opts.cLibs.push(String("m"))
+
+    var db = CompilerDb()
+    opts.applyToDb(&db)
+    ok!(!!db.defines.[db.names.intern(strview("MY_FLAG"))])
+    ok!(db.cConfig.includeDirs.size() == 1)
+    ok!(db.cConfig.extraDefines.size() == 1)
+
+    var copts = opts.toCCompileOptions()
+    ok!(copts.optFlag.view() == strview("-O2"))
+    ok!(copts.debug && copts.noPie)
+    ok!(copts.cLibs.size() == 1)
+}

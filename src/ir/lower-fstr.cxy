@@ -1,0 +1,368 @@
+module ir_lower_fstr
+
+// Lowering for `f"..."` string interpolation and `print` / `println` calls.
+// Shares primitive formatting, `String.append`, and `snprintf` helpers via `IrBuilder`.
+
+import { Vector } from "stdlib/vector.cxy"
+import { SyntaxKind } from "../syntax/kinds.cxy"
+import { NO_ELEMENT } from "../syntax/tree.cxy"
+import { SyntaxNode, Expr, FStringExpr } from "../syntax/ast.cxy"
+import { NO_DEF, DefKind } from "../sema/items.cxy"
+import {
+    TypeId, PrimKind, TypeKind, isUnsignedIntPrim, isFloatPrim, cloneTypeIds
+} from "../sema/types.cxy"
+import { IrTypeId } from "./types.cxy"
+import { IrExprId, IrVarId, IrFuncId, NO_IR_ID, IrBinaryOp } from "./ir.cxy"
+import { IrBuilder } from "./builder.cxy"
+import { unescapeString } from "../base/strings.cxy"
+import { LowerCtx } from "./lower-ctx.cxy"
+
+// Maps a non-string, non-bool primitive value to its printf specifier + promoted IR argument.
+func primFormatSpec(b: IrBuilder, prim: PrimKind, val: IrExprId): (strview, IrExprId) {
+    if prim == PrimKind.Char {
+        return (strview("%c"), b.cast(val, b.types.tI32))
+    }
+    if isFloatPrim(prim) {
+        return (strview("%g"), b.cast(val, b.types.tF64))
+    }
+    if isUnsignedIntPrim(prim) {
+        return (strview("%llu"), b.cast(val, b.types.tU64))
+    }
+    return (strview("%lld"), b.cast(val, b.types.tI64))
+}
+
+func emitBoolCString(b: IrBuilder, cond: IrExprId): IrExprId {
+    var sv = b.declTemp(b.types.tCString)
+    var tbb = b.addBlock(strview("b_t"))
+    var fbb = b.addBlock(strview("b_f"))
+    var mbb = b.addBlock(strview("b_m"))
+    b.branchIf(cond, tbb, fbb)
+    b.bb = tbb
+    b.assignVar(sv, b.strConst(strview("true")))
+    b.branch(mbb)
+    b.bb = fbb
+    b.assignVar(sv, b.strConst(strview("false")))
+    b.branch(mbb)
+    b.bb = mbb
+    return b.varRef(sv, b.types.tCString)
+}
+
+pub func emitStringAppend(
+    ctx: &LowerCtx,
+    strVar: IrVarId,
+    strIr: IrTypeId,
+    appendFn: IrFuncId,
+    dataExpr: IrExprId,
+    sizeExpr: IrExprId
+): void {
+    if appendFn == NO_IR_ID { return }
+    var b = ctx.b
+    var appFnObj = ctx._mod.getFunction(appendFn)
+    var p1Ir = appFnObj.paramCount >= 2 && appFnObj.vars.size() >= 2
+        ? appFnObj.vars.[1].typeId
+        : b.types.tCString
+    var ptrArg = p1Ir != b.types.tCString ? b.cast(dataExpr, p1Ir) : dataExpr
+    b.eval(b.call3(appendFn, b.varRef(strVar, strIr), ptrArg, sizeExpr, appFnObj.retType))
+}
+
+pub func emitSnprintfAppend(
+    ctx: &LowerCtx,
+    strVar: IrVarId,
+    strIr: IrTypeId,
+    appendFn: IrFuncId,
+    fmtStr: strview,
+    argVal: IrExprId
+): void {
+    var b = ctx.b
+    var bufIr = b.types.array(b.types.tChar, 64)
+    var bufVar = b.declTemp(bufIr)
+    var sArgs = Vector[IrExprId]()
+    sArgs.push(b.arrayBasePtr(bufVar, b.types.tChar, b.types.tCString))
+    sArgs.push(b.u64Const(64))
+    sArgs.push(b.strConst(fmtStr))
+    sArgs.push(argVal)
+    var nVar = b.initTemp(b.types.tI32, b.call(ctx.ensureSnprintfFn(), &&sArgs, b.types.tI32))
+
+    var posBB = b.addBlock(strview("fstr_nn"))
+    var endBB = b.addBlock(strview("fstr_end"))
+    b.branchIf(b.cmp(IrBinaryOp.Gt, b.varRefOf(nVar), b.i32Const(0)), posBB, endBB)
+    b.bb = posBB
+    emitStringAppend(
+        ctx, strVar, strIr, appendFn,
+        b.arrayBasePtr(bufVar, b.types.tChar, b.types.tCString),
+        b.cast(b.varRefOf(nVar), b.types.tU64)
+    )
+    b.branch(endBB)
+    b.bb = endBB
+}
+
+func emitAppendCStringIfNonNull(
+    ctx: &LowerCtx,
+    objVar: IrVarId,
+    strIr: IrTypeId,
+    appendFn: IrFuncId,
+    cstrVal: IrExprId
+): void {
+    var b = ctx.b
+    var sTmp = b.initTemp(b.types.tCString, cstrVal)
+    var nnBB = b.addBlock(strview("fs_snn"))
+    var endBB = b.addBlock(strview("fs_send"))
+    b.branchIf(b.isNotNull(b.varRefOf(sTmp)), nnBB, endBB)
+    b.bb = nnBB
+    var slCall = b.call1(ctx.ensureStrlenFn(), b.varRefOf(sTmp), b.types.tU64)
+    emitStringAppend(ctx, objVar, strIr, appendFn, b.varRefOf(sTmp), slCall)
+    b.branch(endBB)
+    b.bb = endBB
+}
+
+func emitAppendBool(
+    ctx: &LowerCtx,
+    objVar: IrVarId,
+    strIr: IrTypeId,
+    appendFn: IrFuncId,
+    condVal: IrExprId
+): void {
+    var b = ctx.b
+    var tBB = b.addBlock(strview("fs_bt"))
+    var fBB = b.addBlock(strview("fs_bf"))
+    var mBB = b.addBlock(strview("fs_bm"))
+    b.branchIf(condVal, tBB, fBB)
+    b.bb = tBB
+    emitStringAppend(ctx, objVar, strIr, appendFn, b.strConst(strview("true")), b.u64Const(4))
+    b.branch(mBB)
+    b.bb = fBB
+    emitStringAppend(ctx, objVar, strIr, appendFn, b.strConst(strview("false")), b.u64Const(5))
+    b.branch(mBB)
+    b.bb = mBB
+}
+
+// ---- `print` / `println`
+
+func appendPrintArg(
+    ctx: &LowerCtx,
+    aNode: Expr,
+    fmt: &String,
+    pfArgs: &Vector[IrExprId]
+): void {
+    var b = ctx.b
+    var aTy = ctx.exprType(aNode.rawIndex())
+    var aVal = ctx.lowerExprHook(aNode, false)
+    var stripTy = ctx._db.types.stripRef(aTy)
+    var ad = ctx._db.types.get(stripTy)
+
+    if ad.kind == TypeKind.Primitive {
+        if ctx._db.types.get(aTy).kind == TypeKind.Reference {
+            aVal = b.deref(aVal, ctx.lowerTypeHook(stripTy))
+        }
+        if ad.prim == PrimKind.String {
+            fmt << "%s"
+            pfArgs.push(aVal)
+        } else if ad.prim == PrimKind.Bool {
+            fmt << "%s"
+            pfArgs.push(emitBoolCString(b, aVal))
+        } else {
+            var spec = primFormatSpec(b, ad.prim, aVal)
+            fmt << spec.0
+            pfArgs.push(spec.1)
+        }
+        return
+    }
+
+    if ad.kind != TypeKind.Nominal {
+        fmt << "%p"
+        pfArgs.push(aVal)
+        return
+    }
+
+    var bn = ctx.typeBaseName(stripTy)
+    if bn == strview("String") {
+        fmt << "%s"
+        pfArgs.push(ctx.wrapForExpectedHook(aVal, aTy, ctx._db.types.tString, false))
+        return
+    }
+    if bn == strview("strview") || bn == strview("__string") {
+        var svIr = ctx.lowerTypeHook(stripTy)
+        if ctx._db.types.get(aTy).kind == TypeKind.Reference {
+            aVal = b.deref(aVal, svIr)
+        }
+        var svTmp = b.initTemp(svIr, aVal)
+        fmt << "%.*s"
+        pfArgs.push(b.cast(b.member(b.varRefOf(svTmp), strview("_size"), b.types.tU64), b.types.tI32))
+        pfArgs.push(b.member(b.varRefOf(svTmp), strview("s"), b.types.tCString))
+        return
+    }
+
+    var strMethod = ctx.findMethodOnDef(ad.defId, strview("str"))
+    var strClsOpt = ctx._curScope.get(ctx._db.names.intern(strview("String")))
+    if strMethod != NO_DEF && strClsOpt {
+        var strTy = ctx._db.types.nominal((*strClsOpt).defId)
+        var strIr = ctx.lowerTypeHook(strTy)
+        var emptyTA = Vector[TypeId]()
+        var tmpStr = ctx.allocClassInstance((*strClsOpt).defId, &emptyTA, strIr)
+        var recvVal = ctx.ensureMethodReceiverHook(aVal, aTy)
+        var mIr = ctx.enqueueFuncHook(strMethod, cloneTypeIds(&ad.elems), strview(""))
+        var osDefOpt = ctx._curScope.get(ctx._db.names.intern(strview("OutputStream")))
+        var osIr = osDefOpt ? ctx.lowerTypeHook(ctx._db.types.nominal((*osDefOpt).defId)) : strIr
+        b.eval(b.call2(mIr, recvVal, b.cast(b.varRef(tmpStr, strIr), osIr), b.types.tVoid))
+        fmt << "%s"
+        pfArgs.push(ctx.wrapForExpectedHook(b.varRef(tmpStr, strIr), strTy, ctx._db.types.tString, false))
+        return
+    }
+
+    var eInfo = ctx._db.defs.info(ad.defId)
+    if eInfo && (*eInfo).kind == DefKind.Enum {
+        var enumIr = ctx.lowerTypeHook(stripTy)
+        if ctx._db.types.get(aTy).kind == TypeKind.Reference {
+            aVal = b.deref(aVal, enumIr)
+        }
+        var esFn = ctx.ensureEnumStrFnHook(ad.defId, enumIr)
+        fmt << "%s"
+        pfArgs.push(b.call1(esFn, aVal, b.types.tCString))
+        return
+    }
+
+    fmt << "%p"
+    pfArgs.push(aVal)
+}
+
+pub func lowerPrintCall(ctx: &LowerCtx, isLn: bool, args: &const Vector[Expr]): IrExprId {
+    var pf = ctx.ensurePrintf()
+    var fmt = String()
+    var pfArgs = Vector[IrExprId]()
+    pfArgs.push(0)
+    for (const a, _: args) {
+        appendPrintArg(ctx, Expr{_tree: a._tree, _index: a._index}, &fmt, &pfArgs)
+    }
+    if isLn { fmt << "\n" }
+    pfArgs.[0] = ctx.b.strConst(fmt.view())
+    return ctx.b.call(pf, &&pfArgs, ctx.b.types.tI32)
+}
+
+// ---- `f"..."` string interpolation
+
+func appendFStringSubExpr(
+    ctx: &LowerCtx,
+    objVar: IrVarId,
+    strIr: IrTypeId,
+    osIr: IrTypeId,
+    appendFn: IrFuncId,
+    subExpr: Expr
+): void {
+    var b = ctx.b
+    var subVal = ctx.lowerExprHook(subExpr, false)
+    if subVal == NO_IR_ID { return }
+    var subTy = ctx.substType(ctx.exprType(subExpr.rawIndex()))
+    var subStrip = ctx._db.types.stripRef(subTy)
+    var subD = ctx._db.types.get(subStrip)
+
+    if subD.kind == TypeKind.Primitive {
+        if ctx._db.types.get(subTy).kind == TypeKind.Reference {
+            subVal = b.deref(subVal, ctx.lowerTypeHook(subStrip))
+        }
+        if subD.prim == PrimKind.String {
+            emitAppendCStringIfNonNull(ctx, objVar, strIr, appendFn, subVal)
+        } else if subD.prim == PrimKind.Bool {
+            emitAppendBool(ctx, objVar, strIr, appendFn, subVal)
+        } else {
+            var spec = primFormatSpec(b, subD.prim, subVal)
+            emitSnprintfAppend(ctx, objVar, strIr, appendFn, spec.0, spec.1)
+        }
+        return
+    }
+
+    if subD.kind != TypeKind.Nominal {
+        emitSnprintfAppend(ctx, objVar, strIr, appendFn, strview("%p"), subVal)
+        return
+    }
+
+    var sbn = ctx.typeBaseName(subStrip)
+    if sbn == strview("String") {
+        var subStrIr = ctx.lowerTypeHook(subStrip)
+        var sObj = b.initTemp(subStrIr, ctx.wrapForExpectedHook(subVal, subTy, subStrip, false))
+        var nnBB = b.addBlock(strview("fs_obj_nn"))
+        var endBB = b.addBlock(strview("fs_obj_end"))
+        b.branchIf(b.isNotNull(b.varRefOf(sObj)), nnBB, endBB)
+        b.bb = nnBB
+        emitStringAppend(
+            ctx, objVar, strIr, appendFn,
+            b.member(b.varRefOf(sObj), strview("_data"), b.types.tCString),
+            b.member(b.varRefOf(sObj), strview("_size"), b.types.tU64)
+        )
+        b.branch(endBB)
+        b.bb = endBB
+        return
+    }
+
+    if sbn == strview("strview") || sbn == strview("__string") {
+        var svIr = ctx.lowerTypeHook(subStrip)
+        if ctx._db.types.get(subTy).kind == TypeKind.Reference {
+            subVal = b.deref(subVal, svIr)
+        }
+        var svTmp = b.initTemp(svIr, subVal)
+        emitStringAppend(
+            ctx, objVar, strIr, appendFn,
+            b.member(b.varRefOf(svTmp), strview("s"), b.types.tCString),
+            b.member(b.varRefOf(svTmp), strview("_size"), b.types.tU64)
+        )
+        return
+    }
+
+    var strMethod = ctx.findMethodOnDef(subD.defId, strview("str"))
+    if strMethod != NO_DEF {
+        var recvVal = ctx.ensureMethodReceiverHook(subVal, subTy)
+        var mIr = ctx.enqueueFuncHook(strMethod, cloneTypeIds(&subD.elems), strview(""))
+        b.eval(b.call2(mIr, recvVal, b.cast(b.varRef(objVar, strIr), osIr), b.types.tVoid))
+        return
+    }
+
+    var eInfo = ctx._db.defs.info(subD.defId)
+    if eInfo && (*eInfo).kind == DefKind.Enum {
+        var enumIr = ctx.lowerTypeHook(subStrip)
+        if ctx._db.types.get(subTy).kind == TypeKind.Reference {
+            subVal = b.deref(subVal, enumIr)
+        }
+        var esFn = ctx.ensureEnumStrFnHook(subD.defId, enumIr)
+        var cstrVal = b.call1(esFn, subVal, b.types.tCString)
+        var slCall = b.call1(ctx.ensureStrlenFn(), cstrVal, b.types.tU64)
+        emitStringAppend(ctx, objVar, strIr, appendFn, cstrVal, slCall)
+    }
+}
+
+pub func lowerFString(ctx: &LowerCtx, fs: FStringExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
+    var b = ctx.b
+    var strTy = ty
+    if !ctx.isValidCxyType(strTy) {
+        var sc = ctx._curScope.get(ctx._db.names.intern(strview("String")))
+        if sc { strTy = ctx._db.types.nominal((*sc).defId) }
+    }
+    var strStrip = ctx._db.types.stripRef(strTy)
+    var sd = ctx._db.types.get(strStrip)
+    if sd.kind != TypeKind.Nominal { return b.nullConst(irTy) }
+
+    var strIr = ctx.lowerTypeHook(strStrip)
+    var emptyTArgs = Vector[TypeId]()
+    var objVar = ctx.allocClassInstance(sd.defId, &emptyTArgs, strIr)
+
+    var appendDef = ctx.findMethodOnDef(sd.defId, strview("append"))
+    var appendFn = appendDef != NO_DEF
+        ? ctx.enqueueFuncHook(appendDef, Vector[TypeId](), strview(""))
+        : NO_IR_ID
+    var osDefOpt = ctx._curScope.get(ctx._db.names.intern(strview("OutputStream")))
+    var osIr = osDefOpt ? ctx.lowerTypeHook(ctx._db.types.nominal((*osDefOpt).defId)) : strIr
+
+    var rawCh = ctx._curTree.firstChild(fs.rawIndex())
+    while rawCh != NO_ELEMENT {
+        var ch = SyntaxNode{_tree: ctx._curTree, _index: rawCh}
+        if ch.kind() == SyntaxKind.FStringText {
+            var unesc = unescapeString(ch.text())
+            if unesc.size() > 0 {
+                emitStringAppend(ctx, objVar, strIr, appendFn, b.strConst(unesc.view()), b.u64Const(unesc.size()))
+            }
+        } else if Expr.canCast(ch.kind()) {
+            appendFStringSubExpr(ctx, objVar, strIr, osIr, appendFn, *Expr.castNode(&ch))
+        }
+        rawCh = ctx._curTree.nextSibling(rawCh)
+    }
+
+    return b.move(b.varRef(objVar, strIr), strIr)
+}

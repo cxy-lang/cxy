@@ -1,0 +1,932 @@
+module ir_lower_call
+
+// Call, method dispatch, constructor, default-arg, virtual-dispatch, throws
+// auto-propagation, and `catch` expression lowering.
+
+import { Vector } from "stdlib/vector.cxy"
+import { Name } from "../base/interner.cxy"
+import { SyntaxKind, demangleOpName } from "../syntax/kinds.cxy"
+import { SyntaxTree } from "../syntax/tree.cxy"
+import {
+    Expr, TypeNode, BlockStmt, FuncDecl, PathExpr, MemberExpr, CallExpr, CatchExpr
+} from "../syntax/ast.cxy"
+import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
+import { BindingKind } from "../sema/scope.cxy"
+import { TypeId, NO_TYPE, TypeKind, TypeData, cloneTypeIds } from "../sema/types.cxy"
+import { ModuleSignatures } from "../sema/signatures.cxy"
+import { BodyResult } from "../sema/bodies.cxy"
+import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
+import { IrExprId, IrVarId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr } from "./ir.cxy"
+import { CtKind, LowerCtx } from "./lower-ctx.cxy"
+import { evalCtExpr } from "./lower-comptime.cxy"
+import { lowerPrintCall } from "./lower-fstr.cxy"
+
+struct CallRetInfo {
+    isThrows: bool = false
+    okTy: TypeId = NO_TYPE
+    okIrTy: IrTypeId = NO_IR_TYPE
+    callRetIr: IrTypeId = NO_IR_TYPE
+}
+
+func computeCallRetInfo(ctx: &LowerCtx, ty: TypeId, irTy: IrTypeId, isThrows: bool): CallRetInfo {
+    var isTyResult = ctx._db.types.get(ty).kind == TypeKind.Result
+    var okTy = isTyResult ? ctx._db.types.get(ty).inner : ty
+    var okIrTy = isTyResult ? ctx.lowerTypeHook(okTy) : irTy
+    var callRetIr = isThrows
+        ? (isTyResult ? irTy : ctx.lowerTypeHook(ctx._db.types.result(ty)))
+        : irTy
+    return CallRetInfo{isThrows: isThrows, okTy: okTy, okIrTy: okIrTy, callRetIr: callRetIr}
+}
+
+func resolveCallFnTypeArgs(ctx: &LowerCtx, ce: CallExpr): Vector[TypeId] {
+    var rawFnTArgs = ctx._curBody.callTypeArgsOf(ce.rawIndex()) ?? Vector[TypeId]()
+    var out = Vector[TypeId]()
+    for (const fa, _: rawFnTArgs) { out.push(ctx.substType(fa)) }
+    return &&out
+}
+
+// ---- Throws propagation & `catch` lowering
+
+pub func maybeUnwrapThrows(
+    ctx: &LowerCtx,
+    callId: IrExprId,
+    isThrowsCallee: bool,
+    okTy: TypeId,
+    okIrTy: IrTypeId
+): IrExprId {
+    if !isThrowsCallee || ctx._suppressThrowsUnwrap || !ctx._curRetIsThrows || ctx._curRetVar == NO_IR_ID {
+        ctx._lastExprCxyType = isThrowsCallee ? ctx._db.types.result(okTy) : okTy
+        return callId
+    }
+    var resIr = ctx.lowerTypeHook(ctx._db.types.result(okTy))
+    var resVar = ctx.b.initTemp(resIr, callId)
+    var tag = ctx.b.member(ctx.b.varRef(resVar, resIr), strview("tag"), ctx._mod.types.tU32, 0)
+    var isErr = ctx.b.cmp(IrBinaryOp.Neq, tag, ctx.b.u32Const(0))
+
+    var errBB = ctx.b.addBlock(strview("prop_err"))
+    var okBB = ctx.b.addBlock(strview("prop_ok"))
+    ctx.b.branchIf(isErr, errBB, okBB)
+
+    ctx.b.bb = errBB
+    var resUnionIr = ctx._mod.types.get(resIr).fields.[1].typeId
+    var errU = ctx.b.member(ctx.b.varRef(resVar, resIr), strview("val"), resUnionIr, 1)
+    var errPtr = ctx.b.member(errU, strview("_1"), ctx._mod.types.tVoidPtr, 1)
+
+    var retUnionIr = ctx._mod.types.get(ctx.b.fn.retType).fields.[1].typeId
+    var ruArgs = Vector[IrExprId]()
+    ruArgs.push(errPtr)
+    var ruInit = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: retUnionIr, memberIdx: 1, args: &&ruArgs})
+    var rsArgs = Vector[IrExprId]()
+    rsArgs.push(ctx.b.u32Const(1))
+    rsArgs.push(ruInit)
+    ctx.b.assignVar(ctx._curRetVar, ctx.b.structConst(ctx.b.fn.retType, &&rsArgs))
+    ctx.emitScopeExitsDownToHook(1)
+    ctx.b.branch(ctx.b.fn.exitBlock)
+
+    ctx.b.bb = okBB
+    ctx._lastExprCxyType = okTy
+    if okIrTy == ctx._mod.types.tVoid { return NO_IR_ID }
+    var okU = ctx.b.member(ctx.b.varRef(resVar, resIr), strview("val"), resUnionIr, 1)
+    return ctx.b.member(okU, strview("_0"), okIrTy, 0)
+}
+
+pub func lowerCatchExpr(ctx: &LowerCtx, c: CatchExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
+    if !c.expr() { return NO_IR_ID }
+    var exprNode = *c.expr()
+    var prevSuppress = ctx._suppressThrowsUnwrap
+    ctx._suppressThrowsUnwrap = true
+    var callVal = ctx.lowerExprHook(exprNode, true)
+    ctx._suppressThrowsUnwrap = prevSuppress
+
+    var okInnerTy = ty
+    if (!ctx.isValidCxyType(ty) || ty == ctx._db.types.tVoid || ty == ctx._db.types.tNull) &&
+       ctx.isValidCxyType(ctx._lastExprCxyType) {
+        var lc = ctx._lastExprCxyType
+        okInnerTy = ctx._db.types.get(lc).kind == TypeKind.Result ? ctx._db.types.get(lc).inner : lc
+        if c.handler() && (*c.handler()).kind() != SyntaxKind.BlockStmt &&
+           ctx.exprType((*c.handler()).rawIndex()) == ctx._db.types.tNull &&
+           !ctx.isClassType(okInnerTy) && ctx._db.types.get(okInnerTy).kind != TypeKind.Optional &&
+           ctx._db.types.get(okInnerTy).kind != TypeKind.Pointer {
+            ty = ctx._db.types.optional(okInnerTy)
+        } else {
+            ty = okInnerTy
+        }
+        irTy = ctx.lowerTypeHook(ty)
+    }
+
+    var callIr = callVal != NO_IR_ID ? ctx.b.fn.exprs.[<i32>callVal].typeId : NO_IR_TYPE
+    var resIr = (callIr != NO_IR_TYPE && ctx._mod.types.get(callIr).category == IrTypeCategory.Result)
+        ? callIr
+        : ctx.lowerTypeHook(ctx._db.types.result(okInnerTy))
+
+    var resVar = ctx.b.initTemp(resIr, callVal)
+    var outVar = irTy != ctx._mod.types.tVoid ? ctx.b.declTemp(irTy) : NO_IR_ID
+    var unionFieldIr = ctx._mod.types.get(resIr).fields.[1].typeId
+
+    var tag = ctx.b.member(ctx.b.varRef(resVar, resIr), strview("tag"), ctx._mod.types.tU32, 0)
+    var isOk = ctx.b.cmp(IrBinaryOp.Eq, tag, ctx.b.u32Const(0))
+
+    var okBB = ctx.b.addBlock(strview("catch_ok"))
+    var errBB = ctx.b.addBlock(strview("catch_err"))
+    var mergeBB = ctx.b.addBlock(strview("catch_end"))
+    ctx.b.branchIf(isOk, okBB, errBB)
+
+    ctx.b.bb = okBB
+    if outVar != NO_IR_ID {
+        var valU = ctx.b.member(ctx.b.varRef(resVar, resIr), strview("val"), unionFieldIr, 1)
+        var okPayload = ctx.b.member(valU, strview("_0"), ctx.lowerTypeHook(okInnerTy), 0)
+        if okInnerTy != ty {
+            okPayload = ctx.wrapForExpectedHook(okPayload, okInnerTy, ty, false)
+        }
+        ctx.b.assignVar(outVar, okPayload)
+    }
+    ctx.b.branch(mergeBB)
+
+    ctx.b.bb = errBB
+    var errValU = ctx.b.member(ctx.b.varRef(resVar, resIr), strview("val"), unionFieldIr, 1)
+    var errPtr = ctx.b.member(errValU, strview("_1"), ctx._mod.types.tVoidPtr, 1)
+    var exTmp = ctx.b.initTemp(ctx._mod.types.tVoidPtr, errPtr)
+
+    var prevExVar = ctx._curCatchExVar
+    ctx._curCatchExVar = exTmp
+    if c.handler() {
+        var h = *c.handler()
+        if h.kind() == SyntaxKind.BlockStmt {
+            ctx.lowerBlockStmtHook(*h.to[BlockStmt](), true)
+        } else {
+            var hVal = ctx.wrapForExpectedHook(ctx.lowerExprHook(h, true), ctx.exprType(h.rawIndex()), ty, false)
+            if outVar != NO_IR_ID && hVal != NO_IR_ID {
+                ctx.b.assignVar(outVar, hVal)
+            }
+        }
+    }
+    ctx._curCatchExVar = prevExVar
+    ctx.b.branchIfOpen(mergeBB)
+
+    ctx.b.bb = mergeBB
+    ctx._lastExprCxyType = ty
+    return outVar != NO_IR_ID ? ctx.b.varRef(outVar, irTy) : NO_IR_ID
+}
+
+// ---- Default parameter & argument list lowering
+
+func lowerDefaultParamValue(ctx: &LowerCtx, fnDef: DefId, paramIdx: u64, expectedTy: TypeId): IrExprId {
+    var fInfo = ctx._db.defs.info(fnDef)
+    if fInfo {
+        var file = (*fInfo).file
+        var treeOpt: SyntaxTree? = ctx._db.parse(file) catch null
+        var spansOpt: ItemSpans? = ctx._db.itemSpans(file) catch null
+        var spOpt = spansOpt ? (*spansOpt).getDef(fnDef) : null
+        if treeOpt && spansOpt && spOpt {
+            var fNode = FuncDecl.cast(*treeOpt, (*spOpt).astIndex)
+            if fNode && (*fNode).params() {
+                var pi = 0.u64
+                for (const p, _: (*(*fNode).params()).params()) {
+                    if pi == paramIdx && p.defaultExpr() {
+                        var defExpr = *p.defaultExpr()
+                        var savedFile = ctx.pushFileCtx(file, *treeOpt, *spansOpt)
+                        var savedBody = ctx._curBody
+                        ctx._curBody = ctx._db.body(fnDef) catch ctx._curBody
+                        var val = ctx.lowerExprHook(defExpr, false)
+                        var dTy = ctx.exprType(defExpr.rawIndex())
+                        if dTy == ctx._db.types.tError { dTy = expectedTy }
+                        val = ctx.wrapForExpectedHook(val, dTy, expectedTy, false)
+                        ctx._curBody = savedBody
+                        ctx.popFileCtx(&&savedFile)
+                        return val
+                    }
+                    pi += 1
+                }
+            }
+        }
+    }
+    var irTy = ctx.lowerTypeHook(expectedTy)
+    var td = ctx._mod.types.get(irTy)
+    if td.tag == IrTypeTag.Pointer { return ctx.b.nullConst(irTy) }
+    if td.tag == IrTypeTag.Struct || td.tag == IrTypeTag.UntaggedUnion { return ctx.b.zeroStruct(irTy) }
+    return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: irTy, intVal: 0})
+}
+
+func lowerCallArgList(
+    ctx: &LowerCtx,
+    ce: CallExpr,
+    fnDef: DefId,
+    substOwner: DefId,
+    substArgs: &const Vector[TypeId],
+    outArgs: &Vector[IrExprId],
+    fnTArgs: &const Vector[TypeId] = &Vector[TypeId]()
+): void {
+    var pSigs = Vector[TypeId]()
+    var pRefs = Vector[bool]()
+    var pHasDef = Vector[bool]()
+    var fInfo = ctx._db.defs.info(fnDef)
+    var isExternFn = fInfo && ctx._db.isCHeaderFile((*fInfo).file)
+    if fInfo {
+        var fsOpt = ctx.lookupFuncSig(fnDef)
+        if fsOpt && (*fsOpt).isExtern { isExternFn = true }
+        if fsOpt {
+            for (const p, _: (*fsOpt).params) {
+                if p.isVariadic { continue }
+                var pTy = p.typeId
+                if substOwner != NO_DEF && !substArgs.empty() {
+                    pTy = ctx._db.types.substitute(pTy, substOwner, substArgs)
+                } else {
+                    pTy = ctx.substType(pTy)
+                }
+                if !fnTArgs.empty() {
+                    pTy = ctx._db.types.substitute(pTy, fnDef, fnTArgs)
+                }
+                pSigs.push(pTy)
+                pRefs.push(ctx._db.types.get(pTy).kind == TypeKind.Reference)
+                pHasDef.push(p.hasDefault)
+            }
+        }
+    }
+
+    var ai = 0.u64
+    if ce.args() {
+        for (const a, _: (*ce.args()).args()) {
+            var aExpr = Expr{_tree: a._tree, _index: a._index}
+            var aVal = ctx.lowerExprHook(aExpr, false)
+            var aTy = ctx.resolveExprCxyType(aExpr.rawIndex(), ctx._lastExprCxyType)
+            if ai < pSigs.size() {
+                var ae = &ctx.b.fn.exprs.[<i32>aVal]
+                if !(isExternFn && ae.tag == IrExprTag.FuncRef) {
+                    aVal = ctx.wrapForExpectedHook(aVal, aTy, pSigs.[<i32>ai], pRefs.[<i32>ai])
+                }
+            }
+            outArgs.push(aVal)
+            ai += 1
+        }
+    }
+    while ai < pSigs.size() {
+        if pHasDef.[<i32>ai] {
+            outArgs.push(lowerDefaultParamValue(ctx, fnDef, ai, pSigs.[<i32>ai]))
+        }
+        ai += 1
+    }
+}
+
+// ---- Virtual & unified method dispatch
+
+func tryEmitVirtualCall(
+    ctx: &LowerCtx,
+    recvVal: IrExprId,
+    recvTy: TypeId,
+    methodDef: DefId,
+    ce: CallExpr,
+    ownerArgs: &const Vector[TypeId],
+    fnTArgs: &const Vector[TypeId],
+    ret: &const CallRetInfo
+): IrExprId? {
+    var recvBase = ctx._db.types.stripRef(recvTy)
+    if !ctx.isClassType(recvBase) { return null }
+    var rInfo = ctx._db.defs.info(methodDef)
+    if !rInfo { return null }
+    var recvIr = ctx.lowerTypeHook(recvBase)
+    var elemIr = ctx._mod.types.get(recvIr).inner
+    var vtStructOpt = ctx._vtableTypeByAgg.[elemIr]
+    var slotsOpt = ctx._vtableSlotsByAgg.[elemIr]
+    if !vtStructOpt || !slotsOpt { return null }
+
+    var mNm = (*rInfo).name
+    var foundIdx = -1.i32
+    var si = 0.u64
+    while si < (*slotsOpt).size() {
+        if (*slotsOpt).[<i32>si].name == mNm { foundIdx = <i32>si; break }
+        si += 1
+    }
+    if foundIdx < 0 { return null }
+
+    var sl = &(*slotsOpt).[<i32>foundIdx]
+    var vtPtrIr = ctx._mod.types.pointer(*vtStructOpt)
+    var vptr = ctx.b.member(ctx.b.cast(recvVal, recvIr), strview("__vptr"), vtPtrIr, 0)
+    var fnPtr = ctx.b.member(vptr, sl.nameStr.view(), sl.fnPtrIr, <u32>foundIdx)
+
+    var callArgs = Vector[IrExprId]()
+    callArgs.push(ctx.b.cast(recvVal, ctx._mod.types.tVoidPtr))
+    lowerCallArgList(ctx, ce, methodDef, (*rInfo).parent, ownerArgs, &callArgs, fnTArgs)
+    var cExpr = ctx.b.callExpr(fnPtr, &&callArgs, ret.callRetIr)
+    return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy)
+}
+
+func emitMethodCall(
+    ctx: &LowerCtx,
+    ce: CallExpr,
+    methodDef: DefId,
+    ownerDef: DefId,
+    recvVal: IrExprId,
+    recvTy: TypeId,
+    ownerArgs: &const Vector[TypeId],
+    fnTArgs: &const Vector[TypeId],
+    ret: &const CallRetInfo,
+    allowVirtual: bool
+): IrExprId {
+    var mArgs = cloneTypeIds(ownerArgs)
+    for (const fa, _: fnTArgs) { mArgs.push(fa) }
+    var mIr = ctx.enqueueFuncHook(methodDef, &&mArgs, strview(""))
+    if allowVirtual && fnTArgs.empty() {
+        var vCall = tryEmitVirtualCall(ctx, recvVal, recvTy, methodDef, ce, ownerArgs, fnTArgs, ret)
+        if vCall { return *vCall }
+    }
+    var callArgs = Vector[IrExprId]()
+    callArgs.push(recvVal)
+    lowerCallArgList(ctx, ce, methodDef, ownerDef, ownerArgs, &callArgs, fnTArgs)
+    var cExpr = ctx.b.call(mIr, &&callArgs, ret.callRetIr)
+    return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy)
+}
+
+// ---- Fallback method resolution & overload matching
+
+func firstArgCxyType(ctx: &LowerCtx, ce: CallExpr): TypeId {
+    if ce.args() {
+        for (const a0, _: (*ce.args()).args()) {
+            var ty = ctx.exprType(a0.rawIndex())
+            if !ctx.isValidCxyType(ty) && a0.kind() == SyntaxKind.SubstituteExpr {
+                var cv = evalCtExpr(ctx, a0)
+                switch (cv.kind) {
+                    case CtKind.Str => return ctx._db.types.tString
+                    case CtKind.Int => return ctx._db.types.tI64
+                    case CtKind.Bool => return ctx._db.types.tBool
+                    ... => {}
+                }
+            }
+            return ty
+        }
+    }
+    return NO_TYPE
+}
+
+func matchMethodByArg0(
+    ctx: &LowerCtx,
+    ownerDef: DefId,
+    methodName: Name,
+    arg0Ty: TypeId,
+    substWithCur: bool,
+    fallbackFirst: bool
+): DefId {
+    var a0Base = ctx._db.types.stripRef(arg0Ty)
+    var a0Nm = ctx.typeBaseName(a0Base)
+    var curCls = ownerDef
+    var depth = 0.u32
+    while curCls != NO_DEF && depth < 16 {
+        depth += 1
+        var cInfo = ctx._db.defs.info(curCls)
+        if !cInfo { break }
+        var cSg = ctx._db.signatures((*cInfo).file) catch ModuleSignatures((*cInfo).file)
+        var cTd = cSg.getTypeDef(curCls)
+        if !cTd { break }
+
+        var cands = Vector[DefId]()
+        for (const md, _: (*cTd).methods) {
+            var mInfo = ctx._db.defs.info(md)
+            if mInfo && (*mInfo).name == methodName { cands.push(md) }
+        }
+        if !cands.empty() {
+            if cands.size() > 1 && arg0Ty != NO_TYPE {
+                for (const cand, _: cands) {
+                    var cfs = cSg.getFunc(cand)
+                    if cfs && !(*cfs).params.empty() {
+                        var p0Raw = (*cfs).params.[0].typeId
+                        var p0 = ctx._db.types.stripRef(substWithCur ? ctx.substType(p0Raw) : p0Raw)
+                        if p0 == a0Base || (a0Nm != strview("") && ctx.typeBaseName(p0) == a0Nm) {
+                            return cand
+                        }
+                    }
+                }
+            }
+            return fallbackFirst ? cands.[0] : NO_DEF
+        }
+        curCls = ctx.baseClassDefOf(&(*cTd))
+    }
+    return NO_DEF
+}
+
+func lookupGenericTypeParam(ctx: &LowerCtx, gNm: Name): TypeId {
+    if ctx._curFuncDef != NO_DEF && !ctx._curFuncTypeArgs.empty() {
+        var fgOpt = ctx._curSigs.getFunc(ctx._curFuncDef)
+        if fgOpt {
+            var gi = 0.u64
+            for (const gp, _: (*fgOpt).genericParams) {
+                if gp.name == gNm && gi < ctx._curFuncTypeArgs.size() {
+                    return ctx._curFuncTypeArgs.[<i32>gi]
+                }
+                gi += 1
+            }
+        }
+    }
+    if ctx._curOwnerDef != NO_DEF && !ctx._curTypeArgs.empty() {
+        var tdOpt = ctx._curSigs.getTypeDef(ctx._curOwnerDef)
+        if tdOpt {
+            var gi = 0.u64
+            for (const gp, _: (*tdOpt).genericParams) {
+                if gp.name == gNm && gi < ctx._curTypeArgs.size() {
+                    return ctx._curTypeArgs.[<i32>gi]
+                }
+                gi += 1
+            }
+        }
+    }
+    return NO_TYPE
+}
+
+// Resolve a method callee when BodyChecker left the call unresolved (e.g. generic receiver).
+// Returns (resolvedDef or NO_DEF, updatedTy, updatedIrTy).
+func resolveFallbackMethodCallee(
+    ctx: &LowerCtx,
+    ce: CallExpr,
+    callee: Expr,
+    ty: TypeId,
+    irTy: IrTypeId
+): (DefId, TypeId, IrTypeId) {
+    var dynRecvTy = NO_TYPE
+    var dynMethodName = strview("")
+    if callee.kind() == SyntaxKind.MemberExpr {
+        var me = *callee.to[MemberExpr]()
+        if me.base() && me.member() {
+            dynRecvTy = ctx.exprType((*me.base()).rawIndex())
+            var mSegs = (*me.member()).segments()
+            if !mSegs.empty() && mSegs.[<i32>(mSegs.size() - 1)].name() {
+                dynMethodName = (*mSegs.[<i32>(mSegs.size() - 1)].name()).text()
+            }
+        }
+    } else if callee.kind() == SyntaxKind.PathExpr {
+        var pe = *callee.to[PathExpr]()
+        var pSegs = pe.segments()
+        if pSegs.size() >= 2 && pSegs.[<i32>(pSegs.size() - 1)].name() {
+            dynRecvTy = ctx.resolvePathPrefixTypeHook(pe, pSegs.size() - 1)
+            if (dynRecvTy == ctx._db.types.tError || dynRecvTy == NO_TYPE) &&
+               pSegs.size() == 2 && pSegs.[0].name() {
+                dynRecvTy = lookupGenericTypeParam(ctx, ctx._db.names.intern((*pSegs.[0].name()).text()))
+            }
+            dynMethodName = (*pSegs.[<i32>(pSegs.size() - 1)].name()).text()
+        } else if pSegs.size() == 1 && pSegs.[0].name() && ctx._curOwnerDef != NO_DEF {
+            var mNm = (*pSegs.[0].name()).text()
+            var mIntern = ctx._db.names.intern(mNm)
+            if !ctx.lookupLocal(mIntern) && !ctx._closureCaptures.[mIntern] {
+                dynRecvTy = ctx._db.types.nominal(ctx._curOwnerDef, cloneTypeIds(&ctx._curTypeArgs))
+                dynMethodName = mNm
+            }
+        }
+    }
+
+    if dynRecvTy == NO_TYPE || dynMethodName.empty() {
+        return (NO_DEF, ty, irTy)
+    }
+    var rd = ctx._db.types.get(ctx._db.types.stripRef(dynRecvTy))
+    if rd.kind != TypeKind.Nominal {
+        return (NO_DEF, ty, irTy)
+    }
+
+    var mDef = matchMethodByArg0(ctx, rd.defId, ctx._db.names.intern(dynMethodName), firstArgCxyType(ctx, ce), false, true)
+    if mDef == NO_DEF {
+        var unm = demangleOpName(dynMethodName)
+        if unm { mDef = ctx.findMethodOnDef(rd.defId, *unm) }
+    }
+    if mDef == NO_DEF {
+        return (NO_DEF, ty, irTy)
+    }
+
+    if ty == ctx._db.types.tAuto || ty == NO_TYPE || ty == ctx._db.types.tError {
+        var mInfo = ctx._db.defs.info(mDef)
+        var mfs = ctx.lookupFuncSig(mDef)
+        if mInfo && mfs {
+            var rTy = (*mfs).retType
+            if rTy == ctx._db.types.tAuto {
+                var br = ctx._db.body(mDef) catch BodyResult(mDef, (*mInfo).file)
+                if br.inferredRet != NO_TYPE && br.inferredRet != ctx._db.types.tAuto {
+                    rTy = br.inferredRet
+                }
+            }
+            rTy = ctx._db.types.substitute(rTy, rd.defId, &rd.elems)
+            if (*mfs).isThrows { rTy = ctx._db.types.result(rTy) }
+            ty = rTy
+            irTy = ctx.lowerTypeHook(ty)
+        }
+    }
+    return (mDef, ty, irTy)
+}
+
+// ---- Specialized call lowering branches
+
+func isConstructorCall(ctx: &LowerCtx, td: &const TypeData, callee: Expr, calleeRes: DefId?): bool {
+    if td.kind != TypeKind.Nominal || callee.kind() != SyntaxKind.PathExpr { return false }
+    var cInfo = ctx._db.defs.info(td.defId)
+    if !cInfo { return false }
+    var ck = (*cInfo).kind
+    if ck != DefKind.Class && ck != DefKind.Struct && ck != DefKind.Exception { return false }
+    if !calleeRes { return true }
+    var crInfo = ctx._db.defs.info(*calleeRes)
+    if !crInfo { return false }
+    var crk = (*crInfo).kind
+    if crk == DefKind.Class || crk == DefKind.Struct || crk == DefKind.Exception { return true }
+    return crk == DefKind.Func && (*crInfo).parent == td.defId &&
+           ctx._db.names.lookup((*crInfo).name) == strview("init")
+}
+
+func lowerConstructorCall(
+    ctx: &LowerCtx,
+    ce: CallExpr,
+    td: &const TypeData,
+    irTy: IrTypeId,
+    calleeRes: DefId?
+): IrExprId {
+    var cInfo = *ctx._db.defs.info(td.defId)
+    var isException = cInfo.kind == DefKind.Exception
+    var isClass = cInfo.kind == DefKind.Class || isException
+    var objVar = NO_IR_ID
+
+    if isClass {
+        objVar = ctx.allocClassInstance(td.defId, &td.elems, irTy, !isException)
+    } else {
+        objVar = ctx.b.initTemp(irTy, ctx.b.zeroStruct(irTy))
+        var defInitId = ctx.ensureDefaultsInitHook(td.defId, &td.elems, irTy, false)
+        if defInitId != NO_IR_ID {
+            var thisPtrD = ctx.b.addrOf(ctx.b.varRef(objVar, irTy), ctx._mod.types.pointer(irTy))
+            ctx.b.eval(ctx.b.call1(defInitId, thisPtrD, ctx._mod.types.tVoid))
+        }
+    }
+
+    if isException {
+        var exName = ctx._db.names.lookup(cInfo.name)
+        var nameMem = ctx.b.member(ctx.b.varRef(objVar, irTy), strview("name"), ctx._mod.types.tCString)
+        ctx.b.assign(nameMem, ctx.b.strConst(exName))
+        var exTd = ctx.lookupTypeDefSig(td.defId)
+        if exTd && ce.args() {
+            var ai = 0.u64
+            for (const a, _: (*ce.args()).args()) {
+                if ai < (*exTd).fields.size() {
+                    var fSig = &(*exTd).fields.[<i32>ai]
+                    var aExpr = Expr{_tree: a._tree, _index: a._index}
+                    var aVal = ctx.wrapForExpectedHook(
+                        ctx.lowerExprHook(aExpr, false),
+                        ctx.exprType(aExpr.rawIndex()),
+                        fSig.typeId,
+                        false
+                    )
+                    var fMem = ctx.b.member(
+                        ctx.b.varRef(objVar, irTy),
+                        ctx._db.names.lookup(fSig.name),
+                        ctx.lowerTypeHook(fSig.typeId)
+                    )
+                    ctx.b.assign(fMem, aVal)
+                }
+                ai += 1
+            }
+        }
+    } else if calleeRes {
+        var rInfo = ctx._db.defs.info(*calleeRes)
+        if rInfo && (*rInfo).kind == DefKind.Func {
+            var initIr = ctx.enqueueFuncHook(*calleeRes, cloneTypeIds(&td.elems), strview(""))
+            var callArgs = Vector[IrExprId]()
+            var thisPtr = ctx.b.varRef(objVar, irTy)
+            if !isClass {
+                thisPtr = ctx.b.addrOf(thisPtr, ctx._mod.types.pointer(irTy))
+            }
+            callArgs.push(thisPtr)
+            lowerCallArgList(ctx, ce, *calleeRes, td.defId, &td.elems, &callArgs)
+            ctx.b.eval(ctx.b.call(initIr, &&callArgs, ctx._mod.types.tVoid))
+        }
+    }
+
+    var resRef = ctx.b.varRef(objVar, irTy)
+    if isClass || ctx._mod.types.isDestructible(irTy) {
+        return ctx.b.move(resRef, irTy)
+    }
+    return resRef
+}
+
+func tryLowerPathMethodCall(
+    ctx: &LowerCtx,
+    ce: CallExpr,
+    pe: PathExpr,
+    calleeDef: DefId,
+    ty: TypeId,
+    irTy: IrTypeId
+): IrExprId? {
+    var rInfo = ctx._db.defs.info(calleeDef)
+    if !rInfo || (*rInfo).kind != DefKind.Func || (*rInfo).parent == NO_DEF { return null }
+    var fsOpt = ctx.lookupFuncSig(calleeDef)
+    if fsOpt && !(*fsOpt).isMethod { return null }
+    var ret = computeCallRetInfo(ctx, ty, irTy, fsOpt ? (*fsOpt).isThrows : false)
+    var segs = pe.segments()
+
+    if segs.size() >= 2 {
+        var recvPair = ctx.lowerPathPrefixHook(pe, segs.size() - 1, ctx._db.types.tError)
+        var recvTy = recvPair.1
+        var fnTArgs = resolveCallFnTypeArgs(ctx, ce)
+        var ownerArgs = ctx.resolveOwnerTypeArgs(recvTy, (*rInfo).parent)
+        var recvVal = ctx.ensureMethodReceiverHook(recvPair.0, recvTy)
+        var isSuperRecv = segs.[0].name() && (*segs.[0].name()).kind() == SyntaxKind.KwSuper
+        return emitMethodCall(ctx, ce, calleeDef, (*rInfo).parent, recvVal, recvTy, &ownerArgs, &fnTArgs, &ret, !isSuperRecv)
+    }
+
+    if segs.size() == 1 {
+        var thisLoc = ctx.lookupLocal(ctx._db.names.intern(strview("this")))
+        if thisLoc {
+            // Re-match overloaded method on `this` if arg0 was generic during BodyChecker
+            var effCallee = calleeDef
+            if fsOpt && !(*fsOpt).params.empty() && ce.args() {
+                var arg0Ty = firstArgCxyType(ctx, ce)
+                if arg0Ty != NO_TYPE {
+                    var p0Sub = ctx._db.types.stripRef(ctx.substType((*fsOpt).params.[0].typeId))
+                    var a0Base = ctx._db.types.stripRef(arg0Ty)
+                    if p0Sub != a0Base && ctx.typeBaseName(p0Sub) != ctx.typeBaseName(a0Base) {
+                        var matched = matchMethodByArg0(ctx, (*rInfo).parent, (*rInfo).name, arg0Ty, true, false)
+                        if matched != NO_DEF { effCallee = matched }
+                    }
+                }
+            }
+            var fnTArgs = resolveCallFnTypeArgs(ctx, ce)
+            var ownerArgs = (*rInfo).parent == ctx._curOwnerDef ? cloneTypeIds(&ctx._curTypeArgs) : Vector[TypeId]()
+            var thisTy = (*thisLoc).1
+            var thisExpr = ctx.b.varRef((*thisLoc).0, ctx.lowerTypeHook(thisTy))
+            return emitMethodCall(ctx, ce, effCallee, ctx._curOwnerDef, thisExpr, thisTy, &ownerArgs, &fnTArgs, &ret, true)
+        }
+    }
+    return null
+}
+
+func tryLowerMemberMethodCall(
+    ctx: &LowerCtx,
+    ce: CallExpr,
+    me: MemberExpr,
+    calleeDef: DefId,
+    ty: TypeId,
+    irTy: IrTypeId
+): IrExprId? {
+    var rInfo = ctx._db.defs.info(calleeDef)
+    if !rInfo || (*rInfo).kind != DefKind.Func || !me.base() { return null }
+    var fsOpt = ctx.lookupFuncSig(calleeDef)
+    if fsOpt && !(*fsOpt).isMethod { return null }
+    var ret = computeCallRetInfo(ctx, ty, irTy, fsOpt ? (*fsOpt).isThrows : false)
+
+    var recvTy = ctx.exprType((*me.base()).rawIndex())
+    var fnTArgs = resolveCallFnTypeArgs(ctx, ce)
+    var ownerArgs = ctx.resolveOwnerTypeArgs(recvTy, (*rInfo).parent)
+    var recvVal = ctx.ensureMethodReceiverHook(ctx.lowerExprHook(*me.base(), false), recvTy)
+    return emitMethodCall(ctx, ce, calleeDef, (*rInfo).parent, recvVal, recvTy, &ownerArgs, &fnTArgs, &ret, true)
+}
+
+func tryLowerCallableNominalCall(
+    ctx: &LowerCtx,
+    ce: CallExpr,
+    callee: Expr,
+    calleeTy: TypeId,
+    calleeRes: DefId?,
+    ty: TypeId,
+    irTy: IrTypeId
+): IrExprId? {
+    var cStripTy = ctx._db.types.stripRef(calleeTy)
+    var cStripD = ctx._db.types.get(cStripTy)
+    if cStripD.kind != TypeKind.Nominal { return null }
+
+    var callOpDef = calleeRes
+    if !callOpDef {
+        var foundOp = ctx.findMethodOnDef(cStripD.defId, strview("()"))
+        if foundOp != NO_DEF { callOpDef = foundOp }
+    }
+    if !callOpDef { return null }
+
+    var opInfo = ctx._db.defs.info(*callOpDef)
+    if !opInfo || (*opInfo).kind != DefKind.Func || (*opInfo).parent == NO_DEF { return null }
+    var fsOpt = ctx.lookupFuncSig(*callOpDef)
+    if !fsOpt || !(*fsOpt).isMethod { return null }
+
+    var ownerArgs = ctx.resolveOwnerTypeArgs(cStripTy, (*opInfo).parent)
+    if ty == ctx._db.types.tAuto || ty == NO_TYPE || ty == ctx._db.types.tError {
+        var rTy = (*fsOpt).retType
+        if rTy == ctx._db.types.tAuto {
+            var br = ctx._db.body(*callOpDef) catch BodyResult(*callOpDef, (*opInfo).file)
+            if br.inferredRet != NO_TYPE && br.inferredRet != ctx._db.types.tAuto { rTy = br.inferredRet }
+        }
+        rTy = ctx._db.types.substitute(rTy, (*opInfo).parent, &ownerArgs)
+        if (*fsOpt).isThrows { rTy = ctx._db.types.result(rTy) }
+        ty = rTy
+        irTy = ctx.lowerTypeHook(ty)
+    }
+
+    var ret = computeCallRetInfo(ctx, ty, irTy, (*fsOpt).isThrows)
+    var fnTArgs = resolveCallFnTypeArgs(ctx, ce)
+    var recvVal = ctx.ensureMethodReceiverHook(ctx.lowerExprHook(callee, false), calleeTy)
+    return emitMethodCall(ctx, ce, *callOpDef, (*opInfo).parent, recvVal, calleeTy, &ownerArgs, &fnTArgs, &ret, false)
+}
+
+func lowerDirectFuncCall(
+    ctx: &LowerCtx,
+    ce: CallExpr,
+    callee: Expr,
+    fnDef: DefId,
+    ty: TypeId,
+    irTy: IrTypeId
+): IrExprId {
+    var rInfo = *ctx._db.defs.info(fnDef)
+    var fsOpt = ctx.lookupFuncSig(fnDef)
+    var ret = computeCallRetInfo(ctx, ty, irTy, fsOpt ? (*fsOpt).isThrows : false)
+
+    var tArgs = Vector[TypeId]()
+    if callee.kind() == SyntaxKind.PathExpr {
+        var pSegs3 = (*callee.to[PathExpr]()).segments()
+        if !pSegs3.empty() && pSegs3.[<i32>(pSegs3.size() - 1)].genericArgs() {
+            var hasSubst = false
+            var astGArgs = Vector[TypeId]()
+            for (const ga, _: (*pSegs3.[<i32>(pSegs3.size() - 1)].genericArgs()).typeArgs()) {
+                if ga.kind() == SyntaxKind.SubstituteExpr { hasSubst = true }
+                var gaTy = ctx.resolveAstTypeNodeCtHook(ga)
+                if gaTy != NO_TYPE { astGArgs.push(gaTy) }
+            }
+            if hasSubst && !astGArgs.empty() { tArgs = &&astGArgs }
+        }
+    }
+    if tArgs.empty() {
+        var rawTArgs = ctx._curBody.callTypeArgsOf(ce.rawIndex()) ?? Vector[TypeId]()
+        for (const fa, _: rawTArgs) {
+            var subFa = ctx.substType(fa)
+            if subFa != NO_TYPE && ctx._db.types.get(subFa).kind != TypeKind.TypeVar &&
+               subFa != ctx._db.types.tAuto && subFa != ctx._db.types.tError {
+                tArgs.push(subFa)
+            }
+        }
+    }
+    if tArgs.empty() && callee.kind() == SyntaxKind.PathExpr {
+        var pSegs3 = (*callee.to[PathExpr]()).segments()
+        if !pSegs3.empty() && pSegs3.[<i32>(pSegs3.size() - 1)].genericArgs() {
+            for (const ga, _: (*pSegs3.[<i32>(pSegs3.size() - 1)].genericArgs()).typeArgs()) {
+                var gaTy = ctx.resolveAstTypeNodeCtHook(ga)
+                if gaTy != NO_TYPE { tArgs.push(gaTy) }
+            }
+        }
+    }
+    if !ctx.isValidCxyType(ret.okTy) && fsOpt {
+        var rTy = (*fsOpt).retType
+        if !tArgs.empty() { rTy = ctx._db.types.substitute(rTy, fnDef, &tArgs) }
+        if ctx.isValidCxyType(rTy) {
+            ret.okTy = rTy
+            ret.okIrTy = ctx.lowerTypeHook(ret.okTy)
+            ret.callRetIr = ret.isThrows ? ctx.lowerTypeHook(ctx._db.types.result(ret.okTy)) : ret.okIrTy
+        }
+    }
+    if tArgs.empty() && rInfo.parent != NO_DEF && rInfo.parent == ctx._curOwnerDef {
+        tArgs = cloneTypeIds(&ctx._curTypeArgs)
+    }
+
+    var substOwner = rInfo.parent != NO_DEF ? rInfo.parent : fnDef
+    var fIr = ctx.enqueueFuncHook(fnDef, cloneTypeIds(&tArgs), strview(""))
+    var args = Vector[IrExprId]()
+    lowerCallArgList(ctx, ce, fnDef, substOwner, &tArgs, &args)
+    var cExpr = ctx.b.call(fIr, &&args, ret.callRetIr)
+    return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy)
+}
+
+func lowerIndirectOrClosureCall(
+    ctx: &LowerCtx,
+    ce: CallExpr,
+    callee: Expr,
+    calleeTy: TypeId,
+    ty: TypeId,
+    irTy: IrTypeId
+): IrExprId {
+    var args = Vector[IrExprId]()
+    var calleeVal = ctx.lowerExprHook(callee, false)
+    var cd = ctx._db.types.get(ctx._db.types.stripRef(calleeTy))
+    if cd.kind == TypeKind.Func {
+        var ret = computeCallRetInfo(ctx, ty, irTy, cd.flag)
+        var fnPtr = ctx.b.member(calleeVal, strview("fn"), ctx._mod.types.tVoidPtr, 0)
+        var envPtr = ctx.b.member(ctx.lowerExprHook(callee, false), strview("env"), ctx._mod.types.tVoidPtr, 1)
+        args.push(envPtr)
+        if ce.args() {
+            var pi = 0.u64
+            for (const a, _: (*ce.args()).args()) {
+                var aExpr = Expr{_tree: a._tree, _index: a._index}
+                var aVal = ctx.lowerExprHook(aExpr, false)
+                if pi < cd.elems.size() {
+                    var pTy = cd.elems.[<i32>pi]
+                    aVal = ctx.wrapForExpectedHook(
+                        aVal,
+                        ctx.exprType(aExpr.rawIndex()),
+                        pTy,
+                        ctx._db.types.get(pTy).kind == TypeKind.Reference
+                    )
+                }
+                args.push(aVal)
+                pi += 1
+            }
+        }
+        var cExpr = ctx.b.callExpr(fnPtr, &&args, ret.callRetIr)
+        return maybeUnwrapThrows(ctx, cExpr, ret.isThrows, ret.okTy, ret.okIrTy)
+    }
+
+    if ce.args() {
+        for (const a, _: (*ce.args()).args()) { args.push(ctx.lowerExprHook(a, false)) }
+    }
+    return ctx.b.callExpr(calleeVal, &&args, irTy)
+}
+
+// ---- Top-level call dispatcher
+
+pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
+    if !ce.callee() { return NO_IR_ID }
+    var callee = *ce.callee()
+
+    // 1. Builtin `print` / `println`
+    if callee.kind() == SyntaxKind.PathExpr {
+        var pSegs = (*callee.to[PathExpr]()).segments()
+        if pSegs.size() == 1 && pSegs.[0].name() {
+            var cNm = (*pSegs.[0].name()).text()
+            if cNm == strview("println") || cNm == strview("print") {
+                var callArgs = Vector[Expr]()
+                if ce.args() {
+                    for (const a, _: (*ce.args()).args()) { callArgs.push(a) }
+                }
+                return lowerPrintCall(ctx, cNm == strview("println"), &callArgs)
+            }
+        }
+    }
+
+    // 2. Resolve callee def (with fallback for generic receivers)
+    var calleeRes = ctx._curBody.resolutionOf(ce.rawIndex())
+    if !calleeRes { calleeRes = ctx._curBody.resolutionOf(callee.rawIndex()) }
+    var calleeTy = ctx.exprType(callee.rawIndex())
+    if !calleeRes {
+        var fb = resolveFallbackMethodCallee(ctx, ce, callee, ty, irTy)
+        if fb.0 != NO_DEF { calleeRes = fb.0 }
+        ty = fb.1
+        irTy = fb.2
+    }
+
+    // 2b. Scope fallback for un-checked constructor calls inside comptime `#for`/`#if` blocks
+    if !calleeRes && (!ctx.isValidCxyType(ty) || ctx._db.types.get(ty).kind != TypeKind.Nominal) &&
+       callee.kind() == SyntaxKind.PathExpr {
+        var cSegs = (*callee.to[PathExpr]()).segments()
+        if cSegs.size() == 1 && cSegs.[0].name() {
+            var cNm = ctx._db.names.intern((*cSegs.[0].name()).text())
+            if !ctx.lookupLocal(cNm) && !ctx._closureCaptures.[cNm] {
+                var cSc = ctx._curScope.get(cNm)
+                if cSc && (*cSc).kind == BindingKind.Def {
+                    switch ((*cSc).defKind) {
+                        case DefKind.Struct, DefKind.Class, DefKind.Exception => {
+                            ty = ctx._db.types.nominal((*cSc).defId)
+                            irTy = ctx.lowerTypeHook(ty)
+                            var argCount = 0.u64
+                            if ce.args() { argCount = (*ce.args()).args().size() }
+                            var initNm = ctx._db.names.intern(strview("op__init"))
+                            if argCount == 0 {
+                                var zDef = ctx.findMethodOnDef((*cSc).defId, strview("op__init"), true)
+                                if zDef != NO_DEF { calleeRes = zDef }
+                            } else {
+                                var a0Ty = firstArgCxyType(ctx, ce)
+                                var mDef = matchMethodByArg0(ctx, (*cSc).defId, initNm, a0Ty, false, true)
+                                if mDef != NO_DEF { calleeRes = mDef }
+                            }
+                            if !calleeRes { calleeRes = (*cSc).defId }
+                        }
+                        ... => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Constructor call `Class(args)` / `Struct(args)` / `Exception(args)`
+    var td = ctx._db.types.get(ty)
+    if isConstructorCall(ctx, &td, callee, calleeRes) {
+        return lowerConstructorCall(ctx, ce, &td, irTy, calleeRes)
+    }
+
+    // 4. Instance method call via `PathExpr` or `MemberExpr`
+    if callee.kind() == SyntaxKind.PathExpr && calleeRes {
+        var m = tryLowerPathMethodCall(ctx, ce, *callee.to[PathExpr](), *calleeRes, ty, irTy)
+        if m { return *m }
+    }
+    if callee.kind() == SyntaxKind.MemberExpr && calleeRes {
+        var m = tryLowerMemberMethodCall(ctx, ce, *callee.to[MemberExpr](), *calleeRes, ty, irTy)
+        if m { return *m }
+    }
+
+    // 5. Callable nominal value (`Hasher{}(&k)`) via `()` operator
+    var nomCall = tryLowerCallableNominalCall(ctx, ce, callee, calleeTy, calleeRes, ty, irTy)
+    if nomCall { return *nomCall }
+
+    // 6. Direct free function or static method call
+    if !calleeRes && callee.kind() == SyntaxKind.PathExpr {
+        var pSegs2 = (*callee.to[PathExpr]()).segments()
+        if pSegs2.size() == 1 && pSegs2.[0].name() {
+            var fNm2 = ctx._db.names.intern((*pSegs2.[0].name()).text())
+            if !ctx.lookupLocal(fNm2) && !ctx._closureCaptures.[fNm2] {
+                var sc2 = ctx._curScope.get(fNm2)
+                if sc2 && (*sc2).kind == BindingKind.Def && (*sc2).defKind == DefKind.Func {
+                    calleeRes = (*sc2).defId
+                }
+            }
+        }
+    }
+    if calleeRes {
+        var rInfo = ctx._db.defs.info(*calleeRes)
+        if rInfo && (*rInfo).kind == DefKind.Func {
+            return lowerDirectFuncCall(ctx, ce, callee, *calleeRes, ty, irTy)
+        }
+    }
+
+    // 7. Indirect / closure call
+    return lowerIndirectOrClosureCall(ctx, ce, callee, calleeTy, ty, irTy)
+}

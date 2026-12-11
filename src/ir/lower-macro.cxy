@@ -1,0 +1,311 @@
+module ir_lower_macro
+
+// Macro call lowering: builtin intrinsics (`assert!`, `ptrof!`, `slice!`, `len!`,
+// `data!`, `ptroff!`, `cstr!`, `sizeof!`, `alloca!`, `ex!`), C `#define`
+// constants, `errno!`, and parameterized user `MacroDecl` expansion.
+
+import { Vector } from "stdlib/vector.cxy"
+import { Name } from "../base/interner.cxy"
+import { SyntaxKind } from "../syntax/kinds.cxy"
+import { SyntaxTree } from "../syntax/tree.cxy"
+import {
+    Expr, ExprStmt, BlockStmt, Literal, BinaryExpr, PathExpr, MacroCallExpr, MacroDecl
+} from "../syntax/ast.cxy"
+import { FileId } from "../engine/vfs.cxy"
+import { DefId, DefKind, ItemSpans } from "../sema/items.cxy"
+import { TypeId, NO_TYPE, TypeKind } from "../sema/types.cxy"
+import { IrTypeId, NO_IR_TYPE, IrTypeCategory } from "./types.cxy"
+import {
+    IrExprId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr, IrGlobalVar
+} from "./ir.cxy"
+import { LowerCtx } from "./lower-ctx.cxy"
+import { lowerPrintCall } from "./lower-fstr.cxy"
+import { resolveComptimeTypeinfo } from "./lower-comptime.cxy"
+
+func lowerAssertMacro(ctx: &LowerCtx, condExpr: Expr): IrExprId {
+    var b = ctx.b
+    var af = ctx.ensureAssertFn()
+    var afArgs = Vector[IrExprId]()
+    afArgs.push(ctx.lowerExprHook(condExpr, false))
+    afArgs.push(b.strConst(ctx._db.vfs.pathOf(ctx._curFile)))
+    afArgs.push(b.u64Const(1))
+    afArgs.push(b.u64Const(1))
+    return b.call(af, &&afArgs, b.types.tVoid)
+}
+
+func lowerPtrofMacro(ctx: &LowerCtx, argExpr: Expr, irTy: IrTypeId): IrExprId {
+    var b = ctx.b
+    var inner = ctx.lowerExprHook(argExpr, false)
+    var opTy = ctx.exprType(argExpr.rawIndex())
+    var opIr = b.exprType(inner)
+    if ctx._db.types.get(opTy).kind == TypeKind.Reference ||
+       (opIr != NO_IR_TYPE && b.types.get(opIr).category == IrTypeCategory.Reference) {
+        return b.cast(inner, irTy)
+    }
+    return b.addrOf(inner, irTy)
+}
+
+func lowerSliceMacro(ctx: &LowerCtx, ptrExpr: Expr, lenExpr: Expr, irTy: IrTypeId): IrExprId {
+    var b = ctx.b
+    var sArgs = Vector[IrExprId]()
+    sArgs.push(ctx.lowerExprHook(ptrExpr, false))
+    sArgs.push(b.cast(ctx.lowerExprHook(lenExpr, false), b.types.tU64))
+    return b.structConst(irTy, &&sArgs)
+}
+
+func lowerLenMacro(ctx: &LowerCtx, a: Expr): IrExprId {
+    var b = ctx.b
+    var ad = ctx._db.types.get(ctx._db.types.stripRef(ctx.exprType(a.rawIndex())))
+    if ad.kind == TypeKind.Array {
+        return b.u64Const(ad.count)
+    }
+    var sv = ctx.lowerExprHook(a, false)
+    if ad.kind == TypeKind.Slice {
+        return b.member(sv, strview("len"), b.types.tU64, 1)
+    }
+    return b.member(sv, strview("_size"), b.types.tU64)
+}
+
+func lowerDataMacro(ctx: &LowerCtx, a: Expr, irTy: IrTypeId): IrExprId {
+    var ad = ctx._db.types.get(ctx._db.types.stripRef(ctx.exprType(a.rawIndex())))
+    var av = ctx.lowerExprHook(a, false)
+    if ad.kind == TypeKind.Slice {
+        return ctx.b.member(av, strview("data"), irTy, 0)
+    }
+    return av
+}
+
+func lowerPtroffMacro(ctx: &LowerCtx, a: Expr, irTy: IrTypeId): IrExprId {
+    if a.kind() == SyntaxKind.BinaryExpr {
+        var bin = *a.to[BinaryExpr]()
+        if bin.lhs() && bin.rhs() {
+            var ptrV = ctx.lowerExprHook(*bin.lhs(), false)
+            var offV = ctx.lowerExprHook(*bin.rhs(), false)
+            var bop = bin.op() && (*bin.op()).kind() == SyntaxKind.Minus ? IrBinaryOp.Sub : IrBinaryOp.Add
+            return ctx.b.binary(bop, ptrV, offV, irTy)
+        }
+    }
+    return ctx.lowerExprHook(a, false)
+}
+
+func lowerAllocaMacro(ctx: &LowerCtx, argExpr: Expr): IrExprId {
+    var b = ctx.b
+    var elemTy = resolveComptimeTypeinfo(ctx, @copy argExpr)
+    if elemTy == NO_TYPE || !ctx.isValidCxyType(elemTy) {
+        elemTy = ctx.exprType(argExpr.rawIndex())
+    }
+    var elemIr = ctx.isValidCxyType(elemTy) ? ctx.lowerTypeHook(elemTy) : b.types.tU64
+    ctx._lastExprCxyType = ctx._db.types.pointer(ctx._db.types.tVoid)
+    return b.fn.emitExpr(IrExpr{tag: IrExprTag.Alloca, typeId: b.types.tVoidPtr, elemType: elemIr})
+}
+
+func lowerErrnoMacro(ctx: &LowerCtx): IrExprId {
+    var b = ctx.b
+    ctx._mod.addCHeader(strview("<errno.h>"))
+    if ctx._errnoGlobalId == NO_IR_ID {
+        ctx._errnoGlobalId = ctx._mod.addGlobal(IrGlobalVar{
+            name: String("errno"),
+            typeId: b.types.tI32,
+            isConst: false,
+            isExtern: true,
+            cHeader: String("<errno.h>")
+        })
+    }
+    ctx._lastExprCxyType = ctx._db.types.tI32
+    return b.globalRef(ctx._errnoGlobalId, b.types.tI32)
+}
+
+func lookupMacroArgBinding(ctx: &LowerCtx, mName: strview): IrExprId? {
+    if ctx._macroArgFrames.empty() { return null }
+    var mNm = ctx._db.names.intern(mName)
+    var top = &ctx._macroArgFrames.[<i32>(ctx._macroArgFrames.size() - 1)]
+    var fi = 0.u64
+    while fi < top.size() {
+        if top.[<i32>fi].0 == mNm {
+            var argVal = top.[<i32>fi].1
+            var argTy = top.[<i32>fi].2
+            if ctx.isValidCxyType(argTy) { ctx._lastExprCxyType = argTy }
+            if argVal != NO_IR_ID {
+                var ae = &ctx.b.fn.exprs.[<i32>argVal]
+                if ae.tag == IrExprTag.VarRef {
+                    return ctx.b.varRef(ae.varId, ae.typeId)
+                }
+            }
+            return argVal
+        }
+        fi += 1
+    }
+    return null
+}
+
+func lowerCHeaderMacro(
+    ctx: &LowerCtx,
+    mName: strview,
+    mDef: DefId,
+    mFile: FileId,
+    irTy: IrTypeId
+): IrExprId {
+    var b = ctx.b
+    var cMacIr = (irTy == b.types.tVoid || irTy == NO_IR_TYPE) ? b.types.tI32 : irTy
+    var gid = ctx.ensureGlobalHook(mDef)
+    if gid != 0 || ctx._globalByDef.[mDef] {
+        return b.globalRef(gid, cMacIr)
+    }
+    var hdr = ctx._db.vfs.pathOf(mFile)
+    ctx._mod.addCHeader(hdr)
+    var egid = ctx._mod.addGlobal(IrGlobalVar{
+        name: String(mName),
+        typeId: cMacIr,
+        isConst: true,
+        isExtern: true,
+        cHeader: String(hdr)
+    })
+    ctx._globalByDef.insert(mDef, egid)
+    return b.globalRef(egid, cMacIr)
+}
+
+func expandUserMacro(
+    ctx: &LowerCtx,
+    mDef: DefId,
+    mFile: FileId,
+    args: &const Vector[Expr],
+    irTy: IrTypeId
+): IrExprId? {
+    var mTreeOpt: SyntaxTree? = mFile == ctx._curFile ? ctx._curTree : (ctx._db.parse(mFile) catch null)
+    var mSpansOpt: ItemSpans? = mFile == ctx._curFile ? ctx._curSpans : (ctx._db.itemSpans(mFile) catch null)
+    var mSp = mSpansOpt ? (*mSpansOpt).getDef(mDef) : null
+    if !mTreeOpt || !mSp { return null }
+
+    var mOpt = MacroDecl.cast(*mTreeOpt, (*mSp).astIndex)
+    if !mOpt { return null }
+
+    var beOpt = (*mOpt).bodyExpr()
+    var bsOpt: BlockStmt? = null
+    if !beOpt && (*mOpt).bodyStmt() {
+        var bSt = *(*mOpt).bodyStmt()
+        if bSt.kind() == SyntaxKind.ExprStmt {
+            beOpt = (*bSt.to[ExprStmt]()).expr()
+        } else if bSt.kind() == SyntaxKind.BlockStmt {
+            bsOpt = bSt.to[BlockStmt]()
+        }
+    }
+    if !beOpt && !bsOpt { return null }
+
+    var pushedFrame = false
+    if (*mOpt).params() {
+        var frame = Vector[(Name, IrExprId, TypeId)]()
+        var pi = 0.u64
+        for (const mp, _: (*(*mOpt).params()).params()) {
+            if mp.name() && pi < args.size() {
+                var pNm = ctx._db.names.intern((*mp.name()).text())
+                var aExpr = @copy args.[<i32>pi]
+                var aVal = ctx.lowerExprHook(aExpr, false)
+                var aTy = ctx.resolveExprCxyType(aExpr.rawIndex(), ctx._lastExprCxyType)
+                frame.push((pNm, aVal, aTy))
+            }
+            pi += 1
+        }
+        ctx._macroArgFrames.push(&&frame)
+        pushedFrame = true
+    }
+
+    var mv = NO_IR_ID
+    if beOpt {
+        var be = *beOpt
+        if be.kind() == SyntaxKind.Literal && !pushedFrame {
+            mv = ctx.lowerLiteralHook(*be.to[Literal](), irTy)
+        } else if mFile == ctx._curFile {
+            mv = ctx.lowerExprHook(be, false)
+        } else {
+            var saved = ctx.pushFileCtx(mFile, *mTreeOpt, *mSpansOpt)
+            mv = ctx.lowerExprHook(be, false)
+            ctx.popFileCtx(saved)
+        }
+    } else if bsOpt {
+        var bs = *bsOpt
+        if mFile == ctx._curFile {
+            ctx.lowerBlockStmtHook(bs, true)
+        } else {
+            var saved = ctx.pushFileCtx(mFile, *mTreeOpt, *mSpansOpt)
+            ctx.lowerBlockStmtHook(bs, true)
+            ctx.popFileCtx(saved)
+        }
+    }
+
+    if pushedFrame { ctx._macroArgFrames.pop() }
+    return mv
+}
+
+pub func lowerMacroCall(ctx: &LowerCtx, mc: MacroCallExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
+    if !mc.callee() || (*mc.callee()).kind() != SyntaxKind.PathExpr { return NO_IR_ID }
+    var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+    if segs.empty() || !segs.[0].name() { return NO_IR_ID }
+    var mName = (*segs.[0].name()).text()
+
+    var args = Vector[Expr]()
+    if mc.args() {
+        for (const a, _: (*mc.args()).args()) { args.push(a) }
+    }
+
+    var b = ctx.b
+    if mName == strview("println") || mName == strview("print") {
+        return lowerPrintCall(ctx, mName == strview("println"), &args)
+    }
+    if mName == strview("assert") && !args.empty() {
+        return lowerAssertMacro(ctx, @copy args.[0])
+    }
+    if mName == strview("ptrof") && !args.empty() {
+        return lowerPtrofMacro(ctx, @copy args.[0], irTy)
+    }
+    if mName == strview("slice") && args.size() >= 2 {
+        return lowerSliceMacro(ctx, @copy args.[0], @copy args.[1], irTy)
+    }
+    if mName == strview("len") && !args.empty() {
+        return lowerLenMacro(ctx, @copy args.[0])
+    }
+    if mName == strview("data") && !args.empty() {
+        return lowerDataMacro(ctx, @copy args.[0], irTy)
+    }
+    if mName == strview("ptroff") && !args.empty() {
+        return lowerPtroffMacro(ctx, @copy args.[0], irTy)
+    }
+    if mName == strview("cstr") && !args.empty() {
+        var a = @copy args.[0]
+        return ctx.wrapForExpectedHook(ctx.lowerExprHook(a, false), ctx.exprType(a.rawIndex()), ctx._db.types.tString, false)
+    }
+    if mName == strview("sizeof") && !args.empty() {
+        var a = @copy args.[0]
+        return b.sizeofType(ctx.lowerTypeHook(ctx.exprType(a.rawIndex())))
+    }
+    if mName == strview("alloca") && !args.empty() {
+        return lowerAllocaMacro(ctx, @copy args.[0])
+    }
+    if mName == strview("ex") {
+        if ctx._curCatchExVar != NO_IR_ID {
+            return b.cast(b.varRef(ctx._curCatchExVar, b.types.tVoidPtr), irTy)
+        }
+        return b.nullConst(irTy)
+    }
+
+    if args.empty() {
+        var bound = lookupMacroArgBinding(ctx, mName)
+        if bound { return *bound }
+    }
+
+    if mName == strview("errno") && args.empty() {
+        return lowerErrnoMacro(ctx)
+    }
+
+    var bOpt = ctx._curScope.get(ctx._db.names.intern(mName))
+    if bOpt && (*bOpt).defKind == DefKind.Macro {
+        var mDef = (*bOpt).defId
+        var mFile = (*bOpt).file
+        if ctx._db.isCHeaderFile(mFile) {
+            return lowerCHeaderMacro(ctx, mName, mDef, mFile, irTy)
+        }
+        var expanded = expandUserMacro(ctx, mDef, mFile, &args, irTy)
+        if expanded { return *expanded }
+    }
+
+    return b.intConst(0, irTy)
+}
