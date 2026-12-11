@@ -20,10 +20,10 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 ### Phase 2 — Format Strings (`f"..."`)
 | # | Feature | Stage 0 | cxy-cxy | Notes |
 |---|---|:---:|:---:|---|
-| 2.1 | Desugar `f"literal"` (no interpolations) to plain string literal | [x] | [ ] | `shake.c:shakeStringExpr` |
-| 2.2 | Desugar `f"a {x} b"` into `String()` + `<<` (`OutputStream.<<[U]`) instead of `snprintf` | [x] | [ ] | Replaces custom `snprintf`/`primFormatSpec` in `src/ir/lower-fstr.cxy` |
-| 2.3 | Borrowed receiver lifetime for `f"...".s()` / `f"...".view()` (builder stays alive through call) | [x] | [ ] | `shake.c:borrowedStringExpr` |
-| 2.4 | Uniform formatting for `Fmt`, `Style`, `Repeat`, optionals, structs, tuples, slices, unions, `op__str` | [x] | [ ] | Comes free once 2.2 + Phase 3 complete `OutputStream.<<[U]` |
+| 2.1 | Compile-time fold adjacent constant `f"..."` parts into single `strview` shifts (`String` type preserved) | [x] | [x] | `tryFoldConstFStringPart` + `flushConstFStringChunk` in `src/ir/lower-fstr.cxy` |
+| 2.2 | Desugar `f"a {x} b"` into `String()` + `<<` (`OutputStream.<<[U]`) instead of `snprintf` | [x] | [x] | Replaced hand-rolled `snprintf` formatting in `src/ir/lower-fstr.cxy` |
+| 2.3 | Borrowed receiver lifetime for `f"...".s()` / `f"...".view()` (builder stays alive through call) | [x] | [x] | `isBorrowedFStringReceiver` in `src/ir/lower-fstr.cxy` |
+| 2.4 | Uniform formatting for `Fmt`, `Style`, `Repeat`, optionals, structs, tuples, slices, unions, `op__str` | [x] | [x] | All route through `OutputStream.<<[U]` (unions complete in 3.5) |
 
 ### Phase 3 — Variadic Args, Comptime & Macros
 | # | Feature | Stage 0 | cxy-cxy | Notes |
@@ -33,12 +33,13 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 | 3.3 | Route `println` & `print` through `builtins.cxy` (delete `lowerPrintCall` specialization) | [x] | [ ] | Removes `printf` shortcut in `src/ir/lower-call.cxy` & `lower-fstr.cxy` |
 | 3.4 | `#for` / `#if` inside `switch` (`U.#{mk_ident!(V.name)}`) | [x] | [x] | Done in `src/ir/lower-stmt.cxy` |
 | 3.5 | `#for` / `#if` inside `match` (unions: `case #{typeat!(U, i)} as y => ...`) | [x] | [ ] | Required by `OutputStream.<<` and `hash` for unions |
-| 3.6 | Mutable `#const` updates (`#{first = false}`) & `#while` | [x] | [ ] | Used in `builtins.cxy` struct formatting & `alloc[T]` |
-| 3.7 | Comptime intrinsics: `typeat!`, `has_member!` (signature match), `require!`, `error!`, `warn!`, `info!` | [x] | [ ] | Partial `has_member!` exists; `typeat!`/`require!`/`error!` missing |
-| 3.8 | Low-level intrinsics: `mk_bc!`, `init_defaults!`, `zero!`, `ptreq!`, `offsetof!`, `alignof!`, `typeof!` | [x] | [ ] | `typeof!`/`sizeof!`/`alloca!` partial; rest missing |
-| 3.9 | Location intrinsics: `line!`, `file!`, `column!`, `func!`, accurate `assert!` line/col | [x] | [ ] | `assert!` currently hardcodes line `1`, col `1` |
-| 3.10 | Full `macro` declarations (variadic `...ARGS`, decl/stmt/expr expansion, hygiene) | [x] | [ ] | Only basic expr/`BlockStmt` macros in `lower-macro.cxy` |
-| 3.11 | Builtin `OutputStream.<<[U]` & `hash[T]` complete for all types (structs, tuples, unions, slices, `i128`/`u128`, `wchar`) | [x] | [ ] | Unblocks deleting `lower-fstr.cxy` entirely |
+| 3.6 | Mutable `#const` updates (`#{first = false}`) & `#while` (`ComptimeWhile`) | [x] | [ ] | `updateCtVar` done for `#{first = false}`; `ComptimeWhile` still missing in `sema`/`ir` |
+| 3.7 | `SpreadExpr` (`...args` / `...&&args`), `XformExpr`/`XformType`, `SymbolExpr` (`:name`), `MacroSdlStmt` | [x] | [ ] | Parsed in `grammar.cxy`, missing in `ir/` (`SymbolExpr`/`MacroSdlStmt` missing in `sema/` too) |
+| 3.8 | Comptime intrinsics: `typeat!`, `has_member!` (signature match), `require!`, `error!`, `warn!`, `info!`, `DefinedExpr` | [x] | [ ] | Partial `has_member!` exists; `typeat!`/`require!`/`error!` missing |
+| 3.9 | Low-level intrinsics: `mk_bc!`, `init_defaults!`, `zero!`, `ptreq!`, `offsetof!`, `alignof!`, `typeof!` | [x] | [ ] | `typeof!`/`sizeof!`/`alloca!` partial; rest missing |
+| 3.10 | Location intrinsics: `line!`, `file!`, `column!`, `func!`, accurate `assert!` line/col | [x] | [ ] | `assert!` currently hardcodes line `1`, col `1` |
+| 3.11 | Full `macro` declarations (variadic `...ARGS`, decl/stmt/expr expansion, hygiene) | [x] | [ ] | Only basic expr/`BlockStmt` macros in `lower-macro.cxy` |
+| 3.12 | Builtin `OutputStream.<<[U]` & `hash[T]` complete for all types (structs, tuples, unions, slices, `i128`/`u128`, `wchar`) | [x] | [ ] | Unblocks deleting `lower-fstr.cxy` entirely |
 
 ### Phase 4 — `cxy test` Command & Test Harness
 | # | Feature | Stage 0 | cxy-cxy | Notes |
@@ -57,20 +58,22 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 | 5.4 | Emit all reachable C-imported structs/unions in type graph (0-field opaque externs as forward decls) | [x] | [ ] | Remove `if !isExtern` skip in `lowerNominalType` & `if d.isExtern` skip in `c.cxy` |
 | 5.5 | Emit `extern` prototypes for all reachable C functions & globals (skip only `@hint` / `prologue.h`) | [x] | [ ] | Remove `!cHeader.empty()` skip in `c.cxy` |
 | 5.6 | Lower `errno!` without `#include <errno.h>` (`(*__error())` / `(*__errno_location())`) | [x] | [ ] | Currently injects `#include <errno.h>` in `lower-macro.cxy` |
-| 5.7 | Delete all `#include` emission, `_mod.cHeaders`, and `emitCHeaderRuntimeShim` from `src/codegen/c.cxy` | [x] | [ ] | Preamble emits only embedded `prologue.h` + `mm.h` |
+| 5.7 | `@cDefine` / `@cInclude` / `@cSources` (`CCodeDecl`) handling | [x] | [ ] | Parsed in `grammar.cxy`, not yet handled in `sema/` or `ir/` |
+| 5.8 | Delete all `#include` emission, `_mod.cHeaders`, and `emitCHeaderRuntimeShim` from `src/codegen/c.cxy` | [x] | [ ] | Preamble emits only embedded `prologue.h` + `mm.h` |
 
 ### Phase 6 — Language, Sema & `tests/lang` Differential Parity
 | # | Feature | Stage 0 | cxy-cxy | Notes |
 |---|---|:---:|:---:|---|
-| 6.1 | `for` loop desugaring via `..` (`op__range`) & `iterator` protocol (replace hardcoded collection names) | [x] | [ ] | `shake.c:shakeForStmt`, `shakeIteratorExpr` |
+| 6.1 | `for` loop desugaring via `..` (`op__range`) & `iterator` protocol (`IteratorExpr` / `YieldStmt`) | [x] | [ ] | `shake.c:shakeForStmt`, `shakeIteratorExpr`; `IteratorExpr`/`YieldStmt` parsed only |
 | 6.2 | `ConstCheck` pass (`const` methods, mutating `const` bindings/refs) | [x] | [ ] | Dedicated stage in stage 0 |
 | 6.3 | `exception` decls + stack-trace `push` injection on `raise` | [x] | [ ] | `shake.c:shakeExceptionDecl`, `exceptionTrace` |
 | 6.4 | Auto-generated struct/class builtins (`==`, `!=`, `str`, `hash`, `copy`, `destructor`) | [x] | [ ] | `shake.c:createClassOrStructBuiltins` |
-| 6.5 | `async func` / `launch` coroutine task wrappers | [x] | [ ] | `shake.c:shakeFuncDecl`, `takeTaskWrappers` |
-| 6.6 | Full `i128` / `u128` (`sputi128`/`sputu128`) & `wchar` UTF-8 support | [x] | [ ] | Needed by `builtins.cxy` |
-| 6.7 | Attributes: `@nocopy`, `@thread`, `@align(N)`, `@inline`, `@used`, `@unused`, `@deprecated`, `@pure`, `@transient`, `@hint`, `@naked`, `@noreturn`, `@returns_twice`, `@moduleInit`/`@moduleFini` | [x] | [ ] | `@volatile`, `@register`, `@packed`, `@__cc`, `@str`, `@alias` done |
-| 6.8 | `Weak[T]` / `Ptr[T]` / full interface vtables & union `match` exhaustiveness | [x] | [ ] | Basic interfaces & unions work |
-| 6.9 | Differential test runner across `../cxy/tests/lang` (P3 diagnostics + P7 runtime output) & `../cxy/examples` | [x] | [ ] | `design.md` §9 P3/P7 & §10 exit criterion |
+| 6.5 | Coroutines & async: `async { ... }` (`AsyncExpr`), `@async call(...)` (`AsyncTaskExpr`), `launch` (`LaunchExpr`), `async func` task wrappers | [x] | [ ] | Parsed in `grammar.cxy`, not yet checked/lowered in `sema/` or `ir/` (`shake.c:shakeFuncDecl`, `takeTaskWrappers`) |
+| 6.6 | `TopLevelBlock` (`{ ... }` module init) & `ModulePathExpr` (`module.x`) | [x] | [ ] | Parsed in `grammar.cxy`, not yet checked/lowered in `sema/` or `ir/` |
+| 6.7 | Full `i128` / `u128` (`sputi128`/`sputu128`) & `wchar` UTF-8 support | [x] | [ ] | Needed by `builtins.cxy` |
+| 6.8 | Attributes: `@nocopy`, `@thread`, `@align(N)`, `@inline`, `@used`, `@unused`, `@deprecated`, `@pure`, `@transient`, `@hint`, `@naked`, `@noreturn`, `@returns_twice`, `@moduleInit`/`@moduleFini` | [x] | [ ] | `@volatile`, `@register`, `@packed`, `@__cc`, `@str`, `@alias` done |
+| 6.9 | `Weak[T]` / `Ptr[T]` / full interface vtables & union `match` exhaustiveness | [x] | [ ] | Basic interfaces & unions work |
+| 6.10 | Differential test runner across `../cxy/tests/lang` (P3 diagnostics + P7 runtime output) & `../cxy/examples` | [x] | [ ] | `design.md` §9 P3/P7 & §10 exit criterion |
 
 ### Phase 7 — Backend, Reachability & Debug / Memory Trace Polish
 | # | Feature | Stage 0 | cxy-cxy | Notes |
@@ -97,7 +100,7 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 | 9.2 | Memoized macro & comptime expansion syntax trees attached by ID | [ ] | [ ] | `design.md` §5.4 (enables IDE queries inside generated code) |
 | 9.3 | Workspace API (`Cxyfile` `projectGraph` query, multi-package config) | [ ] | [ ] | `design.md` §3, §3.1 |
 | 9.4 | Analyzer API (`AnalyzerRegistry`, `AnalyzerContext`, `cxy build --lint`, code fixes) & syntax rewriters | [ ] | [ ] | `design.md` §3, §6 |
-| 9.5 | Cxy-native syntax expanders replacing C plugins (`regex`, `jsonrpc`) | [x] | [ ] | Stage 0 uses C plugin ABI; `cxy-cxy` replaces with Cxy expanders (D5) |
+| 9.5 | Cxy-native syntax expanders replacing C plugins (`regex`, `jsonrpc`, `PluginActionExpr` `base::action!(...)`) | [x] | [ ] | Stage 0 uses C plugin ABI; `PluginActionExpr` parsed only (`design.md` D5) |
 | 9.6 | Extra platform tools (`fmt`, `lint`, `doc`, `bindgen`) | [ ] | [ ] | `design.md` §3 |
 
 ---
