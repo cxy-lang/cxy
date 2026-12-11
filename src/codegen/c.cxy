@@ -96,6 +96,79 @@ func makePrologueExterns(): HashSet[strview] {
 
 var PROLOGUE_EXTERNS = makePrologueExterns()
 
+pub class BufferedFileWriter : OutputStream {
+    _fd: i32 = -1;
+    _buf: ^u8 = null;
+    _cap: u64 = 65536;
+    _len: u64 = 0;
+    _closeOnDestruct: bool = true;
+
+    func `init`(fd: i32, closeOnDestruct: bool = true, cap: u64 = 65536) {
+        _fd = fd
+        _closeOnDestruct = closeOnDestruct
+        _cap = cap >= 4096 ? cap : 4096.u64
+        _buf = __alloc_buffer(_cap) !: ^u8
+        _len = 0
+    }
+
+    @static
+    func open(path: string, cap: u64 = 65536): !This {
+        var fd = fcntl.open(path !: ^const char, O_WRONLY! | O_CREAT! | O_TRUNC!, 0o644)
+        if fd < 0 {
+            raise IOError(f"failed to open {path}")
+        }
+        return This(fd, true, cap)
+    }
+
+    @private
+    func writeAll(ptr: ^const void, size: u64): bool {
+        if _fd < 0 || size == 0 { return true }
+        var off = 0.u64
+        while off < size {
+            var p = ptroff!((ptr !: ^const u8) + off) !: ^const void
+            var n = unistd.write(_fd, p, size - off)
+            if n <= 0 { return false }
+            off += <u64>n
+        }
+        return true
+    }
+
+    func flush(): void {
+        if _len > 0 && _buf != null {
+            writeAll(_buf !: ^const void, _len)
+            _len = 0
+        }
+    }
+
+    @override
+    func append(data: ^const void, size: u64): u64? {
+        if _fd < 0 { return null }
+        if size == 0 { return 0.u64 }
+        if _len + size > _cap {
+            flush()
+        }
+        if size >= _cap {
+            if !writeAll(data, size) { return null }
+            return size
+        }
+        memcpy(ptroff!(_buf + _len) !: ^void, data, size)
+        _len += size
+        return size
+    }
+
+    func `deinit`() {
+        flush()
+        if _buf != null {
+            __free_buffer(_buf !: ^void)
+            _buf = null
+        }
+        if _closeOnDestruct && _fd >= 0 {
+            unistd.close(_fd)
+        }
+        _fd = -1
+    }
+}
+
 pub struct CCompileOptions {
     optFlag: String = String("-O2")
     debug: bool = false
@@ -496,7 +569,7 @@ pub class CEmitter {
                 var p = &fn.vars.[<i32>pi]
                 emitCType(os, p.typeId)
                 if !fn.isExtern {
-                    os << " " << p.name.view()
+                    os << " " << p.name
                 }
                 pi += 1
             }
@@ -538,13 +611,13 @@ pub class CEmitter {
                 var ge = &_mod.globalExprs.[<i32>g.initExpr]
                 if ge.tag == IrExprTag.StructConst {
                     os << "{"
-                    if ge.args.empty() {
+                    if ge.argsLen == 0 {
                         os << "0"
                     } else {
-                        var gi = 0.u64
-                        while gi < ge.args.size() {
+                        var gi = 0.u32
+                        while gi < ge.argsLen {
                             if gi > 0 { os << ", " }
-                            emitExpr(os, &_mod.globalExprs, &emptyVars, ge.args.[<i32>gi])
+                            emitExpr(os, &_mod.globalExprs, &emptyVars, ge.args.[gi])
                             gi += 1
                         }
                     }
@@ -581,13 +654,13 @@ pub class CEmitter {
             if !v.reg.empty() {
                 os << "register "
                 if v.isVolatile { os << "volatile " }
-                emitFieldDecl(os, v.typeId, v.name.view())
+                emitFieldDecl(os, v.typeId, v.name)
                 os << " asm("
-                emitEscapedStr(os, v.reg.view())
+                emitEscapedStr(os, v.reg)
                 os << ");\n"
             } else {
                 if v.isVolatile { os << "volatile " }
-                emitFieldDecl(os, v.typeId, v.name.view())
+                emitFieldDecl(os, v.typeId, v.name)
                 var vd = _types.get(v.typeId)
                 if vd.tag == IrTypeTag.Struct || vd.tag == IrTypeTag.UntaggedUnion ||
                    vd.tag == IrTypeTag.Array || _types.isClassHandle(v.typeId) {
@@ -601,7 +674,7 @@ pub class CEmitter {
         }
 
         for (const bb, _: fn.blocks) {
-            os << "bb_" << bb.id << "_" << bb.name.view() << ": ;\n"
+            os << "bb_" << bb.id << "_" << bb.name << ": ;\n"
             for (const st, _: bb.stmts) {
                 emitStmt(os, fn, &st)
             }
@@ -619,12 +692,12 @@ pub class CEmitter {
                 var lhsExpr = &fn.exprs.[<i32>st.lhs]
                 var ld = _types.get(lhsExpr.typeId)
                 if ld.tag == IrTypeTag.Array && rhsExpr.tag == IrExprTag.ArrayConst {
-                    var ai = 0.u64
-                    while ai < rhsExpr.args.size() {
+                    var ai = 0.u32
+                    while ai < rhsExpr.argsLen {
                         os << "    "
                         emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
                         os << "[" << ai << "] = "
-                        emitExpr(os, &fn.exprs, &fn.vars, rhsExpr.args.[<i32>ai])
+                        emitExpr(os, &fn.exprs, &fn.vars, rhsExpr.args.[ai])
                         os << ";\n"
                         ai += 1
                     }
@@ -644,14 +717,14 @@ pub class CEmitter {
             case IrStmtTag.Drop => {
                 var v = &fn.vars.[<i32>st.varId]
                 if st.flagVar != NO_IR_ID {
-                    os << "    if (" << fn.vars.[<i32>st.flagVar].name.view() << ") {\n    "
+                    os << "    if (" << fn.vars.[<i32>st.flagVar].name << ") {\n    "
                 }
                 if _types.isClassHandle(v.typeId) {
-                    os << "    __smart_ptr_drop((sptr)" << v.name.view() << ");\n"
+                    os << "    __smart_ptr_drop((sptr)" << v.name << ");\n"
                 } else {
                     var vd = _types.get(v.typeId)
                     if vd.dtorFunc != NO_IR_ID && <u64>vd.dtorFunc < _mod.funcs.size() {
-                        os << "    " << _mod.funcs.[<i32>vd.dtorFunc].name.view() << "(&" << v.name.view() << ");\n"
+                        os << "    " << _mod.funcs.[<i32>vd.dtorFunc].name.view() << "(&" << v.name << ");\n"
                     }
                 }
                 if st.flagVar != NO_IR_ID {
@@ -662,33 +735,36 @@ pub class CEmitter {
                 var v = &fn.vars.[<i32>st.varId]
                 var vd = _types.get(v.typeId)
                 if vd.tag == IrTypeTag.Pointer {
-                    os << "    " << v.name.view() << " = nullptr;\n"
+                    os << "    " << v.name << " = nullptr;\n"
                 } else {
-                    os << "    memset(&" << v.name.view() << ", 0, sizeof(" << v.name.view() << "));\n"
+                    os << "    memset(&" << v.name << ", 0, sizeof(" << v.name << "));\n"
                 }
             }
             case IrStmtTag.Branch => {
                 var tb = &fn.blocks.[<i32>st.target]
-                os << "    goto bb_" << tb.id << "_" << tb.name.view() << ";\n"
+                os << "    goto bb_" << tb.id << "_" << tb.name << ";\n"
             }
             case IrStmtTag.BranchIf => {
                 var tb = &fn.blocks.[<i32>st.target]
                 var fb = &fn.blocks.[<i32>st.falseTarget]
                 os << "    if ("
                 emitExpr(os, &fn.exprs, &fn.vars, st.cond)
-                os << ") goto bb_" << tb.id << "_" << tb.name.view()
-                os << "; else goto bb_" << fb.id << "_" << fb.name.view() << ";\n"
+                os << ") goto bb_" << tb.id << "_" << tb.name
+                os << "; else goto bb_" << fb.id << "_" << fb.name << ";\n"
             }
             case IrStmtTag.Switch => {
                 os << "    switch ("
                 emitExpr(os, &fn.exprs, &fn.vars, st.cond)
                 os << ") {\n"
-                for (const c, _: st.cases) {
+                var ci = 0.u32
+                while ci < st.casesLen {
+                    var c = st.cases.[ci]
                     var cb = &fn.blocks.[<i32>c.target]
-                    os << "        case " << c.value << ": goto bb_" << cb.id << "_" << cb.name.view() << ";\n"
+                    os << "        case " << c.value << ": goto bb_" << cb.id << "_" << cb.name << ";\n"
+                    ci += 1
                 }
                 var db = &fn.blocks.[<i32>st.target]
-                os << "        default: goto bb_" << db.id << "_" << db.name.view() << ";\n"
+                os << "        default: goto bb_" << db.id << "_" << db.name << ";\n"
                 os << "    }\n"
             }
             case IrStmtTag.Return => {
@@ -709,8 +785,10 @@ pub class CEmitter {
     // Emit GNU/Clang extended inline assembly matching stage 0 (`generate.c:1585-1672`).
     @private
     func emitInlineAsm(os: &OutputStream, fn: &const IrFunction, st: &const IrStmt): void {
-        os << (st.isVolatile ? "    __asm__ __volatile__(\"" : "    __asm__(\"")
-        var txt = st.asmText.view()
+        if st.asmData == null { return }
+        var ad = st.asmData
+        os << (ad.isVolatile ? "    __asm__ __volatile__(\"" : "    __asm__(\"")
+        var txt = ad.asmText
         var i = 0.u64
         while i < txt.size() {
             var c = txt.[i]
@@ -736,17 +814,17 @@ pub class CEmitter {
         }
         os << "\""
 
-        var hasOuts = !st.asmOutputs.empty()
-        var hasIns = !st.asmInputs.empty()
-        var hasClobs = !st.asmClobbers.empty()
+        var hasOuts = ad.outputsLen > 0
+        var hasIns = ad.inputsLen > 0
+        var hasClobs = ad.clobbersLen > 0
 
         if hasOuts {
             os << "\n        :"
-            var oi = 0.u64
-            while oi < st.asmOutputs.size() {
+            var oi = 0.u32
+            while oi < ad.outputsLen {
                 if oi > 0 { os << ", " }
-                var op = &st.asmOutputs.[<i32>oi]
-                emitEscapedStr(os, op.constraint.view())
+                var op = ad.outputs.[oi]
+                emitEscapedStr(os, op.constraint)
                 os << " ("
                 emitExpr(os, &fn.exprs, &fn.vars, op.expr)
                 os << ")"
@@ -758,11 +836,11 @@ pub class CEmitter {
 
         if hasIns {
             os << "\n        :"
-            var ii = 0.u64
-            while ii < st.asmInputs.size() {
+            var ii = 0.u32
+            while ii < ad.inputsLen {
                 if ii > 0 { os << ", " }
-                var op = &st.asmInputs.[<i32>ii]
-                emitEscapedStr(os, op.constraint.view())
+                var op = ad.inputs.[ii]
+                emitEscapedStr(os, op.constraint)
                 os << " ("
                 emitExpr(os, &fn.exprs, &fn.vars, op.expr)
                 os << ")"
@@ -774,10 +852,10 @@ pub class CEmitter {
 
         if hasClobs {
             os << "\n        :"
-            var ci = 0.u64
-            while ci < st.asmClobbers.size() {
+            var ci = 0.u32
+            while ci < ad.clobbersLen {
                 if ci > 0 { os << ", " }
-                emitEscapedStr(os, st.asmClobbers.[<i32>ci].view())
+                emitEscapedStr(os, ad.clobbers.[ci])
                 ci += 1
             }
         }
@@ -787,16 +865,30 @@ pub class CEmitter {
     @private
     func emitEscapedStr(os: &OutputStream, s: strview): void {
         os << "\""
-        for (const c, _: s) {
-            switch (c) {
-                case '\\' => os << "\\\\"
-                case '"'  => os << "\\\""
-                case '\n' => os << "\\n"
-                case '\r' => os << "\\r"
-                case '\t' => os << "\\t"
-                case '\0' => os << "\\0"
-                ... => os << c
+        var n = s.size()
+        var runStart = 0.u64
+        var i = 0.u64
+        while i < n {
+            var c = s.[i]
+            if c == '\\' || c == '"' || c == '\n' || c == '\r' || c == '\t' || c == '\0' {
+                if i > runStart {
+                    os << s.substr(runStart, <i64>(i - runStart))
+                }
+                switch (c) {
+                    case '\\' => os << "\\\\"
+                    case '"'  => os << "\\\""
+                    case '\n' => os << "\\n"
+                    case '\r' => os << "\\r"
+                    case '\t' => os << "\\t"
+                    case '\0' => os << "\\0"
+                    ... => {}
+                }
+                runStart = i + 1
             }
+            i += 1
+        }
+        if runStart < n {
+            os << s.substr(runStart, <i64>(n - runStart))
         }
         os << "\""
     }
@@ -812,13 +904,13 @@ pub class CEmitter {
             case IrExprTag.IntConst => os << e.intVal
             case IrExprTag.UIntConst => os << e.uintVal << "ULL"
             case IrExprTag.FloatConst => os << e.floatVal
-            case IrExprTag.StringConst => emitEscapedStr(os, e.strVal.view())
+            case IrExprTag.StringConst => emitEscapedStr(os, e.strVal)
             case IrExprTag.ArrayConst => {
                 os << "{"
-                var i = 0.u64
-                while i < e.args.size() {
+                var i = 0.u32
+                while i < e.argsLen {
                     if i > 0 { os << ", " }
-                    emitExpr(os, exprs, vars, e.args.[<i32>i])
+                    emitExpr(os, exprs, vars, e.args.[i])
                     i += 1
                 }
                 os << "}"
@@ -828,30 +920,30 @@ pub class CEmitter {
                 os << "(("
                 emitCType(os, e.typeId)
                 os << "){"
-                if !e.fieldNames.empty() {
-                    var i = 0.u64
-                    while i < e.args.size() && i < e.fieldNames.size() {
+                if e.fieldNamesLen > 0 {
+                    var i = 0.u32
+                    while i < e.argsLen && i < e.fieldNamesLen {
                         if i > 0 { os << ", " }
-                        os << "." << e.fieldNames.[<i32>i].view() << " = "
-                        emitExpr(os, exprs, vars, e.args.[<i32>i])
+                        os << "." << e.fieldNames.[i] << " = "
+                        emitExpr(os, exprs, vars, e.args.[i])
                         i += 1
                     }
-                } else if sd.tag == IrTypeTag.UntaggedUnion && !e.args.empty() {
+                } else if sd.tag == IrTypeTag.UntaggedUnion && e.argsLen > 0 {
                     os << "._" << e.memberIdx << " = "
                     emitExpr(os, exprs, vars, e.args.[0])
-                } else if e.args.empty() {
+                } else if e.argsLen == 0 {
                     os << "0"
                 } else {
-                    var i = 0.u64
-                    while i < e.args.size() {
+                    var i = 0.u32
+                    while i < e.argsLen {
                         if i > 0 { os << ", " }
-                        emitExpr(os, exprs, vars, e.args.[<i32>i])
+                        emitExpr(os, exprs, vars, e.args.[i])
                         i += 1
                     }
                 }
                 os << "})"
             }
-            case IrExprTag.VarRef => os << vars.[<i32>e.varId].name.view()
+            case IrExprTag.VarRef => os << vars.[<i32>e.varId].name
             case IrExprTag.GlobalRef => os << _mod.globals.[<i32>e.globalId].name.view()
             case IrExprTag.FuncRef => {
                 var fn = &_mod.funcs.[<i32>e.funcId]
@@ -863,11 +955,11 @@ pub class CEmitter {
                 if ld.tag == IrTypeTag.Pointer {
                     os << "("
                     emitExpr(os, exprs, vars, e.lhs)
-                    os << ")->" << e.memberName.view()
+                    os << ")->" << e.memberName
                 } else {
                     os << "("
                     emitExpr(os, exprs, vars, e.lhs)
-                    os << ")." << e.memberName.view()
+                    os << ")." << e.memberName
                 }
             }
             case IrExprTag.Index => {
@@ -906,10 +998,10 @@ pub class CEmitter {
             case IrExprTag.Call => {
                 emitExpr(os, exprs, vars, e.lhs)
                 os << "("
-                var i = 0.u64
-                while i < e.args.size() {
+                var i = 0.u32
+                while i < e.argsLen {
                     if i > 0 { os << ", " }
-                    emitExpr(os, exprs, vars, e.args.[<i32>i])
+                    emitExpr(os, exprs, vars, e.args.[i])
                     i += 1
                 }
                 os << ")"
@@ -957,7 +1049,7 @@ pub class CEmitter {
                 os << "((uint64_t)__builtin_offsetof("
                 emitCType(os, e.elemType)
                 os << ", "
-                os << e.memberName.view()
+                os << e.memberName
                 os << "))"
             }
             case IrExprTag.Copy => {
@@ -1185,22 +1277,24 @@ test "CEmitter compiles IrModule to C via cc and runs binary with expected outpu
     var ptArgs = Vector[IrExprId]()
     ptArgs.push(fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tI32, intVal: 19}))
     ptArgs.push(fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tI32, intVal: 23}))
-    var ptInit = fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: ptTy, args: &&ptArgs})
+    var ptA = fn.allocArgs(&ptArgs)
+    var ptInit = fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: ptTy, args: ptA.0, argsLen: ptA.1})
     var ptLhs = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ptTy, varId: vPt})
     fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Assign, lhs: ptLhs, rhs: ptInit})
 
     var pRef1 = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ptTy, varId: vPt})
-    var px = fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tI32, lhs: pRef1, memberName: String("x")})
+    var px = fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tI32, lhs: pRef1, memberName: strview("x")})
     var pRef2 = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ptTy, varId: vPt})
-    var py = fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tI32, lhs: pRef2, memberName: String("y")})
+    var py = fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tI32, lhs: pRef2, memberName: strview("y")})
     var sum = fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: mod.types.tI32, bop: IrBinaryOp.Add, lhs: px, rhs: py})
 
     var pfRef = fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: printfFn})
-    var fmtArg = fn.emitExpr(IrExpr{tag: IrExprTag.StringConst, typeId: mod.types.tCString, strVal: String("sum=%d\n")})
+    var fmtArg = fn.emitExpr(IrExpr{tag: IrExprTag.StringConst, typeId: mod.types.tCString, strVal: strview("sum=%d\n")})
     var callArgs = Vector[IrExprId]()
     callArgs.push(fmtArg)
     callArgs.push(sum)
-    var callExpr = fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: mod.types.tI32, lhs: pfRef, args: &&callArgs})
+    var cA = fn.allocArgs(&callArgs)
+    var callExpr = fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: mod.types.tI32, lhs: pfRef, args: cA.0, argsLen: cA.1})
     fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Eval, lhs: callExpr})
     fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Branch, target: exitBB})
 

@@ -88,8 +88,56 @@ func makeStdTypeFallbackMap(): HashMap[strview, u8] {
 
 var STD_TYPE_FALLBACK = makeStdTypeFallbackMap()
 
+pub class CImportSession {
+    pp = CPreprocessor();
+    knownTypedefs = HashMap[String, bool]();
+    knownConstInts = HashMap[String, i64]();
+    recordDefs = HashMap[String, DefId]();
+    completeRecords = HashMap[String, bool]();
+    enumDefs = HashMap[String, DefId]();
+    typedefDefs = HashMap[String, DefId]();
+    loweredTypedefs = HashMap[String, TypeId]();
+    perFileExports = HashMap[FileId, ModuleExports]();
+
+    func `init`(stdlibDir: strview, cfg: &const CToolchainConfig) {
+        for (const d, _: cfg.includeDirs) { pp.addSysDir(d.view()) }
+        if !stdlibDir.empty() {
+            var stdSub = joinPath(stdlibDir, strview("stdlib"))
+            pp.addSysDir(stdSub.view())
+            pp.addSysDir(stdlibDir)
+        }
+        for (const d, _: cfg.sysDirs) { pp.addSysDir(d.view()) }
+        for (const df, _: cfg.defines) { pp.defineMacro(df.name.view(), df.value.view()) }
+        for (const df, _: cfg.extraDefines) { pp.defineExtraMacro(df.name.view(), df.value.view()) }
+    }
+
+    func importHeader(
+        headerFileId: FileId,
+        headerPath: strview,
+        vfs: Vfs,
+        names: Interner,
+        defs: DefTable,
+        types: TypeTable
+    ): !CHeaderResult {
+        pp.beginImport()
+        pp.preprocessFile(headerPath)
+        var toks = pp.tokens()
+        var macroDefs = pp.newObjectMacros()
+        var cp = CDeclParser(&&toks)
+        cp.seedContext(&knownTypedefs, &knownConstInts)
+        var mod = cp.parseAll(&macroDefs)
+        mod.exportTypedefs(&knownTypedefs)
+        cp.exportConstInts(&knownConstInts)
+
+        var lowerer = CLowerer(@copy this, headerFileId, headerPath, mod, vfs, names, defs, types)
+        return lowerer.run()
+    }
+}
+
 class CLowerer {
+    _session: CImportSession;
     _rootFile: FileId;
+    _rootPath: String;
     _pp: CPreprocessor;
     _mod: CModule;
     _vfs: Vfs;
@@ -97,36 +145,33 @@ class CLowerer {
     _defs: DefTable;
     _types: TypeTable;
 
-    _exports: ModuleExports;
     _sigs = Vector[ModuleSignatures]();
     _sigIdxByFile = HashMap[FileId, u32]();
     _ppFileToVfs = HashMap[u32, FileId]();
 
-    _recordDefs = HashMap[String, DefId]();
-    _enumDefs = HashMap[String, DefId]();
     _typedefIdx = HashMap[String, u32]();
-    _typedefDefs = HashMap[String, DefId]();
-    _loweredTypedefs = HashMap[String, TypeId]();
     _resolvingTypedefs = HashMap[String, bool]();
     _anonRecordTypes = HashMap[u32, TypeId]();
 
     func `init`(
+        session: CImportSession,
         rootFile: FileId,
-        pp: CPreprocessor,
+        rootPath: strview,
         mod: CModule,
         vfs: Vfs,
         names: Interner,
         defs: DefTable,
         types: TypeTable
     ) {
+        _session = session
         _rootFile = rootFile
-        _pp = pp
+        _rootPath = String(rootPath)
+        _pp = @copy session.pp
         _mod = mod
         _vfs = vfs
         _names = names
         _defs = defs
         _types = types
-        _exports = ModuleExports(rootFile)
     }
 
     func run(): CHeaderResult {
@@ -138,7 +183,19 @@ class CLowerer {
         lowerVars()
         lowerMacroConsts()
 
-        _exports.computeHash()
+        // Assemble root header exports from cached per-file exports along its `#include` DAG.
+        var rootExports = ModuleExports(_rootFile)
+        var rootPpFid = _pp.internFile(_rootPath.view())
+        var reach = _pp.reachableFiles(rootPpFid)
+        for (const ppFid, _: reach) {
+            var vfsFid = mapFileId(ppFid)
+            var exOpt = _session.perFileExports.[vfsFid]
+            if exOpt {
+                rootExports.mergeFrom(*exOpt)
+            }
+        }
+        rootExports.computeHash()
+
         var si = 0.i32
         while <u64>si < _sigs.size() {
             _sigs.[si].computeHash()
@@ -146,9 +203,18 @@ class CLowerer {
         }
         return CHeaderResult{
             rootFile: _rootFile,
-            exports: _exports,
+            exports: rootExports,
             subSigs: &&_sigs
         }
+    }
+
+    @private
+    func exportsFor(fileId: FileId): ModuleExports {
+        var existing = _session.perFileExports.[fileId]
+        if existing { return @copy *existing }
+        var ex = ModuleExports(fileId)
+        _session.perFileExports.insert(fileId, ex)
+        return ex
     }
 
     @private
@@ -177,26 +243,32 @@ class CLowerer {
     func preRegisterTagsAndTypedefs(): void {
         for (const r, _: _mod.records) {
             if r.name.empty() { continue }
+            var existing = _session.recordDefs.[r.name]
+            if existing { continue }
             var fid = mapFileId(r.fileId)
             var nm = _names.intern(r.name.view())
             var defId = _defs.intern(fid, NO_DEF, DefKind.Struct, nm)
-            _recordDefs.insert(String(r.name.view()), defId)
+            _session.recordDefs.insert(String(r.name.view()), defId)
         }
         for (const e, _: _mod.enums) {
             if e.isUnnamed || e.name.empty() { continue }
+            var existing = _session.enumDefs.[e.name]
+            if existing { continue }
             var fid = mapFileId(e.fileId)
             var nm = _names.intern(e.name.view())
             var defId = _defs.intern(fid, NO_DEF, DefKind.Enum, nm)
-            _enumDefs.insert(String(e.name.view()), defId)
+            _session.enumDefs.insert(String(e.name.view()), defId)
         }
         for (const td, _: _mod.typedefs) {
             if td.name.empty() { continue }
             _typedefIdx.insert(String(td.name.view()), td.typeIdx)
             if !isSameNameTagAlias(&td) {
+                var existing = _session.typedefDefs.[td.name]
+                if existing { continue }
                 var fid = mapFileId(td.fileId)
                 var nm = _names.intern(td.name.view())
                 var defId = _defs.intern(fid, NO_DEF, DefKind.TypeAlias, nm)
-                _typedefDefs.insert(String(td.name.view()), defId)
+                _session.typedefDefs.insert(String(td.name.view()), defId)
             }
         }
     }
@@ -295,25 +367,25 @@ class CLowerer {
                     })
                     return nomTy
                 }
-                var recDef = _recordDefs.[ct.name]
+                var recDef = _session.recordDefs.[ct.name]
                 if recDef { return _types.nominal(*recDef) }
                 var nm = _names.intern(ct.name.view())
                 var defId = _defs.intern(curFile, NO_DEF, DefKind.Struct, nm)
-                _recordDefs.insert(String(ct.name.view()), defId)
+                _session.recordDefs.insert(String(ct.name.view()), defId)
                 return _types.nominal(defId)
             }
             case CTypeKind.Enum => {
-                var enDef = _enumDefs.[ct.name]
+                var enDef = _session.enumDefs.[ct.name]
                 if enDef { return _types.nominal(*enDef) }
                 return _types.tI32
             }
             case CTypeKind.Typedef => {
-                var recDef = _recordDefs.[ct.name]
-                if recDef && !_typedefDefs.[ct.name] { return _types.nominal(*recDef) }
-                var enDef = _enumDefs.[ct.name]
-                if enDef && !_typedefDefs.[ct.name] { return _types.nominal(*enDef) }
+                var recDef = _session.recordDefs.[ct.name]
+                if recDef && !_session.typedefDefs.[ct.name] { return _types.nominal(*recDef) }
+                var enDef = _session.enumDefs.[ct.name]
+                if enDef && !_session.typedefDefs.[ct.name] { return _types.nominal(*enDef) }
 
-                var cached = _loweredTypedefs.[ct.name]
+                var cached = _session.loweredTypedefs.[ct.name]
                 if cached { return *cached }
                 if _resolvingTypedefs.[ct.name] { return _types.tAuto }
 
@@ -322,7 +394,7 @@ class CLowerer {
                     _resolvingTypedefs.insert(String(ct.name.view()), true)
                     var resolved = lowerCType(*tdIdxOpt, curFile)
                     _resolvingTypedefs.remove(ct.name)
-                    _loweredTypedefs.insert(String(ct.name.view()), resolved)
+                    _session.loweredTypedefs.insert(String(ct.name.view()), resolved)
                     return resolved
                 }
                 var fb = stdFallbackType(ct.name.view())
@@ -405,25 +477,32 @@ class CLowerer {
             if r.name.empty() { continue }
             var fid = mapFileId(r.fileId)
             var nm = _names.intern(r.name.view())
-            var defId = *_recordDefs.[r.name]
+            var defId = *_session.recordDefs.[r.name]
+            var defInfo = _defs.info(defId)
+            var defFile = defInfo ? (*defInfo).file : fid
             var selfTy = _types.nominal(defId)
-            var fs = lowerRecordFields(&r.fields, defId, fid)
-            sigsFor(fid).addTypeDef(TypeDefSig{
-                defId: defId,
-                kind: DefKind.Struct,
-                name: nm,
-                selfType: selfTy,
-                fields: &&fs,
-                isUnion: r.isUnion,
-                isPacked: r.isPacked,
-                isComplete: r.isComplete,
-                align: r.align
-            })
-            _exports.insert(nm, ScopeBinding{
+            if r.isComplete || !_session.completeRecords.[r.name] {
+                if r.isComplete {
+                    _session.completeRecords.insert(String(r.name.view()), true)
+                }
+                var fs = lowerRecordFields(&r.fields, defId, fid)
+                sigsFor(defFile).addTypeDef(TypeDefSig{
+                    defId: defId,
+                    kind: DefKind.Struct,
+                    name: nm,
+                    selfType: selfTy,
+                    fields: &&fs,
+                    isUnion: r.isUnion,
+                    isPacked: r.isPacked,
+                    isComplete: r.isComplete,
+                    align: r.align
+                })
+            }
+            exportsFor(fid).insert(nm, ScopeBinding{
                 kind: BindingKind.Def,
                 defId: defId,
                 defKind: DefKind.Struct,
-                file: fid,
+                file: defFile,
                 name: nm
             })
         }
@@ -448,8 +527,9 @@ class CLowerer {
                         constKind: ConstValKind.Int,
                         intVal: opt.value
                     })
-                    if !_exports.get(onm) {
-                        _exports.insert(onm, ScopeBinding{
+                    var fex = exportsFor(fid)
+                    if !fex.get(onm) {
+                        fex.insert(onm, ScopeBinding{
                             kind: BindingKind.Def,
                             defId: mDef,
                             defKind: DefKind.Macro,
@@ -462,25 +542,27 @@ class CLowerer {
             }
 
             var nm = _names.intern(e.name.view())
-            var defId = *_enumDefs.[e.name]
+            var defId = *_session.enumDefs.[e.name]
+            var defInfo = _defs.info(defId)
+            var defFile = defInfo ? (*defInfo).file : fid
             var opts = Vector[EnumOptionSig]()
             for (const opt, _: e.options) {
                 if opt.name.empty() { continue }
                 var onm = _names.intern(opt.name.view())
-                var oDef = _defs.intern(fid, defId, DefKind.EnumOption, onm)
+                var oDef = _defs.intern(defFile, defId, DefKind.EnumOption, onm)
                 opts.push(EnumOptionSig{defId: oDef, name: onm, hasValue: true, value: opt.value})
             }
-            sigsFor(fid).addEnum(EnumSig{
+            sigsFor(defFile).addEnum(EnumSig{
                 defId: defId,
                 name: nm,
                 baseType: _types.tI32,
                 options: &&opts
             })
-            _exports.insert(nm, ScopeBinding{
+            exportsFor(fid).insert(nm, ScopeBinding{
                 kind: BindingKind.Def,
                 defId: defId,
                 defKind: DefKind.Enum,
-                file: fid,
+                file: defFile,
                 name: nm
             })
         }
@@ -496,24 +578,26 @@ class CLowerer {
             if isSameNameTagAlias(&td) {
                 var ct = _mod.getType(td.typeIdx)
                 if ct.kind == CTypeKind.Enum {
-                    var ed = _enumDefs.[ct.name]
+                    var ed = _session.enumDefs.[ct.name]
                     if ed {
-                        _exports.insert(nm, ScopeBinding{
+                        var di = _defs.info(*ed)
+                        exportsFor(fid).insert(nm, ScopeBinding{
                             kind: BindingKind.Def,
                             defId: *ed,
                             defKind: DefKind.Enum,
-                            file: fid,
+                            file: di ? (*di).file : fid,
                             name: nm
                         })
                     }
                 } else {
-                    var rd = _recordDefs.[ct.name]
+                    var rd = _session.recordDefs.[ct.name]
                     if rd {
-                        _exports.insert(nm, ScopeBinding{
+                        var di = _defs.info(*rd)
+                        exportsFor(fid).insert(nm, ScopeBinding{
                             kind: BindingKind.Def,
                             defId: *rd,
                             defKind: DefKind.Struct,
-                            file: fid,
+                            file: di ? (*di).file : fid,
                             name: nm
                         })
                     }
@@ -521,21 +605,23 @@ class CLowerer {
                 continue
             }
 
-            var defOpt = _typedefDefs.[td.name]
+            var defOpt = _session.typedefDefs.[td.name]
             if !defOpt { continue }
             var defId = *defOpt
+            var defInfo = _defs.info(defId)
+            var defFile = defInfo ? (*defInfo).file : fid
             var target = lowerCType(td.typeIdx, fid)
-            _loweredTypedefs.insert(String(td.name.view()), target)
-            sigsFor(fid).addAlias(TypeAliasSig{
+            _session.loweredTypedefs.insert(String(td.name.view()), target)
+            sigsFor(defFile).addAlias(TypeAliasSig{
                 defId: defId,
                 name: nm,
                 target: target
             })
-            _exports.insert(nm, ScopeBinding{
+            exportsFor(fid).insert(nm, ScopeBinding{
                 kind: BindingKind.Def,
                 defId: defId,
                 defKind: DefKind.TypeAlias,
-                file: fid,
+                file: defFile,
                 name: nm
             })
         }
@@ -573,7 +659,7 @@ class CLowerer {
                 retType: retTy,
                 funcType: fnTy
             })
-            _exports.insert(nm, ScopeBinding{
+            exportsFor(fid).insert(nm, ScopeBinding{
                 kind: BindingKind.Def,
                 defId: defId,
                 defKind: DefKind.Func,
@@ -597,7 +683,7 @@ class CLowerer {
                 typeId: ty,
                 isConst: false
             })
-            _exports.insert(nm, ScopeBinding{
+            exportsFor(fid).insert(nm, ScopeBinding{
                 kind: BindingKind.Def,
                 defId: defId,
                 defKind: DefKind.Var,
@@ -652,8 +738,9 @@ class CLowerer {
                 floatVal: fVal,
                 strVal: &&sVal
             })
-            if !_exports.get(nm) {
-                _exports.insert(nm, ScopeBinding{
+            var fex = exportsFor(fid)
+            if !fex.get(nm) {
+                fex.insert(nm, ScopeBinding{
                     kind: BindingKind.Def,
                     defId: defId,
                     defKind: DefKind.Macro,
@@ -675,23 +762,6 @@ pub func importCHeaderFile(
     defs: DefTable,
     types: TypeTable
 ): !CHeaderResult {
-    var pp = CPreprocessor()
-    for (const d, _: cfg.includeDirs) { pp.addSysDir(d.view()) }
-    if !stdlibDir.empty() {
-        var stdSub = joinPath(stdlibDir, strview("stdlib"))
-        pp.addSysDir(stdSub.view())
-        pp.addSysDir(stdlibDir)
-    }
-    for (const d, _: cfg.sysDirs) { pp.addSysDir(d.view()) }
-    for (const df, _: cfg.defines) { pp.defineMacro(df.name.view(), df.value.view()) }
-    for (const df, _: cfg.extraDefines) { pp.defineExtraMacro(df.name.view(), df.value.view()) }
-
-    pp.preprocessFile(headerPath)
-    var toks = pp.tokens()
-    var macroDefs = pp.objectMacros()
-    var cp = CDeclParser(&&toks)
-    var mod = cp.parseAll(&macroDefs)
-
-    var lowerer = CLowerer(headerFileId, pp, mod, vfs, names, defs, types)
-    return lowerer.run()
+    var session = CImportSession(stdlibDir, cfg)
+    return session.importHeader(headerFileId, headerPath, vfs, names, defs, types)
 }

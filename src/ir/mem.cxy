@@ -12,30 +12,33 @@ import {
     IrStmtTag, IrStmt, IrVar, IrBasicBlock, IrFunction, IrModule
 } from "./ir.cxy"
 
-enum OwnState : u8 {
-    Uninit,
-    Owned,
-    Moved,
-    MaybeOwned
+@inline
+func joinStateU8(a: u8, b: u8): u8 {
+    if a == b { return a }
+    if a == 3 || b == 3 { return 3 }
+    if (a == 1 && (b == 0 || b == 2)) || (b == 1 && (a == 0 || a == 2)) {
+        return 3
+    }
+    return 0
 }
 
-func joinState(a: OwnState, b: OwnState): OwnState {
-    if a == b { return a }
-    if a == OwnState.MaybeOwned || b == OwnState.MaybeOwned { return OwnState.MaybeOwned }
-    if (a == OwnState.Owned && (b == OwnState.Uninit || b == OwnState.Moved)) ||
-       (b == OwnState.Owned && (a == OwnState.Uninit || a == OwnState.Moved)) {
-        return OwnState.MaybeOwned
-    }
-    return OwnState.Uninit
-}
+const OWN_UNINIT: u8 = 0
+const OWN_OWNED: u8 = 1
+const OWN_MOVED: u8 = 2
+const OWN_MAYBE: u8 = 3
 
 class FuncMemPass {
     _fn: IrFunction;
     _types: IrTypeTable;
-    _destructible = Vector[bool]();
+    _nVars: u64 = 0;
+    _slotCount: u64 = 0;
+    _varToSlot: ^i32 = null;
+    _multiBlockSlot: ^u8 = null;
+    _dropFlagOfSlot: ^IrVarId = null;
+    _dropFlagOrder = Vector[(IrVarId, IrVarId)]();
     _scopeLocals = HashMap[u32, Vector[IrVarId]]();
-    _dropFlags = HashMap[IrVarId, IrVarId]();
-    _multiBlockTemps = HashMap[IrVarId, bool]();
+    _scratchMoved = Vector[IrVarId]();
+    _scratchUsed = Vector[IrVarId]();
     _flagCounter: u32 = 0;
 
     func `init`(fn: IrFunction, types: IrTypeTable) {
@@ -43,139 +46,301 @@ class FuncMemPass {
         _types = types
     }
 
+    func `deinit`() {
+        if _varToSlot != null { __free_buffer(_varToSlot !: ^void); _varToSlot = null }
+        if _multiBlockSlot != null { __free_buffer(_multiBlockSlot !: ^void); _multiBlockSlot = null }
+        if _dropFlagOfSlot != null { __free_buffer(_dropFlagOfSlot !: ^void); _dropFlagOfSlot = null }
+    }
+
+    @inline @private
+    const func slotOf(vid: IrVarId): i32 {
+        if <u64>vid >= _nVars { return -1 }
+        return _varToSlot.[vid]
+    }
+
+    @private
+    func stripScopeMarkersOnly(): void {
+        var bi = 0.u64
+        while bi < _fn.blocks.size() {
+            var bb = &_fn.blocks.[<i32>bi]
+            var hasMarker = false
+            var si = 0.u64
+            while si < bb.stmts.size() {
+                var t = bb.stmts.[<i32>si].tag
+                if t == IrStmtTag.ScopeEnter || t == IrStmtTag.ScopeExit {
+                    hasMarker = true
+                    break
+                }
+                si += 1
+            }
+            if hasMarker {
+                var out = Vector[IrStmt]()
+                si = 0
+                while si < bb.stmts.size() {
+                    var st = bb.stmts.[<i32>si].copyStmt()
+                    if st.tag != IrStmtTag.ScopeEnter && st.tag != IrStmtTag.ScopeExit {
+                        out.push(st)
+                    }
+                    si += 1
+                }
+                _fn.blocks.[<i32>bi].stmts = &&out
+            }
+            bi += 1
+        }
+    }
+
     func run(): void {
         if _fn.isExtern || _fn.blocks.empty() { return }
 
-        var nVars = _fn.vars.size()
+        _nVars = _fn.vars.size()
+        if _nVars == 0 {
+            stripScopeMarkersOnly()
+            return
+        }
+
+        _varToSlot = __alloc_buffer(_nVars * sizeof!(#i32)) !: ^i32
+        var slotCount = 0.u64
         var vi = 0.u64
-        while vi < nVars {
+        while vi < _nVars {
             var v = &_fn.vars.[<i32>vi]
-            var d = !v.isRefParam && !v.isDropFlag && v.name.view() != strview("__ret") && _types.isDestructible(v.typeId)
-            _destructible.push(d)
-            if v.isParam && d {
-                addScopeLocal(0, v.id)
+            var d = !v.isRefParam && !v.isDropFlag && v.name != strview("__ret") && _types.isDestructible(v.typeId)
+            if d {
+                _varToSlot.[vi] = <i32>slotCount
+                slotCount += 1
+                if v.isParam {
+                    addScopeLocal(0, v.id)
+                }
+            } else {
+                _varToSlot.[vi] = -1
             }
             vi += 1
+        }
+        _slotCount = slotCount
+
+        // Fast path: zero destructible variables -> no ownership tracking or drops needed.
+        if _slotCount == 0 {
+            stripScopeMarkersOnly()
+            return
+        }
+
+        _multiBlockSlot = __calloc_buffer(_slotCount) !: ^u8
+        _dropFlagOfSlot = __alloc_buffer(_slotCount * sizeof!(#IrVarId)) !: ^IrVarId
+        var firstBlockOfSlot = __alloc_buffer(_slotCount * sizeof!(#IrBlockId)) !: ^IrBlockId
+        var sInit = 0.u64
+        while sInit < _slotCount {
+            _dropFlagOfSlot.[sInit] = NO_IR_ID
+            firstBlockOfSlot.[sInit] = NO_IR_ID
+            sInit += 1
         }
 
         // Identify temps referenced across multiple basic blocks so they are
         // managed by scope lifetime rather than dropped mid-block.
-        var firstBlockSeen = HashMap[IrVarId, IrBlockId]()
+        var nBlocks = _fn.blocks.size()
         var fbi = 0.u64
-        while fbi < _fn.blocks.size() {
+        while fbi < nBlocks {
             var fbb = &_fn.blocks.[<i32>fbi]
             var fst = 0.u64
             while fst < fbb.stmts.size() {
                 var sRef = &fbb.stmts.[<i32>fst]
-                var used = Vector[IrVarId]()
+                _scratchUsed.clear()
                 if sRef.tag == IrStmtTag.VarDecl {
                     var vid = sRef.varId
-                    if <u64>vid < _fn.vars.size() && _fn.vars.[<i32>vid].isTemp && _destructible.[<i32>vid] {
-                        used.push(vid)
+                    if slotOf(vid) >= 0 && _fn.vars.[<i32>vid].isTemp {
+                        _scratchUsed.push(vid)
                     }
                 } else if sRef.tag == IrStmtTag.Assign {
-                    collectTempUsesInExpr(sRef.lhs, &used)
-                    collectTempUsesInExpr(sRef.rhs, &used)
+                    collectTempUsesInExpr(sRef.lhs, &_scratchUsed)
+                    collectTempUsesInExpr(sRef.rhs, &_scratchUsed)
                 } else if sRef.tag == IrStmtTag.Eval {
-                    collectTempUsesInExpr(sRef.lhs, &used)
+                    collectTempUsesInExpr(sRef.lhs, &_scratchUsed)
                 } else if sRef.tag == IrStmtTag.BranchIf || sRef.tag == IrStmtTag.Switch {
-                    collectTempUsesInExpr(sRef.cond, &used)
+                    collectTempUsesInExpr(sRef.cond, &_scratchUsed)
                 } else if sRef.tag == IrStmtTag.Return {
-                    collectTempUsesInExpr(sRef.retVal, &used)
-                } else if sRef.tag == IrStmtTag.InlineAsm {
-                    for (const o, _: sRef.asmOutputs) { collectTempUsesInExpr(o.expr, &used) }
-                    for (const i, _: sRef.asmInputs) { collectTempUsesInExpr(i.expr, &used) }
+                    collectTempUsesInExpr(sRef.retVal, &_scratchUsed)
+                } else if sRef.tag == IrStmtTag.InlineAsm && sRef.asmData != null {
+                    var ad = sRef.asmData
+                    var oi = 0.u32
+                    while oi < ad.outputsLen { collectTempUsesInExpr(ad.outputs.[oi].expr, &_scratchUsed); oi += 1 }
+                    var ii = 0.u32
+                    while ii < ad.inputsLen { collectTempUsesInExpr(ad.inputs.[ii].expr, &_scratchUsed); ii += 1 }
                 }
-                for (const tv, _: used) {
-                    var prevOpt = firstBlockSeen.[tv]
-                    if !prevOpt {
-                        firstBlockSeen.insert(tv, <IrBlockId>fbi)
-                    } else if *prevOpt != <IrBlockId>fbi {
-                        _multiBlockTemps.insert(tv, true)
+                var ui = 0.u64
+                while ui < _scratchUsed.size() {
+                    var sl = <u64>slotOf(_scratchUsed.[<i32>ui])
+                    var prev = firstBlockOfSlot.[sl]
+                    if prev == NO_IR_ID {
+                        firstBlockOfSlot.[sl] = <IrBlockId>fbi
+                    } else if prev != <IrBlockId>fbi {
+                        _multiBlockSlot.[sl] = 1
                     }
+                    ui += 1
                 }
                 fst += 1
             }
             fbi += 1
         }
+        __free_buffer(firstBlockOfSlot !: ^void)
 
         // Collect scope -> locals order from VarDecl statements
-        for (const bb, _: _fn.blocks) {
-            for (const st, _: bb.stmts) {
+        fbi = 0
+        while fbi < nBlocks {
+            var bb = &_fn.blocks.[<i32>fbi]
+            var si = 0.u64
+            while si < bb.stmts.size() {
+                var st = &bb.stmts.[<i32>si]
                 if st.tag == IrStmtTag.VarDecl {
-                    var v = &_fn.vars.[<i32>st.varId]
-                    if (!v.isTemp || _multiBlockTemps.contains(st.varId)) && !v.isDropFlag && _destructible.[<i32>st.varId] {
-                        addScopeLocal(st.scopeId, st.varId)
+                    var sl = slotOf(st.varId)
+                    if sl >= 0 {
+                        var v = &_fn.vars.[<i32>st.varId]
+                        if !v.isTemp || _multiBlockSlot.[<u64>sl] != 0 {
+                            addScopeLocal(st.scopeId, st.varId)
+                        }
                     }
                 }
+                si += 1
             }
+            fbi += 1
         }
 
-        var nBlocks = _fn.blocks.size()
-        var inStates = Vector[Vector[OwnState]]()
-        var outStates = Vector[Vector[OwnState]]()
-        var inVisited = Vector[bool]()
-        var bi = 0.u64
-        while bi < nBlocks {
-            inStates.push(makeInitState(nVars, bi == <u64>_fn.entryBlock))
-            outStates.push(makeEmptyState(nVars))
-            inVisited.push(bi == <u64>_fn.entryBlock)
-            bi += 1
+        // Flat byte buffers for forward CFG dataflow: nBlocks * _slotCount bytes each
+        var totalBytes = nBlocks * _slotCount
+        var inStates = __calloc_buffer(totalBytes) !: ^u8
+        var outStates = __calloc_buffer(totalBytes) !: ^u8
+        var cur = __alloc_buffer(_slotCount) !: ^u8
+        var inVisited = __calloc_buffer(nBlocks) !: ^u8
+        var outVisited = __calloc_buffer(nBlocks) !: ^u8
+        var inQueue = __calloc_buffer(nBlocks) !: ^u8
+        var qCap = nBlocks + 1
+        var queue = __alloc_buffer(qCap * sizeof!(#IrBlockId)) !: ^IrBlockId
+
+        var entry = <u64>_fn.entryBlock
+        if entry < nBlocks {
+            var entryIn = ptroff!(inStates + entry * _slotCount)
+            vi = 0
+            while vi < _nVars {
+                var sl = _varToSlot.[vi]
+                if sl >= 0 && _fn.vars.[<i32>vi].isParam {
+                    entryIn.[<u64>sl] = OWN_OWNED
+                }
+                vi += 1
+            }
+            inVisited.[entry] = 1
+            inQueue.[entry] = 1
+            queue.[0] = _fn.entryBlock
         }
 
-        // Forward dataflow fixpoint across CFG blocks
-        var changed = true
-        var guard = 0.u32
-        while changed && guard < 64 {
-            changed = false
-            guard += 1
-            bi = 0
-            while bi < nBlocks {
-                if !inVisited.[<i32>bi] {
-                    bi += 1
-                    continue
-                }
-                var cur = copyState(&inStates.[<i32>bi])
-                stepBlock(&cur, &_fn.blocks.[<i32>bi], false)
-                if !statesEqual(&cur, &outStates.[<i32>bi]) {
-                    outStates.[<i32>bi] = &&cur
-                    changed = true
-                }
-                var succs = blockSuccessors(&_fn.blocks.[<i32>bi])
-                for (const sBid, _: succs) {
-                    if <u64>sBid >= nBlocks { continue }
-                    if !inVisited.[<i32>sBid] {
-                        inStates.[<i32>sBid] = copyState(&outStates.[<i32>bi])
-                        inVisited.[<i32>sBid] = true
-                        changed = true
-                    } else if mergeInto(&inStates.[<i32>sBid], &outStates.[<i32>bi]) {
-                        changed = true
+        var qHead = 0.u64
+        var qTail = (entry < nBlocks) ? 1.u64 : 0.u64
+        var maxSteps = nBlocks * 64 + 64
+        var steps = 0.u64
+        while qHead != qTail && steps < maxSteps {
+            var bid = queue.[qHead]
+            qHead += 1
+            if qHead == qCap { qHead = 0 }
+            inQueue.[bid] = 0
+            steps += 1
+
+            var off = <u64>bid * _slotCount
+            memcpy(cur !: ^void, ptroff!(inStates + off) !: ^const void, _slotCount)
+            stepBlock(cur, &_fn.blocks.[<i32>bid], false)
+
+            var outPtr = ptroff!(outStates + off)
+            var outChanged = outVisited.[bid] == 0 || memcmp(cur !: ^const void, outPtr !: ^const void, _slotCount) != 0
+            if outChanged {
+                memcpy(outPtr !: ^void, cur !: ^const void, _slotCount)
+                outVisited.[bid] = 1
+
+                var bb = &_fn.blocks.[<i32>bid]
+                if !bb.stmts.empty() {
+                    var last = &bb.stmts.[<i32>(bb.stmts.size() - 1)]
+                    if last.tag == IrStmtTag.Branch {
+                        qTail = propagateSucc(last.target, nBlocks, cur, inStates, inVisited, inQueue, queue, qCap, qTail)
+                    } else if last.tag == IrStmtTag.BranchIf {
+                        qTail = propagateSucc(last.target, nBlocks, cur, inStates, inVisited, inQueue, queue, qCap, qTail)
+                        qTail = propagateSucc(last.falseTarget, nBlocks, cur, inStates, inVisited, inQueue, queue, qCap, qTail)
+                    } else if last.tag == IrStmtTag.Switch {
+                        var ci = 0.u32
+                        while ci < last.casesLen {
+                            qTail = propagateSucc(last.cases.[ci].target, nBlocks, cur, inStates, inVisited, inQueue, queue, qCap, qTail)
+                            ci += 1
+                        }
+                        qTail = propagateSucc(last.target, nBlocks, cur, inStates, inVisited, inQueue, queue, qCap, qTail)
                     }
                 }
-                bi += 1
             }
         }
 
         // Pre-allocate drop flags for any destructible var that reaches MaybeOwned at a use/exit
-        bi = 0
+        var bi = 0.u64
         while bi < nBlocks {
-            var cur = copyState(&inStates.[<i32>bi])
-            stepBlock(&cur, &_fn.blocks.[<i32>bi], true)
+            memcpy(cur !: ^void, ptroff!(inStates + bi * _slotCount) !: ^const void, _slotCount)
+            stepBlock(cur, &_fn.blocks.[<i32>bi], true)
             bi += 1
         }
 
         // Rewrite each basic block with drops, drop-flag updates, and stripped scope markers
+        var lastTempUseSlot = __alloc_buffer(_slotCount * sizeof!(#i32)) !: ^i32
         bi = 0
         while bi < nBlocks {
-            var cur = copyState(&inStates.[<i32>bi])
-            rewriteBlock(&cur, <IrBlockId>bi)
+            memcpy(cur !: ^void, ptroff!(inStates + bi * _slotCount) !: ^const void, _slotCount)
+            rewriteBlock(cur, <IrBlockId>bi, lastTempUseSlot)
             bi += 1
         }
+
+        __free_buffer(lastTempUseSlot !: ^void)
+        __free_buffer(queue !: ^void)
+        __free_buffer(inQueue !: ^void)
+        __free_buffer(outVisited !: ^void)
+        __free_buffer(inVisited !: ^void)
+        __free_buffer(cur !: ^void)
+        __free_buffer(outStates !: ^void)
+        __free_buffer(inStates !: ^void)
 
         // Insert drop-flag VarDecls + false initializers at top of entry block
         if _flagCounter > 0 {
             prependDropFlagsToEntry()
         }
+    }
+
+    @private
+    func propagateSucc(
+        sBid: IrBlockId,
+        nBlocks: u64,
+        srcOut: ^u8,
+        inStates: ^u8,
+        inVisited: ^u8,
+        inQueue: ^u8,
+        queue: ^IrBlockId,
+        qCap: u64,
+        qTail: u64
+    ): u64 {
+        if sBid == NO_IR_ID || <u64>sBid >= nBlocks { return qTail }
+        var dstIn = ptroff!(inStates + <u64>sBid * _slotCount)
+        var needEnqueue = false
+        if inVisited.[sBid] == 0 {
+            memcpy(dstIn !: ^void, srcOut !: ^const void, _slotCount)
+            inVisited.[sBid] = 1
+            needEnqueue = true
+        } else {
+            var i = 0.u64
+            while i < _slotCount {
+                var curV = dstIn.[i]
+                var j = joinStateU8(curV, srcOut.[i])
+                if j != curV {
+                    dstIn.[i] = j
+                    needEnqueue = true
+                }
+                i += 1
+            }
+        }
+        var nextTail = qTail
+        if needEnqueue && inQueue.[sBid] == 0 {
+            inQueue.[sBid] = 1
+            queue.[nextTail] = sBid
+            nextTail += 1
+            if nextTail == qCap { nextTail = 0 }
+        }
+        return nextTail
     }
 
     @private
@@ -191,94 +356,21 @@ class FuncMemPass {
     }
 
     @private
-    func makeInitState(n: u64, isEntry: bool): Vector[OwnState] {
-        var s = Vector[OwnState]()
-        var i = 0.u64
-        while i < n {
-            var st = OwnState.Uninit
-            if isEntry && _fn.vars.[<i32>i].isParam && _destructible.[<i32>i] {
-                st = OwnState.Owned
-            }
-            s.push(st)
-            i += 1
-        }
-        return &&s
-    }
-
-    @private
-    func makeEmptyState(n: u64): Vector[OwnState] {
-        var s = Vector[OwnState]()
-        var i = 0.u64
-        while i < n { s.push(OwnState.Uninit); i += 1 }
-        return &&s
-    }
-
-    @private
-    func copyState(src: &const Vector[OwnState]): Vector[OwnState] {
-        var s = Vector[OwnState]()
-        for (const x, _: src) { s.push(x) }
-        return &&s
-    }
-
-    @private
-    func statesEqual(a: &const Vector[OwnState], b: &const Vector[OwnState]): bool {
-        if a.size() != b.size() { return false }
-        var i = 0.u64
-        while i < a.size() {
-            if a.[<i32>i] != b.[<i32>i] { return false }
-            i += 1
-        }
-        return true
-    }
-
-    @private
-    func mergeInto(dst: &Vector[OwnState], src: &const Vector[OwnState]): bool {
-        var changed = false
-        var i = 0.u64
-        while i < dst.size() && i < src.size() {
-            var j = joinState(dst.[<i32>i], src.[<i32>i])
-            if j != dst.[<i32>i] {
-                dst.[<i32>i] = j
-                changed = true
-            }
-            i += 1
-        }
-        return changed
-    }
-
-    @private
-    func blockSuccessors(bb: &const IrBasicBlock): Vector[IrBlockId] {
-        var out = Vector[IrBlockId]()
-        if bb.stmts.empty() { return &&out }
-        var last = &bb.stmts.[<i32>(bb.stmts.size() - 1)]
-        if last.tag == IrStmtTag.Branch {
-            if last.target != NO_IR_ID { out.push(last.target) }
-        } else if last.tag == IrStmtTag.BranchIf {
-            if last.target != NO_IR_ID { out.push(last.target) }
-            if last.falseTarget != NO_IR_ID { out.push(last.falseTarget) }
-        } else if last.tag == IrStmtTag.Switch {
-            for (const c, _: last.cases) {
-                if c.target != NO_IR_ID { out.push(c.target) }
-            }
-            if last.target != NO_IR_ID { out.push(last.target) }
-        }
-        return &&out
-    }
-
-    @private
     func collectMovesInExpr(eid: IrExprId, moved: &Vector[IrVarId]): void {
         if eid == NO_IR_ID || <u64>eid >= _fn.exprs.size() { return }
         var e = &_fn.exprs.[<i32>eid]
         if e.tag == IrExprTag.Move && e.lhs != NO_IR_ID && <u64>e.lhs < _fn.exprs.size() {
             var inner = &_fn.exprs.[<i32>e.lhs]
-            if inner.tag == IrExprTag.VarRef && <u64>inner.varId < _destructible.size() && _destructible.[<i32>inner.varId] {
+            if inner.tag == IrExprTag.VarRef && slotOf(inner.varId) >= 0 {
                 moved.push(inner.varId)
             }
         }
         collectMovesInExpr(e.lhs, moved)
         collectMovesInExpr(e.rhs, moved)
-        for (const a, _: e.args) {
-            collectMovesInExpr(a, moved)
+        var ai = 0.u32
+        while ai < e.argsLen {
+            collectMovesInExpr(e.args.[ai], moved)
+            ai += 1
         }
     }
 
@@ -286,16 +378,17 @@ class FuncMemPass {
     func collectTempUsesInExpr(eid: IrExprId, usedTemps: &Vector[IrVarId]): void {
         if eid == NO_IR_ID || <u64>eid >= _fn.exprs.size() { return }
         var e = &_fn.exprs.[<i32>eid]
-        if e.tag == IrExprTag.VarRef && <u64>e.varId < _fn.vars.size() {
-            var v = &_fn.vars.[<i32>e.varId]
-            if v.isTemp && _destructible.[<i32>v.id] {
-                usedTemps.push(v.id)
+        if e.tag == IrExprTag.VarRef && slotOf(e.varId) >= 0 {
+            if _fn.vars.[<i32>e.varId].isTemp {
+                usedTemps.push(e.varId)
             }
         }
         collectTempUsesInExpr(e.lhs, usedTemps)
         collectTempUsesInExpr(e.rhs, usedTemps)
-        for (const a, _: e.args) {
-            collectTempUsesInExpr(a, usedTemps)
+        var ai = 0.u32
+        while ai < e.argsLen {
+            collectTempUsesInExpr(e.args.[ai], usedTemps)
+            ai += 1
         }
     }
 
@@ -308,49 +401,77 @@ class FuncMemPass {
     }
 
     @private
-    func ensureDropFlag(varId: IrVarId): IrVarId {
-        var existing = _dropFlags.[varId]
-        if existing { return *existing }
+    func ensureDropFlag(varId: IrVarId, slot: i32): IrVarId {
+        var existing = _dropFlagOfSlot.[<u64>slot]
+        if existing != NO_IR_ID { return existing }
         var n = _flagCounter
         _flagCounter += 1
         var nm = f"__drop_{n}"
         var fid = _fn.addLocal(nm.view(), _types.tBool, 0, false, true)
-        _dropFlags.insert(varId, fid)
+        _dropFlagOfSlot.[<u64>slot] = fid
+        _dropFlagOrder.push((varId, fid))
         return fid
     }
 
     @private
-    func stepBlock(state: &Vector[OwnState], bb: &const IrBasicBlock, recordFlags: bool): void {
-        for (const st, _: bb.stmts) {
+    func stepBlock(state: ^u8, bb: &const IrBasicBlock, recordFlags: bool): void {
+        var si = 0.u64
+        while si < bb.stmts.size() {
+            var st = &bb.stmts.[<i32>si]
+            si += 1
             if st.tag == IrStmtTag.VarDecl {
-                if <u64>st.varId < state.size() { state.[<i32>st.varId] = OwnState.Uninit }
+                var sl = slotOf(st.varId)
+                if sl >= 0 { state.[<u64>sl] = OWN_UNINIT }
                 continue
             }
-            var moved = Vector[IrVarId]()
             if st.tag == IrStmtTag.Assign {
-                collectMovesInExpr(st.rhs, &moved)
-                for (const m, _: moved) { state.[<i32>m] = OwnState.Moved }
+                _scratchMoved.clear()
+                collectMovesInExpr(st.rhs, &_scratchMoved)
+                var mi = 0.u64
+                while mi < _scratchMoved.size() {
+                    state.[<u64>slotOf(_scratchMoved.[<i32>mi])] = OWN_MOVED
+                    mi += 1
+                }
                 var av = assignedVarOf(st.lhs)
-                if av != NO_IR_ID && <u64>av < _destructible.size() && _destructible.[<i32>av] {
-                    if recordFlags && state.[<i32>av] == OwnState.MaybeOwned {
-                        ensureDropFlag(av)
+                if av != NO_IR_ID {
+                    var sl = slotOf(av)
+                    if sl >= 0 {
+                        if recordFlags && state.[<u64>sl] == OWN_MAYBE {
+                            ensureDropFlag(av, sl)
+                        }
+                        state.[<u64>sl] = OWN_OWNED
                     }
-                    state.[<i32>av] = OwnState.Owned
                 }
             } else if st.tag == IrStmtTag.Eval {
-                collectMovesInExpr(st.lhs, &moved)
-                for (const m, _: moved) { state.[<i32>m] = OwnState.Moved }
+                _scratchMoved.clear()
+                collectMovesInExpr(st.lhs, &_scratchMoved)
+                var mi = 0.u64
+                while mi < _scratchMoved.size() {
+                    state.[<u64>slotOf(_scratchMoved.[<i32>mi])] = OWN_MOVED
+                    mi += 1
+                }
             } else if st.tag == IrStmtTag.Return {
-                collectMovesInExpr(st.retVal, &moved)
-                for (const m, _: moved) { state.[<i32>m] = OwnState.Moved }
+                _scratchMoved.clear()
+                collectMovesInExpr(st.retVal, &_scratchMoved)
+                var mi = 0.u64
+                while mi < _scratchMoved.size() {
+                    state.[<u64>slotOf(_scratchMoved.[<i32>mi])] = OWN_MOVED
+                    mi += 1
+                }
             } else if st.tag == IrStmtTag.ScopeExit {
                 var locOpt = _scopeLocals.[st.scopeId]
                 if locOpt {
-                    for (const vid, _: *locOpt) {
-                        if recordFlags && state.[<i32>vid] == OwnState.MaybeOwned {
-                            ensureDropFlag(vid)
+                    var li = 0.u64
+                    while li < (*locOpt).size() {
+                        var vid = (*locOpt).[<i32>li]
+                        var sl = slotOf(vid)
+                        if sl >= 0 {
+                            if recordFlags && state.[<u64>sl] == OWN_MAYBE {
+                                ensureDropFlag(vid, sl)
+                            }
+                            state.[<u64>sl] = OWN_UNINIT
                         }
-                        state.[<i32>vid] = OwnState.Uninit
+                        li += 1
                     }
                 }
             }
@@ -358,37 +479,43 @@ class FuncMemPass {
     }
 
     @private
-    func emitFlagSet(out: &Vector[IrStmt], varId: IrVarId, val: bool): void {
-        var flagOpt = _dropFlags.[varId]
-        if !flagOpt { return }
-        var fid = *flagOpt
+    func emitFlagSet(out: &Vector[IrStmt], slot: i32, val: bool): void {
+        var fid = _dropFlagOfSlot.[<u64>slot]
+        if fid == NO_IR_ID { return }
         var lhs = _fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _types.tBool, varId: fid})
         var rhs = _fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: _types.tBool, boolVal: val})
         out.push(IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: rhs})
     }
 
     @private
-    func rewriteBlock(state: &Vector[OwnState], bid: IrBlockId): void {
+    func rewriteBlock(state: ^u8, bid: IrBlockId, lastTempUseSlot: ^i32): void {
         // Precompute last statement index using each temporary so `init(__t0, ...)`
         // before `x = &&__t0` does not prematurely drop `__t0`.
-        var lastTempUse = HashMap[IrVarId, i32]()
+        memset(lastTempUseSlot !: ^void, -1, _slotCount * sizeof!(#i32))
         var scanIdx = 0.i32
         while <u64>scanIdx < _fn.blocks.[<i32>bid].stmts.size() {
             var sRef = &_fn.blocks.[<i32>bid].stmts.[scanIdx]
-            var used = Vector[IrVarId]()
+            _scratchUsed.clear()
             if sRef.tag == IrStmtTag.Assign {
-                collectTempUsesInExpr(sRef.rhs, &used)
+                collectTempUsesInExpr(sRef.rhs, &_scratchUsed)
             } else if sRef.tag == IrStmtTag.Eval {
-                collectTempUsesInExpr(sRef.lhs, &used)
+                collectTempUsesInExpr(sRef.lhs, &_scratchUsed)
             } else if sRef.tag == IrStmtTag.BranchIf || sRef.tag == IrStmtTag.Switch {
-                collectTempUsesInExpr(sRef.cond, &used)
+                collectTempUsesInExpr(sRef.cond, &_scratchUsed)
             } else if sRef.tag == IrStmtTag.Return {
-                collectTempUsesInExpr(sRef.retVal, &used)
-            } else if sRef.tag == IrStmtTag.InlineAsm {
-                for (const o, _: sRef.asmOutputs) { collectTempUsesInExpr(o.expr, &used) }
-                for (const i, _: sRef.asmInputs) { collectTempUsesInExpr(i.expr, &used) }
+                collectTempUsesInExpr(sRef.retVal, &_scratchUsed)
+            } else if sRef.tag == IrStmtTag.InlineAsm && sRef.asmData != null {
+                var ad = sRef.asmData
+                var oi = 0.u32
+                while oi < ad.outputsLen { collectTempUsesInExpr(ad.outputs.[oi].expr, &_scratchUsed); oi += 1 }
+                var ii = 0.u32
+                while ii < ad.inputsLen { collectTempUsesInExpr(ad.inputs.[ii].expr, &_scratchUsed); ii += 1 }
             }
-            for (const tv, _: used) { lastTempUse.insert(tv, scanIdx) }
+            var ui = 0.u64
+            while ui < _scratchUsed.size() {
+                lastTempUseSlot.[<u64>slotOf(_scratchUsed.[<i32>ui])] = scanIdx
+                ui += 1
+            }
             scanIdx += 1
         }
 
@@ -402,8 +529,9 @@ class FuncMemPass {
                 continue
             }
             if st.tag == IrStmtTag.VarDecl {
-                if <u64>st.varId < state.size() { state.[<i32>st.varId] = OwnState.Uninit }
-                out.push(&&st)
+                var sl = slotOf(st.varId)
+                if sl >= 0 { state.[<u64>sl] = OWN_UNINIT }
+                out.push(st)
                 continue
             }
             if st.tag == IrStmtTag.ScopeExit {
@@ -413,63 +541,72 @@ class FuncMemPass {
                     while li > 0 {
                         li -= 1
                         var vid = (*locOpt).[<i32>li]
-                        var curSt = state.[<i32>vid]
-                        if curSt == OwnState.Owned {
+                        var sl = slotOf(vid)
+                        if sl < 0 { continue }
+                        var curSt = state.[<u64>sl]
+                        if curSt == OWN_OWNED {
                             out.push(IrStmt{tag: IrStmtTag.Drop, varId: vid})
-                            emitFlagSet(&out, vid, false)
-                        } else if curSt == OwnState.MaybeOwned {
-                            var flagOpt = _dropFlags.[vid]
+                            emitFlagSet(&out, sl, false)
+                        } else if curSt == OWN_MAYBE {
                             out.push(IrStmt{
                                 tag: IrStmtTag.Drop,
                                 varId: vid,
-                                flagVar: flagOpt ? *flagOpt : NO_IR_ID
+                                flagVar: _dropFlagOfSlot.[<u64>sl]
                             })
-                            emitFlagSet(&out, vid, false)
+                            emitFlagSet(&out, sl, false)
                         }
-                        state.[<i32>vid] = OwnState.Uninit
+                        state.[<u64>sl] = OWN_UNINIT
                     }
                 }
                 continue
             }
 
             if st.tag == IrStmtTag.Assign {
-                var moved = Vector[IrVarId]()
-                collectMovesInExpr(st.rhs, &moved)
-                for (const m, _: moved) {
-                    state.[<i32>m] = OwnState.Moved
-                    emitFlagSet(&out, m, false)
+                _scratchMoved.clear()
+                collectMovesInExpr(st.rhs, &_scratchMoved)
+                var mi = 0.u64
+                while mi < _scratchMoved.size() {
+                    var m = _scratchMoved.[<i32>mi]
+                    var msl = slotOf(m)
+                    state.[<u64>msl] = OWN_MOVED
+                    emitFlagSet(&out, msl, false)
+                    mi += 1
                 }
 
-                var usedTemps = Vector[IrVarId]()
-                collectTempUsesInExpr(st.rhs, &usedTemps)
+                _scratchUsed.clear()
+                collectTempUsesInExpr(st.rhs, &_scratchUsed)
 
                 var av = assignedVarOf(st.lhs)
-                if av != NO_IR_ID && <u64>av < _destructible.size() && _destructible.[<i32>av] {
-                    var curSt = state.[<i32>av]
-                    if curSt == OwnState.Owned {
+                var asl = av != NO_IR_ID ? slotOf(av) : -1
+                if asl >= 0 {
+                    var curSt = state.[<u64>asl]
+                    if curSt == OWN_OWNED {
                         out.push(IrStmt{tag: IrStmtTag.Drop, varId: av})
-                    } else if curSt == OwnState.MaybeOwned {
-                        var flagOpt = _dropFlags.[av]
+                    } else if curSt == OWN_MAYBE {
                         out.push(IrStmt{
                             tag: IrStmtTag.Drop,
                             varId: av,
-                            flagVar: flagOpt ? *flagOpt : NO_IR_ID
+                            flagVar: _dropFlagOfSlot.[<u64>asl]
                         })
                     }
-                    out.push(&&st)
-                    for (const m, _: moved) {
-                        out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: m})
+                    out.push(st)
+                    mi = 0
+                    while mi < _scratchMoved.size() {
+                        out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: _scratchMoved.[<i32>mi]})
+                        mi += 1
                     }
-                    state.[<i32>av] = OwnState.Owned
-                    emitFlagSet(&out, av, true)
+                    state.[<u64>asl] = OWN_OWNED
+                    emitFlagSet(&out, asl, true)
                 } else {
-                    out.push(&&st)
-                    for (const m, _: moved) {
-                        out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: m})
+                    out.push(st)
+                    mi = 0
+                    while mi < _scratchMoved.size() {
+                        out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: _scratchMoved.[<i32>mi]})
+                        mi += 1
                     }
                 }
 
-                dropLastUseTemps(&out, &state, &usedTemps, &lastTempUse, curStmtIdx)
+                dropLastUseTemps(&out, state, lastTempUseSlot, curStmtIdx)
                 continue
             }
 
@@ -477,24 +614,30 @@ class FuncMemPass {
                st.tag == IrStmtTag.Switch || st.tag == IrStmtTag.Return {
                 var expr = st.tag == IrStmtTag.Eval ? st.lhs
                          : (st.tag == IrStmtTag.Return ? st.retVal : st.cond)
-                var moved = Vector[IrVarId]()
-                collectMovesInExpr(expr, &moved)
-                for (const m, _: moved) {
-                    state.[<i32>m] = OwnState.Moved
-                    emitFlagSet(&out, m, false)
+                _scratchMoved.clear()
+                collectMovesInExpr(expr, &_scratchMoved)
+                var mi = 0.u64
+                while mi < _scratchMoved.size() {
+                    var m = _scratchMoved.[<i32>mi]
+                    var msl = slotOf(m)
+                    state.[<u64>msl] = OWN_MOVED
+                    emitFlagSet(&out, msl, false)
+                    mi += 1
                 }
-                var usedTemps = Vector[IrVarId]()
-                collectTempUsesInExpr(expr, &usedTemps)
+                _scratchUsed.clear()
+                collectTempUsesInExpr(expr, &_scratchUsed)
 
-                out.push(&&st)
-                for (const m, _: moved) {
-                    out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: m})
+                out.push(st)
+                mi = 0
+                while mi < _scratchMoved.size() {
+                    out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: _scratchMoved.[<i32>mi]})
+                    mi += 1
                 }
-                dropLastUseTemps(&out, &state, &usedTemps, &lastTempUse, curStmtIdx)
+                dropLastUseTemps(&out, state, lastTempUseSlot, curStmtIdx)
                 continue
             }
 
-            out.push(&&st)
+            out.push(st)
         }
 
         _fn.blocks.[<i32>bid].stmts = &&out
@@ -503,31 +646,38 @@ class FuncMemPass {
     @private
     func dropLastUseTemps(
         out: &Vector[IrStmt],
-        state: &Vector[OwnState],
-        usedTemps: &const Vector[IrVarId],
-        lastTempUse: &const HashMap[IrVarId, i32],
+        state: ^u8,
+        lastTempUseSlot: ^i32,
         curStmtIdx: i32
     ): void {
-        for (const tv, _: usedTemps) {
-            if _multiBlockTemps.contains(tv) { continue }
-            var lu = lastTempUse.[tv]
-            if lu && *lu == curStmtIdx && <u64>tv < state.size() && state.[<i32>tv] == OwnState.Owned {
+        var ui = 0.u64
+        while ui < _scratchUsed.size() {
+            var tv = _scratchUsed.[<i32>ui]
+            var sl = slotOf(tv)
+            if sl >= 0 && _multiBlockSlot.[<u64>sl] == 0 &&
+               lastTempUseSlot.[<u64>sl] == curStmtIdx &&
+               state.[<u64>sl] == OWN_OWNED {
                 out.push(IrStmt{tag: IrStmtTag.Drop, varId: tv})
-                emitFlagSet(out, tv, false)
-                state.[<i32>tv] = OwnState.Uninit
+                emitFlagSet(out, sl, false)
+                state.[<u64>sl] = OWN_UNINIT
             }
+            ui += 1
         }
     }
 
     @private
     func prependDropFlagsToEntry(): void {
         var prefix = Vector[IrStmt]()
-        for (const vid, fid: _dropFlags) {
+        var di = 0.u64
+        while di < _dropFlagOrder.size() {
+            var vid = _dropFlagOrder.[<i32>di].0
+            var fid = _dropFlagOrder.[<i32>di].1
             var initFlag = _fn.vars.[<i32>vid].isParam
             prefix.push(IrStmt{tag: IrStmtTag.VarDecl, varId: fid, scopeId: 0})
             var lhs = _fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _types.tBool, varId: fid})
             var rhs = _fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: _types.tBool, boolVal: initFlag})
             prefix.push(IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: rhs})
+            di += 1
         }
         var si = 0.i32
         while <u64>si < _fn.blocks.[<i32>_fn.entryBlock].stmts.size() {
@@ -589,10 +739,9 @@ test "MemoryMgmt handles reverse RAII drops, reassignment drop, move, temp drop,
     fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Assign, lhs: t0Ref1, rhs: mkCall3})
 
     var t0Ref2 = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: boxPtr, varId: t0})
-    var consArgs = Vector[IrExprId]()
-    consArgs.push(t0Ref2)
+    var cA = fn.allocArgs1(t0Ref2)
     var consRef = fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: consumeFn})
-    var consCall = fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: mod.types.tVoid, lhs: consRef, args: &&consArgs})
+    var consCall = fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: mod.types.tVoid, lhs: consRef, args: cA.0, argsLen: cA.1})
     fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Eval, lhs: consCall})
 
     // Local y moved into z -> y is NOT dropped at exit, z IS dropped before x and a

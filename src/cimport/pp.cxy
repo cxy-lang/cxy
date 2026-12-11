@@ -52,29 +52,53 @@ func isHexDigit(c: char): bool => hexCharToValue(c) >= 0
 func isHorizWs(c: char): bool => c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f'
 
 // Strip `\` + newline splices so directives and tokens see logical lines.
-pub func spliceLines(src: strview): String {
-    var out = String()
+func hasLineSplice(src: strview): bool {
+    var n = src.size()
     var i = 0.u64
-    while i < src.size() {
+    while i + 1 < n {
         if src.[i] == '\\' {
-            if i + 1 < src.size() && src.[i + 1] == '\n' {
+            var nxt = src.[i + 1]
+            if nxt == '\n' || (nxt == '\r' && i + 2 < n && src.[i + 2] == '\n') {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+pub func spliceLines(src: strview): String {
+    if !hasLineSplice(src) {
+        return String(src)
+    }
+    var out = String()
+    var n = src.size()
+    var i = 0.u64
+    var runStart = 0.u64
+    while i < n {
+        if src.[i] == '\\' {
+            if i + 1 < n && src.[i + 1] == '\n' {
+                if i > runStart { out << src.substr(runStart, <i64>(i - runStart)) }
                 i += 2
+                runStart = i
                 continue
             }
-            if i + 2 < src.size() && src.[i + 1] == '\r' && src.[i + 2] == '\n' {
+            if i + 2 < n && src.[i + 1] == '\r' && src.[i + 2] == '\n' {
+                if i > runStart { out << src.substr(runStart, <i64>(i - runStart)) }
                 i += 3
+                runStart = i
                 continue
             }
         }
-        out << src.[i]
         i += 1
     }
+    if n > runStart { out << src.substr(runStart, <i64>(n - runStart)) }
     return &&out
 }
 
 pub func lexCSource(rawSrc: strview, fileId: u32 = 0): Vector[CToken] {
-    var spliced = spliceLines(rawSrc)
-    var s = spliced.view()
+    var splicedOwned = hasLineSplice(rawSrc) ? spliceLines(rawSrc) : String("")
+    var s = splicedOwned.empty() ? rawSrc : splicedOwned.view()
     var out = Vector[CToken]()
 
     var i = 0.u64
@@ -231,10 +255,14 @@ pub class CPreprocessor {
     _sysDirs = Vector[String]();
     _macros = HashMap[String, CMacro]();
     _pragmaOnce = HashMap[String, bool]();
+    _guardMacro = HashMap[String, String]();
+    _includeEdges = HashMap[u32, Vector[u32]]();
     _files = Vector[String]();
     _fileToId = HashMap[String, u32]();
     _out = Vector[CToken]();
     _objectMacrosOrder = Vector[String]();
+    _newObjectMacrosOrder = Vector[String]();
+    _newObjectMacrosSeen = HashMap[String, bool]();
     _objectMacros = HashMap[String, CMacroDef]();
     _includeDepth: u32 = 0;
 
@@ -386,9 +414,70 @@ pub class CPreprocessor {
         return &&res
     }
 
+    func beginImport(): void {
+        _out.clear()
+        _newObjectMacrosOrder.clear()
+        _newObjectMacrosSeen = HashMap[String, bool]()
+    }
+
+    func newObjectMacros(): Vector[CMacroDef] {
+        var res = Vector[CMacroDef]()
+        for (const nm, _: _newObjectMacrosOrder) {
+            var defOpt = _objectMacros.[String(nm.view())]
+            if defOpt {
+                var copyToks = Vector[CToken]()
+                for (const t, _: (*defOpt).tokens) { copyToks.push(t.copyTok()) }
+                res.push(CMacroDef{name: String(nm.view()), fileId: (*defOpt).fileId, tokens: &&copyToks})
+            }
+        }
+        return &&res
+    }
+
+    @private
+    func addIncludeEdge(parentId: u32, childId: u32): void {
+        if parentId == 0 || childId == 0 || parentId == childId { return }
+        var existing = _includeEdges.[parentId]
+        if existing {
+            for (const c, _: *existing) {
+                if c == childId { return }
+            }
+            (*existing).push(childId)
+        } else {
+            var vec = Vector[u32]()
+            vec.push(childId)
+            _includeEdges.insert(parentId, &&vec)
+        }
+    }
+
+    // Return all files transitively reachable from `rootFileId` via `#include` (including `rootFileId`).
+    const func reachableFiles(rootFileId: u32): Vector[u32] {
+        var out = Vector[u32]()
+        var seen = HashMap[u32, bool]()
+        out.push(rootFileId)
+        seen.insert(rootFileId, true)
+        var qi = 0.u64
+        while qi < out.size() {
+            var cur = out.[<i32>qi]
+            qi += 1
+            var kidsOpt = _includeEdges.[cur]
+            if kidsOpt {
+                for (const k, _: *kidsOpt) {
+                    if !seen.[k] {
+                        seen.insert(k, true)
+                        out.push(k)
+                    }
+                }
+            }
+        }
+        return &&out
+    }
+
     func preprocessFile(path: strview, sysIdx: i32 = -1): !void {
         var norm = normalizePath(path)
+        var fid = internFile(norm.view())
         if _pragmaOnce.[norm] { return }
+        var guardOpt = _guardMacro.[norm]
+        if guardOpt && !!_macros.[@copy *guardOpt] { return }
         if _includeDepth >= 64 { return }
         var owned = String(norm.view())
         var text = readAll(owned.str())
@@ -401,18 +490,32 @@ pub class CPreprocessor {
         var fid = internFile(filePath)
         var toks = lexCSource(src, fid)
         var condStack = Vector[CondFrame]()
+
+        // Detect classic multiple-include guard: `#ifndef GUARD ... #endif` spanning entire file
+        var guardCand = String("")
+        var guardValid = false
+        if toks.size() >= 3 &&
+           toks.[0].atLineStart && toks.[0].text.view() == strview("#") &&
+           toks.[1].text.view() == strview("ifndef") &&
+           toks.[2].kind == CTokKind.Ident {
+            guardCand = String(toks.[2].text.view())
+            guardValid = true
+        }
+
         var i = 0.u64
         while i < toks.size() {
+            if guardValid && i > 0 && condStack.empty() {
+                guardValid = false
+            }
             var tok = &toks.[<i32>i]
             if tok.atLineStart && tok.text.view() == strview("#") {
-                var dirLine = tok.line
                 i += 1
                 var lineToks = Vector[CToken]()
                 while i < toks.size() && !toks.[<i32>i].atLineStart {
                     lineToks.push(toks.[<i32>i].copyTok())
                     i += 1
                 }
-                handleDirective(&lineToks, filePath, sysIdx, &condStack)
+                handleDirective(&lineToks, filePath, fid, sysIdx, &condStack)
                 continue
             }
 
@@ -436,6 +539,9 @@ pub class CPreprocessor {
                 _out.push(et.copyTok())
             }
         }
+        if guardValid && !guardCand.empty() && condStack.empty() && !!_macros.[guardCand] {
+            _guardMacro.insert(normalizePath(filePath), &&guardCand)
+        }
     }
 
     @private
@@ -448,6 +554,7 @@ pub class CPreprocessor {
     func handleDirective(
         lineToks: &const Vector[CToken],
         filePath: strview,
+        curFileId: u32,
         sysIdx: i32,
         condStack: &Vector[CondFrame]
     ): void {
@@ -552,6 +659,8 @@ pub class CPreprocessor {
             if incSpec.0.empty() { return }
             var resolved = resolveInclude(incSpec.0.view(), incSpec.1, filePath, isNext ? sysIdx : -1)
             if resolved {
+                var childFid = internFile((*resolved).0.view())
+                addIncludeEdge(curFileId, childFid)
                 preprocessFile((*resolved).0.view(), (*resolved).1) catch {}
             }
             return
@@ -596,6 +705,10 @@ pub class CPreprocessor {
         if !m.isFuncLike {
             if !_objectMacros.[nm] {
                 _objectMacrosOrder.push(String(nm.view()))
+            }
+            if !_newObjectMacrosSeen.[nm] {
+                _newObjectMacrosSeen.insert(String(nm.view()), true)
+                _newObjectMacrosOrder.push(String(nm.view()))
             }
             var bodyCopy = Vector[CToken]()
             for (const bt, _: m.body) { bodyCopy.push(bt.copyTok()) }
