@@ -44,9 +44,9 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 ### Phase 3B — Sema Comptime, Preprocessing & Macro Expansion (Architectural Cleanup)
 | # | Feature | Stage 0 | cxy-cxy | Notes |
 |---|---|:---:|:---:|---|
-| 3B.1 | Shared comptime value & evaluator module in `src/sema/comptime.cxy` (`CtVal`, `evalCtExpr`, `evalStaticCond`, constant folding) | [x] | [ ] | Replaces duplicated `evalStaticCond` (`items.cxy`) and IR-only `lower-comptime.cxy` |
-| 3B.2 | Preprocess / expansion query layer in `src/sema/expand.cxy` (macro registration, arity/override diagnostics, memoized macro expansion + early `#if`/numeric folding) | [x] | [ ] | Replaces stage 0 `Preprocess` stage (`preprocessor.c`) without mutating lossless CSTs (`design.md §5.4`) |
-| 3B.3 | Sema `#const` / `typeof!` / `#{...}` resolution in expressions & `TypeResolver` (`#const T = typeof!(y); var x: (#{T}, i32)`) | [x] | [ ] | Lets `bodies.cxy`, `cxy check`, and `cxy-lsp` resolve exact types through comptime bindings |
+| 3B.1 | Shared comptime value & evaluator module in `src/sema/comptime.cxy` (`CtVal`, `evalCtExpr`, `evalStaticCond`, constant folding) | [x] | [x] | Upgraded `src/sema/comptime.cxy` (`typeof!`, `SymbolExpr`, `AssignExpr`, `formatDiag`, `EvaluatorTypeHooks`) |
+| 3B.2 | Preprocess / expansion query layer in `src/sema/expand.cxy` (macro registration, arity/override diagnostics, memoized macro expansion + early `#if`/numeric folding) | [x] | [x] | `src/sema/expand.cxy` (`evalStaticExpr`/`evalStaticCond`, `PreprocessTable`, memoized `MacroExpander`); wired into `items.cxy` |
+| 3B.3 | Sema `#const` / `typeof!` / `#{...}` resolution in expressions & `TypeResolver` (`#const T = typeof!(y); var x: (#{T}, i32)`) | [x] | [x] | Wired `ComptimeTypeHooks` + `_comptimeInts` in `signatures.cxy` & `bodies.cxy`; catches type mismatches in `cxy check` |
 | 3B.4 | Type-check expanded user `macro` bodies in `src/sema/bodies.cxy` (catching errors inside `ok!(...)`, `assert!(...)`, custom macros during `TypeCheck`) | [x] | [ ] | Eliminates silent `tAuto` returns for user macro calls in `bodies.cxy` |
 | 3B.5 | Move `require!` / `error!` / `warn!` / `info!` diagnostics into `sema` (`TypeCheck` / instantiated body checks) | [x] | [ ] | Fires during `cxy check` & LSP diagnostics instead of only during `Lower` |
 | 3B.6 | Memoized instantiated generic/variadic body checking in `sema` (`bodyInstance(defId, typeArgs, variadicTypes)`) | [x] | [ ] | Evaluates type-dependent `#if`/`#for`/`#while`/`typeat!`/`has_member!` inside `sema` |

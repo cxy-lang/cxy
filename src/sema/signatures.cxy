@@ -21,7 +21,7 @@ import {
     ConstType, Literal, ComptimeIf, ComptimeBlock, BlockStmt, ExprStmt, ReturnStmt, IfStmt, ForStmt,
     WhileStmt, Expr, CallExpr, StructExpr, PathExpr, PathSegment, SuffixExpr,
     PrefixExpr, CastExpr, TypedExpr, ParenExpr, TernaryExpr, BinaryExpr,
-    MacroDecl, MacroCallExpr, ArrayExpr
+    MacroDecl, MacroCallExpr, ArrayExpr, SubstituteExpr
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans, evalStaticCond } from "./items.cxy"
@@ -240,6 +240,14 @@ struct GenericEnvFrame {
     vars: HashMap[Name, TypeId] = HashMap[Name, TypeId]()
 }
 
+// Cycle-free hook allowing `ComptimeEvaluator` (in `comptime.cxy`) to resolve
+// `#{...}`, `typeof!(...)`, `typeat!(...)`, and comptime array sizes inside `TypeResolver`.
+pub class ComptimeTypeHooks {
+    func `init`() {}
+    virtual func evalType(expr: Expr): TypeId? => null
+    virtual func evalInt(expr: Expr): i64? => null
+}
+
 pub class TypeResolver[E] {
     - _file: FileId;
     - _names: Interner;
@@ -252,6 +260,8 @@ pub class TypeResolver[E] {
     - _genStack = Vector[GenericEnvFrame]();
     - _localAliases = HashMap[DefId, TypeId]();
     - _comptimeTypes = HashMap[Name, TypeId]();
+    - _comptimeInts = HashMap[Name, i64]();
+    - _ctHooks: ComptimeTypeHooks = null;
 
     func `init`(
         file: FileId,
@@ -281,8 +291,17 @@ pub class TypeResolver[E] {
         _comptimeTypes.insert(name, ty)
     }
 
+    func setComptimeInt(name: Name, val: i64): void {
+        _comptimeInts.insert(name, val)
+    }
+
+    func setComptimeHooks(hooks: ComptimeTypeHooks): void {
+        _ctHooks = hooks
+    }
+
     func clearComptimeTypes(): void {
         _comptimeTypes.clear()
+        _comptimeInts.clear()
     }
 
     func pushFrame(ownerDef: DefId, selfType: TypeId, gps: &const Vector[GenericParamSig]): void {
@@ -468,7 +487,25 @@ pub class TypeResolver[E] {
                 popFrame()
                 return _types.funcType(&&pTypes, retTy, isThrows, ft.isAsync())
             }
-            case SyntaxKind.SubstituteExpr, SyntaxKind.MacroCallExpr, SyntaxKind.XformType => {
+            case SyntaxKind.SubstituteExpr, SyntaxKind.MacroCallExpr => {
+                var e = Expr{_tree: node._tree, _index: node._index}
+                if _ctHooks != null {
+                    var ev = _ctHooks.evalType(e)
+                    if ev { return *ev }
+                }
+                if node.kind() == SyntaxKind.SubstituteExpr {
+                    var sx = *e.to[SubstituteExpr]()
+                    if sx.expr() && (*sx.expr()).kind() == SyntaxKind.PathExpr {
+                        var segs = (*(*sx.expr()).to[PathExpr]()).segments()
+                        if segs.size() == 1 && segs.[0].name() {
+                            var gv = lookupGenericVar(_names.intern((*segs.[0].name()).text()))
+                            if gv { return *gv }
+                        }
+                    }
+                }
+                return _types.tAuto
+            }
+            case SyntaxKind.XformType => {
                 return _types.tAuto
             }
             ... => return _types.tError
@@ -709,7 +746,19 @@ pub class TypeResolver[E] {
                 var p = *expr.to[ParenExpr]()
                 if p.expr() { return evalConstIntExpr(*p.expr(), depth + 1) }
             }
+            case SyntaxKind.SubstituteExpr => {
+                if _ctHooks != null {
+                    var iv = _ctHooks.evalInt(expr)
+                    if iv && *iv >= 0 { return <u64>(*iv) }
+                }
+                var sx = *expr.to[SubstituteExpr]()
+                if sx.expr() { return evalConstIntExpr(*sx.expr(), depth + 1) }
+            }
             case SyntaxKind.MacroCallExpr => {
+                if _ctHooks != null {
+                    var iv = _ctHooks.evalInt(expr)
+                    if iv && *iv >= 0 { return <u64>(*iv) }
+                }
                 var mc = *expr.to[MacroCallExpr]()
                 if _tree != null && mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
                     var segs = (*(*mc.callee()).to[PathExpr]()).segments()
@@ -735,8 +784,13 @@ pub class TypeResolver[E] {
                 }
             }
             case SyntaxKind.PathExpr => {
+                var segs = (*expr.to[PathExpr]()).segments()
+                if segs.size() == 1 && segs.[0].name() {
+                    var nm = _names.intern((*segs.[0].name()).text())
+                    var ci = _comptimeInts.[nm]
+                    if ci && *ci >= 0 { return <u64>(*ci) }
+                }
                 if _tree != null {
-                    var segs = (*expr.to[PathExpr]()).segments()
                     if segs.size() == 1 && segs.[0].name() {
                         var bOpt = _scope.get(_names.intern((*segs.[0].name()).text()))
                         if bOpt && (*bOpt).defKind == DefKind.Var && (*bOpt).file == _file {

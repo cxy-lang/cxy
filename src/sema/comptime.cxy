@@ -16,7 +16,7 @@ import {
     SyntaxNode, Expr, TypeNode, Literal, SuffixExpr, TypedExpr, BinaryExpr,
     PrefixExpr, ParenExpr, TernaryExpr, CastExpr, CallExpr, MacroCallExpr,
     MemberExpr, PathExpr, PathSegment, ArrayExpr, TupleExpr, DefinedExpr,
-    TypeinfoExpr, SubstituteExpr, FStringExpr, IndexExpr, RangeExpr
+    TypeinfoExpr, SubstituteExpr, SymbolExpr, AssignExpr, FStringExpr, IndexExpr, RangeExpr
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, DefTable } from "./items.cxy"
@@ -25,7 +25,9 @@ import {
     TypeId, NO_TYPE, PrimKind, TypeKind, TypeTable,
     isIntPrim, isSignedIntPrim, isUnsignedIntPrim, isFloatPrim, primSizeBytes
 } from "./types.cxy"
-import { ModuleSignatures, TypeDefSig, EnumSig, GenericParamSig, TypeResolver } from "./signatures.cxy"
+import {
+    ModuleSignatures, TypeDefSig, EnumSig, GenericParamSig, ComptimeTypeHooks, TypeResolver
+} from "./signatures.cxy"
 
 pub enum ComptimeKind : u8 {
     Void,
@@ -168,6 +170,19 @@ pub class ComptimeEnv {
         m.insert(name, val)
     }
 
+    func updateLocal(name: Name, val: ComptimeVal): void {
+        var i = _frames.size()
+        while i > 0 {
+            i -= 1
+            var m = _frames.[<i32>i]
+            if m.[name] {
+                m.insert(name, val)
+                return
+            }
+        }
+        setLocal(name, val)
+    }
+
     const func get(name: Name): ComptimeVal? {
         var i = _frames.size()
         while i > 0 {
@@ -216,6 +231,8 @@ pub class ComptimeEvaluator[E] {
     - _env: E;
     - _cenv: ComptimeEnv;
     - _diags: Diagnostics;
+    - _exprTypes: HashMap[u32, TypeId];
+    - _localTypes = HashMap[Name, TypeId]();
 
     func `init`(
         file: FileId,
@@ -226,7 +243,8 @@ pub class ComptimeEvaluator[E] {
         sigs: ModuleSignatures,
         env: E,
         cenv: ComptimeEnv,
-        diags: Diagnostics
+        diags: Diagnostics,
+        exprTypes: HashMap[u32, TypeId] = HashMap[u32, TypeId]()
     ) {
         _file = file
         _names = names
@@ -237,10 +255,19 @@ pub class ComptimeEvaluator[E] {
         _env = env
         _cenv = cenv
         _diags = diags
+        _exprTypes = exprTypes
         _typeRes = TypeResolver[E](file, names, types, scope, env, diags)
         for (const k, al: sigs.aliases) {
             _typeRes.addLocalAlias(k, al.target)
         }
+    }
+
+    func setLocalType(name: Name, ty: TypeId): void {
+        _localTypes.insert(name, ty)
+    }
+
+    func clearLocalTypes(): void {
+        _localTypes.clear()
     }
 
     func addGenericFrame(ownerDef: DefId, selfType: TypeId, gps: &const Vector[GenericParamSig]): void {
@@ -306,9 +333,50 @@ pub class ComptimeEvaluator[E] {
                 for (const el, _: t.elems()) { items.push(evalExpr(el)) }
                 return ComptimeVal.makeTuple(&&items)
             }
+            case SyntaxKind.SymbolExpr => {
+                var se = *expr.to[SymbolExpr]()
+                if se.name() { return ComptimeVal.makeStr(String((*se.name()).text())) }
+                return ComptimeVal.makeError()
+            }
             case SyntaxKind.SubstituteExpr => {
                 var s = *expr.to[SubstituteExpr]()
-                if s.expr() { return evalExpr(*s.expr()) }
+                if s.expr() {
+                    if (*s.expr()).kind() == SyntaxKind.AssignExpr {
+                        var ax = *(*s.expr()).to[AssignExpr]()
+                        if ax.lhs() && ax.rhs() && (*ax.lhs()).kind() == SyntaxKind.PathExpr {
+                            var lSegs = (*(*ax.lhs()).to[PathExpr]()).segments()
+                            if lSegs.size() == 1 && lSegs.[0].name() {
+                                var nm = _names.intern((*lSegs.[0].name()).text())
+                                var rv = evalExpr(*ax.rhs())
+                                if rv.kind == ComptimeKind.Error { return rv }
+                                var opOpt = ax.op()
+                                var opK = opOpt ? (*opOpt).kind() : SyntaxKind.Assign
+                                if opK != SyntaxKind.Assign {
+                                    var curOpt = _cenv.get(nm)
+                                    if curOpt && (*curOpt).kind == ComptimeKind.Int && rv.kind == ComptimeKind.Int {
+                                        var lhsInt = (*curOpt).intVal
+                                        var rhsInt = rv.intVal
+                                        var resInt = rhsInt
+                                        switch (opK) {
+                                            case SyntaxKind.PlusEqual => resInt = lhsInt + rhsInt
+                                            case SyntaxKind.MinusEqual => resInt = lhsInt - rhsInt
+                                            case SyntaxKind.MultEqual => resInt = lhsInt * rhsInt
+                                            case SyntaxKind.DivEqual => if rhsInt != 0 { resInt = lhsInt / rhsInt }
+                                            case SyntaxKind.ModEqual => if rhsInt != 0 { resInt = lhsInt % rhsInt }
+                                            ... => {}
+                                        }
+                                        rv = ComptimeVal.makeInt(resInt)
+                                    }
+                                }
+                                _cenv.updateLocal(nm, @copy rv)
+                                if rv.kind == ComptimeKind.Type { _typeRes.setComptimeType(nm, rv.typeVal) }
+                                else if rv.kind == ComptimeKind.Int { _typeRes.setComptimeInt(nm, rv.intVal) }
+                                return rv
+                            }
+                        }
+                    }
+                    return evalExpr(*s.expr())
+                }
                 return ComptimeVal.makeError()
             }
             ... => return ComptimeVal.makeError()
@@ -638,13 +706,16 @@ pub class ComptimeEvaluator[E] {
         if prop == strview("isChar") {
             return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && (d.prim == PrimKind.Char || d.prim == PrimKind.Wchar))
         }
-        if prop == strview("targetType") {
+        if prop == strview("targetType") || prop == strview("pointedType") || prop == strview("elementType") {
             if d.kind == TypeKind.Optional || d.kind == TypeKind.Pointer ||
                d.kind == TypeKind.Reference || d.kind == TypeKind.Result ||
                d.kind == TypeKind.Slice || d.kind == TypeKind.Array || d.kind == TypeKind.Weak {
                 return ComptimeVal.makeType(d.inner)
             }
             return ComptimeVal.makeError()
+        }
+        if prop == strview("isVoid") {
+            return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && d.prim == PrimKind.Void)
         }
         if prop == strview("isSigned") {
             return ComptimeVal.makeBool(d.kind == TypeKind.Primitive && isSignedIntPrim(d.prim))
@@ -674,7 +745,7 @@ pub class ComptimeEvaluator[E] {
         if prop == strview("isSlice") { return ComptimeVal.makeBool(d.kind == TypeKind.Slice) }
         if prop == strview("isTuple") { return ComptimeVal.makeBool(d.kind == TypeKind.Tuple) }
         if prop == strview("isUnion") { return ComptimeVal.makeBool(d.kind == TypeKind.Union) }
-        if prop == strview("isFunc") { return ComptimeVal.makeBool(d.kind == TypeKind.Func) }
+        if prop == strview("isFunc") || prop == strview("isFunction") { return ComptimeVal.makeBool(d.kind == TypeKind.Func) }
         if prop == strview("isStruct") {
             return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Struct)
         }
@@ -823,6 +894,49 @@ pub class ComptimeEvaluator[E] {
             }
             return ComptimeVal.makeError()
         }
+        if mName == strview("typeof") && !args.empty() {
+            var arg0 = @copy args.[0]
+            var etOpt = _exprTypes.[arg0.rawIndex()]
+            if etOpt {
+                var et = *etOpt
+                if et != NO_TYPE && et != _types.tAuto && et != _types.tError {
+                    return ComptimeVal.makeType(et)
+                }
+            }
+            if arg0.kind() == SyntaxKind.PathExpr {
+                var pSegs = (*arg0.to[PathExpr]()).segments()
+                if pSegs.size() == 1 && pSegs.[0].name() {
+                    var ltOpt = _localTypes.[_names.intern((*pSegs.[0].name()).text())]
+                    if ltOpt {
+                        var lt = *ltOpt
+                        if lt != NO_TYPE && lt != _types.tAuto && lt != _types.tError {
+                            return ComptimeVal.makeType(lt)
+                        }
+                    }
+                }
+            }
+            var ev = evalExpr(arg0)
+            if ev.kind == ComptimeKind.Type && ev.typeVal != NO_TYPE {
+                return ev
+            }
+            return ComptimeVal.makeError()
+        }
+        if mName == strview("indexof") && args.size() >= 2 {
+            var uVal = evalExpr(@copy args.[0])
+            var mVal = evalExpr(@copy args.[1])
+            if uVal.kind == ComptimeKind.Type && mVal.kind == ComptimeKind.Type {
+                var td = _types.get(_types.stripRef(uVal.typeVal))
+                if td.kind == TypeKind.Union || td.kind == TypeKind.Tuple {
+                    var k = 0.i64
+                    for (const el, _: td.elems) {
+                        if el == mVal.typeVal { return ComptimeVal.makeInt(k) }
+                        k += 1
+                    }
+                }
+                return ComptimeVal.makeInt(-1)
+            }
+            return ComptimeVal.makeError()
+        }
         if mName == strview("typeat") && args.size() >= 2 {
             var tv = evalExpr(@copy args.[0])
             var iv = evalExpr(@copy args.[1])
@@ -862,8 +976,26 @@ pub class ComptimeEvaluator[E] {
         if mName == strview("require") && !args.empty() {
             var cv = evalExpr(@copy args.[0])
             if cv.kind != ComptimeKind.Error && !cv.isTruthy() {
-                _diags.error(mc.span(), String("compile-time requirement failed"))
+                var msg = args.size() >= 2
+                    ? formatDiag(@copy args.[1], &args, 2)
+                    : String("compile-time requirement failed")
+                _diags.error(mc.span(), &&msg)
             }
+            return ComptimeVal.makeVoid()
+        }
+        if mName == strview("error") {
+            var msg = !args.empty() ? formatDiag(@copy args.[0], &args, 1) : String("compile-time error")
+            _diags.error(mc.span(), &&msg)
+            return ComptimeVal.makeVoid()
+        }
+        if mName == strview("warn") {
+            var msg = !args.empty() ? formatDiag(@copy args.[0], &args, 1) : String("compile-time warning")
+            _diags.warning(mc.span(), &&msg)
+            return ComptimeVal.makeVoid()
+        }
+        if mName == strview("info") {
+            var msg = !args.empty() ? formatDiag(@copy args.[0], &args, 1) : String("")
+            _diags.note(mc.span(), &&msg)
             return ComptimeVal.makeVoid()
         }
         if mName == strview("has_type") && args.size() >= 2 {
@@ -905,4 +1037,67 @@ pub class ComptimeEvaluator[E] {
         }
         return ComptimeVal.makeError()
     }
+
+    @private
+    func formatDiag(fmtExpr: Expr, args: &const Vector[Expr], startIdx: u64): String {
+        var fv = evalExpr(fmtExpr)
+        var tmpl = fv.kind == ComptimeKind.Str ? fv.strVal.view() : fmtExpr.text()
+        var out = String("")
+        var ai = startIdx
+        var i = 0.u64
+        var n = tmpl.size()
+        while i < n {
+            if tmpl.[i] == '{' {
+                var close = i + 1
+                while close < n && tmpl.[close] != '}' { close += 1 }
+                if close < n && ai < args.size() {
+                    var spec = tmpl.substr(i + 1, <i64>(close - (i + 1)))
+                    var aExpr = @copy args.[<i32>ai]
+                    ai += 1
+                    var av = evalExpr(aExpr)
+                    if spec == strview("t") && av.kind == ComptimeKind.Type {
+                        out << _types.format(av.typeVal, _names, _defs, true)
+                    } else {
+                        switch (av.kind) {
+                            case ComptimeKind.Str, ComptimeKind.Ident => out << av.strVal
+                            case ComptimeKind.Int => out << av.intVal
+                            case ComptimeKind.Bool => out << (av.boolVal ? "true" : "false")
+                            case ComptimeKind.Type => out << _types.format(av.typeVal, _names, _defs, true)
+                            ... => out << aExpr.text()
+                        }
+                    }
+                    i = close + 1
+                    continue
+                }
+            }
+            out << tmpl.[i]
+            i += 1
+        }
+        return &&out
+    }
+
+    func evalTypeExpr(expr: Expr): TypeId? {
+        var v = evalExpr(expr)
+        if v.kind == ComptimeKind.Type && v.typeVal != NO_TYPE && v.typeVal != _types.tAuto && v.typeVal != _types.tError {
+            return v.typeVal
+        }
+        return null
+    }
+
+    func evalIntExpr(expr: Expr): i64? {
+        var v = evalExpr(expr)
+        if v.kind == ComptimeKind.Int { return v.intVal }
+        return null
+    }
+}
+
+pub class EvaluatorTypeHooks[E] : ComptimeTypeHooks {
+    - _ev: ComptimeEvaluator[E];
+
+    func `init`(ev: ComptimeEvaluator[E]) {
+        _ev = ev
+    }
+
+    func evalType(expr: Expr): TypeId? => _ev.evalTypeExpr(expr)
+    func evalInt(expr: Expr): i64? => _ev.evalIntExpr(expr)
 }

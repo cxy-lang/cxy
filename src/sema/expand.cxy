@@ -1,0 +1,779 @@
+module expand
+
+// Preprocess & memoized macro expansion layer (stage 0 `Preprocess` equivalent,
+// design §5.4). Evaluates static `#if` conditions and constant numeric/boolean/macro
+// expressions, validates `MacroDecl` overrides & call arity, and expands macro
+// bodies into memoized lossless `SyntaxTree`s without mutating the source tree.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { TextRange } from "../base/text.cxy"
+import { Name, Interner } from "../base/interner.cxy"
+import { Diagnostics } from "../base/diagnostics.cxy"
+import { parseIntLiteral, parseCharLiteral, unquoteString } from "../base/strings.cxy"
+import { SyntaxKind, isTrivia } from "../syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
+import { parse, parseExpressionText } from "../syntax/grammar.cxy"
+import {
+    SyntaxNode, SourceFile, Item, Expr, Stmt, FuncDecl, Literal, SuffixExpr, TypedExpr,
+    ParenExpr, PrefixExpr, BinaryExpr, TernaryExpr, DefinedExpr, SubstituteExpr,
+    PathExpr, MacroDecl, MacroCallExpr, ExprStmt, BlockStmt, ComptimeIf, ComptimeBlock
+} from "../syntax/ast.cxy"
+
+// ---- Static compile-time value & folding (shared by items, signatures, preprocess)
+
+pub enum StaticValKind : u8 {
+    Unknown,
+    Bool,
+    Int,
+    Str
+}
+
+pub struct StaticVal {
+    kind: StaticValKind = StaticValKind.Unknown
+    boolVal: bool = false
+    intVal: i64 = 0
+    strVal: String = String("")
+
+    @static func unknown() => StaticVal{}
+    @static func fromBool(b: bool) => StaticVal{kind: StaticValKind.Bool, boolVal: b}
+    @static func fromInt(n: i64) => StaticVal{kind: StaticValKind.Int, intVal: n}
+    @static func fromStr(s: String) => StaticVal{kind: StaticValKind.Str, strVal: &&s}
+
+    const func isTruthy(): bool? {
+        switch (kind) {
+            case StaticValKind.Bool => return boolVal
+            case StaticValKind.Int => return intVal != 0
+            case StaticValKind.Str => return !strVal.empty()
+            ... => return null
+        }
+        return null
+    }
+}
+
+func cloneStaticVal(v: &const StaticVal): StaticVal {
+    return StaticVal{
+        kind: v.kind,
+        boolVal: v.boolVal,
+        intVal: v.intVal,
+        strVal: String(v.strVal.view())
+    }
+}
+
+pub func evalStaticExpr(
+    expr: Expr,
+    defines: &const HashMap[Name, bool],
+    names: Interner,
+    constMacros: &const HashMap[Name, StaticVal] = &HashMap[Name, StaticVal]()
+): StaticVal {
+    switch (expr.kind()) {
+        case SyntaxKind.ParenExpr => {
+            var p = *expr.to[ParenExpr]()
+            if p.expr() { return evalStaticExpr(*p.expr(), defines, names, constMacros) }
+        }
+        case SyntaxKind.SubstituteExpr => {
+            var sx = *expr.to[SubstituteExpr]()
+            if sx.expr() { return evalStaticExpr(*sx.expr(), defines, names, constMacros) }
+        }
+        case SyntaxKind.TypedExpr => {
+            var te = *expr.to[TypedExpr]()
+            if te.expr() { return evalStaticExpr(*te.expr(), defines, names, constMacros) }
+        }
+        case SyntaxKind.SuffixExpr => {
+            var se = *expr.to[SuffixExpr]()
+            if se.expr() {
+                var lit = *se.expr()
+                return evalStaticExpr(Expr{_tree: lit._tree, _index: lit._index}, defines, names, constMacros)
+            }
+        }
+        case SyntaxKind.Literal => {
+            var lit = *expr.to[Literal]()
+            if !lit.token() { return StaticVal.unknown() }
+            var tok = *lit.token()
+            switch (tok.kind()) {
+                case SyntaxKind.KwTrue => return StaticVal.fromBool(true)
+                case SyntaxKind.KwFalse => return StaticVal.fromBool(false)
+                case SyntaxKind.IntLiteral => {
+                    var n = parseIntLiteral(tok.text())
+                    if n { return StaticVal.fromInt(<i64>(*n)) }
+                }
+                case SyntaxKind.CharLiteral => return StaticVal.fromInt(<i64>parseCharLiteral(tok.text()))
+                case SyntaxKind.StringLiteral => return StaticVal.fromStr(unquoteString(tok.text()))
+                ... => {}
+            }
+        }
+        case SyntaxKind.DefinedExpr => {
+            var de = *expr.to[DefinedExpr]()
+            if !de.name() { return StaticVal.fromBool(false) }
+            var nm = names.intern((*de.name()).text())
+            var f = defines.[nm]
+            return StaticVal.fromBool(f ? *f : false)
+        }
+        case SyntaxKind.MacroCallExpr => {
+            var mc = *expr.to[MacroCallExpr]()
+            var hasArgs = mc.args() && !(*mc.args()).args().empty()
+            if !hasArgs && mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+                var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+                if segs.size() == 1 && segs.[0].name() {
+                    var nm = names.intern((*segs.[0].name()).text())
+                    var found = constMacros.[nm]
+                    if found { return cloneStaticVal(&(*found)) }
+                }
+            }
+        }
+        case SyntaxKind.PrefixExpr => {
+            var pe = *expr.to[PrefixExpr]()
+            if !pe.op() || !pe.operand() { return StaticVal.unknown() }
+            var op = (*pe.op()).kind()
+            var inner = evalStaticExpr(*pe.operand(), defines, names, constMacros)
+            if inner.kind == StaticValKind.Unknown { return inner }
+            switch (op) {
+                case SyntaxKind.LNot => {
+                    var tb = inner.isTruthy()
+                    if tb { return StaticVal.fromBool(!(*tb)) }
+                }
+                case SyntaxKind.Minus => {
+                    if inner.kind == StaticValKind.Int { return StaticVal.fromInt(-inner.intVal) }
+                }
+                case SyntaxKind.Plus => return inner
+                case SyntaxKind.BNot => {
+                    if inner.kind == StaticValKind.Int { return StaticVal.fromInt(~inner.intVal) }
+                }
+                ... => {}
+            }
+        }
+        case SyntaxKind.BinaryExpr => {
+            var be = *expr.to[BinaryExpr]()
+            if !be.op() || !be.lhs() { return StaticVal.unknown() }
+            var op = (*be.op()).kind()
+            if op == SyntaxKind.LAnd {
+                var l = evalStaticExpr(*be.lhs(), defines, names, constMacros)
+                var lb = l.isTruthy()
+                if lb && !(*lb) { return StaticVal.fromBool(false) }
+                if lb && *lb && be.rhs() {
+                    var r = evalStaticExpr(*be.rhs(), defines, names, constMacros)
+                    var rb = r.isTruthy()
+                    if rb { return StaticVal.fromBool(*rb) }
+                }
+                return StaticVal.unknown()
+            }
+            if op == SyntaxKind.LOr {
+                var l = evalStaticExpr(*be.lhs(), defines, names, constMacros)
+                var lb = l.isTruthy()
+                if lb && *lb { return StaticVal.fromBool(true) }
+                if lb && !(*lb) && be.rhs() {
+                    var r = evalStaticExpr(*be.rhs(), defines, names, constMacros)
+                    var rb = r.isTruthy()
+                    if rb { return StaticVal.fromBool(*rb) }
+                }
+                return StaticVal.unknown()
+            }
+            if !be.rhs() { return StaticVal.unknown() }
+            var l = evalStaticExpr(*be.lhs(), defines, names, constMacros)
+            var r = evalStaticExpr(*be.rhs(), defines, names, constMacros)
+            if l.kind == StaticValKind.Unknown || r.kind == StaticValKind.Unknown {
+                return StaticVal.unknown()
+            }
+            if l.kind == StaticValKind.Int && r.kind == StaticValKind.Int {
+                var a = l.intVal
+                var c = r.intVal
+                switch (op) {
+                    case SyntaxKind.Plus => return StaticVal.fromInt(a + c)
+                    case SyntaxKind.Minus => return StaticVal.fromInt(a - c)
+                    case SyntaxKind.Mult => return StaticVal.fromInt(a * c)
+                    case SyntaxKind.Div => if c != 0 { return StaticVal.fromInt(a / c) }
+                    case SyntaxKind.Mod => if c != 0 { return StaticVal.fromInt(a % c) }
+                    case SyntaxKind.BAnd => return StaticVal.fromInt(a & c)
+                    case SyntaxKind.BOr => return StaticVal.fromInt(a | c)
+                    case SyntaxKind.BXor => return StaticVal.fromInt(a ^ c)
+                    case SyntaxKind.Shl => return StaticVal.fromInt(a << c)
+                    case SyntaxKind.Shr => return StaticVal.fromInt(a >> c)
+                    case SyntaxKind.Equal => return StaticVal.fromBool(a == c)
+                    case SyntaxKind.NotEqual => return StaticVal.fromBool(a != c)
+                    case SyntaxKind.Less => return StaticVal.fromBool(a < c)
+                    case SyntaxKind.LessEqual => return StaticVal.fromBool(a <= c)
+                    case SyntaxKind.Greater => return StaticVal.fromBool(a > c)
+                    case SyntaxKind.GreaterEqual => return StaticVal.fromBool(a >= c)
+                    ... => {}
+                }
+            }
+            if l.kind == StaticValKind.Bool && r.kind == StaticValKind.Bool {
+                if op == SyntaxKind.Equal { return StaticVal.fromBool(l.boolVal == r.boolVal) }
+                if op == SyntaxKind.NotEqual { return StaticVal.fromBool(l.boolVal != r.boolVal) }
+            }
+            if l.kind == StaticValKind.Str && r.kind == StaticValKind.Str {
+                if op == SyntaxKind.Equal { return StaticVal.fromBool(l.strVal.view() == r.strVal.view()) }
+                if op == SyntaxKind.NotEqual { return StaticVal.fromBool(l.strVal.view() != r.strVal.view()) }
+                if op == SyntaxKind.Plus {
+                    var cat = String(l.strVal.view())
+                    cat << r.strVal.view()
+                    return StaticVal.fromStr(&&cat)
+                }
+            }
+        }
+        case SyntaxKind.TernaryExpr => {
+            var te = *expr.to[TernaryExpr]()
+            if te.cond() {
+                var c = evalStaticExpr(*te.cond(), defines, names, constMacros)
+                var cb = c.isTruthy()
+                if cb {
+                    if *cb && te.thenExpr() { return evalStaticExpr(*te.thenExpr(), defines, names, constMacros) }
+                    if !(*cb) && te.elseExpr() { return evalStaticExpr(*te.elseExpr(), defines, names, constMacros) }
+                }
+            }
+        }
+        ... => {}
+    }
+    return StaticVal.unknown()
+}
+
+pub func evalStaticCond(
+    expr: Expr,
+    defines: &const HashMap[Name, bool],
+    names: Interner,
+    constMacros: &const HashMap[Name, StaticVal] = &HashMap[Name, StaticVal]()
+): bool? {
+    var v = evalStaticExpr(expr, defines, names, constMacros)
+    return v.isTruthy()
+}
+
+// ---- Preprocess macro table (file-level macro registry & constant macro folding)
+
+pub struct MacroEntry {
+    name: Name = 0
+    astIndex: u32 = NO_ELEMENT
+    span: TextRange = TextRange{start: 0, end: 0}
+    paramNames: Vector[Name] = Vector[Name]()
+    hasVariadic: bool = false
+    minArgs: u64 = 0
+    isExprBody: bool = false
+    hasBody: bool = false
+}
+
+pub class PreprocessTable {
+    macros = HashMap[Name, MacroEntry]();
+    constMacros = HashMap[Name, StaticVal]();
+    diags = Diagnostics();
+
+    func `init`() {}
+
+    const func getMacro(name: Name): MacroEntry? {
+        var found = macros.[name]
+        if found {
+            var e = &(*found)
+            var pCopy = Vector[Name]()
+            for (const pn, _: e.paramNames) { pCopy.push(pn) }
+            return MacroEntry{
+                name: e.name,
+                astIndex: e.astIndex,
+                span: e.span,
+                paramNames: &&pCopy,
+                hasVariadic: e.hasVariadic,
+                minArgs: e.minArgs,
+                isExprBody: e.isExprBody,
+                hasBody: e.hasBody
+            }
+        }
+        return null
+    }
+
+    const func getConst(name: Name): StaticVal? {
+        var found = constMacros.[name]
+        if found { return cloneStaticVal(&(*found)) }
+        return null
+    }
+}
+
+func registerMacroDecl(
+    tbl: PreprocessTable,
+    md: MacroDecl,
+    defines: &const HashMap[Name, bool],
+    names: Interner
+): void {
+    if !md.name() { return }
+    var nmStr = (*md.name()).text()
+    var nm = names.intern(nmStr)
+    if tbl.macros.[nm] {
+        tbl.diags.warning(md.span(), f"overriding macro '{nmStr}' which was already defined")
+    }
+
+    var pNames = Vector[Name]()
+    var hasVar = false
+    var minArgs = 0.u64
+    if md.params() {
+        for (const p, _: (*md.params()).params()) {
+            if p.name() {
+                pNames.push(names.intern((*p.name()).text()))
+            } else {
+                pNames.push(0.u32)
+            }
+            if p.isVariadic() {
+                hasVar = true
+            } else {
+                minArgs += 1
+            }
+        }
+    }
+
+    var isExpr = !!md.bodyExpr()
+    var bodyExprOpt = md.bodyExpr()
+    if !isExpr && md.bodyStmt() && (*md.bodyStmt()).kind() == SyntaxKind.ExprStmt {
+        var es = *(*md.bodyStmt()).to[ExprStmt]()
+        if es.expr() {
+            isExpr = true
+            bodyExprOpt = es.expr()
+        }
+    }
+    var hasBody = isExpr || !!md.bodyStmt()
+
+    tbl.macros.insert(nm, MacroEntry{
+        name: nm,
+        astIndex: md.rawIndex(),
+        span: md.span(),
+        paramNames: &&pNames,
+        hasVariadic: hasVar,
+        minArgs: minArgs,
+        isExprBody: isExpr,
+        hasBody: hasBody
+    })
+
+    if !md.params() && bodyExprOpt {
+        var sv = evalStaticExpr(*bodyExprOpt, defines, names, &tbl.constMacros)
+        if sv.kind != StaticValKind.Unknown {
+            tbl.constMacros.insert(nm, &&sv)
+        }
+    }
+}
+
+func collectPreprocessItem(
+    tbl: PreprocessTable,
+    it: Item,
+    defines: &const HashMap[Name, bool],
+    names: Interner
+): void {
+    switch (it.kind()) {
+        case SyntaxKind.MacroDecl => registerMacroDecl(tbl, *it.to[MacroDecl](), defines, names)
+        case SyntaxKind.ComptimeIf => collectPreprocessComptimeIf(tbl, *it.to[ComptimeIf](), defines, names)
+        ... => {}
+    }
+}
+
+func collectPreprocessComptimeIf(
+    tbl: PreprocessTable,
+    ci: ComptimeIf,
+    defines: &const HashMap[Name, bool],
+    names: Interner
+): void {
+    var condVal: bool? = null
+    if ci.cond() {
+        var cn = *ci.cond()
+        if Expr.canCast(cn.kind()) {
+            condVal = evalStaticCond(*Expr.castNode(&cn), defines, names, &tbl.constMacros)
+        }
+    }
+    if condVal && *condVal {
+        if ci.thenBlock() {
+            for (const sub, _: (*ci.thenBlock()).items()) {
+                collectPreprocessItem(tbl, sub, defines, names)
+            }
+        }
+        return
+    }
+    if condVal && !(*condVal) {
+        if ci.elseIf() {
+            collectPreprocessComptimeIf(tbl, *ci.elseIf(), defines, names)
+        } else if ci.elseBlock() {
+            for (const sub, _: (*ci.elseBlock()).items()) {
+                collectPreprocessItem(tbl, sub, defines, names)
+            }
+        }
+        return
+    }
+    // Indeterminate condition: skip conditional macros conservatively
+}
+
+pub func preprocessFile(
+    tree: SyntaxTree,
+    defines: &const HashMap[Name, bool],
+    names: Interner
+): PreprocessTable {
+    var tbl = PreprocessTable()
+    var sfOpt = SourceFile.cast(tree, tree.root())
+    if !sfOpt { return tbl }
+    for (const it, _: (*sfOpt).items()) {
+        collectPreprocessItem(tbl, it, defines, names)
+    }
+    return tbl
+}
+
+// ---- Memoized CST-guided macro expansion (`design.md §5.4`)
+
+pub class MacroExpansion {
+    macroName: Name = 0;
+    callSpan: TextRange = TextRange{start: 0, end: 0};
+    isExpr: bool = true;
+    expandedText: String = String("");
+    tree: SyntaxTree = null;
+
+    func `init`(
+        macroName: Name,
+        callSpan: TextRange,
+        isExpr: bool,
+        expandedText: String,
+        tree: SyntaxTree
+    ) {
+        this.macroName = macroName
+        this.callSpan = callSpan
+        this.isExpr = isExpr
+        this.expandedText = &&expandedText
+        this.tree = tree
+    }
+
+    const func rootExpr(): Expr? {
+        if tree == null || !isExpr { return null }
+        var sfOpt = SourceFile.cast(tree, tree.root())
+        if !sfOpt { return null }
+        var ch = (*sfOpt).syntax().firstChild()
+        if ch && Expr.canCast((*ch).kind()) {
+            return Expr.castNode(&(*ch))
+        }
+        return null
+    }
+
+    const func rootBlock(): BlockStmt? {
+        if tree == null || isExpr { return null }
+        var sfOpt = SourceFile.cast(tree, tree.root())
+        if !sfOpt { return null }
+        for (const it, _: (*sfOpt).items()) {
+            if it.kind() == SyntaxKind.FuncDecl {
+                var fd = *it.to[FuncDecl]()
+                if fd.bodyBlock() { return fd.bodyBlock() }
+            }
+        }
+        return null
+    }
+}
+
+struct ParamSubst {
+    name: Name = 0
+    isVariadic: bool = false
+    text: String = String("")
+    isEmpty: bool = false
+}
+
+func findParamSubst(substs: &const Vector[ParamSubst], nm: Name): i32 {
+    var i = 0.i32
+    while <u64>i < substs.size() {
+        if substs.[i].name == nm { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Checks if `idx` is a zero-arg `MacroCallExpr` naming an empty variadic param (e.g. `ARGS!` with 0 args).
+func isEmptyVariadicCall(
+    tree: SyntaxTree,
+    idx: u32,
+    substs: &const Vector[ParamSubst],
+    names: Interner
+): bool {
+    if idx == NO_ELEMENT || tree.kind(idx) != SyntaxKind.MacroCallExpr { return false }
+    var mcOpt = MacroCallExpr.cast(tree, idx)
+    if !mcOpt { return false }
+    if (*mcOpt).args() && !(*(*mcOpt).args()).args().empty() { return false }
+    if !(*mcOpt).callee() || (*(*mcOpt).callee()).kind() != SyntaxKind.PathExpr { return false }
+    var segs = (*(*(*mcOpt).callee()).to[PathExpr]()).segments()
+    if segs.size() != 1 || !segs.[0].name() { return false }
+    var si = findParamSubst(substs, names.intern((*segs.[0].name()).text()))
+    return si >= 0 && substs.[si].isVariadic && substs.[si].isEmpty
+}
+
+// Walks the macro body's CST, substituting only zero-arg `MacroCallExpr` param references
+// (`X!`, `ARGS!`) and preserving all string literals, comments, and unrelated tokens verbatim.
+func spliceMacroSubtree(
+    tree: SyntaxTree,
+    idx: u32,
+    substs: &const Vector[ParamSubst],
+    names: Interner,
+    out: &String
+): void {
+    if idx == NO_ELEMENT { return }
+    if tree.isToken(idx) {
+        out << tree.textOf(idx)
+        return
+    }
+    var k = tree.kind(idx)
+    if k == SyntaxKind.MacroCallExpr {
+        var mcOpt = MacroCallExpr.cast(tree, idx)
+        if mcOpt && !((*mcOpt).args() && !(*(*mcOpt).args()).args().empty()) &&
+           (*mcOpt).callee() && (*(*mcOpt).callee()).kind() == SyntaxKind.PathExpr {
+            var segs = (*(*(*mcOpt).callee()).to[PathExpr]()).segments()
+            if segs.size() == 1 && segs.[0].name() {
+                var si = findParamSubst(substs, names.intern((*segs.[0].name()).text()))
+                if si >= 0 {
+                    out << substs.[si].text.view()
+                    return
+                }
+            }
+        }
+    }
+    // Strip a preceding comma before an empty variadic arg inside an ArgList (e.g. `foo(a, ARGS!)` -> `foo(a)`).
+    if k == SyntaxKind.ArgList {
+        var ch = tree.firstChild(idx)
+        while ch != NO_ELEMENT {
+            if tree.kind(ch) == SyntaxKind.Comma {
+                var look = tree.nextSibling(ch)
+                while look != NO_ELEMENT && isTrivia(tree.kind(look)) {
+                    look = tree.nextSibling(look)
+                }
+                if isEmptyVariadicCall(tree, look, substs, names) {
+                    ch = tree.nextSibling(look)
+                    continue
+                }
+            }
+            spliceMacroSubtree(tree, ch, substs, names, out)
+            ch = tree.nextSibling(ch)
+        }
+        return
+    }
+    var ch = tree.firstChild(idx)
+    while ch != NO_ELEMENT {
+        spliceMacroSubtree(tree, ch, substs, names, out)
+        ch = tree.nextSibling(ch)
+    }
+}
+
+pub class MacroExpander {
+    - _names: Interner;
+    - _cache = HashMap[String, MacroExpansion]();
+
+    func `init`(names: Interner) {
+        _names = names
+    }
+
+    @inline const func cacheSize(): u64 => _cache.size()
+
+    func expandCall(
+        macroTree: SyntaxTree,
+        md: MacroDecl,
+        args: &const Vector[Expr],
+        callSpan: TextRange,
+        diags: Diagnostics
+    ): MacroExpansion? {
+        if !md.name() { return null }
+        var nmStr = (*md.name()).text()
+        var nm = _names.intern(nmStr)
+
+        var paramNames = Vector[Name]()
+        var hasVariadic = false
+        var requiredCount = 0.u64
+        if md.params() {
+            for (const p, _: (*md.params()).params()) {
+                paramNames.push(p.name() ? _names.intern((*p.name()).text()) : 0.u32)
+                if p.isVariadic() { hasVariadic = true }
+                else { requiredCount += 1 }
+            }
+        }
+
+        if args.size() < requiredCount {
+            diags.error(
+                callSpan,
+                f"insufficient number of arguments passed to macro '{nmStr}', got {args.size()}, expecting {requiredCount}"
+            )
+            return null
+        }
+        if !hasVariadic && args.size() > requiredCount {
+            diags.error(
+                callSpan,
+                f"too many arguments passed to macro '{nmStr}', got {args.size()}, expecting {requiredCount}"
+            )
+            return null
+        }
+
+        // Memoization key: macro AST index + exact argument source texts
+        var key = String("")
+        key << md.rawIndex() << ":" << nm
+        for (const a, _: args) {
+            key << "\x1f" << a.text()
+        }
+        var cached = _cache.[key]
+        if cached {
+            return @copy *cached
+        }
+
+        var substs = Vector[ParamSubst]()
+        var pi = 0.u64
+        while pi < paramNames.size() {
+            var isVarParam = hasVariadic && (pi + 1 == paramNames.size())
+            if isVarParam {
+                var joined = String("")
+                var ai = pi
+                var count = 0.u64
+                while ai < args.size() {
+                    if count > 0 { joined << ", " }
+                    joined << args.[<i32>ai].text()
+                    ai += 1
+                    count += 1
+                }
+                substs.push(ParamSubst{
+                    name: paramNames.[<i32>pi],
+                    isVariadic: true,
+                    text: &&joined,
+                    isEmpty: count == 0
+                })
+            } else {
+                var aTxt = pi < args.size() ? String(args.[<i32>pi].text()) : String("")
+                substs.push(ParamSubst{
+                    name: paramNames.[<i32>pi],
+                    isVariadic: false,
+                    text: &&aTxt,
+                    isEmpty: false
+                })
+            }
+            pi += 1
+        }
+
+        var isExpr = false
+        var bodyIdx = NO_ELEMENT
+        if md.bodyExpr() {
+            isExpr = true
+            bodyIdx = (*md.bodyExpr()).rawIndex()
+        } else if md.bodyStmt() {
+            var bs = *md.bodyStmt()
+            if bs.kind() == SyntaxKind.ExprStmt && (*bs.to[ExprStmt]()).expr() {
+                isExpr = true
+                bodyIdx = (*(*bs.to[ExprStmt]()).expr()).rawIndex()
+            } else {
+                bodyIdx = bs.rawIndex()
+            }
+        }
+        if bodyIdx == NO_ELEMENT { return null }
+
+        var expanded = String("")
+        spliceMacroSubtree(macroTree, bodyIdx, &substs, _names, &expanded)
+
+        var parsedTree: SyntaxTree = null
+        if isExpr {
+            parsedTree = parseExpressionText(String(expanded.view()))
+        } else {
+            var wrapped = String("func __macro_expand__() ")
+            if macroTree.kind(bodyIdx) == SyntaxKind.BlockStmt {
+                wrapped << expanded.view()
+            } else {
+                wrapped << "{ " << expanded.view() << " }"
+            }
+            parsedTree = parse(&&wrapped)
+        }
+
+        var exp = MacroExpansion(nm, callSpan, isExpr, &&expanded, parsedTree)
+        _cache.insert(&&key, @copy exp)
+        return exp
+    }
+}
+
+// ---- Tests
+
+test "evalStaticExpr folds defines, arithmetic, ternary, and constant macros" {
+    var names = Interner()
+    var defs = HashMap[Name, bool]()
+    defs.insert(names.intern(strview("MACOS")), true)
+
+    var src = String("""
+macro BASE 10
+macro LIMIT =(BASE! * 2 + 5)
+#if (defined MACOS && LIMIT! == 25) {
+    macro ACTIVE 1
+} else {
+    macro ACTIVE 0
+}
+""")
+    var tree = parse(&&src)
+    var tbl = preprocessFile(tree, &defs, names)
+    ok!(tbl.diags.empty())
+    var lim = tbl.getConst(names.intern(strview("LIMIT")))
+    ok!(!!lim && (*lim).kind == StaticValKind.Int && (*lim).intVal == 25)
+    var act = tbl.getConst(names.intern(strview("ACTIVE")))
+    ok!(!!act && (*act).kind == StaticValKind.Int && (*act).intVal == 1)
+}
+
+test "MacroExpander validates arity, warns overrides, and memoizes positional & variadic expansions" {
+    var names = Interner()
+    var defs = HashMap[Name, bool]()
+    var src = String("""
+macro add(a, b) =((a!) + (b!))
+macro add(a, b) =((a!) + (b!) + 0)
+macro logTag(tag, ...ARGS) {
+    var label = "tag! stays literal"
+    println(tag!, ARGS!)
+}
+func f() {
+    var r1 = add!(1, 2)
+    var r2 = add!(1, 2)
+    var bad1 = add!(1)
+    var bad2 = add!(1, 2, 3)
+    logTag!("EMPTY")
+    logTag!("FULL", 10, 20)
+}
+""")
+    var tree = parse(&&src)
+    var tbl = preprocessFile(tree, &defs, names)
+    ok!(tbl.diags.size() == 1) // override warning on duplicate `add`
+
+    var addEntry = *tbl.getMacro(names.intern(strview("add")))
+    var addDecl = *MacroDecl.cast(tree, addEntry.astIndex)
+    var logEntry = *tbl.getMacro(names.intern(strview("logTag")))
+    var logDecl = *MacroDecl.cast(tree, logEntry.astIndex)
+
+    var calls = Vector[MacroCallExpr]()
+    var idx = 0.u32
+    while idx < tree.size() {
+        if tree.kind(idx) == SyntaxKind.MacroCallExpr {
+            calls.push(*MacroCallExpr.cast(tree, idx))
+        }
+        idx += 1
+    }
+
+    var expander = MacroExpander(names)
+    var diags = Diagnostics()
+
+    // Locate calls inside `func f()` by matching callee text
+    var addCalls = Vector[MacroCallExpr]()
+    var logCalls = Vector[MacroCallExpr]()
+    for (const c, _: calls) {
+        if c.callee() {
+            var ct = (*c.callee()).text()
+            if ct == strview("add") { addCalls.push(MacroCallExpr{_tree: c._tree, _index: c._index}) }
+            else if ct == strview("logTag") { logCalls.push(MacroCallExpr{_tree: c._tree, _index: c._index}) }
+        }
+    }
+    ok!(addCalls.size() == 4)
+    ok!(logCalls.size() == 2)
+
+    var a0 = Vector[Expr]()
+    for (const x, _: (*addCalls.[0].args()).args()) { a0.push(x) }
+    var e1 = expander.expandCall(tree, addDecl, &a0, addCalls.[0].span(), diags)
+    ok!(!!e1 && (*e1).expandedText == "((1) + (2) + 0)")
+    ok!(!!(*e1).rootExpr())
+    var e2 = expander.expandCall(tree, addDecl, &a0, addCalls.[1].span(), diags)
+    ok!(!!e2 && expander.cacheSize() == 1) // memoized hit!
+
+    var aBad1 = Vector[Expr]()
+    for (const x, _: (*addCalls.[2].args()).args()) { aBad1.push(x) }
+    ok!(!expander.expandCall(tree, addDecl, &aBad1, addCalls.[2].span(), diags))
+    var aBad2 = Vector[Expr]()
+    for (const x, _: (*addCalls.[3].args()).args()) { aBad2.push(x) }
+    ok!(!expander.expandCall(tree, addDecl, &aBad2, addCalls.[3].span(), diags))
+    ok!(diags.size() == 2)
+
+    var l0 = Vector[Expr]()
+    for (const x, _: (*logCalls.[0].args()).args()) { l0.push(x) }
+    var el0 = expander.expandCall(tree, logDecl, &l0, logCalls.[0].span(), diags)
+    ok!(!!el0 && (*el0).expandedText.view().contains(strview("\"tag! stays literal\"")))
+    ok!((*el0).expandedText.view().contains(strview("println(\"EMPTY\")")))
+    ok!(!!(*el0).rootBlock())
+
+    var l1 = Vector[Expr]()
+    for (const x, _: (*logCalls.[1].args()).args()) { l1.push(x) }
+    var el1 = expander.expandCall(tree, logDecl, &l1, logCalls.[1].span(), diags)
+    ok!(!!el1 && (*el1).expandedText.view().contains(strview("println(\"FULL\", 10, 20)")))
+}

@@ -36,7 +36,8 @@ import {
     TypeResolver
 } from "./signatures.cxy"
 import {
-    ComptimeKind, ComptimeVal, ComptimeEnv, ComptimeEvaluator, initHostDefines
+    ComptimeKind, ComptimeVal, ComptimeEnv, ComptimeEvaluator,
+    EvaluatorTypeHooks, initHostDefines
 } from "./comptime.cxy"
 
 pub interface BodyEnv {
@@ -199,8 +200,9 @@ pub class BodyChecker[E] {
             _cenv.setDefine(k, ComptimeVal.makeBool(v))
         }
         _comptime = ComptimeEvaluator[E](
-            file, names, defs, types, scope, sigs, @copy env, _cenv, _out.diags
+            file, names, defs, types, scope, sigs, @copy env, _cenv, _out.diags, _out.exprTypes
         )
+        _typeRes.setComptimeHooks(EvaluatorTypeHooks[E](_comptime))
     }
 
     func checkFunc(fnDefId: DefId): BodyResult {
@@ -385,6 +387,9 @@ pub class BodyChecker[E] {
         var idx = <i32>(_locals.size() - 1)
         var frame = _locals.[idx]
         frame.vars.push(LocalBinding{name: name, typeId: ty, defId: defId, isConst: isConst})
+        if ty != NO_TYPE && ty != _types.tAuto && ty != _types.tError {
+            _comptime.setLocalType(name, ty)
+        }
     }
 
     - func lookupLocal(name: Name): LocalBinding? {
@@ -1391,10 +1396,49 @@ pub class BodyChecker[E] {
         return (_types.tI32, _types.tI64)
     }
 
+    - func precheckTypeofInSubtree(idx: u32): void {
+        if idx == NO_ELEMENT { return }
+        var k = _tree.kind(idx)
+        if k == SyntaxKind.MacroCallExpr {
+            var mcOpt = MacroCallExpr.cast(_tree, idx)
+            if mcOpt && (*mcOpt).callee() && (*(*mcOpt).callee()).kind() == SyntaxKind.PathExpr && (*mcOpt).args() {
+                var segs = (*(*(*mcOpt).callee()).to[PathExpr]()).segments()
+                if segs.size() == 1 && segs.[0].name() && (*segs.[0].name()).text() == strview("typeof") {
+                    for (const a, _: (*(*mcOpt).args()).args()) {
+                        var aTy = concretizeLiteral(checkExpr(a, NO_TYPE))
+                        if aTy != NO_TYPE && aTy != _types.tAuto && aTy != _types.tError {
+                            _out.setExprType(a.rawIndex(), aTy)
+                        }
+                        return
+                    }
+                }
+            }
+        }
+        var ch = _tree.firstChild(idx)
+        while ch != NO_ELEMENT {
+            precheckTypeofInSubtree(ch)
+            ch = _tree.nextSibling(ch)
+        }
+    }
+
+    - func comptimeValType(cv: &const ComptimeVal): TypeId {
+        switch (cv.kind) {
+            case ComptimeKind.Bool => return _types.tBool
+            case ComptimeKind.Int => return _types.tUntypedInt
+            case ComptimeKind.Float => return _types.tUntypedFloat
+            case ComptimeKind.Char => return _types.tChar
+            case ComptimeKind.Str => return _types.tString
+            case ComptimeKind.Type => return cv.typeVal
+            ... => return _types.tAuto
+        }
+        return _types.tAuto
+    }
+
     - func checkVarDecl(vd: VarDecl): void {
         if vd.isComptime() {
             var cTy = _types.tAuto
             if vd.init() {
+                precheckTypeofInSubtree((*vd.init()).rawIndex())
                 var cv = _comptime.evalExpr(*vd.init())
                 if cv.kind == ComptimeKind.Type {
                     cTy = cv.typeVal
@@ -1403,10 +1447,25 @@ pub class BodyChecker[E] {
                             var nm = _names.intern(tok.text())
                             _typeRes.setComptimeType(nm, cTy)
                             _comptime.setComptimeType(nm, cTy)
-                            _cenv.setLocal(nm, cv)
+                            _cenv.setLocal(nm, @copy cv)
                         }
                     }
                     _out.setExprType(vd.rawIndex(), cTy)
+                    return
+                }
+                if cv.kind != ComptimeKind.Error && cv.kind != ComptimeKind.Void {
+                    var valTy = concretizeLiteral(comptimeValType(&cv))
+                    if vd.names() {
+                        for (const tok, _: (*vd.names()).idents()) {
+                            var nm = _names.intern(tok.text())
+                            _cenv.setLocal(nm, @copy cv)
+                            if cv.kind == ComptimeKind.Int {
+                                _typeRes.setComptimeInt(nm, cv.intVal)
+                            }
+                            addLocal(nm, valTy, NO_DEF, true)
+                        }
+                    }
+                    _out.setExprType(vd.rawIndex(), valTy)
                     return
                 }
                 if cv.kind == ComptimeKind.Error {
@@ -1426,6 +1485,7 @@ pub class BodyChecker[E] {
         }
         var annTy = NO_TYPE
         if vd.typeNode() {
+            precheckTypeofInSubtree((*vd.typeNode()).rawIndex())
             annTy = _typeRes.resolveTypeNode(*vd.typeNode())
         }
         var initTy = NO_TYPE
@@ -1621,6 +1681,11 @@ pub class BodyChecker[E] {
                 return _types.tAuto
             }
             case SyntaxKind.SubstituteExpr => {
+                precheckTypeofInSubtree(expr.rawIndex())
+                var cv = _comptime.evalExpr(expr)
+                if cv.kind != ComptimeKind.Error && cv.kind != ComptimeKind.Void {
+                    return comptimeValType(&cv)
+                }
                 return _types.tAuto
             }
             case SyntaxKind.SpreadExpr => {
@@ -1798,7 +1863,16 @@ pub class BodyChecker[E] {
                     if sc { return _types.nominal((*sc).defId) }
                     return _types.tAuto
                 }
-                if mName == strview("typeat") || mName == strview("typeof") ||
+                if mName == strview("typeof") && !args.empty() {
+                    var a0 = @copy args.[0]
+                    var aTy = concretizeLiteral(checkExpr(a0, NO_TYPE))
+                    if aTy != NO_TYPE && aTy != _types.tAuto && aTy != _types.tError {
+                        _out.setExprType(a0.rawIndex(), aTy)
+                        return aTy
+                    }
+                    return _types.tAuto
+                }
+                if mName == strview("typeat") ||
                    mName == strview("base_of") || mName == strview("select") ||
                    mName == strview("lambda_of") || mName == strview("currentTask") {
                     return _types.tAuto
