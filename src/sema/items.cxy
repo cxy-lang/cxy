@@ -7,7 +7,7 @@ module items
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { TextRange, textRange } from "../base/text.cxy"
-import { Name, Interner } from "../base/interner.cxy"
+import { Name, Sym, Interner, symName } from "../base/interner.cxy"
 import { Hasher64 } from "../base/hash.cxy"
 import { unquoteString, stripBackticks } from "../base/strings.cxy"
 import { SyntaxKind } from "../syntax/kinds.cxy"
@@ -16,7 +16,7 @@ import {
     SourceFile, Item, Member, MemberList, ImportDecl, ConditionalImports,
     AttributeList, FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl,
     EnumOption, FieldDecl, TypeAlias, VarDecl, MacroDecl, ExceptionDecl,
-    DefineDecl, ComptimeIf, ComptimeBlock, Expr, ParenExpr, PrefixExpr,
+    DefineDecl, TestDecl, ComptimeIf, ComptimeBlock, Expr, ParenExpr, PrefixExpr,
     BinaryExpr, DefinedExpr, Literal
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
@@ -42,6 +42,7 @@ pub enum DefKind : u8 {
     Macro,
     Exception,
     Define,
+    Test,
     GenericParam,
     Param,
     LocalVar,
@@ -133,6 +134,7 @@ pub struct ItemEntry {
     isPub: bool = false
     isPrivate: bool = false
     isBuiltinOverride: bool = false
+    testTag: u8 = 0
     members: Vector[u32] = Vector[u32]()
 }
 
@@ -248,16 +250,16 @@ func extractAliasAttr(attrsOpt: AttributeList?, names: Interner): (Name, bool) {
     if !attrsOpt { return (0.u32, false) }
     for (const a, _: (*attrsOpt).attributes()) {
         if a.name() && a.args() {
-            var attrName = (*a.name()).text()
-            var isAlias = attrName == strview("alias")
-            var isOverride = attrName == strview("__override_builtin")
+            var s = (*a.name()).sym()
+            var isAlias = s == Sym.Alias
+            var isOverride = s == Sym.OverrideBuiltin
             if isAlias || isOverride {
                 for (const arg, _: (*a.args()).args()) {
                     if arg.value() && (*arg.value()).kind() == SyntaxKind.Literal {
                         var lit = *(*arg.value()).to[Literal]()
                         if lit.token() && (*lit.token()).kind() == SyntaxKind.StringLiteral {
-                            var s = unquoteString((*lit.token()).text())
-                            if !s.empty() { return (names.intern(s.view()), isOverride) }
+                            var sVal = unquoteString((*lit.token()).text())
+                            if !sVal.empty() { return (names.intern(sVal.view()), isOverride) }
                         }
                     }
                 }
@@ -265,6 +267,20 @@ func extractAliasAttr(attrsOpt: AttributeList?, names: Interner): (Name, bool) {
         }
     }
     return (0.u32, false)
+}
+
+func detectFixtureTag(attrsOpt: AttributeList?): u8 {
+    if !attrsOpt { return 0 }
+    for (const attr, _: (*attrsOpt).attributes()) {
+        if attr.name() {
+            switch ((*attr.name()).sym()) {
+                case Sym.Setup, Sym.TestSetup => return 1
+                case Sym.Cleanup, Sym.TestCleanup => return 2
+                ... => {}
+            }
+        }
+    }
+    return 0
 }
 
 class ItemExtractor {
@@ -275,6 +291,7 @@ class ItemExtractor {
     - _prep = PreprocessTable();
     - _out: ItemTree;
     - _spans: ItemSpans;
+    - _testCounter: u32 = 0;
 
     func `init`(file: FileId, names: Interner, defs: DefTable, defines: &const HashMap[Name, bool]) {
         _file = file
@@ -328,7 +345,8 @@ class ItemExtractor {
         astIndex: u32,
         counts: &HashMap[u64, u32],
         aliasName: Name = 0,
-        isBuiltinOverride: bool = false
+        isBuiltinOverride: bool = false,
+        testTag: u8 = 0
     ): u32 {
         var ov = nextOverload(counts, kind, name)
         var defId = _defs.intern(_file, parentDef, kind, name, ov)
@@ -341,7 +359,8 @@ class ItemExtractor {
             aliasName: aliasName,
             isPub: isPub,
             isPrivate: isPrivate,
-            isBuiltinOverride: isBuiltinOverride
+            isBuiltinOverride: isBuiltinOverride,
+            testTag: testTag
         })
     }
 
@@ -393,9 +412,10 @@ class ItemExtractor {
         }
         var isPub = isMember ? !fn.isPrivate() : fn.isPub()
         var al = extractAliasAttr(fn.attrs(), _names)
+        var tTag = !isMember ? detectFixtureTag(fn.attrs()) : 0.u8
         return addNodeItem(
             parentDef, DefKind.Func, nm, isPub, fn.isPrivate(),
-            fn.span(), nmSpan, fn.rawIndex(), counts, al.0, al.1
+            fn.span(), nmSpan, fn.rawIndex(), counts, al.0, al.1, tTag
         )
     }
 
@@ -690,6 +710,32 @@ class ItemExtractor {
                     ))
                 }
             }
+            case SyntaxKind.TestDecl => {
+                var testDefOpt = _defines.[symName(Sym.__CXY_TEST__)]
+                if testDefOpt && *testDefOpt {
+                    var td = *it.to[TestDecl]()
+                    if td.members() {
+                        for (const mem, _: (*td.members()).members()) {
+                            var sn = mem.syntax()
+                            if Item.canCast(sn.kind()) {
+                                extractTopItem(*Item.castNode(&sn), parentDef, counts)
+                            }
+                        }
+                    } else if td.body() {
+                        var tIdx = _testCounter
+                        _testCounter += 1
+                        var synthName = f"__cxy_test_{tIdx}"
+                        var nm = _names.intern(synthName.view())
+                        var nmSpan = td.label() ? (*td.label()).span()
+                            : (td.name() ? (*td.name()).span() : td.span())
+                        var tTag = detectFixtureTag(td.attrs())
+                        _out.topItems.push(addNodeItem(
+                            parentDef, DefKind.Test, nm, false, false,
+                            td.span(), nmSpan, td.rawIndex(), counts, 0, false, tTag
+                        ))
+                    }
+                }
+            }
             case SyntaxKind.DefineDecl => {
                 var d = *it.to[DefineDecl]()
                 if d.name() {
@@ -813,7 +859,7 @@ test "extractItems extracts declarations, members, imports, and spans" {
     var names = Interner()
     var defs = DefTable()
     var src = "module demo\nimport { Vector } from \"stdlib/vector.cxy\"\npub struct Point { x: i32 = 0; - _y: i32 = 1; func sum() => x + _y }\nenum Color { Red, Blue }\n"
-    var tree = parse(String(src))
+    var tree = parse(String(src), names)
     var res = extractItems(0, tree, names, defs)
     var items = res.0
     var spans = res.1

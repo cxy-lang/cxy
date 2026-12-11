@@ -55,10 +55,10 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 ### Phase 4 — `cxy test` Command & Test Harness
 | # | Feature | Stage 0 | cxy-cxy | Notes |
 |---|---|:---:|:---:|---|
-| 4.1 | `__CXY_TEST__` comptime define when running `cxy test` | [x] | [ ] | Enables `ok!`, `TestFailed`, `runTests` in `builtins.cxy` |
-| 4.2 | `test "..." { ... }` lowering + `@setup` / `@cleanup` fixture tags (`0x1` / `0x2`) | [x] | [ ] | `shake.c:shakeTestDecl` + `buildTestsVariable` |
-| 4.3 | `allTestCases` synthesis & test-mode C `main()` calling `builtins.runTests` | [x] | [ ] | `generate.c:2263-2301` |
-| 4.4 | `src/driver/commands/test.cxy` (`cxy test <file>`) + run all 59 `cxy-cxy` tests with self-hosted `cxy` | [x] | [ ] | Milestone: `cxy-cxy` runs its own test suite |
+| 4.1 | `__CXY_TEST__` comptime define when running `cxy test` | [x] | [x] | `CompilerDb.setTestMode(true)` + `DriverOptions.testMode`; activates `ok!`, `TestFailed`, `runTests` |
+| 4.2 | `test "..." { ... }` lowering + `@setup` / `@cleanup` fixture tags (`0x1` / `0x2`) | [x] | [x] | `DefKind.Test`, `test { ... }`, `test :name`, `@setup`/`@cleanup` ordering, `catch as ex`, `!void` implicit ok |
+| 4.3 | `allTestCases` synthesis & test-mode C `main()` calling `builtins.runTests` | [x] | [x] | `IrTestEntry`, `lowerTestEntry`, static closure thunks + `__cxy_allTestCases` in `src/codegen/c.cxy` |
+| 4.4 | `src/driver/commands/test.cxy` (`cxy test <file>`) + run all 62 `cxy-cxy` tests with self-hosted `cxy` | [x] | [x] | Milestone achieved: **62 / 62** `src/**/*.cxy` test files pass under `./.cxy/build/cxy test` |
 
 ### Phase 5 — Zero-`#include` C Codegen & C-Import Parity
 | # | Feature | Stage 0 | cxy-cxy | Notes |

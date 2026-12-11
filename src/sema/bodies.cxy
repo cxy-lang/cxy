@@ -7,14 +7,14 @@ module bodies
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { TextRange } from "../base/text.cxy"
-import { Name, Interner } from "../base/interner.cxy"
+import { Name, Sym, Interner, symName, asSym } from "../base/interner.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
 import { Hasher64 } from "../base/hash.cxy"
 import { SyntaxKind, demangleOpName } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
     SyntaxNode, SyntaxToken, SourceFile, Item, Member, Stmt, Expr, TypeNode,
-    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, FieldDecl, BlockStmt, ExprStmt,
+    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, FieldDecl, TestDecl, BlockStmt, ExprStmt,
     IfStmt, ForStmt, WhileStmt, SwitchStmt, MatchStmt, CaseClause, DeferStmt,
     AsmStmt, AsmOperand, ReturnStmt, RaiseStmt, YieldStmt, VarDecl, Literal, SuffixExpr, TypedExpr,
     FStringExpr, PathExpr, PathSegment, ParenExpr, TupleExpr, ArrayExpr,
@@ -75,6 +75,7 @@ pub class BodyResult {
     inferredRet: TypeId = NO_TYPE;
     hash: u64 = 0;
     recording: bool = true;
+    lastResolution: DefId = NO_DEF;
 
     - _typeKeys = Vector[u32]();
 
@@ -90,9 +91,11 @@ pub class BodyResult {
     }
 
     func setResolution(astIdx: u32, targetDef: DefId): void {
-        if !recording { return }
         if targetDef != NO_DEF {
-            resolutions.insert(astIdx, targetDef)
+            lastResolution = targetDef
+            if recording {
+                resolutions.insert(astIdx, targetDef)
+            }
         }
     }
 
@@ -431,6 +434,27 @@ pub class BodyChecker[E] {
             _typeRes.popFrame()
             _comptime.popGenericFrame()
         }
+        _out.computeHash()
+        return _out
+    }
+
+    func checkTest(testDefId: DefId): BodyResult {
+        var spOpt = _spans.getDef(testDefId)
+        if !spOpt {
+            _out.computeHash()
+            return _out
+        }
+        var node = SyntaxNode{_tree: _tree, _index: (*spOpt).astIndex}
+        var tdOpt = node.to[TestDecl]()
+        if !tdOpt || !(*tdOpt).body() {
+            _out.computeHash()
+            return _out
+        }
+        pushLocals()
+        _expectedRet = _types.tVoid
+        _retIsThrows = true
+        checkBlock(*(*tdOpt).body())
+        popLocals()
         _out.computeHash()
         return _out
     }
@@ -915,7 +939,7 @@ pub class BodyChecker[E] {
         if !info || ((*info).kind != DefKind.Struct && (*info).kind != DefKind.Class) {
             return false
         }
-        var initName = _names.intern(strview("init"))
+        var initName = symName(Sym.Init)
         var f = _env.defFile(dd.defId)
         var inits = _env.getMembers(f, dd.defId, initName) catch Vector[ScopeBinding]()
         for (const b, _: inits) {
@@ -1133,22 +1157,19 @@ pub class BodyChecker[E] {
         return NO_TYPE
     }
 
-    - func markPropConstraint(tvId: TypeId, prop: strview): void {
-        if prop == strview("isInteger") || prop == strview("isSigned") || prop == strview("isUnsigned") {
-            addIntTV(tvId)
-        } else if prop == strview("isNumber") || prop == strview("isFloat") {
-            addFloatTV(tvId)
-        } else if prop == strview("isBoolean") {
-            addNarrowType(tvId, _types.tBool)
-        } else if prop == strview("isPointer") {
-            addNarrowType(tvId, _types.pointer(_types.tVoid))
-        } else if prop == strview("isString") {
-            addStringTV(tvId)
-            addDynamicTV(tvId)
-        } else if prop == strview("isClass") || prop == strview("isStruct") ||
-                  prop == strview("isOptional") || prop == strview("isTuple") ||
-                  prop == strview("annotations") || prop == strview("isDestructible") {
-            addDynamicTV(tvId)
+    - func markPropConstraint(tvId: TypeId, prop: Sym): void {
+        switch (prop) {
+            case Sym.IsInteger, Sym.IsSigned, Sym.IsUnsigned => addIntTV(tvId)
+            case Sym.IsNumber, Sym.IsFloat => addFloatTV(tvId)
+            case Sym.IsBoolean => addNarrowType(tvId, _types.tBool)
+            case Sym.IsPointer => addNarrowType(tvId, _types.pointer(_types.tVoid))
+            case Sym.IsString => {
+                addStringTV(tvId)
+                addDynamicTV(tvId)
+            }
+            case Sym.IsClass, Sym.IsStruct, Sym.IsOptional, Sym.IsTuple,
+                 Sym.Annotations, Sym.IsDestructible => addDynamicTV(tvId)
+            ... => {}
         }
     }
 
@@ -1184,9 +1205,9 @@ pub class BodyChecker[E] {
             case SyntaxKind.PathExpr => {
                 var segs = (*cond.to[PathExpr]()).segments()
                 if segs.size() >= 2 && segs.[0].name() && segs.[1].name() {
-                    var gv = _typeRes.lookupGenericVar(_names.intern((*segs.[0].name()).text()))
+                    var gv = _typeRes.lookupGenericVar((*segs.[0].name()).interned(_names))
                     if gv && _types.get(*gv).kind == TypeKind.TypeVar {
-                        markPropConstraint(*gv, (*segs.[1].name()).text())
+                        markPropConstraint(*gv, asSym((*segs.[1].name()).interned(_names)))
                     }
                 }
             }
@@ -1197,7 +1218,7 @@ pub class BodyChecker[E] {
                     if baseTy != NO_TYPE && _types.get(baseTy).kind == TypeKind.TypeVar {
                         var segs = (*me.member()).segments()
                         if !segs.empty() && segs.[0].name() {
-                            markPropConstraint(baseTy, (*segs.[0].name()).text())
+                            markPropConstraint(baseTy, asSym((*segs.[0].name()).interned(_names)))
                         }
                     } else if (*me.base()).kind() == SyntaxKind.MemberExpr {
                         applyComptimeNarrowing(*me.base())
@@ -1208,7 +1229,7 @@ pub class BodyChecker[E] {
                 var mc = *cond.to[MacroCallExpr]()
                 if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
                     var segs = (*(*mc.callee()).to[PathExpr]()).segments()
-                    if !segs.empty() && segs.[0].name() && (*segs.[0].name()).text() == strview("has_member") && mc.args() {
+                    if !segs.empty() && segs.[0].name() && (*segs.[0].name()).isSym(Sym.HasMember) && mc.args() {
                         var first = (*mc.args()).args().first()
                         if first {
                             var tv = resolveTypeExprOrPath(*first)
@@ -1605,15 +1626,16 @@ pub class BodyChecker[E] {
         if d.kind == TypeKind.Nominal {
             var info = _defs.info(d.defId)
             if info {
-                var nm = _names.lookup((*info).name)
-                if (nm == strview("Vector") || nm == strview("AstList") || nm == strview("HashSet")) && d.elems.size() >= 1 {
-                    return (d.elems.[0], _types.tI64)
-                }
-                if nm == strview("HashMap") && d.elems.size() >= 2 {
-                    return (d.elems.[0], d.elems.[1])
-                }
-                if nm == strview("strview") || nm == strview("__string") || nm == strview("String") {
-                    return (_types.tChar, _types.tI64)
+                switch (asSym((*info).name)) {
+                    case Sym.Vector, Sym.AstList, Sym.HashSet => {
+                        if d.elems.size() >= 1 { return (d.elems.[0], _types.tI64) }
+                    }
+                    case Sym.HashMap => {
+                        if d.elems.size() >= 2 { return (d.elems.[0], d.elems.[1]) }
+                    }
+                    case Sym.Strview, Sym.BuiltinString, Sym.String =>
+                        return (_types.tChar, _types.tI64)
+                    ... => {}
                 }
             }
         }
@@ -1627,7 +1649,7 @@ pub class BodyChecker[E] {
             var mcOpt = MacroCallExpr.cast(_tree, idx)
             if mcOpt && (*mcOpt).callee() && (*(*mcOpt).callee()).kind() == SyntaxKind.PathExpr && (*mcOpt).args() {
                 var segs = (*(*(*mcOpt).callee()).to[PathExpr]()).segments()
-                if segs.size() == 1 && segs.[0].name() && (*segs.[0].name()).text() == strview("typeof") {
+                if segs.size() == 1 && segs.[0].name() && (*segs.[0].name()).isSym(Sym.Typeof) {
                     for (const a, _: (*(*mcOpt).args()).args()) {
                         var aTy = concretizeLiteral(checkExpr(a, NO_TYPE))
                         if aTy != NO_TYPE && aTy != _types.tAuto && aTy != _types.tError {
@@ -1786,26 +1808,31 @@ pub class BodyChecker[E] {
                     var txt = tok.text()
                     var p = _types.primFromName(txt)
                     if p { return *p }
-                    if txt == strview("S") {
-                        var sc = _scope.get(_names.intern(strview("String")))
-                        if sc { return _types.nominal((*sc).defId) }
-                    } else if txt == strview("s") {
-                        var sc = _scope.get(_names.intern(strview("strview")))
-                        if sc { return _types.nominal((*sc).defId) }
-                        var sc2 = _scope.get(_names.intern(strview("__string")))
-                        if sc2 { return _types.nominal((*sc2).defId) }
-                    } else {
-                        var sc = _scope.get(_names.intern(txt))
-                        if sc {
-                            _out.setResolution(expr.rawIndex(), (*sc).defId)
-                            switch ((*sc).defKind) {
-                                case DefKind.Struct, DefKind.Class, DefKind.Exception =>
-                                    return _types.nominal((*sc).defId)
-                                case DefKind.Func => {
-                                    var fs = lookupFuncSig((*sc).defId)
-                                    if fs { return (*fs).retType }
+                    var tokNm = tok.interned(_names)
+                    switch (asSym(tokNm)) {
+                        case Sym.SuffixS => {
+                            var sc = _scope.get(symName(Sym.String))
+                            if sc { return _types.nominal((*sc).defId) }
+                        }
+                        case Sym.Suffixs => {
+                            var sc = _scope.get(symName(Sym.Strview))
+                            if sc { return _types.nominal((*sc).defId) }
+                            var sc2 = _scope.get(symName(Sym.BuiltinString))
+                            if sc2 { return _types.nominal((*sc2).defId) }
+                        }
+                        ... => {
+                            var sc = _scope.get(tokNm)
+                            if sc {
+                                _out.setResolution(expr.rawIndex(), (*sc).defId)
+                                switch ((*sc).defKind) {
+                                    case DefKind.Struct, DefKind.Class, DefKind.Exception =>
+                                        return _types.nominal((*sc).defId)
+                                    case DefKind.Func => {
+                                        var fs = lookupFuncSig((*sc).defId)
+                                        if fs { return (*fs).retType }
+                                    }
+                                    ... => {}
                                 }
-                                ... => {}
                             }
                         }
                     }
@@ -1839,7 +1866,7 @@ pub class BodyChecker[E] {
                 for (const sub, _: fs.exprs()) {
                     checkExpr(sub, NO_TYPE)
                 }
-                var sc = _scope.get(_names.intern(strview("String")))
+                var sc = _scope.get(symName(Sym.String))
                 if sc { return _types.nominal((*sc).defId) }
                 return _types.tString
             }
@@ -1939,181 +1966,187 @@ pub class BodyChecker[E] {
         if callee.kind() == SyntaxKind.PathExpr {
             var segs = (*callee.to[PathExpr]()).segments()
             if !segs.empty() && segs.[0].name() {
-                var mName = (*segs.[0].name()).text()
-                if mName == strview("sizeof") || mName == strview("alignof") ||
-                   mName == strview("offsetof") || mName == strview("len") ||
-                   mName == strview("hash") || mName == strview("line") ||
-                   mName == strview("column") || mName == strview("offset") {
-                    var ai = 0.u64
-                    while ai < args.size() {
-                        var a = @copy args.[<i32>ai]
-                        if a.kind() == SyntaxKind.TypeinfoExpr {
-                            var ti = *a.to[TypeinfoExpr]()
-                            var rTy = NO_TYPE
-                            if ti.typeNode() {
-                                rTy = _typeRes.resolveTypeNode(*ti.typeNode())
-                            } else if ti.path() {
-                                var segs2 = (*ti.path()).segments()
-                                if segs2.size() == 1 && segs2.[0].name() {
-                                    var gv = _typeRes.lookupGenericVar(_names.intern((*segs2.[0].name()).text()))
-                                    if gv { rTy = *gv }
+                var mTok = *segs.[0].name()
+                var mNm = mTok.interned(_names)
+                switch (asSym(mNm)) {
+                    case Sym.Sizeof, Sym.Alignof, Sym.Offsetof, Sym.Len,
+                         Sym.Hash, Sym.Line, Sym.Column, Sym.Offset => {
+                        var ai = 0.u64
+                        while ai < args.size() {
+                            var a = @copy args.[<i32>ai]
+                            if a.kind() == SyntaxKind.TypeinfoExpr {
+                                var ti = *a.to[TypeinfoExpr]()
+                                var rTy = NO_TYPE
+                                if ti.typeNode() {
+                                    rTy = _typeRes.resolveTypeNode(*ti.typeNode())
+                                } else if ti.path() {
+                                    var segs2 = (*ti.path()).segments()
+                                    if segs2.size() == 1 && segs2.[0].name() {
+                                        var gv = _typeRes.lookupGenericVar((*segs2.[0].name()).interned(_names))
+                                        if gv { rTy = *gv }
+                                    }
+                                    if rTy == NO_TYPE { rTy = _typeRes.tryResolveExprPathAsType(*ti.path()) }
                                 }
-                                if rTy == NO_TYPE { rTy = _typeRes.tryResolveExprPathAsType(*ti.path()) }
+                                if rTy != NO_TYPE { _out.setExprType(a.rawIndex(), rTy) }
+                            } else {
+                                checkExpr(a, NO_TYPE)
                             }
-                            if rTy != NO_TYPE { _out.setExprType(a.rawIndex(), rTy) }
-                        } else {
-                            checkExpr(a, NO_TYPE)
+                            ai += 1
                         }
-                        ai += 1
+                        return _types.tU64
                     }
-                    return _types.tU64
-                }
-                if mName == strview("ptroff") && !args.empty() {
-                    var a = @copy args.[0]
-                    if a.kind() == SyntaxKind.BinaryExpr {
-                        var bin = *a.to[BinaryExpr]()
-                        if bin.lhs() && bin.rhs() {
-                            var ptrTy = checkExpr(*bin.lhs(), NO_TYPE)
-                            checkExpr(*bin.rhs(), _types.tI64)
-                            return _types.stripRef(ptrTy)
-                        }
-                    }
-                    return _types.stripRef(checkExpr(a, NO_TYPE))
-                }
-                if mName == strview("slice") && args.size() >= 2 {
-                    var ptrTy = _types.stripRef(checkExpr(@copy args.[0], NO_TYPE))
-                    checkExpr(@copy args.[1], _types.tU64)
-                    var pd = _types.get(ptrTy)
-                    if pd.kind == TypeKind.Pointer || pd.kind == TypeKind.Array {
-                        return _types.sliceType(pd.inner)
-                    }
-                    return _types.tAuto
-                }
-                if mName == strview("data") && !args.empty() {
-                    var arrTy = _types.stripRef(checkExpr(@copy args.[0], NO_TYPE))
-                    var ad = _types.get(arrTy)
-                    if ad.kind == TypeKind.Slice || ad.kind == TypeKind.Array {
-                        return _types.pointer(ad.inner)
-                    }
-                    return _types.tAuto
-                }
-                if mName == strview("cstr") && !args.empty() {
-                    checkExpr(@copy args.[0], _types.tString)
-                    return _types.pointer(_types.tChar)
-                }
-                if mName == strview("unchecked") && args.size() >= 2 {
-                    checkExpr(@copy args.[0], NO_TYPE)
-                    var tArg = @copy args.[1]
-                    if tArg.kind() == SyntaxKind.TypeinfoExpr {
-                        var ti = *tArg.to[TypeinfoExpr]()
-                        if ti.typeNode() { return _typeRes.resolveTypeNode(*ti.typeNode()) }
-                        if ti.path() {
-                            var ty = _typeRes.tryResolveExprPathAsType(*ti.path())
-                            if ty != NO_TYPE { return ty }
-                        }
-                    }
-                    return _types.tAuto
-                }
-                if mName == strview("mk_bc") && args.size() >= 2 {
-                    var i = 2.u64
-                    while i < args.size() {
-                        checkExpr(@copy args.[<i32>i], NO_TYPE)
-                        i += 1
-                    }
-                    var retArg = @copy args.[1]
-                    if retArg.kind() == SyntaxKind.TypeinfoExpr {
-                        var ti = *retArg.to[TypeinfoExpr]()
-                        if ti.typeNode() { return _typeRes.resolveTypeNode(*ti.typeNode()) }
-                        if ti.path() {
-                            var segs2 = (*ti.path()).segments()
-                            if segs2.size() == 1 && segs2.[0].name() {
-                                var gv = _typeRes.lookupGenericVar(_names.intern((*segs2.[0].name()).text()))
-                                if gv { return *gv }
+                    case Sym.Ptroff => {
+                        if !args.empty() {
+                            var a = @copy args.[0]
+                            if a.kind() == SyntaxKind.BinaryExpr {
+                                var bin = *a.to[BinaryExpr]()
+                                if bin.lhs() && bin.rhs() {
+                                    var ptrTy = checkExpr(*bin.lhs(), NO_TYPE)
+                                    checkExpr(*bin.rhs(), _types.tI64)
+                                    return _types.stripRef(ptrTy)
+                                }
                             }
-                            var ty = _typeRes.tryResolveExprPathAsType(*ti.path())
-                            if ty != NO_TYPE { return ty }
+                            return _types.stripRef(checkExpr(a, NO_TYPE))
                         }
                     }
-                    return _types.tAuto
-                }
-                if mName == strview("alloca") && !args.empty() {
-                    var tArg = @copy args.[0]
-                    if tArg.kind() == SyntaxKind.TypeinfoExpr {
-                        var ti = *tArg.to[TypeinfoExpr]()
-                        if ti.typeNode() { return _types.pointer(_typeRes.resolveTypeNode(*ti.typeNode())) }
+                    case Sym.SliceMacro => {
+                        if args.size() >= 2 {
+                            var ptrTy = _types.stripRef(checkExpr(@copy args.[0], NO_TYPE))
+                            checkExpr(@copy args.[1], _types.tU64)
+                            var pd = _types.get(ptrTy)
+                            if pd.kind == TypeKind.Pointer || pd.kind == TypeKind.Array {
+                                return _types.sliceType(pd.inner)
+                            }
+                            return _types.tAuto
+                        }
                     }
-                    return _types.pointer(_types.tVoid)
-                }
-                if mName == strview("unmanaged") || mName == strview("__forcedrop") ||
-                   mName == strview("zero") || mName == strview("varargs_def") {
-                    if !args.empty() { return checkExpr(@copy args.[0], expected) }
-                    return _types.tVoid
-                }
-                if mName == strview("assert") {
-                    if !args.empty() { checkExpr(@copy args.[0], _types.tBool) }
-                    return _types.tVoid
-                }
-                if mName == strview("require") {
-                    if !args.empty() { applyComptimeNarrowing(@copy args.[0]) }
-                    if _speculativeDepth == 0 {
-                        @unused var _rv = _comptime.evalMacroCall(mc)
+                    case Sym.Data => {
+                        if !args.empty() {
+                            var arrTy = _types.stripRef(checkExpr(@copy args.[0], NO_TYPE))
+                            var ad = _types.get(arrTy)
+                            if ad.kind == TypeKind.Slice || ad.kind == TypeKind.Array {
+                                return _types.pointer(ad.inner)
+                            }
+                            return _types.tAuto
+                        }
                     }
-                    return _types.tVoid
-                }
-                if mName == strview("error") ||
-                   mName == strview("warn") || mName == strview("info") {
-                    if _speculativeDepth == 0 {
-                        @unused var _dv = _comptime.evalMacroCall(mc)
+                    case Sym.Cstr => {
+                        if !args.empty() {
+                            checkExpr(@copy args.[0], _types.tString)
+                            return _types.pointer(_types.tChar)
+                        }
                     }
-                    return _types.tVoid
-                }
-                if mName == strview("init_defaults") {
-                    return _types.tVoid
-                }
-                if mName == strview("has_member") || mName == strview("has_type") ||
-                   mName == strview("is_base_of") || mName == strview("member_of") {
-                    return _types.tBool
-                }
-                if mName == strview("ptreq") {
-                    var pi = 0.u64
-                    while pi < args.size() {
-                        checkExpr(@copy args.[<i32>pi], NO_TYPE)
-                        pi += 1
+                    case Sym.Unchecked => {
+                        if args.size() >= 2 {
+                            checkExpr(@copy args.[0], NO_TYPE)
+                            var tArg = @copy args.[1]
+                            if tArg.kind() == SyntaxKind.TypeinfoExpr {
+                                var ti = *tArg.to[TypeinfoExpr]()
+                                if ti.typeNode() { return _typeRes.resolveTypeNode(*ti.typeNode()) }
+                                if ti.path() {
+                                    var ty = _typeRes.tryResolveExprPathAsType(*ti.path())
+                                    if ty != NO_TYPE { return ty }
+                                }
+                            }
+                            return _types.tAuto
+                        }
                     }
-                    return _types.tBool
-                }
-                if mName == strview("indexof") { return _types.tI64 }
-                if mName == strview("clz") || mName == strview("ctz") ||
-                   mName == strview("popcount") || mName == strview("parity") {
-                    if !args.empty() { checkExpr(@copy args.[0], NO_TYPE) }
-                    return _types.tI32
-                }
-                if mName == strview("file") || mName == strview("func") || mName == strview("mk_str") {
-                    return _types.tString
-                }
-                if mName == strview("ex") {
-                    var sc = _scope.get(_names.intern(strview("Exception")))
-                    if sc { return _types.nominal((*sc).defId) }
-                    return _types.tAuto
-                }
-                if mName == strview("typeof") && !args.empty() {
-                    var a0 = @copy args.[0]
-                    var aTy = concretizeLiteral(checkExpr(a0, NO_TYPE))
-                    if aTy != NO_TYPE && aTy != _types.tAuto && aTy != _types.tError {
-                        _out.setExprType(a0.rawIndex(), aTy)
-                        return aTy
+                    case Sym.MkBc => {
+                        if args.size() >= 2 {
+                            var i = 2.u64
+                            while i < args.size() {
+                                checkExpr(@copy args.[<i32>i], NO_TYPE)
+                                i += 1
+                            }
+                            var retArg = @copy args.[1]
+                            if retArg.kind() == SyntaxKind.TypeinfoExpr {
+                                var ti = *retArg.to[TypeinfoExpr]()
+                                if ti.typeNode() { return _typeRes.resolveTypeNode(*ti.typeNode()) }
+                                if ti.path() {
+                                    var segs2 = (*ti.path()).segments()
+                                    if segs2.size() == 1 && segs2.[0].name() {
+                                        var gv = _typeRes.lookupGenericVar((*segs2.[0].name()).interned(_names))
+                                        if gv { return *gv }
+                                    }
+                                    var ty = _typeRes.tryResolveExprPathAsType(*ti.path())
+                                    if ty != NO_TYPE { return ty }
+                                }
+                            }
+                            return _types.tAuto
+                        }
                     }
-                    return _types.tAuto
-                }
-                if mName == strview("typeat") ||
-                   mName == strview("base_of") || mName == strview("select") ||
-                   mName == strview("lambda_of") || mName == strview("currentTask") {
-                    return _types.tAuto
+                    case Sym.Alloca => {
+                        if !args.empty() {
+                            var tArg = @copy args.[0]
+                            if tArg.kind() == SyntaxKind.TypeinfoExpr {
+                                var ti = *tArg.to[TypeinfoExpr]()
+                                if ti.typeNode() { return _types.pointer(_typeRes.resolveTypeNode(*ti.typeNode())) }
+                            }
+                            return _types.pointer(_types.tVoid)
+                        }
+                    }
+                    case Sym.Unmanaged, Sym.Forcedrop, Sym.Zero, Sym.VarargsDef => {
+                        if !args.empty() { return checkExpr(@copy args.[0], expected) }
+                        return _types.tVoid
+                    }
+                    case Sym.Assert => {
+                        if !args.empty() { checkExpr(@copy args.[0], _types.tBool) }
+                        return _types.tVoid
+                    }
+                    case Sym.Require => {
+                        if !args.empty() { applyComptimeNarrowing(@copy args.[0]) }
+                        if _speculativeDepth == 0 {
+                            @unused var _rv = _comptime.evalMacroCall(mc)
+                        }
+                        return _types.tVoid
+                    }
+                    case Sym.Error, Sym.Warn, Sym.Info => {
+                        if _speculativeDepth == 0 {
+                            @unused var _dv = _comptime.evalMacroCall(mc)
+                        }
+                        return _types.tVoid
+                    }
+                    case Sym.InitDefaults => return _types.tVoid
+                    case Sym.HasMember, Sym.HasType, Sym.IsBaseOf, Sym.MemberOf =>
+                        return _types.tBool
+                    case Sym.Ptreq => {
+                        var pi = 0.u64
+                        while pi < args.size() {
+                            checkExpr(@copy args.[<i32>pi], NO_TYPE)
+                            pi += 1
+                        }
+                        return _types.tBool
+                    }
+                    case Sym.Indexof => return _types.tI64
+                    case Sym.Clz, Sym.Ctz, Sym.Popcount, Sym.Parity => {
+                        if !args.empty() { checkExpr(@copy args.[0], NO_TYPE) }
+                        return _types.tI32
+                    }
+                    case Sym.File, Sym.Func, Sym.MkStr => return _types.tString
+                    case Sym.Ex => {
+                        var sc = _scope.get(symName(Sym.Exception))
+                        if sc { return _types.nominal((*sc).defId) }
+                        return _types.tAuto
+                    }
+                    case Sym.Typeof => {
+                        if !args.empty() {
+                            var a0 = @copy args.[0]
+                            var aTy = concretizeLiteral(checkExpr(a0, NO_TYPE))
+                            if aTy != NO_TYPE && aTy != _types.tAuto && aTy != _types.tError {
+                                _out.setExprType(a0.rawIndex(), aTy)
+                                return aTy
+                            }
+                            return _types.tAuto
+                        }
+                    }
+                    case Sym.Typeat, Sym.BaseOf, Sym.Select, Sym.LambdaOf, Sym.CurrentTask =>
+                        return _types.tAuto
+                    ... => {}
                 }
 
                 // Qualified C/module macro constant (`limits.PATH_MAX!`)
                 if segs.size() >= 2 {
-                    var sc0 = _scope.get(_names.intern(mName))
+                    var sc0 = _scope.get(mNm)
                     if sc0 && (*sc0).kind == BindingKind.ModuleNs {
                         var curFile = (*sc0).file
                         var si = 1.u64
@@ -2123,7 +2156,7 @@ pub class BodyChecker[E] {
                             if !seg.name() { break }
                             var exOpt: ModuleExports? = _env.getExports(curFile) catch null
                             if !exOpt { break }
-                            var nextOpt = (*exOpt).get(_names.intern((*seg.name()).text()))
+                            var nextOpt = (*exOpt).get((*seg.name()).interned(_names))
                             if !nextOpt { break }
                             if si + 1 == segs.size() {
                                 resolvedMacro = *nextOpt
@@ -2141,10 +2174,10 @@ pub class BodyChecker[E] {
                 }
 
                 // User MacroDecl or C macro constant lookup in scope
-                var bOpt = _scope.get(_names.intern(mName))
+                var bOpt = _scope.get(mNm)
                 if bOpt && (*bOpt).defKind == DefKind.Macro {
                     var expTy = expandAndCheckUserMacro(
-                        (*bOpt).file, (*bOpt).defId, mName, &args, mc.span(), expected
+                        (*bOpt).file, (*bOpt).defId, mTok.text(), &args, mc.span(), expected
                     )
                     if expTy { return *expTy }
                     var vsOpt = lookupVarSig((*bOpt).defId)
@@ -2246,6 +2279,18 @@ pub class BodyChecker[E] {
         _macroDepth -= 1
         _out.diags.remapSpanFrom(prevDiags, callSpan)
         _out.recording = prevRec
+
+        // Also record caller-tree exprTypes & resolutions on macro arguments
+        // so both IR lowering and LSP hover/goto-def resolve macro arg AST nodes.
+        if _out.recording {
+            var diagSnap = _out.diags.size()
+            var ai = 0.u64
+            while ai < args.size() {
+                checkMacroArgExpr(@copy args.[<i32>ai])
+                ai += 1
+            }
+            _out.diags.truncate(diagSnap)
+        }
         return resTy
     }
 
@@ -2437,8 +2482,10 @@ pub class BodyChecker[E] {
         if d.kind == TypeKind.Nominal {
             var info = _defs.info(d.defId)
             if info {
-                var nm = _names.lookup((*info).name)
-                return nm == strview("String") || nm == strview("strview") || nm == strview("__string")
+                switch (asSym((*info).name)) {
+                    case Sym.String, Sym.Strview, Sym.BuiltinString => return true
+                    ... => {}
+                }
             }
         }
         return false
@@ -2600,7 +2647,7 @@ pub class BodyChecker[E] {
                 var iTy = _out.typeOf((*ix.index()).rawIndex()) ?? NO_TYPE
                 var bd = _types.get(_types.stripRef(bTy))
                 if bd.kind == TypeKind.Nominal {
-                    var opAssignNm = _names.intern(strview("[]="))
+                    var opAssignNm = symName(Sym.RawOpIndexAssign)
                     var cands = findAllMembersInHierarchy(bd.defId, opAssignNm)
                     if !cands.empty() {
                         var mArgs = Vector[TypeId]()
@@ -2641,7 +2688,10 @@ pub class BodyChecker[E] {
         pushLocals()
         if c.binding() {
             var tok = *c.binding()
-            addLocal(_names.intern(tok.text()), _types.tString, NO_DEF, true)
+            var exTy = _types.tString
+            var exSc = _scope.get(symName(Sym.Exception))
+            if exSc { exTy = _types.nominal((*exSc).defId) }
+            addLocal(_names.intern(tok.text()), exTy, NO_DEF, true)
         }
         if c.handler() {
             var h = *c.handler()
@@ -2746,7 +2796,7 @@ pub class BodyChecker[E] {
         }
         if bd.kind == TypeKind.Nominal {
             var info = _defs.info(bd.defId)
-            var opNm = _names.intern(strview("[]"))
+            var opNm = symName(Sym.RawOpIndex)
             var cands = findAllMembersInHierarchy(bd.defId, opNm)
             if !cands.empty() {
                 var idxArgTys = Vector[TypeId]()
@@ -2762,12 +2812,16 @@ pub class BodyChecker[E] {
                 }
             }
             if info {
-                var nm = _names.lookup((*info).name)
-                if (nm == strview("Vector") || nm == strview("AstList")) && bd.elems.size() >= 1 {
-                    return bd.elems.[0]
-                }
-                if nm == strview("HashMap") && bd.elems.size() >= 2 {
-                    return _types.optional(_types.reference(bd.elems.[1], false))
+                switch (asSym((*info).name)) {
+                    case Sym.Vector, Sym.AstList => {
+                        if bd.elems.size() >= 1 { return bd.elems.[0] }
+                    }
+                    case Sym.HashMap => {
+                        if bd.elems.size() >= 2 {
+                            return _types.optional(_types.reference(bd.elems.[1], false))
+                        }
+                    }
+                    ... => {}
                 }
             }
         }
@@ -3152,7 +3206,7 @@ pub class BodyChecker[E] {
                     sd = _types.get(stripped)
                 }
                 if sd.kind == TypeKind.Nominal {
-                    var redirOpt = findMemberInHierarchy(sd.defId, _names.intern(strview("&.")))
+                    var redirOpt = findMemberInHierarchy(sd.defId, symName(Sym.RawOpDerefMember))
                     if redirOpt {
                         var fsOpt = lookupFuncSig((*redirOpt).0)
                         if fsOpt {
@@ -3236,10 +3290,13 @@ pub class BodyChecker[E] {
         var callee = *ce.callee()
         _lastRecvType = NO_TYPE
         _lastMemberName = 0
+        _out.lastResolution = NO_DEF
         var calleeTy = checkExpr(callee, NO_TYPE)
         var savedRecvTy = _lastRecvType
         var savedMemName = _lastMemberName
-        var calleeDef = _out.resolutionOf(callee.rawIndex()) ?? NO_DEF
+        var calleeDef = _out.recording
+            ? (_out.resolutionOf(callee.rawIndex()) ?? _out.lastResolution)
+            : _out.lastResolution
 
         var argTypes = Vector[TypeId]()
         var argNodes = Vector[Expr]()
@@ -3290,7 +3347,7 @@ pub class BodyChecker[E] {
                     }
                     return calleeTy
                 }
-                var initName = _names.intern(strview("init"))
+                var initName = symName(Sym.Init)
                 var cands = findAllMembersInHierarchy(cd.defId, initName)
                 if !cands.empty() {
                     var matched = matchOverload(&cands, &cd.elems, &argTypes)
@@ -3312,7 +3369,7 @@ pub class BodyChecker[E] {
             }
 
             // Callable value (`Hasher{}(&k)`, `eq(a, b)`): look up `()` operator
-            var callOpName = _names.intern(strview("()"))
+            var callOpName = symName(Sym.RawOpCall)
             var callCands = findAllMembersInHierarchy(cd.defId, callOpName)
             if !callCands.empty() {
                 var matched = matchOverload(&callCands, &cd.elems, &argTypes)
@@ -3491,7 +3548,7 @@ pub class BodyChecker[E] {
         argTypes: &const Vector[TypeId],
         callSpan: TextRange
     ): void {
-        if calleeDef == NO_DEF || fs.isExtern { return }
+        if _speculativeDepth > 0 || calleeDef == NO_DEF || fs.isExtern { return }
         var hasGenVariadic = !fs.params.empty() &&
             fs.params.[<i32>(fs.params.size() - 1)].isVariadic &&
             fs.params.[<i32>(fs.params.size() - 1)].typeId == _types.tAuto
