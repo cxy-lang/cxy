@@ -8,6 +8,7 @@ import { Vector } from "stdlib/vector.cxy"
 import { HashMap, HashSet } from "stdlib/hash.cxy"
 import { readAll, execvp, FileOutputStream, IOError } from "stdlib/os.cxy"
 import { joinPath } from "../engine/vfs.cxy"
+import { Name, Interner, Sym, symName } from "../base/interner.cxy"
 import "fcntl.h" as fcntl
 import "unistd.h" as unistd
 import {
@@ -16,7 +17,7 @@ import {
 import {
     IrExprId, IrVarId, IrBlockId, IrFuncId, IrGlobalId, NO_IR_ID,
     IrUnaryOp, IrBinaryOp, IrExprTag, IrExpr, IrStmtTag, IrStmt,
-    BlockLabel, blockLabelStr, IrVar, IrFunction, IrGlobalVar, IrModule, binaryOpStr
+    BlockLabel, blockLabelStr, formatIrVar, IrVar, IrFunction, IrGlobalVar, IrModule, binaryOpStr
 } from "../ir/ir.cxy"
 import {
     embeddedPrologueSource, embeddedMmSource, embeddedEpilogueSource
@@ -185,6 +186,7 @@ pub struct CCompileOptions {
 pub class CEmitter {
     _mod: IrModule;
     _types: IrTypeTable;
+    _names: Interner;
     _runtimeDir: String;
     _withoutMm: bool = false;
     _memoryTrace: bool = false;
@@ -193,7 +195,7 @@ pub class CEmitter {
     _emittedTypes = HashMap[IrTypeId, bool]();
     _emittedDecls = HashMap[IrTypeId, bool]();
     _orderedTypes = Vector[IrTypeId]();
-    _funcPtrNames = HashMap[IrTypeId, String]();
+    _funcPtrIds = HashMap[IrTypeId, u32]();
     _funcPtrCounter: u32 = 0;
 
     func `init`(
@@ -204,6 +206,7 @@ pub class CEmitter {
     ) {
         _mod = mod
         _types = mod.types
+        _names = mod.names
         _runtimeDir = String(runtimeDir)
         _withoutMm = withoutMm
         _memoryTrace = memoryTrace
@@ -310,22 +313,23 @@ pub class CEmitter {
     func emitTypes(os: &OutputStream): void {
         // 1a. Forward declarations for all reachable aggregates & enums (both Cxy and
         // C-imported) so function pointer typedefs never introduce prototype-scoped tags.
-        var emittedEnums = HashSet[strview]()
+        var emittedEnums = HashSet[Name]()
         for (const tid, _: _orderedTypes) {
             var d = _types.get(tid)
             if d.tag == IrTypeTag.Struct {
-                os << "struct " << d.name << ";\n"
+                os << "struct " << _names.lookup(d.name) << ";\n"
             } else if d.tag == IrTypeTag.UntaggedUnion {
-                os << "union " << d.name << ";\n"
+                os << "union " << _names.lookup(d.name) << ";\n"
             } else if d.tag == IrTypeTag.Enum {
                 if emittedEnums.contains(d.name) { continue }
                 emittedEnums.insert(d.name)
+                var eName = _names.lookup(d.name)
                 os << "typedef "
                 emitCType(os, d.inner)
-                os << " " << d.name << ";\n"
+                os << " " << eName << ";\n"
                 for (const opt, _: d.enumOptions) {
-                    os << "#define " << d.name << "_" << opt.name
-                       << " ((" << d.name << ")" << opt.value << ")\n"
+                    os << "#define " << eName << "_" << _names.lookup(opt.name)
+                       << " ((" << eName << ")" << opt.value << ")\n"
                 }
             }
         }
@@ -345,17 +349,16 @@ pub class CEmitter {
     }
 
     @private
-    func ensureFuncPtrTypedef(os: &OutputStream, tid: IrTypeId): String {
-        var existing = _funcPtrNames.[tid]
-        if existing { return String((*existing).view()) }
+    func ensureFuncPtrTypedef(os: &OutputStream, tid: IrTypeId): u32 {
+        var existing = _funcPtrIds.[tid]
+        if existing { return *existing }
         var n = _funcPtrCounter
         _funcPtrCounter += 1
-        var nm = f"__cxy_fn_{n}"
-        _funcPtrNames.insert(tid, String(nm.view()))
+        _funcPtrIds.insert(tid, n)
         var d = _types.get(tid)
         os << "typedef "
         emitCType(os, d.inner)
-        os << " (*" << nm.view() << ")("
+        os << " (*__cxy_fn_" << n << ")("
         if d.params.empty() && !d.isVariadic {
             os << "void"
         } else {
@@ -371,7 +374,7 @@ pub class CEmitter {
             }
         }
         os << ");\n"
-        return &&nm
+        return n
     }
 
     @private
@@ -381,7 +384,7 @@ pub class CEmitter {
         if d.tag == IrTypeTag.Pointer { return }
         if d.tag == IrTypeTag.Array {
             emitValueDeps(os, d.inner)
-            if !d.name.empty() { emitTypeDef(os, tid) }
+            if d.name != 0 { emitTypeDef(os, tid) }
             return
         }
         emitTypeDef(os, tid)
@@ -418,7 +421,7 @@ pub class CEmitter {
                 os << "};\n"
             } else if f.bitWidth >= 0 {
                 emitCType(os, f.typeId)
-                if !f.name.empty() { os << " " << f.name }
+                if f.name != 0 { os << " " << _names.lookup(f.name) }
                 os << " : " << f.bitWidth << ";\n"
             } else {
                 emitFieldDecl(os, f.typeId, f.name)
@@ -433,11 +436,11 @@ pub class CEmitter {
         _emittedTypes.insert(tid, true)
         var d = _types.get(tid)
 
-        if d.tag == IrTypeTag.Array && !d.name.empty() {
+        if d.tag == IrTypeTag.Array && d.name != 0 {
             emitValueDeps(os, d.inner)
             os << "typedef "
             emitCType(os, d.inner)
-            os << " " << d.name << "[" << d.arrayLen << "];\n"
+            os << " " << _names.lookup(d.name) << "[" << d.arrayLen << "];\n"
             return
         }
 
@@ -462,7 +465,7 @@ pub class CEmitter {
         os << (d.tag == IrTypeTag.UntaggedUnion ? "union " : "struct ")
         if d.isPacked { os << "__attribute__((packed)) " }
         if d.align > 0 { os << "__attribute__((aligned(" << d.align << "))) " }
-        os << d.name << " {\n"
+        os << _names.lookup(d.name) << " {\n"
         if d.fields.empty() {
             os << "    char __dummy;\n"
         } else {
@@ -472,12 +475,12 @@ pub class CEmitter {
     }
 
     @private
-    func emitFieldDecl(out: &OutputStream, tid: IrTypeId, fieldName: strview): void {
+    func emitFieldDecl(out: &OutputStream, tid: IrTypeId, fieldName: Name): void {
         var dims = Vector[u64]()
         var cur = tid
         while cur != NO_IR_TYPE {
             var d = _types.get(cur)
-            if d.tag == IrTypeTag.Array && d.name.empty() {
+            if d.tag == IrTypeTag.Array && d.name == 0 {
                 dims.push(d.arrayLen)
                 cur = d.inner
             } else {
@@ -485,7 +488,28 @@ pub class CEmitter {
             }
         }
         emitCType(out, cur)
-        out << " " << fieldName
+        out << " " << _names.lookup(fieldName)
+        for (const len, _: dims) {
+            out << "[" << len << "]"
+        }
+    }
+
+    @private
+    func emitVarDecl(out: &OutputStream, v: &const IrVar): void {
+        var dims = Vector[u64]()
+        var cur = v.typeId
+        while cur != NO_IR_TYPE {
+            var d = _types.get(cur)
+            if d.tag == IrTypeTag.Array && d.name == 0 {
+                dims.push(d.arrayLen)
+                cur = d.inner
+            } else {
+                break
+            }
+        }
+        emitCType(out, cur)
+        out << " "
+        formatIrVar(out, &_names, v)
         for (const len, _: dims) {
             out << "[" << len << "]"
         }
@@ -514,46 +538,46 @@ pub class CEmitter {
             case IrTypeTag.Pointer => {
                 var pd = _types.get(d.inner)
                 if pd.tag == IrTypeTag.Func {
-                    var fnm = ensureFuncPtrTypedef(out, d.inner)
-                    out << fnm.view()
+                    var fid = ensureFuncPtrTypedef(out, d.inner)
+                    out << "__cxy_fn_" << fid
                 } else {
                     emitCType(out, d.inner)
                     out << " *"
                 }
             }
             case IrTypeTag.Array => {
-                if !d.name.empty() {
-                    out << d.name
+                if d.name != 0 {
+                    out << _names.lookup(d.name)
                 } else {
                     emitCType(out, d.inner)
                     out << " *"
                 }
             }
             case IrTypeTag.Struct => {
-                out << "struct " << d.name
+                out << "struct " << _names.lookup(d.name)
             }
             case IrTypeTag.UntaggedUnion => {
-                out << "union " << d.name
+                out << "union " << _names.lookup(d.name)
             }
             case IrTypeTag.Enum => {
-                out << d.name
+                out << _names.lookup(d.name)
             }
             case IrTypeTag.Opaque => {
-                out << d.name
+                out << _names.lookup(d.name)
             }
             case IrTypeTag.Func => {
-                var fnm = ensureFuncPtrTypedef(out, tid)
-                out << fnm.view()
+                var fid = ensureFuncPtrTypedef(out, tid)
+                out << "__cxy_fn_" << fid
             }
         }
     }
 
     @private
     func cFuncName(fn: &const IrFunction): strview {
-        if !fn.isExtern && _mod.entryFunc == fn.id && fn.name == "main".s {
+        if !fn.isExtern && _mod.entryFunc == fn.id && fn.name == symName(Sym.Main) {
             return "__cxy_user_main".s
         }
-        return fn.name
+        return _names.lookup(fn.name)
     }
 
     @private
@@ -569,7 +593,8 @@ pub class CEmitter {
                 var p = &fn.vars.[<i32>pi]
                 emitCType(os, p.typeId)
                 if !fn.isExtern {
-                    os << " " << p.name
+                    os << " "
+                    formatIrVar(os, &_names, p)
                 }
                 pi += 1
             }
@@ -583,10 +608,10 @@ pub class CEmitter {
 
     @private
     func emitGlobalAndFuncDecls(os: &OutputStream): void {
-        var emittedExternFns = HashSet[strview]()
+        var emittedExternFns = HashSet[Name]()
         for (const fn, _: _mod.funcs) {
             if fn.isExtern {
-                if fn.isHint || PROLOGUE_EXTERNS.contains(fn.name) { continue }
+                if fn.isHint || PROLOGUE_EXTERNS.contains(_names.lookup(fn.name)) { continue }
                 if emittedExternFns.contains(fn.name) { continue }
                 emittedExternFns.insert(fn.name)
                 os << "extern "
@@ -595,7 +620,7 @@ pub class CEmitter {
             os << ";\n"
         }
 
-        var emittedExternGlobals = HashSet[strview]()
+        var emittedExternGlobals = HashSet[Name]()
         for (const g, _: _mod.globals) {
             if g.isExtern {
                 if emittedExternGlobals.contains(g.name) { continue }
@@ -654,13 +679,13 @@ pub class CEmitter {
             if !v.reg.empty() {
                 os << "register "
                 if v.isVolatile { os << "volatile " }
-                emitFieldDecl(os, v.typeId, v.name)
+                emitVarDecl(os, v)
                 os << " __asm__("
                 emitEscapedStr(os, v.reg)
                 os << ");\n"
             } else {
                 if v.isVolatile { os << "volatile " }
-                emitFieldDecl(os, v.typeId, v.name)
+                emitVarDecl(os, v)
                 var vd = _types.get(v.typeId)
                 if vd.tag == IrTypeTag.Struct || vd.tag == IrTypeTag.UntaggedUnion ||
                    vd.tag == IrTypeTag.Array || _types.isClassHandle(v.typeId) {
@@ -717,17 +742,25 @@ pub class CEmitter {
             case IrStmtTag.Drop => {
                 var v = &fn.vars.[<i32>st.varId]
                 if st.flagVar != NO_IR_ID {
-                    os << "    if (" << fn.vars.[<i32>st.flagVar].name << ") {\n    "
+                    os << "    if ("
+                    formatIrVar(os, &_names, &fn.vars.[<i32>st.flagVar])
+                    os << ") {\n    "
                 }
                 if _types.isClassHandle(v.typeId) {
-                    os << "    __smart_ptr_drop((sptr)" << v.name << ");\n"
+                    os << "    __smart_ptr_drop((sptr)"
+                    formatIrVar(os, &_names, v)
+                    os << ");\n"
                 } else {
                     var vd = _types.get(v.typeId)
                     if vd.dtorFunc != NO_IR_ID && <u64>vd.dtorFunc < _mod.funcs.size() {
                         if vd.tag == IrTypeTag.Array {
-                            os << "    " << _mod.funcs.[<i32>vd.dtorFunc].name << "(" << v.name << ");\n"
+                            os << "    " << _names.lookup(_mod.funcs.[<i32>vd.dtorFunc].name) << "("
+                            formatIrVar(os, &_names, v)
+                            os << ");\n"
                         } else {
-                            os << "    " << _mod.funcs.[<i32>vd.dtorFunc].name << "(&" << v.name << ");\n"
+                            os << "    " << _names.lookup(_mod.funcs.[<i32>vd.dtorFunc].name) << "(&"
+                            formatIrVar(os, &_names, v)
+                            os << ");\n"
                         }
                     }
                 }
@@ -739,9 +772,15 @@ pub class CEmitter {
                 var v = &fn.vars.[<i32>st.varId]
                 var vd = _types.get(v.typeId)
                 if vd.tag == IrTypeTag.Pointer {
-                    os << "    " << v.name << " = nullptr;\n"
+                    os << "    "
+                    formatIrVar(os, &_names, v)
+                    os << " = nullptr;\n"
                 } else {
-                    os << "    memset(&" << v.name << ", 0, sizeof(" << v.name << "));\n"
+                    os << "    memset(&"
+                    formatIrVar(os, &_names, v)
+                    os << ", 0, sizeof("
+                    formatIrVar(os, &_names, v)
+                    os << "));\n"
                 }
             }
             case IrStmtTag.Branch => {
@@ -928,7 +967,7 @@ pub class CEmitter {
                     var i = 0.u32
                     while i < e.argsLen && i < e.fieldNamesLen {
                         if i > 0 { os << ", " }
-                        os << "." << e.fieldNames.[i] << " = "
+                        os << "." << _names.lookup(e.fieldNames.[i]) << " = "
                         emitExpr(os, exprs, vars, e.args.[i])
                         i += 1
                     }
@@ -947,8 +986,8 @@ pub class CEmitter {
                 }
                 os << "})"
             }
-            case IrExprTag.VarRef => os << vars.[<i32>e.varId].name
-            case IrExprTag.GlobalRef => os << _mod.globals.[<i32>e.globalId].name
+            case IrExprTag.VarRef => formatIrVar(os, &_names, &vars.[<i32>e.varId])
+            case IrExprTag.GlobalRef => os << _names.lookup(_mod.globals.[<i32>e.globalId].name)
             case IrExprTag.FuncRef => {
                 var fn = &_mod.funcs.[<i32>e.funcId]
                 os << cFuncName(fn)
@@ -959,11 +998,11 @@ pub class CEmitter {
                 if ld.tag == IrTypeTag.Pointer {
                     os << "("
                     emitExpr(os, exprs, vars, e.lhs)
-                    os << ")->" << e.memberName
+                    os << ")->" << _names.lookup(e.memberName)
                 } else {
                     os << "("
                     emitExpr(os, exprs, vars, e.lhs)
-                    os << ")." << e.memberName
+                    os << ")." << _names.lookup(e.memberName)
                 }
             }
             case IrExprTag.Index => {
@@ -1032,7 +1071,7 @@ pub class CEmitter {
                 os << "), "
                 var ed = _types.get(e.elemType)
                 if ed.dtorFunc != NO_IR_ID && <u64>ed.dtorFunc < _mod.funcs.size() {
-                    os << "(sptr_dctor)" << _mod.funcs.[<i32>ed.dtorFunc].name
+                    os << "(sptr_dctor)" << _names.lookup(_mod.funcs.[<i32>ed.dtorFunc].name)
                 } else {
                     os << "nullptr"
                 }
@@ -1057,7 +1096,7 @@ pub class CEmitter {
                 os << "((uint64_t)__builtin_offsetof("
                 emitCType(os, e.elemType)
                 os << ", "
-                os << e.memberName
+                os << _names.lookup(e.memberName)
                 os << "))"
             }
             case IrExprTag.Copy => {
@@ -1070,7 +1109,7 @@ pub class CEmitter {
                 } else {
                     var td = _types.get(e.typeId)
                     if td.copyFunc != NO_IR_ID && <u64>td.copyFunc < _mod.funcs.size() {
-                        os << _mod.funcs.[<i32>td.copyFunc].name << "(&("
+                        os << _names.lookup(_mod.funcs.[<i32>td.copyFunc].name) << "(&("
                         emitExpr(os, exprs, vars, e.lhs)
                         os << "))"
                     } else {
@@ -1097,7 +1136,7 @@ pub class CEmitter {
                     os << "static "
                     emitCType(os, tFn0.retType)
                     os << " __cxy_test_thunk_" << ti0 << "(void *__env) { (void)__env; return "
-                    os << tFn0.name << "(); }\n"
+                    os << _names.lookup(tFn0.name) << "(); }\n"
                     ti0 += 1
                 }
                 os << "static "
@@ -1116,7 +1155,7 @@ pub class CEmitter {
                 os << "};\n"
             }
             os << "\nint main(int argc, char **argv) {\n"
-            if _mod.findFunction("__cxy_init_globals".s) {
+            if _mod.findFunction(symName(Sym.CxyInitGlobals)) {
                 os << "    __cxy_init_globals();\n"
             }
             os << "    "
@@ -1132,13 +1171,13 @@ pub class CEmitter {
             } else {
                 os << " __cxy_tests = { nullptr, 0ULL };\n"
             }
-            os << "    return (int)" << rtFn.name << "(__cxy_args, __cxy_test_file, __cxy_tests);\n"
+            os << "    return (int)" << _names.lookup(rtFn.name) << "(__cxy_args, __cxy_test_file, __cxy_tests);\n"
             os << "}\n"
             return
         }
         if _mod.entryFunc == NO_IR_ID || <u64>_mod.entryFunc >= _mod.funcs.size() { return }
         var fn = &_mod.funcs.[<i32>_mod.entryFunc]
-        if fn.name != "main".s { return }
+        if fn.name != symName(Sym.Main) { return }
         os << "\nint main(int argc, char **argv) {\n"
         var hasArgs = fn.paramCount >= 1
         if hasArgs {
@@ -1148,7 +1187,7 @@ pub class CEmitter {
         } else {
             os << "    (void)argc; (void)argv;\n"
         }
-        if _mod.findFunction("__cxy_init_globals".s) {
+        if _mod.findFunction(symName(Sym.CxyInitGlobals)) {
             os << "    __cxy_init_globals();\n"
         }
         var callArg = hasArgs ? "__cxy_args".s : "".s
@@ -1162,13 +1201,13 @@ pub class CEmitter {
             os << "    if (__cxy_res.tag != 0) {\n"
             if _mod.panicExFunc != NO_IR_ID && <u64>_mod.panicExFunc < _mod.funcs.size() {
                 var pFn = &_mod.funcs.[<i32>_mod.panicExFunc]
-                os << "        " << pFn.name << "(("
+                os << "        " << _names.lookup(pFn.name) << "(("
                 emitCType(os, pFn.vars.[0].typeId)
                 os << ")__cxy_res.val._1);\n"
             }
             os << "        return 1;\n    }\n"
             var okField = _types.get(rd.fields.[1].typeId).fields.[0].typeId
-            if _types.get(okField).tag == IrTypeTag.Void || _types.get(okField).tag == IrTypeTag.U8 && rd.name == "Result_void".s {
+            if _types.get(okField).tag == IrTypeTag.Void || _types.get(okField).tag == IrTypeTag.U8 && rd.name == symName(Sym.ResultVoid) {
                 os << "    return 0;\n"
             } else {
                 os << "    return (int)__cxy_res.val._0;\n"
@@ -1282,19 +1321,21 @@ pub func compileCToBinary(
 // ====================================================================== tests
 
 test "CEmitter compiles IrModule to C via cc and runs binary with expected output" {
-    var mod = IrModule("c_smoke".s)
-    var printfFn = mod.addFunction("printf".s, mod.types.tI32)
+    var mod = IrModule()
+    var printfFn = mod.addFunction(symName(Sym.CPrintf), mod.types.tI32)
     var pf = mod.getFunction(printfFn)
     pf.isExtern = true
     pf.isVariadic = true
-    pf.addParam("fmt".s, mod.types.tCString)
+    pf.addParam(symName(Sym.FmtParam), mod.types.tCString)
 
+    var xNm = mod.names.intern("x".s)
+    var yNm = mod.names.intern("y".s)
     var ptFields = Vector[IrField]()
-    ptFields.push(IrField{name: "x".s, typeId: mod.types.tI32, index: 0})
-    ptFields.push(IrField{name: "y".s, typeId: mod.types.tI32, index: 1})
-    var ptTy = mod.types.internStruct(IrTypeCategory.Struct, "Pt".s, &&ptFields)
+    ptFields.push(IrField{name: xNm, typeId: mod.types.tI32, index: 0})
+    ptFields.push(IrField{name: yNm, typeId: mod.types.tI32, index: 1})
+    var ptTy = mod.types.internStruct(IrTypeCategory.Struct, mod.names.intern("Pt".s), &&ptFields)
 
-    var mainId = mod.addFunction("main".s, mod.types.tI32)
+    var mainId = mod.addFunction(symName(Sym.Main), mod.types.tI32)
     mod.entryFunc = mainId
     var fn = mod.getFunction(mainId)
     var entry = fn.addBlock(BlockLabel.Entry)
@@ -1302,7 +1343,7 @@ test "CEmitter compiles IrModule to C via cc and runs binary with expected outpu
     fn.entryBlock = entry
     fn.exitBlock = exitBB
 
-    var vPt = fn.addLocal("p".s, ptTy, 0)
+    var vPt = fn.addLocal(mod.names.intern("p".s), ptTy, 0)
     fn.emitStmt(entry, IrStmt{tag: IrStmtTag.VarDecl, varId: vPt, scopeId: 0})
     var ptArgs = Vector[IrExprId]()
     ptArgs.push(fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tI32, intVal: 19}))
@@ -1313,9 +1354,9 @@ test "CEmitter compiles IrModule to C via cc and runs binary with expected outpu
     fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Assign, lhs: ptLhs, rhs: ptInit})
 
     var pRef1 = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ptTy, varId: vPt})
-    var px = fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tI32, lhs: pRef1, memberName: "x".s})
+    var px = fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tI32, lhs: pRef1, memberName: xNm})
     var pRef2 = fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ptTy, varId: vPt})
-    var py = fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tI32, lhs: pRef2, memberName: "y".s})
+    var py = fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tI32, lhs: pRef2, memberName: yNm})
     var sum = fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: mod.types.tI32, bop: IrBinaryOp.Add, lhs: px, rhs: py})
 
     var pfRef = fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: printfFn})
