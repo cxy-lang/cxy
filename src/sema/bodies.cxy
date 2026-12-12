@@ -58,6 +58,7 @@ pub interface BodyEnv {
     func getConstInt(file: FileId, defId: DefId): !i64?
     func getInferredRet(defId: DefId): TypeId
     func defFile(defId: DefId): FileId
+    func getGenericArity(defId: DefId): (u16, u16)?
 }
 
 pub struct InstantiationReq {
@@ -3785,10 +3786,23 @@ pub class BodyChecker[E] {
         }
         var td = _types.get(_types.stripRef(targetTy))
         if td.kind != TypeKind.Nominal {
+            if se.path() && targetTy != _types.tError && targetTy != _types.tAuto &&
+               td.kind != TypeKind.TypeVar {
+                var tyFmt = _types.format(targetTy, _names, _defs)
+                _out.diags.error((*se.path()).span(), f"unsupported type used with struct initializer, '{tyFmt}' is not a struct")
+                return _types.tError
+            }
             for (const fi, _: se.fields()) {
                 if fi.value() { checkExpr(*fi.value(), NO_TYPE) }
             }
             return targetTy != NO_TYPE ? targetTy : _types.tError
+        }
+        var targetInfo = _defs.info(td.defId)
+        if targetInfo && (*targetInfo).kind != DefKind.Struct {
+            var errSpan = se.path() ? (*se.path()).span() : se.span()
+            var tyFmt = _types.format(targetTy, _names, _defs)
+            _out.diags.error(errSpan, f"unsupported type used with struct initializer, '{tyFmt}' is not a struct")
+            return _types.tError
         }
         var sigOpt = lookupTypeDefSig(td.defId)
         if !sigOpt { return targetTy }
@@ -3930,7 +3944,7 @@ pub class BodyChecker[E] {
                         } else {
                             curDef = b.defId
                             curFile = b.file
-                            curTy = typeForDef(b.defId, b.defKind, &args0)
+                            curTy = typeForDef(b.defId, b.defKind, &args0, seg0.span())
                         }
                     }
                 }
@@ -3961,7 +3975,7 @@ pub class BodyChecker[E] {
                 isNs = b.kind == BindingKind.ModuleNs
                 curFile = b.file
                 curDef = b.defId
-                if !isNs { curTy = typeForDef(b.defId, b.defKind, &sArgs) }
+                if !isNs { curTy = typeForDef(b.defId, b.defKind, &sArgs, seg.span()) }
             } else {
                 var memRes = resolveMemberType(curTy, nm, tok.span(), &sArgs)
                 curTy = memRes.0
@@ -3974,12 +3988,30 @@ pub class BodyChecker[E] {
         return curTy
     }
 
-    - func typeForDef(defId: DefId, kind: DefKind, explicitArgs: &const Vector[TypeId]): TypeId {
+    - func typeForDef(defId: DefId, kind: DefKind, explicitArgs: &const Vector[TypeId], span: TextRange): TypeId {
         if kind == DefKind.Struct || kind == DefKind.Class ||
            kind == DefKind.Interface || kind == DefKind.Enum ||
            kind == DefKind.Exception {
-            var fullArgs = cloneTypeIds(explicitArgs)
+            var infoOpt = _defs.info(defId)
             var tdOpt = lookupTypeDefSig(defId)
+            var maxParams = tdOpt ? (*tdOpt).genericParams.size() : (infoOpt ? <u64>(*infoOpt).genericParamCount : 0.u64)
+            var minParams = infoOpt ? <u64>(*infoOpt).requiredGenericParamCount : 0.u64
+            var nm = infoOpt ? _names.lookup((*infoOpt).name) : "type".s
+            if !explicitArgs.empty() {
+                if maxParams == 0 {
+                    _out.diags.error(span, f"type '{nm}' is not generic")
+                    return _types.tError
+                }
+                if explicitArgs.size() > maxParams {
+                    _out.diags.error(span, f"too many generic arguments for '{nm}': expected at most {maxParams}, got {explicitArgs.size()}")
+                    return _types.tError
+                }
+            }
+            if explicitArgs.size() < minParams {
+                _out.diags.error(span, f"missing generic arguments for '{nm}': expected at least {minParams}, got {explicitArgs.size()}")
+                return _types.tError
+            }
+            var fullArgs = cloneTypeIds(explicitArgs)
             if tdOpt && fullArgs.size() < (*tdOpt).genericParams.size() {
                 var gi = fullArgs.size()
                 while gi < (*tdOpt).genericParams.size() {
@@ -3992,6 +4024,19 @@ pub class BodyChecker[E] {
             return _types.nominal(defId, &&fullArgs)
         }
         if kind == DefKind.TypeAlias {
+            var infoOpt = _defs.info(defId)
+            if infoOpt && !explicitArgs.empty() {
+                var maxP = <u64>(*infoOpt).genericParamCount
+                var nm = _names.lookup((*infoOpt).name)
+                if maxP == 0 {
+                    _out.diags.error(span, f"type '{nm}' is not generic")
+                    return _types.tError
+                }
+                if explicitArgs.size() > maxP {
+                    _out.diags.error(span, f"too many generic arguments for '{nm}': expected at most {maxP}, got {explicitArgs.size()}")
+                    return _types.tError
+                }
+            }
             var f = _env.defFile(defId)
             var alOpt: TypeId? = _env.getAliasTarget(f, defId) catch null
             if alOpt {
@@ -4005,6 +4050,27 @@ pub class BodyChecker[E] {
         if kind == DefKind.Func {
             var fsOpt = lookupFuncSig(defId)
             if fsOpt {
+                if !explicitArgs.empty() {
+                    var maxP = (*fsOpt).genericParams.size()
+                    var infoOpt = _defs.info(defId)
+                    if infoOpt {
+                        var ovs = _env.getTopFuncs((*infoOpt).file, (*infoOpt).name) catch Vector[DefId]()
+                        for (const oid, _: ovs) {
+                            var oInfo = _defs.info(oid)
+                            if oInfo && <u64>(*oInfo).genericParamCount > maxP {
+                                maxP = <u64>(*oInfo).genericParamCount
+                            }
+                        }
+                        if maxP == 0 {
+                            _out.diags.error(span, f"function '{_names.lookup((*infoOpt).name)}' is not generic")
+                            return _types.tError
+                        }
+                        if explicitArgs.size() > maxP {
+                            _out.diags.error(span, f"too many generic arguments for '{_names.lookup((*infoOpt).name)}': expected at most {maxP}, got {explicitArgs.size()}")
+                            return _types.tError
+                        }
+                    }
+                }
                 var fTy = (*fsOpt).funcType
                 if !explicitArgs.empty() {
                     return _types.substitute(fTy, defId, explicitArgs)
@@ -4353,21 +4419,27 @@ pub class BodyChecker[E] {
                 }
                 var initName = symName(Sym.Init)
                 var cands = findAllMembersInHierarchy(cd.defId, initName)
-                if !cands.empty() {
-                    var matched = matchOverload(&cands, &cd.elems, &argTypes)
-                    if matched {
-                        _out.setResolution(ce.rawIndex(), (*matched).0)
-                        return calleeTy
+                if cands.empty() {
+                    if info && ((*info).kind == DefKind.Struct || (*info).kind == DefKind.Class) {
+                        var tyFmt = _types.format(calleeTy, _names, _defs)
+                        _out.diags.error(ce.span(), f"type '{tyFmt}' does not have a constructor")
+                        return _types.tError
                     }
-                    var fsOpt = lookupFuncSig(cands.[0].0)
-                    if fsOpt {
-                        var fs = *fsOpt
-                        var subParams = Vector[TypeId]()
-                        for (const ps, _: fs.params) {
-                            subParams.push(_types.substitute(ps.typeId, cd.defId, &cd.elems))
-                        }
-                        checkCallArgs(ce.span(), fs, &subParams, &argNodes, &argTypes)
+                    return calleeTy
+                }
+                var matched = matchOverload(&cands, &cd.elems, &argTypes)
+                if matched {
+                    _out.setResolution(ce.rawIndex(), (*matched).0)
+                    return calleeTy
+                }
+                var fsOpt = lookupFuncSig(cands.[0].0)
+                if fsOpt {
+                    var fs = *fsOpt
+                    var subParams = Vector[TypeId]()
+                    for (const ps, _: fs.params) {
+                        subParams.push(_types.substitute(ps.typeId, cd.defId, &cd.elems))
                     }
+                    checkCallArgs(ce.span(), fs, &subParams, &argNodes, &argTypes)
                 }
                 return calleeTy
             }
