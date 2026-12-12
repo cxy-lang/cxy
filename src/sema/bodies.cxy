@@ -36,7 +36,7 @@ import {
 } from "./types.cxy"
 import {
     ModuleSignatures, FuncSig, TypeDefSig, EnumSig, FieldSig, VarSig,
-    TypeResolver
+    TypeResolver, hasAttrSym, extractAlignAttr
 } from "./signatures.cxy"
 import {
     ComptimeKind, ComptimeVal, ComptimeEnv, ComptimeEvaluator,
@@ -2052,7 +2052,11 @@ pub class BodyChecker[E] {
         if vd.typeNode() {
             precheckTypeofInSubtree((*vd.typeNode()).rawIndex())
             annTy = _typeRes.resolveTypeNode(*vd.typeNode())
+            if hasAttrSym(vd.attrs(), Sym.Pure) {
+                annTy = _types.asPureFunc(annTy)
+            }
         }
+        extractAlignAttr(vd.attrs(), _out.diags)
         var initTy = NO_TYPE
         if vd.init() {
             var initExpr = *vd.init()
@@ -2060,6 +2064,7 @@ pub class BodyChecker[E] {
             if annTy != NO_TYPE && !isAssignable(annTy, initTy) {
                 reportTypeMismatch(initExpr.span(), annTy, initTy, "initializer type mismatch")
             }
+            checkNotNoCopy(vd.span(), initExpr, initTy, annTy)
         }
         var finalTy = annTy != NO_TYPE ? annTy : concretizeLiteral(initTy)
         if finalTy == NO_TYPE { finalTy = _types.tError }
@@ -2114,7 +2119,14 @@ pub class BodyChecker[E] {
             }
             case SyntaxKind.CopyExpr => {
                 var c = *expr.to[CopyExpr]()
-                if c.operand() { return _types.stripRef(checkExpr(*c.operand(), expected)) }
+                if c.operand() {
+                    var innerTy = _types.stripRef(checkExpr(*c.operand(), expected))
+                    if _speculativeDepth == 0 && isTypeNoCopy(innerTy, 0) {
+                        var tyFmt = _types.format(innerTy, _names, _defs)
+                        _out.diags.error(c.span(), f"`{tyFmt}` cannot be copied, it is `@nocopy` or holds a `@nocopy` value. Move it with `&&x` or borrow it with `&x`")
+                    }
+                    return innerTy
+                }
                 return _types.tError
             }
             case SyntaxKind.Literal => return checkLiteral(*expr.to[Literal](), expected)
@@ -3352,6 +3364,7 @@ pub class BodyChecker[E] {
         if !isAssignable(target, rhsTy) {
             reportTypeMismatch((*a.rhs()).span(), target, rhsTy, "assignment type mismatch")
         }
+        checkNotNoCopy(a.span(), *a.rhs(), rhsTy, target)
         return target
     }
 
@@ -3831,6 +3844,7 @@ pub class BodyChecker[E] {
                 if fExpected != NO_TYPE && !isAssignable(fExpected, valTy) {
                     reportTypeMismatch(valExpr.span(), fExpected, valTy, "field initializer type mismatch")
                 }
+                checkNotNoCopy(valExpr.span(), valExpr, valTy, fExpected)
             }
         }
         return targetTy
@@ -3988,7 +4002,112 @@ pub class BodyChecker[E] {
         return curTy
     }
 
+    - func isTypeNoCopy(ty: TypeId, depth: u32): bool {
+        if ty == NO_TYPE || ty == _types.tError || ty == _types.tAuto || depth > 12 { return false }
+        var base = _types.stripRef(ty)
+        var d = _types.get(base)
+        switch (d.kind) {
+            case TypeKind.Primitive, TypeKind.Pointer, TypeKind.Reference, TypeKind.Weak,
+                 TypeKind.Slice, TypeKind.Func, TypeKind.Iterator, TypeKind.TypeVar, TypeKind.Literal, TypeKind.Error =>
+                return false
+            case TypeKind.Array, TypeKind.Optional, TypeKind.Result =>
+                return isTypeNoCopy(d.inner, depth + 1)
+            case TypeKind.Tuple, TypeKind.Union => {
+                for (const el, _: d.elems) {
+                    if isTypeNoCopy(el, depth + 1) { return true }
+                }
+                return false
+            }
+            case TypeKind.Nominal => {
+                var tdOpt = lookupTypeDefSig(d.defId)
+                if !tdOpt { return false }
+                var td = *tdOpt
+                if td.isNoCopy { return true }
+                if td.kind == DefKind.Struct {
+                    for (const f, _: td.fields) {
+                        var ft = _types.substitute(f.typeId, d.defId, &d.elems)
+                        if isTypeNoCopy(ft, depth + 1) { return true }
+                    }
+                }
+                return false
+            }
+        }
+        return false
+    }
+
+    - func isNoCopyLvalue(e: Expr): bool {
+        var cur = e
+        while true {
+            if cur.kind() == SyntaxKind.ParenExpr {
+                var pe = *cur.to[ParenExpr]()
+                if pe.expr() { cur = *pe.expr(); continue }
+                return false
+            }
+            if cur.kind() == SyntaxKind.AttributedExpr {
+                var ae = *cur.to[AttributedExpr]()
+                if ae.expr() { cur = *ae.expr(); continue }
+                return false
+            }
+            break
+        }
+        switch (cur.kind()) {
+            case SyntaxKind.PathExpr, SyntaxKind.MemberExpr, SyntaxKind.IndexExpr, SyntaxKind.ModulePathExpr => return true
+            case SyntaxKind.PrefixExpr => {
+                var px = *cur.to[PrefixExpr]()
+                var opK = px.op() ? (*px.op()).kind() : SyntaxKind.Tombstone
+                return opK == SyntaxKind.Mult
+            }
+            ... => return false
+        }
+        return false
+    }
+
+    - func checkNotNoCopy(span: TextRange, srcExpr: Expr, srcTy: TypeId, dstTy: TypeId): void {
+        if _speculativeDepth > 0 { return }
+        if dstTy != NO_TYPE && _types.get(dstTy).kind == TypeKind.Reference { return }
+        if isTypeNoCopy(srcTy, 0) && isNoCopyLvalue(srcExpr) {
+            var tyFmt = _types.format(_types.stripRef(srcTy), _names, _defs)
+            _out.diags.error(span, f"`{tyFmt}` cannot be copied, it is `@nocopy` or holds a `@nocopy` value. Move it with `&&x` or borrow it with `&x`")
+        }
+    }
+
+    - func warnIfDeprecated(span: TextRange, defId: DefId, kind: DefKind): void {
+        if _speculativeDepth > 0 || defId == NO_DEF { return }
+        if kind == DefKind.Func {
+            var fsOpt = lookupFuncSig(defId)
+            if fsOpt && (*fsOpt).isDeprecated {
+                var nm = _names.lookup((*fsOpt).name)
+                if (*fsOpt).deprecatedMsg != 0 {
+                    _out.diags.warning(span, f"'{nm}' is deprecated: {_names.lookup((*fsOpt).deprecatedMsg)}")
+                } else {
+                    _out.diags.warning(span, f"'{nm}' is deprecated")
+                }
+            }
+        } else if kind == DefKind.Struct || kind == DefKind.Class || kind == DefKind.Interface {
+            var tdOpt = lookupTypeDefSig(defId)
+            if tdOpt && (*tdOpt).isDeprecated {
+                var nm = _names.lookup((*tdOpt).name)
+                if (*tdOpt).deprecatedMsg != 0 {
+                    _out.diags.warning(span, f"'{nm}' is deprecated: {_names.lookup((*tdOpt).deprecatedMsg)}")
+                } else {
+                    _out.diags.warning(span, f"'{nm}' is deprecated")
+                }
+            }
+        } else if kind == DefKind.Var {
+            var vsOpt = lookupVarSig(defId)
+            if vsOpt && (*vsOpt).isDeprecated {
+                var nm = _names.lookup((*vsOpt).name)
+                if (*vsOpt).deprecatedMsg != 0 {
+                    _out.diags.warning(span, f"'{nm}' is deprecated: {_names.lookup((*vsOpt).deprecatedMsg)}")
+                } else {
+                    _out.diags.warning(span, f"'{nm}' is deprecated")
+                }
+            }
+        }
+    }
+
     - func typeForDef(defId: DefId, kind: DefKind, explicitArgs: &const Vector[TypeId], span: TextRange): TypeId {
+        warnIfDeprecated(span, defId, kind)
         if kind == DefKind.Struct || kind == DefKind.Class ||
            kind == DefKind.Interface || kind == DefKind.Enum ||
            kind == DefKind.Exception {
@@ -4430,6 +4549,8 @@ pub class BodyChecker[E] {
                 var matched = matchOverload(&cands, &cd.elems, &argTypes)
                 if matched {
                     _out.setResolution(ce.rawIndex(), (*matched).0)
+                    warnIfDeprecated(ce.span(), (*matched).0, DefKind.Func)
+                    checkMatchedNoCopy(&(*matched).1, cd.defId, &cd.elems, &argNodes, &argTypes)
                     return calleeTy
                 }
                 var fsOpt = lookupFuncSig(cands.[0].0)
@@ -4498,7 +4619,9 @@ pub class BodyChecker[E] {
                     if matched {
                         calleeDef = (*matched).0
                         _out.setResolution(ce.rawIndex(), calleeDef)
+                        warnIfDeprecated(callee.span(), calleeDef, DefKind.Func)
                         var fs = (*matched).1
+                        checkMatchedNoCopy(&fs, rd.defId, &rd.elems, &argNodes, &argTypes)
                         var retTy = _types.substitute(fs.retType, rd.defId, &rd.elems)
                         if fs.isThrows { return _types.result(retTy) }
                         return retTy
@@ -4538,7 +4661,9 @@ pub class BodyChecker[E] {
                     if matched {
                         calleeDef = (*matched).0
                         _out.setResolution(ce.rawIndex(), calleeDef)
+                        warnIfDeprecated(callee.span(), calleeDef, DefKind.Func)
                         var fs = (*matched).1
+                        checkMatchedNoCopy(&fs, NO_DEF, &emptyOwner, &argNodes, &argTypes)
                         if fs.isThrows { return _types.result(fs.retType) }
                         return fs.retType
                     }
@@ -4549,6 +4674,7 @@ pub class BodyChecker[E] {
         // Check against FuncSig if available (supports generic param inference!)
         var fsOpt = lookupFuncSig(calleeDef)
         if fsOpt {
+            if savedRecvTy != NO_TYPE { warnIfDeprecated(callee.span(), calleeDef, DefKind.Func) }
             var fs = *fsOpt
             if fs.isTask && _allowTaskCallAst != ce.rawIndex() && _speculativeDepth == 0 {
                 _out.diags.error(
@@ -4712,6 +4838,24 @@ pub class BodyChecker[E] {
         })
     }
 
+    - func checkMatchedNoCopy(
+        fs: &const FuncSig,
+        ownerDef: DefId,
+        ownerArgs: &const Vector[TypeId],
+        argNodes: &const Vector[Expr],
+        argTypes: &const Vector[TypeId]
+    ): void {
+        var i = 0.u64
+        while i < argTypes.size() && i < fs.params.size() {
+            var pTy = fs.params.[<i32>i].typeId
+            if ownerDef != NO_DEF && !ownerArgs.empty() {
+                pTy = _types.substitute(pTy, ownerDef, ownerArgs)
+            }
+            checkNotNoCopy(argNodes.[<i32>i].span(), @copy argNodes.[<i32>i], argTypes.[<i32>i], pTy)
+            i += 1
+        }
+    }
+
     - func checkCallArgs(
         callSpan: TextRange,
         fs: FuncSig,
@@ -4748,6 +4892,7 @@ pub class BodyChecker[E] {
             } else if !isAssignable(pTy, aTy) && !isImplicitlyConstructible(pTy, aTy) {
                 reportTypeMismatch(argNodes.[<i32>i].span(), pTy, aTy, "argument type mismatch")
             }
+            checkNotNoCopy(argNodes.[<i32>i].span(), @copy argNodes.[<i32>i], aTy, pTy)
             i += 1
         }
     }
