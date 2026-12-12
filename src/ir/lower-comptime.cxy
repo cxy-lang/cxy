@@ -6,7 +6,7 @@ module ir_lower_comptime
 
 import { Vector } from "stdlib/vector.cxy"
 import { LineIndex } from "../base/text.cxy"
-import { Name, Sym, asSym } from "../base/interner.cxy"
+import { Name, Sym, asSym, symName } from "../base/interner.cxy"
 import { parseCxyInt, parseCharLiteral, unquoteString } from "../base/strings.cxy"
 import { SyntaxKind, mangleOpName, demangleOpName } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
@@ -418,6 +418,75 @@ func sigTypesMatch(ctx: &LowerCtx, actualTy: TypeId, expectedTy: TypeId): bool {
     return ctx.sameCxyType(ctx._db.types.stripRef(actualTy), ctx._db.types.stripRef(expectedTy))
 }
 
+func isTypeDestructibleCt(ctx: &LowerCtx, ty: TypeId, depth: u32 = 0): bool {
+    if ty == NO_TYPE || depth >= 16 { return false }
+    var base = ctx._db.types.stripRef(ty)
+    var d = ctx._db.types.get(base)
+    switch (d.kind) {
+        case TypeKind.Array, TypeKind.Optional => return isTypeDestructibleCt(ctx, d.inner, depth + 1)
+        case TypeKind.Tuple, TypeKind.Union => {
+            for (const el, _: d.elems) {
+                if isTypeDestructibleCt(ctx, el, depth + 1) { return true }
+            }
+            return false
+        }
+        case TypeKind.Nominal => {
+            var ni = ctx._db.defs.info(d.defId)
+            if !ni { return false }
+            if (*ni).kind == DefKind.Class || (*ni).kind == DefKind.Exception { return true }
+            if (*ni).kind == DefKind.Struct {
+                var tdOpt = ctx.lookupTypeDefSig(d.defId)
+                if !tdOpt { return false }
+                var dtorNm = symName(Sym.Destructor)
+                var opDtorNm = symName(Sym.OpDestructor)
+                var deinitNm = symName(Sym.Deinit)
+                var opDeinitNm = symName(Sym.OpDeinit)
+                for (const mDef, _: (*tdOpt).methods) {
+                    var mi = ctx._db.defs.info(mDef)
+                    if mi && ((*mi).name == dtorNm || (*mi).name == opDtorNm ||
+                              (*mi).name == deinitNm || (*mi).name == opDeinitNm) {
+                        return true
+                    }
+                }
+                for (const f, _: (*tdOpt).fields) {
+                    var fTy = d.elems.empty() ? f.typeId : ctx._db.types.substitute(f.typeId, d.defId, &d.elems)
+                    if isTypeDestructibleCt(ctx, fTy, depth + 1) { return true }
+                }
+            }
+            return false
+        }
+        ... => return false
+    }
+}
+
+func hasClassDestructorBodyCt(ctx: &LowerCtx, ty: TypeId, depth: u32 = 0): bool {
+    if ty == NO_TYPE || depth >= 16 { return false }
+    var d = ctx._db.types.get(ctx._db.types.stripRef(ty))
+    if d.kind != TypeKind.Nominal { return false }
+    var tdOpt = ctx.lookupTypeDefSig(d.defId)
+    if !tdOpt { return false }
+    var dtorNm = symName(Sym.Destructor)
+    var opDtorNm = symName(Sym.OpDestructor)
+    var deinitNm = symName(Sym.Deinit)
+    var opDeinitNm = symName(Sym.OpDeinit)
+    for (const mDef, _: (*tdOpt).methods) {
+        var mi = ctx._db.defs.info(mDef)
+        if mi && ((*mi).name == dtorNm || (*mi).name == opDtorNm ||
+                  (*mi).name == deinitNm || (*mi).name == opDeinitNm) {
+            return true
+        }
+    }
+    for (const f, _: (*tdOpt).fields) {
+        var fTy = d.elems.empty() ? f.typeId : ctx._db.types.substitute(f.typeId, d.defId, &d.elems)
+        if isTypeDestructibleCt(ctx, fTy, depth + 1) { return true }
+    }
+    if (*tdOpt).baseType != NO_TYPE {
+        var bTy = d.elems.empty() ? (*tdOpt).baseType : ctx._db.types.substitute((*tdOpt).baseType, d.defId, &d.elems)
+        return hasClassDestructorBodyCt(ctx, bTy, depth + 1)
+    }
+    return false
+}
+
 func hasMemberOnType(ctx: &LowerCtx, ty: TypeId, memberName: strview, sigTy: TypeId = NO_TYPE): bool {
     var d = ctx._db.types.get(ctx._db.types.stripRef(ty))
     if d.kind != TypeKind.Nominal { return false }
@@ -472,6 +541,27 @@ func hasMemberOnType(ctx: &LowerCtx, ty: TypeId, memberName: strview, sigTy: Typ
             }
         }
         cur = ctx.baseClassDefOf(&(*tdOpt))
+    }
+    // Synthesized struct/class builtins (`op__destructor`, `op__copy`)
+    var baseTy = ctx._db.types.stripRef(ty)
+    var ni = ctx._db.defs.info(d.defId)
+    if ni {
+        if memberName == strview("op__destructor") {
+            var hasSynthDtor = ((*ni).kind == DefKind.Struct && isTypeDestructibleCt(ctx, baseTy)) ||
+                               (((*ni).kind == DefKind.Class || (*ni).kind == DefKind.Exception) && hasClassDestructorBodyCt(ctx, baseTy))
+            if hasSynthDtor {
+                if !hasSig { return true }
+                return sigD.kind == TypeKind.Func && sigD.elems.empty() &&
+                       sigTypesMatch(ctx, ctx._db.types.tVoid, sigD.inner)
+            }
+        } else if memberName == strview("op__copy") && (*ni).kind == DefKind.Struct {
+            var tdS = ctx.lookupTypeDefSig(d.defId)
+            if (!tdS || !(*tdS).isNoCopy) && isTypeDestructibleCt(ctx, baseTy) {
+                if !hasSig { return true }
+                return sigD.kind == TypeKind.Func && sigD.elems.empty() &&
+                       sigTypesMatch(ctx, baseTy, sigD.inner)
+            }
+        }
     }
     return false
 }
@@ -818,14 +908,7 @@ func evalCtProperty(ctx: &LowerCtx, base: CtVal, prop: Name): CtVal {
         case Sym.IsResult => return CtVal.makeBool(td.kind == TypeKind.Result)
         case Sym.IsReference => return CtVal.makeBool(ctx._db.types.get(ty).kind == TypeKind.Reference)
         case Sym.IsDestructible => {
-            if td.kind == TypeKind.Nominal {
-                var ni = ctx._db.defs.info(td.defId)
-                if ni && ((*ni).kind == DefKind.Class || (*ni).kind == DefKind.Exception) { return CtVal.makeBool(true) }
-                if hasMemberOnType(ctx, ty, strview("op__destructor")) || hasMemberOnType(ctx, ty, strview("op__deinit")) {
-                    return CtVal.makeBool(true)
-                }
-            }
-            return CtVal.makeBool(false)
+            return CtVal.makeBool(isTypeDestructibleCt(ctx, ty))
         }
         case Sym.IsTuple => return CtVal.makeBool(td.kind == TypeKind.Tuple)
         case Sym.IsUnion => return CtVal.makeBool(td.kind == TypeKind.Union)

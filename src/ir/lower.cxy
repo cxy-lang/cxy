@@ -482,6 +482,9 @@ pub class IrLowerer : LowerCtx {
             case TypeKind.Array => {
                 var el = lowerType(d.inner)
                 res = _mod.types.array(el, d.count)
+                if _mod.types.isDestructible(el) && _mod.types.get(res).dtorFunc == NO_IR_ID {
+                    synthesizeArrayDtor(res, el, d.count)
+                }
             }
             case TypeKind.Slice => {
                 var el = lowerType(d.inner)
@@ -503,6 +506,12 @@ pub class IrLowerer : LowerCtx {
                 }
                 var nm = f"__cxy_{key.view()}"
                 res = _mod.types.internStruct(IrTypeCategory.Tuple, nm.view(), &&fs)
+                if _mod.types.get(res).dtorFunc == NO_IR_ID {
+                    synthesizeDtorIfNeeded(res, false, NO_IR_ID, NO_IR_ID, 0)
+                }
+                if _mod.types.get(res).copyFunc == NO_IR_ID {
+                    synthesizeCopyIfNeeded(res, false)
+                }
             }
             case TypeKind.Optional => {
                 var innerIr = lowerType(d.inner)
@@ -512,6 +521,12 @@ pub class IrLowerer : LowerCtx {
                 fs.push(IrField{name: String("val"), typeId: innerIr, index: 1})
                 var nm = f"__cxy_{key.view()}"
                 res = _mod.types.internStruct(IrTypeCategory.Optional, nm.view(), &&fs)
+                if _mod.types.isDestructible(innerIr) && _mod.types.get(res).dtorFunc == NO_IR_ID {
+                    synthesizeOptionalDtor(res, innerIr)
+                }
+                if _mod.types.needsCopy(innerIr) && _mod.types.get(res).copyFunc == NO_IR_ID {
+                    synthesizeOptionalCopy(res, innerIr)
+                }
             }
             case TypeKind.Result => {
                 var innerIr = lowerType(d.inner)
@@ -542,6 +557,12 @@ pub class IrLowerer : LowerCtx {
                 fs.push(IrField{name: String("val"), typeId: uTy, index: 1})
                 var nm = f"__cxy_{key.view()}"
                 res = _mod.types.internStruct(IrTypeCategory.Union, nm.view(), &&fs)
+                if _mod.types.get(res).dtorFunc == NO_IR_ID {
+                    synthesizeUnionDtorIfNeeded(res, uTy)
+                }
+                if _mod.types.get(res).copyFunc == NO_IR_ID {
+                    synthesizeUnionCopyIfNeeded(res, uTy)
+                }
             }
             case TypeKind.Func => {
                 var ps = Vector[IrTypeId]()
@@ -656,12 +677,22 @@ pub class IrLowerer : LowerCtx {
                 index: 0
             })
         }
+        var inheritedFieldCount = 0.u64
+        var baseDtorFunc = NO_IR_ID
         if tdOpt {
             var td = *tdOpt
             // Inherited base fields first for classes
             if !isExtern && isClass && td.baseType != NO_TYPE {
                 var subBase = _db.types.substitute(td.baseType, defId, &effArgs)
                 appendInheritedFields(&fs, subBase)
+                inheritedFieldCount = fs.size()
+                var baseIr = lowerType(subBase)
+                var baseIrD = _mod.types.get(baseIr)
+                if baseIrD.tag == IrTypeTag.Pointer && baseIrD.inner != NO_IR_TYPE {
+                    baseDtorFunc = _mod.types.get(baseIrD.inner).dtorFunc
+                }
+            } else {
+                inheritedFieldCount = fs.size()
             }
             for (const f, _: td.fields) {
                 if f.isPromoted { continue }
@@ -700,40 +731,54 @@ pub class IrLowerer : LowerCtx {
                 _vtableSlotsByAgg.insert(aggId, &&vSlots)
             }
 
-            // Check for `deinit` methods along class hierarchy to synthesize destructor hook
+            // Hook user-defined `destructor`/`copy` or synthesize builtins matching Stage 0
             if tdOpt {
-                var deinitChain = Vector[IrFuncId]()
+                var td = *tdOpt
+                var dtorNm = symName(Sym.Destructor)
+                var opDtorNm = symName(Sym.OpDestructor)
                 var deinitNm = symName(Sym.Deinit)
-                var curDDef = defId
-                var curDArgs = cloneTypeIds(&effArgs)
-                var dDepth = 0.u32
-                while curDDef != NO_DEF && dDepth < 16 {
-                    dDepth += 1
-                    var cInf = _db.defs.info(curDDef)
-                    if !cInf { break }
-                    var cSigs = _db.signatures((*cInf).file) catch ModuleSignatures((*cInf).file)
-                    var cTdOpt = cSigs.getTypeDef(curDDef)
-                    if !cTdOpt { break }
-                    for (const mDef, _: (*cTdOpt).methods) {
-                        var mInfo = _db.defs.info(mDef)
-                        if mInfo && (*mInfo).name == deinitNm {
-                            var dtorIr = enqueueFunc(mDef, cloneTypeIds(&curDArgs))
-                            deinitChain.push(dtorIr)
-                            break
-                        }
+                var opDeinitNm = symName(Sym.OpDeinit)
+                var copyNm = symName(Sym.Copy)
+                var opCopyNm = symName(Sym.OpCopy)
+                var userDtorDef = NO_DEF
+                var ownDeinitDef = NO_DEF
+                var userCopyDef = NO_DEF
+                for (const mDef, _: td.methods) {
+                    var mInfo = _db.defs.info(mDef)
+                    if !mInfo { continue }
+                    var mNm = (*mInfo).name
+                    if userDtorDef == NO_DEF && (mNm == dtorNm || mNm == opDtorNm) {
+                        userDtorDef = mDef
+                    } else if ownDeinitDef == NO_DEF && (mNm == deinitNm || mNm == opDeinitNm) {
+                        ownDeinitDef = mDef
+                    } else if !isClass && userCopyDef == NO_DEF && (mNm == copyNm || mNm == opCopyNm) {
+                        userCopyDef = mDef
                     }
-                    if !isClass || (*cTdOpt).baseType == NO_TYPE { break }
-                    var subBase = _db.types.substitute((*cTdOpt).baseType, curDDef, &curDArgs)
-                    var bd = _db.types.get(subBase)
-                    if bd.kind != TypeKind.Nominal { break }
-                    curDDef = bd.defId
-                    curDArgs = cloneTypeIds(&bd.elems)
                 }
-                if !deinitChain.empty() {
-                    _mod.types.getMut(aggId).deinitFunc = deinitChain.[0]
+                if userDtorDef != NO_DEF {
+                    var userDtorIr = enqueueFunc(userDtorDef, cloneTypeIds(&effArgs))
+                    if isClass {
+                        wrapClassDtorForwarder(aggId, userDtorIr)
+                    } else {
+                        _mod.types.getMut(aggId).dtorFunc = userDtorIr
+                    }
+                } else {
+                    var ownDeinitIr = ownDeinitDef != NO_DEF
+                        ? enqueueFunc(ownDeinitDef, cloneTypeIds(&effArgs))
+                        : NO_IR_ID
+                    if ownDeinitIr != NO_IR_ID {
+                        _mod.types.getMut(aggId).deinitFunc = ownDeinitIr
+                    }
+                    synthesizeDtorIfNeeded(aggId, isClass, baseDtorFunc, ownDeinitIr, inheritedFieldCount)
                 }
-                synthesizeDtorIfNeeded(aggId, isClass, &deinitChain)
-                synthesizeCopyIfNeeded(aggId, isClass)
+                if !isClass {
+                    if userCopyDef != NO_DEF {
+                        var userCopyIr = enqueueFunc(userCopyDef, cloneTypeIds(&effArgs))
+                        _mod.types.getMut(aggId).copyFunc = userCopyIr
+                    } else if !td.isNoCopy {
+                        synthesizeCopyIfNeeded(aggId, false)
+                    }
+                }
             }
         }
         return outTy
@@ -852,13 +897,488 @@ pub class IrLowerer : LowerCtx {
     }
 
     @private
-    func synthesizeDtorIfNeeded(aggId: IrTypeId, isClass: bool, deinitChain: &const Vector[IrFuncId]): void {
+    func emitFieldDrop(dfn: IrFunction, bb: IrBlockId, expr: IrExprId, fieldTy: IrTypeId): void {
+        if _mod.types.isClassHandle(fieldTy) {
+            var dropFnId = ensureSmartPtrDrop()
+            var dA = dfn.allocArgs1(dfn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: _mod.types.tVoidPtr, lhs: expr}))
+            var c = dfn.emitExpr(IrExpr{
+                tag: IrExprTag.Call,
+                typeId: _mod.types.tBool,
+                lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: dropFnId}),
+                args: dA.0,
+                argsLen: dA.1
+            })
+            dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Eval, lhs: c})
+        } else {
+            var fd = _mod.types.get(fieldTy)
+            if fd.dtorFunc != NO_IR_ID {
+                var argExpr = fd.tag == IrTypeTag.Array
+                    ? expr
+                    : dfn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: _mod.types.pointer(fieldTy), lhs: expr})
+                var fA = dfn.allocArgs1(argExpr)
+                var c = dfn.emitExpr(IrExpr{
+                    tag: IrExprTag.Call,
+                    typeId: _mod.types.tVoid,
+                    lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: fd.dtorFunc}),
+                    args: fA.0,
+                    argsLen: fA.1
+                })
+                dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Eval, lhs: c})
+            }
+        }
+    }
+
+    @private
+    func emitFieldCopy(cfn: IrFunction, bb: IrBlockId, dstExpr: IrExprId, srcExpr: IrExprId, fieldTy: IrTypeId): IrBlockId {
+        if _mod.types.isClassHandle(fieldTy) {
+            var cpExpr = cfn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: fieldTy, lhs: srcExpr})
+            cfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Assign, lhs: dstExpr, rhs: cpExpr})
+            return bb
+        }
+        var fd = _mod.types.get(fieldTy)
+        if fd.tag == IrTypeTag.Array && _mod.types.needsCopy(fd.inner) {
+            var elemTy = fd.inner
+            var idxNm = f"__i{cfn.vars.size()}"
+            var iVar = cfn.addLocal(idxNm.view(), _mod.types.tU64, 0)
+            cfn.emitStmt(bb, IrStmt{tag: IrStmtTag.VarDecl, varId: iVar, scopeId: 0})
+            cfn.emitStmt(bb, IrStmt{
+                tag: IrStmtTag.Assign,
+                lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar}),
+                rhs: cfn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU64, intVal: 0})
+            })
+            var condBB = cfn.addBlock(strview("ac_cond"))
+            var bodyBB = cfn.addBlock(strview("ac_body"))
+            var endBB = cfn.addBlock(strview("ac_end"))
+            cfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Branch, target: condBB})
+
+            var condExpr = cfn.emitExpr(IrExpr{
+                tag: IrExprTag.Binary,
+                typeId: _mod.types.tBool,
+                bop: IrBinaryOp.Lt,
+                lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar}),
+                rhs: cfn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU64, intVal: <i64>fd.arrayLen})
+            })
+            cfn.emitStmt(condBB, IrStmt{tag: IrStmtTag.BranchIf, cond: condExpr, target: bodyBB, falseTarget: endBB})
+
+            var dstEl = cfn.emitExpr(IrExpr{
+                tag: IrExprTag.Index,
+                typeId: elemTy,
+                lhs: dstExpr,
+                rhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar})
+            })
+            var srcEl = cfn.emitExpr(IrExpr{
+                tag: IrExprTag.Index,
+                typeId: elemTy,
+                lhs: srcExpr,
+                rhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar})
+            })
+            var afterBody = emitFieldCopy(cfn, bodyBB, dstEl, srcEl, elemTy)
+            var nextI = cfn.emitExpr(IrExpr{
+                tag: IrExprTag.Binary,
+                typeId: _mod.types.tU64,
+                bop: IrBinaryOp.Add,
+                lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar}),
+                rhs: cfn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU64, intVal: 1})
+            })
+            cfn.emitStmt(afterBody, IrStmt{
+                tag: IrStmtTag.Assign,
+                lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar}),
+                rhs: nextI
+            })
+            cfn.emitStmt(afterBody, IrStmt{tag: IrStmtTag.Branch, target: condBB})
+            return endBB
+        }
+        if fd.copyFunc != NO_IR_ID {
+            var cA = cfn.allocArgs1(cfn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: _mod.types.pointer(fieldTy), lhs: srcExpr}))
+            var cpCall = cfn.emitExpr(IrExpr{
+                tag: IrExprTag.Call,
+                typeId: fieldTy,
+                lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: fd.copyFunc}),
+                args: cA.0,
+                argsLen: cA.1
+            })
+            cfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Assign, lhs: dstExpr, rhs: cpCall})
+            return bb
+        }
+        return bb
+    }
+
+    @private
+    func wrapClassDtorForwarder(aggId: IrTypeId, userDtorIr: IrFuncId): void {
+        var td = _mod.types.get(aggId)
+        var fwdName = f"__dtor_fwd_{td.name.view()}"
+        var fwdId = _mod.addFunction(fwdName.view(), _mod.types.tVoid)
+        _mod.types.getMut(aggId).dtorFunc = fwdId
+
+        var dfn = _mod.getFunction(fwdId)
+        dfn.isGlue = true
+        var pRaw = dfn.addParam(strview("obj"), _mod.types.tVoidPtr)
+        var bb = dfn.addBlock(strview("entry"))
+        dfn.entryBlock = bb
+        dfn.exitBlock = bb
+
+        var selfPtrTy = _mod.types.pointer(aggId)
+        var castSelf = dfn.emitExpr(IrExpr{
+            tag: IrExprTag.Cast,
+            typeId: selfPtrTy,
+            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tVoidPtr, varId: pRaw})
+        })
+        var cA = dfn.allocArgs1(castSelf)
+        var callU = dfn.emitExpr(IrExpr{
+            tag: IrExprTag.Call,
+            typeId: _mod.types.tVoid,
+            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: userDtorIr}),
+            args: cA.0,
+            argsLen: cA.1
+        })
+        dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Eval, lhs: callU})
+        dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Return})
+    }
+
+    @private
+    func synthesizeArrayDtor(arrIr: IrTypeId, elemIr: IrTypeId, count: u64): void {
+        var dtorName = f"__arr_dtor_{arrIr}"
+        var dtorId = _mod.addFunction(dtorName.view(), _mod.types.tVoid)
+        _mod.types.getMut(arrIr).dtorFunc = dtorId
+
+        var dfn = _mod.getFunction(dtorId)
+        dfn.isGlue = true
+        var elemPtrTy = _mod.types.pointer(elemIr)
+        var pArr = dfn.addParam(strview("arr"), elemPtrTy)
+        var entryBB = dfn.addBlock(strview("entry"))
+        var condBB = dfn.addBlock(strview("ad_cond"))
+        var bodyBB = dfn.addBlock(strview("ad_body"))
+        var exitBB = dfn.addBlock(strview("exit"))
+        dfn.entryBlock = entryBB
+        dfn.exitBlock = exitBB
+
+        var iVar = dfn.addLocal(strview("__i"), _mod.types.tU64, 0)
+        dfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.VarDecl, varId: iVar, scopeId: 0})
+        dfn.emitStmt(entryBB, IrStmt{
+            tag: IrStmtTag.Assign,
+            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar}),
+            rhs: dfn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU64, intVal: 0})
+        })
+        dfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.Branch, target: condBB})
+
+        var condE = dfn.emitExpr(IrExpr{
+            tag: IrExprTag.Binary,
+            typeId: _mod.types.tBool,
+            bop: IrBinaryOp.Lt,
+            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar}),
+            rhs: dfn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU64, intVal: <i64>count})
+        })
+        dfn.emitStmt(condBB, IrStmt{tag: IrStmtTag.BranchIf, cond: condE, target: bodyBB, falseTarget: exitBB})
+
+        var elExpr = dfn.emitExpr(IrExpr{
+            tag: IrExprTag.Index,
+            typeId: elemIr,
+            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: elemPtrTy, varId: pArr}),
+            rhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar})
+        })
+        emitFieldDrop(dfn, bodyBB, elExpr, elemIr)
+        var nextI = dfn.emitExpr(IrExpr{
+            tag: IrExprTag.Binary,
+            typeId: _mod.types.tU64,
+            bop: IrBinaryOp.Add,
+            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar}),
+            rhs: dfn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU64, intVal: 1})
+        })
+        dfn.emitStmt(bodyBB, IrStmt{
+            tag: IrStmtTag.Assign,
+            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: _mod.types.tU64, varId: iVar}),
+            rhs: nextI
+        })
+        dfn.emitStmt(bodyBB, IrStmt{tag: IrStmtTag.Branch, target: condBB})
+        dfn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.Return})
+    }
+
+    @private
+    func synthesizeOptionalDtor(optIr: IrTypeId, innerIr: IrTypeId): void {
+        var td = _mod.types.get(optIr)
+        var dtorName = f"__dtor_{td.name.view()}"
+        var dtorId = _mod.addFunction(dtorName.view(), _mod.types.tVoid)
+        _mod.types.getMut(optIr).dtorFunc = dtorId
+
+        var dfn = _mod.getFunction(dtorId)
+        dfn.isGlue = true
+        var selfPtrTy = _mod.types.pointer(optIr)
+        var pSelf = dfn.addParam(strview("self"), selfPtrTy)
+        var entryBB = dfn.addBlock(strview("entry"))
+        var dropBB = dfn.addBlock(strview("opt_drop"))
+        var exitBB = dfn.addBlock(strview("exit"))
+        dfn.entryBlock = entryBB
+        dfn.exitBlock = exitBB
+
+        var tagE = dfn.emitExpr(IrExpr{
+            tag: IrExprTag.Member,
+            typeId: _mod.types.tU32,
+            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: pSelf}),
+            memberIdx: 0,
+            memberName: strview("tag")
+        })
+        var hasVal = dfn.emitExpr(IrExpr{
+            tag: IrExprTag.Binary,
+            typeId: _mod.types.tBool,
+            bop: IrBinaryOp.Neq,
+            lhs: tagE,
+            rhs: dfn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU32, intVal: 0})
+        })
+        dfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.BranchIf, cond: hasVal, target: dropBB, falseTarget: exitBB})
+
+        var valE = dfn.emitExpr(IrExpr{
+            tag: IrExprTag.Member,
+            typeId: innerIr,
+            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: pSelf}),
+            memberIdx: 1,
+            memberName: strview("val")
+        })
+        emitFieldDrop(dfn, dropBB, valE, innerIr)
+        dfn.emitStmt(dropBB, IrStmt{tag: IrStmtTag.Branch, target: exitBB})
+        dfn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.Return})
+    }
+
+    @private
+    func synthesizeOptionalCopy(optIr: IrTypeId, innerIr: IrTypeId): void {
+        var td = _mod.types.get(optIr)
+        var copyName = f"__copy_{td.name.view()}"
+        var copyId = _mod.addFunction(copyName.view(), optIr)
+        _mod.types.getMut(optIr).copyFunc = copyId
+
+        var cfn = _mod.getFunction(copyId)
+        cfn.isGlue = true
+        var srcPtrTy = _mod.types.pointer(optIr)
+        var pSrc = cfn.addParam(strview("src"), srcPtrTy)
+        var entryBB = cfn.addBlock(strview("entry"))
+        var copyBB = cfn.addBlock(strview("opt_copy"))
+        var exitBB = cfn.addBlock(strview("exit"))
+        cfn.entryBlock = entryBB
+        cfn.exitBlock = exitBB
+
+        var resVar = cfn.addLocal(strview("res"), optIr, 0)
+        cfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.VarDecl, varId: resVar, scopeId: 0})
+        var derefSrc = cfn.emitExpr(IrExpr{
+            tag: IrExprTag.Deref,
+            typeId: optIr,
+            lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcPtrTy, varId: pSrc})
+        })
+        cfn.emitStmt(entryBB, IrStmt{
+            tag: IrStmtTag.Assign,
+            lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: optIr, varId: resVar}),
+            rhs: derefSrc
+        })
+        var tagE = cfn.emitExpr(IrExpr{
+            tag: IrExprTag.Member,
+            typeId: _mod.types.tU32,
+            lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcPtrTy, varId: pSrc}),
+            memberIdx: 0,
+            memberName: strview("tag")
+        })
+        var hasVal = cfn.emitExpr(IrExpr{
+            tag: IrExprTag.Binary,
+            typeId: _mod.types.tBool,
+            bop: IrBinaryOp.Neq,
+            lhs: tagE,
+            rhs: cfn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU32, intVal: 0})
+        })
+        cfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.BranchIf, cond: hasVal, target: copyBB, falseTarget: exitBB})
+
+        var dstVal = cfn.emitExpr(IrExpr{
+            tag: IrExprTag.Member,
+            typeId: innerIr,
+            lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: optIr, varId: resVar}),
+            memberIdx: 1,
+            memberName: strview("val")
+        })
+        var srcVal = cfn.emitExpr(IrExpr{
+            tag: IrExprTag.Member,
+            typeId: innerIr,
+            lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcPtrTy, varId: pSrc}),
+            memberIdx: 1,
+            memberName: strview("val")
+        })
+        var endCopyBB = emitFieldCopy(cfn, copyBB, dstVal, srcVal, innerIr)
+        cfn.emitStmt(endCopyBB, IrStmt{tag: IrStmtTag.Branch, target: exitBB})
+
+        var mvRes = cfn.emitExpr(IrExpr{
+            tag: IrExprTag.Move,
+            typeId: optIr,
+            lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: optIr, varId: resVar})
+        })
+        cfn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.Return, retVal: mvRes})
+    }
+
+    @private
+    func synthesizeUnionDtorIfNeeded(unIr: IrTypeId, uPayloadIr: IrTypeId): void {
+        var ud = _mod.types.get(uPayloadIr)
+        var hasDtor = false
+        for (const f, _: ud.fields) {
+            if _mod.types.isDestructible(f.typeId) { hasDtor = true; break }
+        }
+        if !hasDtor { return }
+
+        var td = _mod.types.get(unIr)
+        var dtorName = f"__dtor_{td.name.view()}"
+        var dtorId = _mod.addFunction(dtorName.view(), _mod.types.tVoid)
+        _mod.types.getMut(unIr).dtorFunc = dtorId
+
+        var dfn = _mod.getFunction(dtorId)
+        dfn.isGlue = true
+        var selfPtrTy = _mod.types.pointer(unIr)
+        var pSelf = dfn.addParam(strview("self"), selfPtrTy)
+        var entryBB = dfn.addBlock(strview("entry"))
+        var exitBB = dfn.addBlock(strview("exit"))
+        dfn.entryBlock = entryBB
+        dfn.exitBlock = exitBB
+
+        var cases = Vector[IrSwitchCase]()
+        var arms = _mod.types.get(uPayloadIr).fields
+        var ai = 0.u32
+        for (const f, _: arms) {
+            if _mod.types.isDestructible(f.typeId) {
+                var cBB = dfn.addBlock(f"ud_{ai}".view())
+                cases.push(IrSwitchCase{value: <i64>ai, target: cBB})
+                var valU = dfn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: uPayloadIr,
+                    lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: pSelf}),
+                    memberIdx: 1,
+                    memberName: strview("val")
+                })
+                var armE = dfn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: f.typeId,
+                    lhs: valU,
+                    memberIdx: f.index,
+                    memberName: f.name.view()
+                })
+                emitFieldDrop(dfn, cBB, armE, f.typeId)
+                dfn.emitStmt(cBB, IrStmt{tag: IrStmtTag.Branch, target: exitBB})
+            }
+            ai += 1
+        }
+        var tagE = dfn.emitExpr(IrExpr{
+            tag: IrExprTag.Member,
+            typeId: _mod.types.tU32,
+            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: pSelf}),
+            memberIdx: 0,
+            memberName: strview("tag")
+        })
+        var cA = dfn.allocCases(&cases)
+        dfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.Switch, cond: tagE, cases: cA.0, casesLen: cA.1, target: exitBB})
+        dfn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.Return})
+    }
+
+    @private
+    func synthesizeUnionCopyIfNeeded(unIr: IrTypeId, uPayloadIr: IrTypeId): void {
+        var ud = _mod.types.get(uPayloadIr)
+        var hasCopy = false
+        for (const f, _: ud.fields) {
+            if _mod.types.needsCopy(f.typeId) { hasCopy = true; break }
+        }
+        if !hasCopy { return }
+
+        var td = _mod.types.get(unIr)
+        var copyName = f"__copy_{td.name.view()}"
+        var copyId = _mod.addFunction(copyName.view(), unIr)
+        _mod.types.getMut(unIr).copyFunc = copyId
+
+        var cfn = _mod.getFunction(copyId)
+        cfn.isGlue = true
+        var srcPtrTy = _mod.types.pointer(unIr)
+        var pSrc = cfn.addParam(strview("src"), srcPtrTy)
+        var entryBB = cfn.addBlock(strview("entry"))
+        var exitBB = cfn.addBlock(strview("exit"))
+        cfn.entryBlock = entryBB
+        cfn.exitBlock = exitBB
+
+        var resVar = cfn.addLocal(strview("res"), unIr, 0)
+        cfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.VarDecl, varId: resVar, scopeId: 0})
+        var derefSrc = cfn.emitExpr(IrExpr{
+            tag: IrExprTag.Deref,
+            typeId: unIr,
+            lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcPtrTy, varId: pSrc})
+        })
+        cfn.emitStmt(entryBB, IrStmt{
+            tag: IrStmtTag.Assign,
+            lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: unIr, varId: resVar}),
+            rhs: derefSrc
+        })
+
+        var cases = Vector[IrSwitchCase]()
+        var arms = _mod.types.get(uPayloadIr).fields
+        var ai = 0.u32
+        for (const f, _: arms) {
+            if _mod.types.needsCopy(f.typeId) {
+                var cBB = cfn.addBlock(f"uc_{ai}".view())
+                cases.push(IrSwitchCase{value: <i64>ai, target: cBB})
+                var dstU = cfn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: uPayloadIr,
+                    lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: unIr, varId: resVar}),
+                    memberIdx: 1,
+                    memberName: strview("val")
+                })
+                var dstArm = cfn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: f.typeId,
+                    lhs: dstU,
+                    memberIdx: f.index,
+                    memberName: f.name.view()
+                })
+                var srcU = cfn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: uPayloadIr,
+                    lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcPtrTy, varId: pSrc}),
+                    memberIdx: 1,
+                    memberName: strview("val")
+                })
+                var srcArm = cfn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: f.typeId,
+                    lhs: srcU,
+                    memberIdx: f.index,
+                    memberName: f.name.view()
+                })
+                var endBB = emitFieldCopy(cfn, cBB, dstArm, srcArm, f.typeId)
+                cfn.emitStmt(endBB, IrStmt{tag: IrStmtTag.Branch, target: exitBB})
+            }
+            ai += 1
+        }
+        var tagE = cfn.emitExpr(IrExpr{
+            tag: IrExprTag.Member,
+            typeId: _mod.types.tU32,
+            lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcPtrTy, varId: pSrc}),
+            memberIdx: 0,
+            memberName: strview("tag")
+        })
+        var cA = cfn.allocCases(&cases)
+        cfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.Switch, cond: tagE, cases: cA.0, casesLen: cA.1, target: exitBB})
+
+        var mvRes = cfn.emitExpr(IrExpr{
+            tag: IrExprTag.Move,
+            typeId: unIr,
+            lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: unIr, varId: resVar})
+        })
+        cfn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.Return, retVal: mvRes})
+    }
+
+    @private
+    func synthesizeDtorIfNeeded(
+        aggId: IrTypeId,
+        isClass: bool,
+        baseDtorFunc: IrFuncId,
+        ownDeinitFunc: IrFuncId,
+        inheritedFieldCount: u64
+    ): void {
         var td = _mod.types.get(aggId)
         var hasDestructibleField = false
-        for (const f, _: td.fields) {
-            if _mod.types.isDestructible(f.typeId) { hasDestructibleField = true; break }
+        var fi = inheritedFieldCount
+        while fi < td.fields.size() {
+            if _mod.types.isDestructible(td.fields.[<i32>fi].typeId) { hasDestructibleField = true; break }
+            fi += 1
         }
-        if deinitChain.empty() && !hasDestructibleField { return }
+        if baseDtorFunc == NO_IR_ID && ownDeinitFunc == NO_IR_ID && !hasDestructibleField { return }
 
         var dtorName = f"__dtor_{td.name.view()}"
         var dtorId = _mod.addFunction(dtorName.view(), _mod.types.tVoid)
@@ -881,17 +1401,38 @@ pub class IrLowerer : LowerCtx {
         var vSelfRef = dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: vSelf})
         dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Assign, lhs: vSelfRef, rhs: selfExpr})
 
-        for (const dfId, _: deinitChain) {
+        // 1. Base class destructor first (matching Stage 0 builtins.c:604-612)
+        if isClass && baseDtorFunc != NO_IR_ID {
+            var bArg = dfn.emitExpr(IrExpr{
+                tag: IrExprTag.Cast,
+                typeId: _mod.types.tVoidPtr,
+                lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: vSelf})
+            })
+            var bA = dfn.allocArgs1(bArg)
+            var bCall = dfn.emitExpr(IrExpr{
+                tag: IrExprTag.Call,
+                typeId: _mod.types.tVoid,
+                lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: baseDtorFunc}),
+                args: bA.0,
+                argsLen: bA.1
+            })
+            dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Eval, lhs: bCall})
+        }
+
+        // 2. Own `deinit` method
+        if ownDeinitFunc != NO_IR_ID {
             var aSelf = dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: vSelf})
-            if isClass {
-                aSelf = dfn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: _mod.types.tVoidPtr, lhs: aSelf})
-            }
             var cA = dfn.allocArgs1(aSelf)
-            var fnRef = dfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: dfId})
+            var fnRef = dfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: ownDeinitFunc})
             var cExpr = dfn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: _mod.types.tVoid, lhs: fnRef, args: cA.0, argsLen: cA.1})
             dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Eval, lhs: cExpr})
         }
-        for (const f, _: td.fields) {
+
+        // 3. Own (non-inherited) destructible fields
+        var fields = _mod.types.get(aggId).fields
+        var di = inheritedFieldCount
+        while di < fields.size() {
+            var f = &fields.[<i32>di]
             if _mod.types.isDestructible(f.typeId) {
                 var sRef = dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: vSelf})
                 var mem = dfn.emitExpr(IrExpr{
@@ -901,32 +1442,9 @@ pub class IrLowerer : LowerCtx {
                     memberIdx: f.index,
                     memberName: f.name.view()
                 })
-                if _mod.types.isClassHandle(f.typeId) {
-                    var dropFnId = ensureSmartPtrDrop()
-                    var dA = dfn.allocArgs1(dfn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: _mod.types.tVoidPtr, lhs: mem}))
-                    var c = dfn.emitExpr(IrExpr{
-                        tag: IrExprTag.Call,
-                        typeId: _mod.types.tBool,
-                        lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: dropFnId}),
-                        args: dA.0,
-                        argsLen: dA.1
-                    })
-                    dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Eval, lhs: c})
-                } else {
-                    var fd = _mod.types.get(f.typeId)
-                    if fd.dtorFunc != NO_IR_ID {
-                        var fA = dfn.allocArgs1(dfn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: _mod.types.pointer(f.typeId), lhs: mem}))
-                        var c = dfn.emitExpr(IrExpr{
-                            tag: IrExprTag.Call,
-                            typeId: _mod.types.tVoid,
-                            lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: fd.dtorFunc}),
-                            args: fA.0,
-                            argsLen: fA.1
-                        })
-                        dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Eval, lhs: c})
-                    }
-                }
+                emitFieldDrop(dfn, bb, mem, f.typeId)
             }
+            di += 1
         }
         dfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Return})
     }
@@ -937,7 +1455,7 @@ pub class IrLowerer : LowerCtx {
         var td = _mod.types.get(aggId)
         var hasCopyField = false
         for (const f, _: td.fields) {
-            if _mod.types.isClassHandle(f.typeId) || _mod.types.get(f.typeId).copyFunc != NO_IR_ID {
+            if _mod.types.needsCopy(f.typeId) {
                 hasCopyField = true
                 break
             }
@@ -952,18 +1470,17 @@ pub class IrLowerer : LowerCtx {
         cfn.isGlue = true
         var srcPtrTy = _mod.types.pointer(aggId)
         var pSrc = cfn.addParam(strview("src"), srcPtrTy)
-        var bb = cfn.addBlock(strview("entry"))
-        cfn.entryBlock = bb
-        cfn.exitBlock = bb
+        var curBB = cfn.addBlock(strview("entry"))
+        cfn.entryBlock = curBB
 
         var resVar = cfn.addLocal(strview("res"), aggId, 0)
-        cfn.emitStmt(bb, IrStmt{tag: IrStmtTag.VarDecl, varId: resVar, scopeId: 0})
+        cfn.emitStmt(curBB, IrStmt{tag: IrStmtTag.VarDecl, varId: resVar, scopeId: 0})
         var derefSrc = cfn.emitExpr(IrExpr{
             tag: IrExprTag.Deref,
             typeId: aggId,
             lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcPtrTy, varId: pSrc})
         })
-        cfn.emitStmt(bb, IrStmt{
+        cfn.emitStmt(curBB, IrStmt{
             tag: IrStmtTag.Assign,
             lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: aggId, varId: resVar}),
             rhs: derefSrc
@@ -971,6 +1488,7 @@ pub class IrLowerer : LowerCtx {
 
         var fields = _mod.types.get(aggId).fields
         for (const f, _: fields) {
+            if !_mod.types.needsCopy(f.typeId) { continue }
             var dstMem = cfn.emitExpr(IrExpr{
                 tag: IrExprTag.Member,
                 typeId: f.typeId,
@@ -985,30 +1503,15 @@ pub class IrLowerer : LowerCtx {
                 memberIdx: f.index,
                 memberName: f.name.view()
             })
-            if _mod.types.isClassHandle(f.typeId) {
-                var cpExpr = cfn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: f.typeId, lhs: srcMem})
-                cfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Assign, lhs: dstMem, rhs: cpExpr})
-            } else {
-                var fd = _mod.types.get(f.typeId)
-                if fd.copyFunc != NO_IR_ID {
-                    var cA = cfn.allocArgs1(cfn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: _mod.types.pointer(f.typeId), lhs: srcMem}))
-                    var cpCall = cfn.emitExpr(IrExpr{
-                        tag: IrExprTag.Call,
-                        typeId: f.typeId,
-                        lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: fd.copyFunc}),
-                        args: cA.0,
-                        argsLen: cA.1
-                    })
-                    cfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Assign, lhs: dstMem, rhs: cpCall})
-                }
-            }
+            curBB = emitFieldCopy(cfn, curBB, dstMem, srcMem, f.typeId)
         }
+        cfn.exitBlock = curBB
         var mvRes = cfn.emitExpr(IrExpr{
             tag: IrExprTag.Move,
             typeId: aggId,
             lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: aggId, varId: resVar})
         })
-        cfn.emitStmt(bb, IrStmt{tag: IrStmtTag.Return, retVal: mvRes})
+        cfn.emitStmt(curBB, IrStmt{tag: IrStmtTag.Return, retVal: mvRes})
     }
 
     @private
@@ -2195,7 +2698,11 @@ pub class IrLowerer : LowerCtx {
                 })
                 b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: endBB})
                 b.bb = endBB
-                return b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: optIr, varId: optTmp})
+                var optOutRef = b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: optIr, varId: optTmp})
+                if _mod.types.isDestructible(optIr) || _mod.types.needsCopy(optIr) {
+                    return b.fn.emitExpr(IrExpr{tag: IrExprTag.Move, typeId: optIr, lhs: optOutRef})
+                }
+                return optOutRef
             }
             var innerVal = wrapForExpected(val, srcBase, dd.inner, false)
             var optA = b.fn.allocArgs2(b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU32, intVal: 1}), innerVal)
@@ -2276,7 +2783,7 @@ pub class IrLowerer : LowerCtx {
                    ve.tag != IrExprTag.Copy && ve.tag != IrExprTag.NullConst {
                     val = b.fn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: lowerType(srcBase), lhs: val})
                 }
-            } else if _mod.types.get(dstIrW).copyFunc != NO_IR_ID {
+            } else if _mod.types.isDestructible(dstIrW) && _mod.types.get(dstIrW).copyFunc != NO_IR_ID {
                 if ve.tag == IrExprTag.VarRef || ve.tag == IrExprTag.Member ||
                    ve.tag == IrExprTag.Index || ve.tag == IrExprTag.Deref {
                     val = b.fn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: dstIrW, lhs: val})
@@ -2374,7 +2881,7 @@ pub class IrLowerer : LowerCtx {
                 if _db.types.get(opTy).kind == TypeKind.Reference && !isClassType(opTy) {
                     inner = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lowerType(_db.types.stripRef(opTy)), lhs: inner})
                 }
-                if _mod.types.isClassHandle(irTy) {
+                if _mod.types.isClassHandle(irTy) || _mod.types.get(irTy).copyFunc != NO_IR_ID {
                     return b.fn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: irTy, lhs: inner})
                 }
                 return inner
@@ -3381,6 +3888,20 @@ pub class IrLowerer : LowerCtx {
                 lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: outV}),
                 rhs: someVal
             })
+            if _mod.types.isDestructible(optIr) {
+                var optTagLhs = b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: _mod.types.tU32,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: optIr, varId: optV}),
+                    memberIdx: 0,
+                    memberName: strview("tag")
+                })
+                b.fn.emitStmt(b.bb, IrStmt{
+                    tag: IrStmtTag.Assign,
+                    lhs: optTagLhs,
+                    rhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU32, intVal: 0})
+                })
+            }
             b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
 
             b.bb = noneBB
@@ -3393,7 +3914,11 @@ pub class IrLowerer : LowerCtx {
             b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
 
             b.bb = mergeBB
-            return b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: outV})
+            var coalOut = b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: outV})
+            if _mod.types.isDestructible(irTy) || _mod.types.needsCopy(irTy) {
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.Move, typeId: irTy, lhs: coalOut})
+            }
+            return coalOut
         }
 
         // `u is T` on tagged union
@@ -3459,7 +3984,6 @@ pub class IrLowerer : LowerCtx {
 
         // Operator overload (`<<`, `==`, `+`, etc.)
         var opOverloadDef = _curBody.resolutionOf(bx.rawIndex())
-        var negateEq = false
         var preLVal = NO_IR_ID
         var preLTy = NO_TYPE
         if !opOverloadDef && (opK == SyntaxKind.Equal || opK == SyntaxKind.NotEqual || opK == SyntaxKind.Shl) {
@@ -3479,10 +4003,6 @@ pub class IrLowerer : LowerCtx {
                (opK == SyntaxKind.Shl || (!isNullLiteralExpr(*bx.lhs()) && !isNullLiteralExpr(*bx.rhs()))) {
                 var opNm = opK == SyntaxKind.Shl ? strview("<<") : (opK == SyntaxKind.Equal ? strview("==") : strview("!="))
                 var foundOp = findMethodOnDef(lStrip0.defId, opNm)
-                if foundOp == NO_DEF && opK == SyntaxKind.NotEqual {
-                    foundOp = findMethodOnDef(lStrip0.defId, strview("=="))
-                    if foundOp != NO_DEF { negateEq = true }
-                }
                 if foundOp != NO_DEF { opOverloadDef = foundOp }
             }
         }
@@ -3581,9 +4101,6 @@ pub class IrLowerer : LowerCtx {
             var cA = b.fn.allocArgs(&callArgs)
             var cRes = b.fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: callRetIr, lhs: fnRef, args: cA.0, argsLen: cA.1})
             if isValidCxyType(callRetTy) { _lastExprCxyType = callRetTy }
-            if negateEq {
-                return b.fn.emitExpr(IrExpr{tag: IrExprTag.Unary, typeId: _mod.types.tBool, uop: IrUnaryOp.LNot, lhs: cRes})
-            }
             return cRes
         }
 
@@ -3763,7 +4280,11 @@ pub class IrLowerer : LowerCtx {
         b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
 
         b.bb = mergeBB
-        return b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tv})
+        var ternOut = b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tv})
+        if _mod.types.isDestructible(irTy) || _mod.types.needsCopy(irTy) {
+            return b.fn.emitExpr(IrExpr{tag: IrExprTag.Move, typeId: irTy, lhs: ternOut})
+        }
+        return ternOut
     }
 
     @private

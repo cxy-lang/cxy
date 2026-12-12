@@ -743,6 +743,105 @@ pub class ComptimeEvaluator[E] {
     }
 
     @private
+    func isTypeDestructible(ty: TypeId, depth: u32): bool {
+        if ty == NO_TYPE || depth >= 16 { return false }
+        var base = _types.stripRef(ty)
+        var d = _types.get(base)
+        switch (d.kind) {
+            case TypeKind.Array, TypeKind.Optional => return isTypeDestructible(d.inner, depth + 1)
+            case TypeKind.Tuple, TypeKind.Union => {
+                for (const el, _: d.elems) {
+                    if isTypeDestructible(el, depth + 1) { return true }
+                }
+                return false
+            }
+            case TypeKind.Nominal => {
+                var info = _defs.info(d.defId)
+                if !info { return false }
+                if (*info).kind == DefKind.Class || (*info).kind == DefKind.Exception {
+                    return true
+                }
+                if (*info).kind == DefKind.Struct {
+                    var tdOpt = lookupTypeDefSig(d.defId)
+                    if !tdOpt { return false }
+                    var dtorNm = symName(Sym.Destructor)
+                    var opDtorNm = symName(Sym.OpDestructor)
+                    var deinitNm = symName(Sym.Deinit)
+                    var opDeinitNm = symName(Sym.OpDeinit)
+                    for (const mDef, _: (*tdOpt).methods) {
+                        var mi = _defs.info(mDef)
+                        if mi && ((*mi).name == dtorNm || (*mi).name == opDtorNm ||
+                                  (*mi).name == deinitNm || (*mi).name == opDeinitNm) {
+                            return true
+                        }
+                    }
+                    for (const f, _: (*tdOpt).fields) {
+                        var fTy = d.elems.empty() ? f.typeId : _types.substitute(f.typeId, d.defId, &d.elems)
+                        if isTypeDestructible(fTy, depth + 1) { return true }
+                    }
+                }
+                return false
+            }
+            ... => return false
+        }
+    }
+
+    @private
+    func hasClassDestructorBody(ty: TypeId, depth: u32): bool {
+        if ty == NO_TYPE || depth >= 16 { return false }
+        var d = _types.get(_types.stripRef(ty))
+        if d.kind != TypeKind.Nominal { return false }
+        var tdOpt = lookupTypeDefSig(d.defId)
+        if !tdOpt { return false }
+        var dtorNm = symName(Sym.Destructor)
+        var opDtorNm = symName(Sym.OpDestructor)
+        var deinitNm = symName(Sym.Deinit)
+        var opDeinitNm = symName(Sym.OpDeinit)
+        for (const mDef, _: (*tdOpt).methods) {
+            var mi = _defs.info(mDef)
+            if mi && ((*mi).name == dtorNm || (*mi).name == opDtorNm ||
+                      (*mi).name == deinitNm || (*mi).name == opDeinitNm) {
+                return true
+            }
+        }
+        for (const f, _: (*tdOpt).fields) {
+            var fTy = d.elems.empty() ? f.typeId : _types.substitute(f.typeId, d.defId, &d.elems)
+            if isTypeDestructible(fTy, depth + 1) { return true }
+        }
+        if (*tdOpt).baseType != NO_TYPE {
+            var bTy = d.elems.empty() ? (*tdOpt).baseType : _types.substitute((*tdOpt).baseType, d.defId, &d.elems)
+            return hasClassDestructorBody(bTy, depth + 1)
+        }
+        return false
+    }
+
+    @private
+    func synthesizedBuiltinSig(ty: TypeId, rawName: strview): TypeId {
+        var base = _types.stripRef(ty)
+        var d = _types.get(base)
+        if d.kind != TypeKind.Nominal { return NO_TYPE }
+        var info = _defs.info(d.defId)
+        if !info { return NO_TYPE }
+        if rawName == strview("op__destructor") {
+            if (*info).kind == DefKind.Struct && isTypeDestructible(base, 0) {
+                return _types.funcType(Vector[TypeId](), _types.tVoid)
+            }
+            if ((*info).kind == DefKind.Class || (*info).kind == DefKind.Exception) &&
+               hasClassDestructorBody(base, 0) {
+                return _types.funcType(Vector[TypeId](), _types.tVoid)
+            }
+        } else if rawName == strview("op__copy") {
+            if (*info).kind == DefKind.Struct && isTypeDestructible(base, 0) {
+                var tdOpt = lookupTypeDefSig(d.defId)
+                if !tdOpt || !(*tdOpt).isNoCopy {
+                    return _types.funcType(Vector[TypeId](), base)
+                }
+            }
+        }
+        return NO_TYPE
+    }
+
+    @private
     func evalTypeProperty(ty: TypeId, prop: Name): ComptimeVal {
         if ty == NO_TYPE || ty == _types.tError || ty == _types.tAuto { return ComptimeVal.makeError() }
         var d = _types.get(ty)
@@ -814,12 +913,7 @@ pub class ComptimeEvaluator[E] {
             case Sym.IsEnum =>
                 return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Enum)
             case Sym.IsDestructible => {
-                if info && (*info).kind == DefKind.Class { return ComptimeVal.makeBool(true) }
-                if info && (*info).kind == DefKind.Struct {
-                    var mOpt: ScopeBinding? = _env.getMember(_env.defFile(d.defId), d.defId, symName(Sym.Destructor)) catch null
-                    return ComptimeVal.makeBool(!!mOpt)
-                }
-                return ComptimeVal.makeBool(false)
+                return ComptimeVal.makeBool(isTypeDestructible(ty, 0))
             }
             case Sym.PropName =>
                 return ComptimeVal.makeStr(_types.format(ty, _names, _defs))
@@ -1087,7 +1181,26 @@ pub class ComptimeEvaluator[E] {
                                 nm = _names.intern(rawName)
                                 mOpt = _env.getMember(ownerFile, d.defId, nm) catch null
                             }
-                            if !mOpt { return ComptimeVal.makeBool(false) }
+                            if !mOpt {
+                                var synthSig = synthesizedBuiltinSig(tv.typeVal, rawName)
+                                if synthSig == NO_TYPE { return ComptimeVal.makeBool(false) }
+                                if args.size() < 3 { return ComptimeVal.makeBool(true) }
+                                var sigEv0 = evalExpr(@copy args.[2])
+                                if sigEv0.kind != ComptimeKind.Type { return ComptimeVal.makeBool(true) }
+                                var want0 = _types.get(sigEv0.typeVal)
+                                var got0 = _types.get(synthSig)
+                                if want0.kind != TypeKind.Func || got0.kind != TypeKind.Func {
+                                    return ComptimeVal.makeBool(false)
+                                }
+                                if want0.elems.size() != got0.elems.size() {
+                                    return ComptimeVal.makeBool(false)
+                                }
+                                if want0.inner != NO_TYPE && want0.inner != _types.tAuto &&
+                                   got0.inner != _types.tAuto && got0.inner != want0.inner {
+                                    return ComptimeVal.makeBool(false)
+                                }
+                                return ComptimeVal.makeBool(true)
+                            }
                             if args.size() < 3 { return ComptimeVal.makeBool(true) }
                             // 3-arg signature match: has_member!(#T, "name", #func(...) -> R) or field type
                             var sigEv = evalExpr(@copy args.[2])
