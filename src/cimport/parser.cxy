@@ -3,14 +3,16 @@ module cparser
 // C declaration parser (P6, design §5.5): parses preprocessed C tokens into
 // CModule IR (structs, unions, enums, typedefs, functions, vars, macro constants),
 // skipping function bodies, __attribute__, and __asm__.
+// All identifiers and tables use interned `Name`s (`u32`).
 
 import { Vector } from "stdlib/vector.cxy"
-import { HashMap } from "stdlib/hash.cxy"
+import { HashMap, HashSet } from "stdlib/hash.cxy"
+import { Name, Interner } from "../base/interner.cxy"
 import { parseCharLiteral, unquoteString } from "../base/strings.cxy"
-import { CTokKind, CToken, CConstExprEval, isFloatTok } from "./const-eval.cxy"
+import { CTokKind, CToken, CSyms, initCSyms, makeCastKeywordSet, CConstExprEval, isFloatTok } from "./const-eval.cxy"
 import { CMacroDef } from "./pp.cxy"
 
-enum CKw : u8 {
+pub enum CKw : u8 {
     None,
     AttrParen,
     AttrBare,
@@ -37,87 +39,79 @@ enum CKw : u8 {
     KnownStdType
 }
 
-func makeCKeywords(): HashMap[strview, CKw] {
-    var m = HashMap[strview, CKw]()
-    m.insert(strview("__attribute__"), CKw.AttrParen)
-    m.insert(strview("__attribute"), CKw.AttrParen)
-    m.insert(strview("__asm"), CKw.AttrParen)
-    m.insert(strview("__asm__"), CKw.AttrParen)
-    m.insert(strview("asm"), CKw.AttrParen)
-    m.insert(strview("__declspec"), CKw.AttrParen)
-    m.insert(strview("_Alignas"), CKw.AttrParen)
-    m.insert(strview("__alignof__"), CKw.AttrParen)
+pub func makeCKeywords(names: Interner): HashMap[Name, CKw] {
+    var m = HashMap[Name, CKw]()
+    m.insert(names.intern(strview("__attribute__")), CKw.AttrParen)
+    m.insert(names.intern(strview("__attribute")), CKw.AttrParen)
+    m.insert(names.intern(strview("__asm")), CKw.AttrParen)
+    m.insert(names.intern(strview("__asm__")), CKw.AttrParen)
+    m.insert(names.intern(strview("asm")), CKw.AttrParen)
+    m.insert(names.intern(strview("__declspec")), CKw.AttrParen)
+    m.insert(names.intern(strview("_Alignas")), CKw.AttrParen)
+    m.insert(names.intern(strview("__alignof__")), CKw.AttrParen)
 
-    m.insert(strview("__extension__"), CKw.AttrBare)
-    m.insert(strview("__unused"), CKw.AttrBare)
-    m.insert(strview("_Nonnull"), CKw.AttrBare)
-    m.insert(strview("_Nullable"), CKw.AttrBare)
-    m.insert(strview("_Null_unspecified"), CKw.AttrBare)
-    m.insert(strview("__nonnull"), CKw.AttrBare)
-    m.insert(strview("__nullable"), CKw.AttrBare)
-    m.insert(strview("__null_unspecified"), CKw.AttrBare)
-    m.insert(strview("_Noreturn"), CKw.AttrBare)
-    m.insert(strview("__inline"), CKw.AttrBare)
-    m.insert(strview("__inline__"), CKw.AttrBare)
-    m.insert(strview("inline"), CKw.AttrBare)
-    m.insert(strview("__restrict"), CKw.AttrBare)
-    m.insert(strview("restrict"), CKw.AttrBare)
+    m.insert(names.intern(strview("__extension__")), CKw.AttrBare)
+    m.insert(names.intern(strview("__unused")), CKw.AttrBare)
+    m.insert(names.intern(strview("_Nonnull")), CKw.AttrBare)
+    m.insert(names.intern(strview("_Nullable")), CKw.AttrBare)
+    m.insert(names.intern(strview("_Null_unspecified")), CKw.AttrBare)
+    m.insert(names.intern(strview("__nonnull")), CKw.AttrBare)
+    m.insert(names.intern(strview("__nullable")), CKw.AttrBare)
+    m.insert(names.intern(strview("__null_unspecified")), CKw.AttrBare)
+    m.insert(names.intern(strview("_Noreturn")), CKw.AttrBare)
+    m.insert(names.intern(strview("__inline")), CKw.AttrBare)
+    m.insert(names.intern(strview("__inline__")), CKw.AttrBare)
+    m.insert(names.intern(strview("inline")), CKw.AttrBare)
+    m.insert(names.intern(strview("__restrict")), CKw.AttrBare)
+    m.insert(names.intern(strview("restrict")), CKw.AttrBare)
 
-    m.insert(strview("const"), CKw.QualConst)
-    m.insert(strview("volatile"), CKw.QualSkip)
-    m.insert(strview("typedef"), CKw.StorageSkip)
-    m.insert(strview("extern"), CKw.StorageSkip)
-    m.insert(strview("static"), CKw.StorageSkip)
-    m.insert(strview("register"), CKw.StorageSkip)
-    m.insert(strview("auto"), CKw.StorageSkip)
+    m.insert(names.intern(strview("const")), CKw.QualConst)
+    m.insert(names.intern(strview("volatile")), CKw.QualSkip)
+    m.insert(names.intern(strview("typedef")), CKw.StorageSkip)
+    m.insert(names.intern(strview("extern")), CKw.StorageSkip)
+    m.insert(names.intern(strview("static")), CKw.StorageSkip)
+    m.insert(names.intern(strview("register")), CKw.StorageSkip)
+    m.insert(names.intern(strview("auto")), CKw.StorageSkip)
 
-    m.insert(strview("_Atomic"), CKw.TyAtomic)
-    m.insert(strview("__typeof__"), CKw.TyTypeof)
-    m.insert(strview("typeof"), CKw.TyTypeof)
-    m.insert(strview("void"), CKw.TyVoid)
-    m.insert(strview("_Bool"), CKw.TyBool)
-    m.insert(strview("bool"), CKw.TyBool)
-    m.insert(strview("char"), CKw.TyChar)
-    m.insert(strview("signed"), CKw.TySigned)
-    m.insert(strview("unsigned"), CKw.TyUnsigned)
-    m.insert(strview("short"), CKw.TyShort)
-    m.insert(strview("int"), CKw.TyInt)
-    m.insert(strview("long"), CKw.TyLong)
-    m.insert(strview("float"), CKw.TyFloat)
-    m.insert(strview("double"), CKw.TyDouble)
-    m.insert(strview("__int128"), CKw.TyInt128)
-    m.insert(strview("__int128_t"), CKw.TyInt128)
-    m.insert(strview("__uint128_t"), CKw.TyUInt128)
-    m.insert(strview("struct"), CKw.TyStruct)
-    m.insert(strview("union"), CKw.TyUnion)
-    m.insert(strview("enum"), CKw.TyEnum)
+    m.insert(names.intern(strview("_Atomic")), CKw.TyAtomic)
+    m.insert(names.intern(strview("__typeof__")), CKw.TyTypeof)
+    m.insert(names.intern(strview("typeof")), CKw.TyTypeof)
+    m.insert(names.intern(strview("void")), CKw.TyVoid)
+    m.insert(names.intern(strview("_Bool")), CKw.TyBool)
+    m.insert(names.intern(strview("bool")), CKw.TyBool)
+    m.insert(names.intern(strview("char")), CKw.TyChar)
+    m.insert(names.intern(strview("signed")), CKw.TySigned)
+    m.insert(names.intern(strview("unsigned")), CKw.TyUnsigned)
+    m.insert(names.intern(strview("short")), CKw.TyShort)
+    m.insert(names.intern(strview("int")), CKw.TyInt)
+    m.insert(names.intern(strview("long")), CKw.TyLong)
+    m.insert(names.intern(strview("float")), CKw.TyFloat)
+    m.insert(names.intern(strview("double")), CKw.TyDouble)
+    m.insert(names.intern(strview("__int128")), CKw.TyInt128)
+    m.insert(names.intern(strview("__int128_t")), CKw.TyInt128)
+    m.insert(names.intern(strview("__uint128_t")), CKw.TyUInt128)
+    m.insert(names.intern(strview("struct")), CKw.TyStruct)
+    m.insert(names.intern(strview("union")), CKw.TyUnion)
+    m.insert(names.intern(strview("enum")), CKw.TyEnum)
 
-    m.insert(strview("size_t"), CKw.KnownStdType)
-    m.insert(strview("ssize_t"), CKw.KnownStdType)
-    m.insert(strview("ptrdiff_t"), CKw.KnownStdType)
-    m.insert(strview("intptr_t"), CKw.KnownStdType)
-    m.insert(strview("uintptr_t"), CKw.KnownStdType)
-    m.insert(strview("wchar_t"), CKw.KnownStdType)
-    m.insert(strview("int8_t"), CKw.KnownStdType)
-    m.insert(strview("int16_t"), CKw.KnownStdType)
-    m.insert(strview("int32_t"), CKw.KnownStdType)
-    m.insert(strview("int64_t"), CKw.KnownStdType)
-    m.insert(strview("uint8_t"), CKw.KnownStdType)
-    m.insert(strview("uint16_t"), CKw.KnownStdType)
-    m.insert(strview("uint32_t"), CKw.KnownStdType)
-    m.insert(strview("uint64_t"), CKw.KnownStdType)
-    m.insert(strview("va_list"), CKw.KnownStdType)
-    m.insert(strview("__builtin_va_list"), CKw.KnownStdType)
-    m.insert(strview("FILE"), CKw.KnownStdType)
+    m.insert(names.intern(strview("size_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("ssize_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("ptrdiff_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("intptr_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("uintptr_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("wchar_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("int8_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("int16_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("int32_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("int64_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("uint8_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("uint16_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("uint32_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("uint64_t")), CKw.KnownStdType)
+    m.insert(names.intern(strview("va_list")), CKw.KnownStdType)
+    m.insert(names.intern(strview("__builtin_va_list")), CKw.KnownStdType)
+    m.insert(names.intern(strview("FILE")), CKw.KnownStdType)
     return &&m
-}
-
-var C_KEYWORDS = makeCKeywords()
-
-@inline
-func ckwKind(s: strview): CKw {
-    var found = C_KEYWORDS.[s]
-    return found ? *found : CKw.None
 }
 
 pub enum CTypeKind : u8 {
@@ -149,19 +143,23 @@ pub enum CTypeKind : u8 {
 }
 
 pub struct CFieldDecl {
-    name: String = String("")
+    name: Name = 0
     typeIdx: u32 = 0
     bitWidth: i32 = -1
+
+    @inline const func dup(): CFieldDecl => CFieldDecl{name: name, typeIdx: typeIdx, bitWidth: bitWidth}
 }
 
 pub struct CParamDecl {
-    name: String = String("")
+    name: Name = 0
     typeIdx: u32 = 0
+
+    @inline const func dup(): CParamDecl => CParamDecl{name: name, typeIdx: typeIdx}
 }
 
 pub struct CType {
     kind: CTypeKind = CTypeKind.Void
-    name: String = String("")
+    name: Name = 0
     isConst: bool = false
     inner: u32 = 0          // Pointer/Array/Func return
     arrayLen: u64 = 0
@@ -175,16 +173,12 @@ pub struct CType {
 
     const func copyType(): CType {
         var ps = Vector[CParamDecl]()
-        for (const p, _: params) {
-            ps.push(CParamDecl{name: String(p.name.view()), typeIdx: p.typeIdx})
-        }
+        for (const p, _: params) { ps.push(p.dup()) }
         var fs = Vector[CFieldDecl]()
-        for (const f, _: fields) {
-            fs.push(CFieldDecl{name: String(f.name.view()), typeIdx: f.typeIdx, bitWidth: f.bitWidth})
-        }
+        for (const f, _: fields) { fs.push(f.dup()) }
         return CType{
             kind: kind,
-            name: String(name.view()),
+            name: name,
             isConst: isConst,
             inner: inner,
             arrayLen: arrayLen,
@@ -200,7 +194,7 @@ pub struct CType {
 }
 
 pub struct CRecordDecl {
-    name: String = String("")
+    name: Name = 0
     fileId: u32 = 0
     isUnion: bool = false
     isPacked: bool = false
@@ -210,25 +204,25 @@ pub struct CRecordDecl {
 }
 
 pub struct CEnumOption {
-    name: String = String("")
+    name: Name = 0
     value: i64 = 0
 }
 
 pub struct CEnumDecl {
-    name: String = String("")
+    name: Name = 0
     fileId: u32 = 0
     isUnnamed: bool = false
     options: Vector[CEnumOption] = Vector[CEnumOption]()
 }
 
 pub struct CTypedefDecl {
-    name: String = String("")
+    name: Name = 0
     fileId: u32 = 0
     typeIdx: u32 = 0
 }
 
 pub struct CFuncDecl {
-    name: String = String("")
+    name: Name = 0
     fileId: u32 = 0
     retType: u32 = 0
     params: Vector[CParamDecl] = Vector[CParamDecl]()
@@ -237,7 +231,7 @@ pub struct CFuncDecl {
 }
 
 pub struct CVarDecl {
-    name: String = String("")
+    name: Name = 0
     fileId: u32 = 0
     typeIdx: u32 = 0
 }
@@ -250,7 +244,7 @@ pub enum CMacroConstKind : u8 {
 }
 
 pub struct CMacroConst {
-    name: String = String("")
+    name: Name = 0
     fileId: u32 = 0
     kind: CMacroConstKind = CMacroConstKind.Int
     intVal: i64 = 0
@@ -267,8 +261,8 @@ pub class CModule {
     vars = Vector[CVarDecl]();
     consts = Vector[CMacroConst]();
 
-    _recordByName = HashMap[String, u32]();
-    _typedefNames = HashMap[String, bool]();
+    _recordByName = HashMap[Name, u32]();
+    _typedefNames = HashMap[Name, bool]();
 
     func `init`() {
         // Reserve 0 = void
@@ -287,7 +281,7 @@ pub class CModule {
     }
 
     func addRecord(r: CRecordDecl): void {
-        var nm = String(r.name.view())
+        var nm = r.name
         var existing = _recordByName.[nm]
         if existing {
             var cur = &records.[<i32>*existing]
@@ -297,36 +291,34 @@ pub class CModule {
             return
         }
         var idx = <u32>records.size()
-        _recordByName.insert(String(nm.view()), idx)
+        _recordByName.insert(nm, idx)
         records.push(&&r)
     }
 
     func addTypedef(td: CTypedefDecl): void {
-        _typedefNames.insert(String(td.name.view()), true)
-        typedefs.push(&&td)
+        _typedefNames.insert(td.name, true)
+        typedefs.push(td)
     }
 
-    func seedTypedefs(known: &const HashMap[String, bool]): void {
+    func seedTypedefs(known: &const HashMap[Name, bool]): void {
         for (const k, _: known) {
-            _typedefNames.insert(String(k.view()), true)
+            _typedefNames.insert(k, true)
         }
     }
 
-    func exportTypedefs(dst: &HashMap[String, bool]): void {
+    func exportTypedefs(dst: &HashMap[Name, bool]): void {
         for (const td, _: typedefs) {
-            if !td.name.empty() {
-                dst.insert(String(td.name.view()), true)
+            if td.name != 0 {
+                dst.insert(td.name, true)
             }
         }
     }
 
-    const func isTypedefName(name: strview): bool {
-        return !!_typedefNames.[String(name)]
-    }
+    @inline const func isTypedefName(name: Name): bool => !!_typedefNames.[name]
 }
 
 struct ParsedDeclarator {
-    name: String = String("")
+    name: Name = 0
     fileId: u32 = 0
     typeIdx: u32 = 0
     isFunc: bool = false
@@ -336,29 +328,43 @@ struct ParsedDeclarator {
 }
 
 pub class CDeclParser {
+    _names: Interner;
+    _syms: CSyms;
+    _keywords: HashMap[Name, CKw];
+    _castKws: HashSet[Name];
     _toks: Vector[CToken];
     _pos: u64 = 0;
     _mod = CModule();
-    _constInts = HashMap[String, i64]();
+    _constInts = HashMap[Name, i64]();
     _anonCounter: u32 = 0;
 
-    func `init`(toks: Vector[CToken]) {
+    func `init`(
+        names: Interner,
+        toks: Vector[CToken],
+        syms: CSyms? = null,
+        keywords: HashMap[Name, CKw] = null,
+        castKws: HashSet[Name] = null
+    ) {
+        _names = names
         _toks = &&toks
+        _syms = syms ? *syms : initCSyms(_names)
+        _keywords = keywords != null ? keywords : makeCKeywords(_names)
+        _castKws = castKws != null ? castKws : makeCastKeywordSet(_names)
     }
 
     func seedContext(
-        knownTypedefs: &const HashMap[String, bool],
-        knownConstInts: &const HashMap[String, i64]
+        knownTypedefs: &const HashMap[Name, bool],
+        knownConstInts: &const HashMap[Name, i64]
     ): void {
         _mod.seedTypedefs(knownTypedefs)
         for (const k, v: knownConstInts) {
-            _constInts.insert(String(k.view()), v)
+            _constInts.insert(k, v)
         }
     }
 
-    func exportConstInts(dstConstInts: &HashMap[String, i64]): void {
+    func exportConstInts(dstConstInts: &HashMap[Name, i64]): void {
         for (const k, v: _constInts) {
-            dstConstInts.insert(String(k.view()), v)
+            dstConstInts.insert(k, v)
         }
     }
 
@@ -374,7 +380,7 @@ pub class CDeclParser {
 
     @private
     func evalMacroConstants(macroDefs: &const Vector[CMacroDef]): void {
-        var resolved = HashMap[String, bool]()
+        var resolved = HashMap[Name, bool]()
         var pass = 0.u32
         while pass < 4 {
             var added = 0.u32
@@ -383,24 +389,24 @@ pub class CDeclParser {
                 if resolved.[md.name] { continue }
                 // Single string literal
                 if md.tokens.size() == 1 && md.tokens.[0].kind == CTokKind.StringLit {
-                    resolved.insert(String(md.name.view()), true)
+                    resolved.insert(md.name, true)
                     added += 1
                     _mod.consts.push(CMacroConst{
-                        name: String(md.name.view()),
+                        name: md.name,
                         fileId: md.fileId,
                         kind: CMacroConstKind.Str,
-                        strVal: unquoteString(md.tokens.[0].text.view())
+                        strVal: unquoteString(_names.lookup(md.tokens.[0].text))
                     })
                     continue
                 }
                 // Single char literal
                 if md.tokens.size() == 1 && md.tokens.[0].kind == CTokKind.CharLit {
-                    var cv = <i64>parseCharLiteral(md.tokens.[0].text.view())
-                    resolved.insert(String(md.name.view()), true)
+                    var cv = <i64>parseCharLiteral(_names.lookup(md.tokens.[0].text))
+                    resolved.insert(md.name, true)
                     added += 1
-                    _constInts.insert(String(md.name.view()), cv)
+                    _constInts.insert(md.name, cv)
                     _mod.consts.push(CMacroConst{
-                        name: String(md.name.view()),
+                        name: md.name,
                         fileId: md.fileId,
                         kind: CMacroConstKind.Char,
                         intVal: cv
@@ -409,13 +415,13 @@ pub class CDeclParser {
                 }
                 // Single float literal
                 if md.tokens.size() == 1 && md.tokens.[0].kind == CTokKind.Number &&
-                   isFloatTok(md.tokens.[0].text.view()) {
-                    var fOwned = String(md.tokens.[0].text.view())
+                   isFloatTok(_names.lookup(md.tokens.[0].text)) {
+                    var fOwned = String(_names.lookup(md.tokens.[0].text))
                     var fv = strtod(fOwned.str() !: ^const char, null)
-                    resolved.insert(String(md.name.view()), true)
+                    resolved.insert(md.name, true)
                     added += 1
                     _mod.consts.push(CMacroConst{
-                        name: String(md.name.view()),
+                        name: md.name,
                         fileId: md.fileId,
                         kind: CMacroConstKind.Float,
                         floatVal: fv
@@ -424,15 +430,15 @@ pub class CDeclParser {
                 }
                 // Integer constant expression
                 var copyToks = Vector[CToken]()
-                for (const t, _: md.tokens) { copyToks.push(t.copyTok()) }
-                var ev = CConstExprEval(&&copyToks)
+                for (const t, _: md.tokens) { copyToks.push(t.dup()) }
+                var ev = CConstExprEval(@copy _names, &&copyToks, _syms, @copy _castKws)
                 var iv = ev.evalConst(&_constInts)
                 if ev.ok {
-                    resolved.insert(String(md.name.view()), true)
+                    resolved.insert(md.name, true)
                     added += 1
-                    _constInts.insert(String(md.name.view()), iv)
+                    _constInts.insert(md.name, iv)
                     _mod.consts.push(CMacroConst{
-                        name: String(md.name.view()),
+                        name: md.name,
                         fileId: md.fileId,
                         kind: CMacroConstKind.Int,
                         intVal: iv
@@ -444,41 +450,47 @@ pub class CDeclParser {
         }
     }
 
-    @private
-    func atEnd(): bool => _pos >= _toks.size()
-
-    @private
-    func peek(offset: u64 = 0): strview {
-        if _pos + offset >= _toks.size() { return strview("") }
-        return _toks.[<i32>(_pos + offset)].text.view()
+    @private @inline
+    func ckwKind(nm: Name): CKw {
+        var found = _keywords.[nm]
+        return found ? *found : CKw.None
     }
 
-    @private
+    @private @inline
+    func atEnd(): bool => _pos >= _toks.size()
+
+    @private @inline
+    func peek(offset: u64 = 0): Name {
+        if _pos + offset >= _toks.size() { return 0 }
+        return _toks.[<i32>(_pos + offset)].text
+    }
+
+    @private @inline
     func peekKind(offset: u64 = 0): CTokKind {
         if _pos + offset >= _toks.size() { return CTokKind.Eof }
         return _toks.[<i32>(_pos + offset)].kind
     }
 
-    @private
+    @private @inline
     func peekFileId(offset: u64 = 0): u32 {
         if _pos + offset >= _toks.size() { return 0 }
         return _toks.[<i32>(_pos + offset)].fileId
     }
 
-    @private
+    @private @inline
     func peekTok(offset: u64 = 0): CToken {
         if _pos + offset >= _toks.size() { return CToken{} }
-        return _toks.[<i32>(_pos + offset)].copyTok()
+        return _toks.[<i32>(_pos + offset)].dup()
     }
 
-    @private
-    func eat(s: strview): bool {
-        if peek() == s { _pos += 1; return true }
+    @private @inline
+    func eat(n: Name): bool {
+        if peek() == n { _pos += 1; return true }
         return false
     }
 
     @private
-    func skipBalanced(openTok: strview, closeTok: strview): void {
+    func skipBalanced(openTok: Name, closeTok: Name): void {
         if !eat(openTok) { return }
         var depth = 1.u32
         while !atEnd() && depth > 0 {
@@ -496,7 +508,7 @@ pub class CDeclParser {
             var kw = ckwKind(peek())
             if kw == CKw.AttrParen {
                 _pos += 1
-                skipBalanced(strview("("), strview(")"))
+                skipBalanced(_syms.nLParen, _syms.nRParen)
                 skipped = true
             } else if kw == CKw.AttrBare {
                 _pos += 1
@@ -509,22 +521,16 @@ pub class CDeclParser {
     }
 
     @private
-    func isQualifierOrStorage(s: strview): bool {
-        var kw = ckwKind(s)
-        return kw == CKw.AttrBare || kw == CKw.QualConst || kw == CKw.QualSkip || kw == CKw.StorageSkip
-    }
-
-    @private
     func skipToDeclEnd(): void {
         var braceDepth = 0.u32
         while !atEnd() {
             var t = peek()
             _pos += 1
-            if t == strview("{") { braceDepth += 1 }
-            else if t == strview("}") {
+            if t == _syms.nLBrace { braceDepth += 1 }
+            else if t == _syms.nRBrace {
                 if braceDepth > 0 { braceDepth -= 1 }
                 if braceDepth == 0 { break }
-            } else if t == strview(";") && braceDepth == 0 {
+            } else if t == _syms.nSemi && braceDepth == 0 {
                 break
             }
         }
@@ -532,28 +538,28 @@ pub class CDeclParser {
 
     @private
     func parseTopDecl(): void {
-        while eat(strview(";")) {}
+        while eat(_syms.nSemi) {}
         skipAttrsAndAsm()
         if atEnd() { return }
         var entryPos = _pos
 
         // `extern "C" { ... }` linkage block
-        if peek() == strview("extern") && _pos + 1 < _toks.size() &&
+        if peek() == _syms.nExtern && _pos + 1 < _toks.size() &&
            peekKind(1) == CTokKind.StringLit {
             _pos += 2
-            if eat(strview("{")) {
-                while !atEnd() && peek() != strview("}") {
+            if eat(_syms.nLBrace) {
+                while !atEnd() && peek() != _syms.nRBrace {
                     parseTopDecl()
                 }
-                eat(strview("}"))
+                eat(_syms.nRBrace)
             }
             return
         }
 
-        if peek() == strview("_Static_assert") || peek() == strview("static_assert") {
+        if peek() == _syms.nStaticAssertC || peek() == _syms.nStaticAssert {
             _pos += 1
-            skipBalanced(strview("("), strview(")"))
-            eat(strview(";"))
+            skipBalanced(_syms.nLParen, _syms.nRParen)
+            eat(_syms.nSemi)
             return
         }
 
@@ -564,37 +570,37 @@ pub class CDeclParser {
         while !atEnd() {
             skipAttrsAndAsm()
             var t = peek()
-            if t == strview("typedef") { isTypedef = true; _pos += 1 }
-            else if t == strview("extern") { isExtern = true; _pos += 1 }
-            else if t == strview("static") { isStatic = true; _pos += 1 }
-            else if t == strview("inline") || t == strview("__inline") || t == strview("__inline__") {
+            if t == _syms.nTypedef { isTypedef = true; _pos += 1 }
+            else if t == _syms.nExtern { isExtern = true; _pos += 1 }
+            else if t == _syms.nStatic { isStatic = true; _pos += 1 }
+            else if t == _syms.nInline || t == _syms.nInlineU || t == _syms.nInlineUU {
                 isInline = true; _pos += 1
-            } else if t == strview("register") || t == strview("auto") {
+            } else if t == _syms.nRegister || t == _syms.nAuto {
                 _pos += 1
             } else { break }
         }
         if atEnd() { return }
 
         var spec = parseDeclSpecifiers()
-        if spec.0 == 0 && peek() == strview(";") {
+        if spec.0 == 0 && peek() == _syms.nSemi {
             _pos += 1
             return
         }
-        if spec.0 == 0 && peek() == strview("}") {
+        if spec.0 == 0 && peek() == _syms.nRBrace {
             _pos += 1
             return
         }
 
         // Tag-only declaration (`struct Foo;`, `struct Foo { ... };`, `enum Bar { ... };`)
-        if eat(strview(";")) {
+        if eat(_syms.nSemi) {
             return
         }
 
         // Parse declarator list (`int a, *b;`, `void foo(int);`, `void bar() { ... }`)
         var first = true
-        while !atEnd() && peek() != strview(";") {
+        while !atEnd() && peek() != _syms.nSemi {
             if !first {
-                if !eat(strview(",")) { break }
+                if !eat(_syms.nComma) { break }
             }
             first = false
             skipAttrsAndAsm()
@@ -602,10 +608,10 @@ pub class CDeclParser {
             skipAttrsAndAsm()
 
             // Function definition body `{ ... }`
-            if peek() == strview("{") {
-                if d.isFunc && !d.name.empty() && !isStatic {
+            if peek() == _syms.nLBrace {
+                if d.isFunc && d.name != 0 && !isStatic {
                     _mod.funcs.push(CFuncDecl{
-                        name: String(d.name.view()),
+                        name: d.name,
                         fileId: d.fileId,
                         retType: d.retType,
                         params: &&d.params,
@@ -613,11 +619,11 @@ pub class CDeclParser {
                         isInline: isInline
                     })
                 }
-                skipBalanced(strview("{"), strview("}"))
+                skipBalanced(_syms.nLBrace, _syms.nRBrace)
                 break
             }
 
-            if !d.name.empty() {
+            if d.name != 0 {
                 if isTypedef {
                     var tyIdx = d.typeIdx
                     if d.isFunc {
@@ -629,14 +635,14 @@ pub class CDeclParser {
                         })
                     }
                     _mod.addTypedef(CTypedefDecl{
-                        name: String(d.name.view()),
+                        name: d.name,
                         fileId: d.fileId,
                         typeIdx: tyIdx
                     })
                 } else if d.isFunc {
                     if !isStatic {
                         _mod.funcs.push(CFuncDecl{
-                            name: String(d.name.view()),
+                            name: d.name,
                             fileId: d.fileId,
                             retType: d.retType,
                             params: &&d.params,
@@ -647,7 +653,7 @@ pub class CDeclParser {
                 } else {
                     if isExtern || !isStatic {
                         _mod.vars.push(CVarDecl{
-                            name: String(d.name.view()),
+                            name: d.name,
                             fileId: d.fileId,
                             typeIdx: d.typeIdx
                         })
@@ -655,16 +661,17 @@ pub class CDeclParser {
                 }
             }
         }
-        eat(strview(";"))
+        eat(_syms.nSemi)
         if _pos == entryPos {
             skipToDeclEnd()
         }
     }
 
     @private
-    func nextAnonName(prefix: strview): String {
+    func nextAnonName(prefix: strview): Name {
         _anonCounter += 1
-        return f"__anon_{prefix}_{_anonCounter}"
+        var s = f"__anon_{prefix}_{_anonCounter}"
+        return _names.intern(s.view())
     }
 
     // Returns (typeIdx, isConst)
@@ -696,10 +703,10 @@ pub class CDeclParser {
                 case CKw.QualSkip, CKw.AttrBare, CKw.StorageSkip => { _pos += 1; cont = true }
                 case CKw.TyAtomic => {
                     _pos += 1
-                    if peek() == strview("(") {
+                    if peek() == _syms.nLParen {
                         _pos += 1
                         var inner = parseTypeName()
-                        eat(strview(")"))
+                        eat(_syms.nRParen)
                         explicitType = inner
                         hasExplicit = true
                     }
@@ -707,7 +714,7 @@ pub class CDeclParser {
                 }
                 case CKw.TyTypeof => {
                     _pos += 1
-                    skipBalanced(strview("("), strview(")"))
+                    skipBalanced(_syms.nLParen, _syms.nRParen)
                     explicitType = _mod.addType(CType{kind: CTypeKind.Long})
                     hasExplicit = true
                     cont = true
@@ -742,7 +749,7 @@ pub class CDeclParser {
                     if !hasExplicit && !isVoid && !isBool && !isChar &&
                        !isSigned && !isUnsigned && !isShort && longCount == 0 && !isInt && !isFloat && !isDouble {
                         _pos += 1
-                        explicitType = _mod.addType(CType{kind: CTypeKind.Typedef, name: String(t)})
+                        explicitType = _mod.addType(CType{kind: CTypeKind.Typedef, name: t})
                         hasExplicit = true
                         cont = true
                     }
@@ -752,7 +759,7 @@ pub class CDeclParser {
                        !isSigned && !isUnsigned && !isShort && longCount == 0 && !isInt && !isFloat && !isDouble &&
                        _mod.isTypedefName(t) {
                         _pos += 1
-                        explicitType = _mod.addType(CType{kind: CTypeKind.Typedef, name: String(t)})
+                        explicitType = _mod.addType(CType{kind: CTypeKind.Typedef, name: t})
                         hasExplicit = true
                         cont = true
                     }
@@ -803,53 +810,53 @@ pub class CDeclParser {
         var align = 0.u32
         while !atEnd() {
             var t = peek()
-            if t == strview("__attribute__") || t == strview("__attribute") {
+            if t == _syms.nAttribute || t == _syms.nAttributeU {
                 _pos += 1
-                if eat(strview("(")) {
+                if eat(_syms.nLParen) {
                     var depth = 1.u32
                     while !atEnd() && depth > 0 {
                         var inner = peek()
-                        if inner == strview("packed") || inner == strview("__packed__") {
+                        if inner == _syms.nPacked || inner == _syms.nPackedUU {
                             isPacked = true
-                        } else if (inner == strview("aligned") || inner == strview("__aligned__")) && peek(1) == strview("(") {
+                        } else if (inner == _syms.nAligned || inner == _syms.nAlignedUU) && peek(1) == _syms.nLParen {
                             _pos += 2 // consume `aligned` and `(`
                             var aToks = Vector[CToken]()
                             var aDepth = 1.u32
                             while !atEnd() && aDepth > 0 {
                                 var at = peek()
-                                if at == strview("(") { aDepth += 1 }
-                                else if at == strview(")") {
+                                if at == _syms.nLParen { aDepth += 1 }
+                                else if at == _syms.nRParen {
                                     aDepth -= 1
                                     if aDepth == 0 { _pos += 1; break }
                                 }
                                 aToks.push(peekTok())
                                 _pos += 1
                             }
-                            var ev = CConstExprEval(&&aToks)
+                            var ev = CConstExprEval(@copy _names, &&aToks, _syms, @copy _castKws)
                             var av = ev.evalConst(&_constInts)
                             if ev.ok && av > 0 && <u32>av > align { align = <u32>av }
                             continue
                         }
-                        if inner == strview("(") { depth += 1 }
-                        else if inner == strview(")") { depth -= 1 }
+                        if inner == _syms.nLParen { depth += 1 }
+                        else if inner == _syms.nRParen { depth -= 1 }
                         _pos += 1
                     }
                 }
-            } else if t == strview("_Alignas") && peek(1) == strview("(") {
+            } else if t == _syms.nAlignas && peek(1) == _syms.nLParen {
                 _pos += 2
                 var aToks = Vector[CToken]()
                 var aDepth = 1.u32
                 while !atEnd() && aDepth > 0 {
                     var at = peek()
-                    if at == strview("(") { aDepth += 1 }
-                    else if at == strview(")") {
+                    if at == _syms.nLParen { aDepth += 1 }
+                    else if at == _syms.nRParen {
                         aDepth -= 1
                         if aDepth == 0 { _pos += 1; break }
                     }
                     aToks.push(peekTok())
                     _pos += 1
                 }
-                var ev = CConstExprEval(&&aToks)
+                var ev = CConstExprEval(@copy _names, &&aToks, _syms, @copy _castKws)
                 var av = ev.evalConst(&_constInts)
                 if ev.ok && av > 0 && <u32>av > align { align = <u32>av }
             } else if skipAttrsAndAsm() {
@@ -869,9 +876,9 @@ pub class CDeclParser {
         var isPacked = ra0.0
         var align = ra0.1
 
-        var tagName = String("")
-        if !atEnd() && peekKind() == CTokKind.Ident && peek() != strview("{") {
-            tagName = String(peek())
+        var tagName: Name = 0
+        if !atEnd() && peekKind() == CTokKind.Ident && peek() != _syms.nLBrace {
+            tagName = peek()
             tagFile = peekFileId()
             _pos += 1
         }
@@ -881,42 +888,42 @@ pub class CDeclParser {
 
         var fields = Vector[CFieldDecl]()
         var isComplete = false
-        if eat(strview("{")) {
+        if eat(_syms.nLBrace) {
             isComplete = true
-            while !atEnd() && peek() != strview("}") {
+            while !atEnd() && peek() != _syms.nRBrace {
                 var fStart = _pos
-                if eat(strview(";")) { continue }
+                if eat(_syms.nSemi) { continue }
                 skipAttrsAndAsm()
-                if peek() == strview("}") { break }
+                if peek() == _syms.nRBrace { break }
                 var fSpec = parseDeclSpecifiers()
                 // Anonymous inner struct/union field (`struct { ... };`)
-                if eat(strview(";")) {
+                if eat(_syms.nSemi) {
                     var fType = _mod.getType(fSpec.0)
                     if fType.kind == CTypeKind.Struct || fType.kind == CTypeKind.Union {
-                        fields.push(CFieldDecl{name: String(""), typeIdx: fSpec.0, bitWidth: -1})
+                        fields.push(CFieldDecl{name: 0, typeIdx: fSpec.0, bitWidth: -1})
                     }
                     continue
                 }
                 var first = true
-                while !atEnd() && peek() != strview(";") && peek() != strview("}") {
+                while !atEnd() && peek() != _syms.nSemi && peek() != _syms.nRBrace {
                     if !first {
-                        if !eat(strview(",")) { break }
+                        if !eat(_syms.nComma) { break }
                     }
                     first = false
                     skipAttrsAndAsm()
                     var bw = -1.i32
-                    if eat(strview(":")) {
+                    if eat(_syms.nColon) {
                         // Unnamed bitfield
                         var bwToks = collectUntilCommaOrSemi()
-                        var ev = CConstExprEval(&&bwToks)
+                        var ev = CConstExprEval(@copy _names, &&bwToks, _syms, @copy _castKws)
                         bw = <i32>ev.evalConst(&_constInts)
-                        fields.push(CFieldDecl{name: String(""), typeIdx: fSpec.0, bitWidth: bw})
+                        fields.push(CFieldDecl{name: 0, typeIdx: fSpec.0, bitWidth: bw})
                         continue
                     }
                     var fd = parseDeclarator(fSpec.0, fSpec.1)
-                    if eat(strview(":")) {
+                    if eat(_syms.nColon) {
                         var bwToks = collectUntilCommaOrSemi()
-                        var ev = CConstExprEval(&&bwToks)
+                        var ev = CConstExprEval(@copy _names, &&bwToks, _syms, @copy _castKws)
                         bw = <i32>ev.evalConst(&_constInts)
                     }
                     skipAttrsAndAsm()
@@ -930,21 +937,21 @@ pub class CDeclParser {
                         })
                     }
                     fields.push(CFieldDecl{
-                        name: String(fd.name.view()),
+                        name: fd.name,
                         typeIdx: fTyIdx,
                         bitWidth: bw
                     })
                 }
-                eat(strview(";"))
+                eat(_syms.nSemi)
                 if _pos == fStart { _pos += 1 }
             }
-            eat(strview("}"))
+            eat(_syms.nRBrace)
             var ra2 = parseRecordAttrs()
             if ra2.0 { isPacked = true }
             if ra2.1 > align { align = ra2.1 }
         }
 
-        if tagName.empty() {
+        if tagName == 0 {
             var anon = CType{
                 kind: isUnion ? CTypeKind.Union : CTypeKind.Struct,
                 name: nextAnonName(isUnion ? strview("union") : strview("struct")),
@@ -957,7 +964,7 @@ pub class CDeclParser {
         }
 
         _mod.addRecord(CRecordDecl{
-            name: String(tagName.view()),
+            name: tagName,
             fileId: tagFile,
             isUnion: isUnion,
             isPacked: isPacked,
@@ -967,7 +974,7 @@ pub class CDeclParser {
         })
         return _mod.addType(CType{
             kind: isUnion ? CTypeKind.Union : CTypeKind.Struct,
-            name: &&tagName
+            name: tagName
         })
     }
 
@@ -977,10 +984,10 @@ pub class CDeclParser {
         _pos += 1 // consume `enum`
         skipAttrsAndAsm()
 
-        var tagName = String("")
+        var tagName: Name = 0
         var isUnnamed = false
-        if !atEnd() && peekKind() == CTokKind.Ident && peek() != strview("{") {
-            tagName = String(peek())
+        if !atEnd() && peekKind() == CTokKind.Ident && peek() != _syms.nLBrace {
+            tagName = peek()
             tagFile = peekFileId()
             _pos += 1
         } else {
@@ -989,37 +996,37 @@ pub class CDeclParser {
         }
         skipAttrsAndAsm()
 
-        if eat(strview("{")) {
+        if eat(_syms.nLBrace) {
             var opts = Vector[CEnumOption]()
             var nextVal = 0.i64
-            while !atEnd() && peek() != strview("}") {
+            while !atEnd() && peek() != _syms.nRBrace {
                 skipAttrsAndAsm()
-                if peek() == strview("}") { break }
+                if peek() == _syms.nRBrace { break }
                 if peekKind() != CTokKind.Ident { _pos += 1; continue }
-                var optName = String(peek())
+                var optName = peek()
                 _pos += 1
                 skipAttrsAndAsm()
-                if eat(strview("=")) {
+                if eat(_syms.nAssign) {
                     var exprToks = collectEnumExpr()
-                    var ev = CConstExprEval(&&exprToks)
+                    var ev = CConstExprEval(@copy _names, &&exprToks, _syms, @copy _castKws)
                     var v = ev.evalConst(&_constInts)
                     if ev.ok { nextVal = v }
                 }
-                _constInts.insert(String(optName.view()), nextVal)
-                opts.push(CEnumOption{name: &&optName, value: nextVal})
+                _constInts.insert(optName, nextVal)
+                opts.push(CEnumOption{name: optName, value: nextVal})
                 nextVal += 1
-                eat(strview(","))
+                eat(_syms.nComma)
             }
-            eat(strview("}"))
+            eat(_syms.nRBrace)
             _mod.enums.push(CEnumDecl{
-                name: String(tagName.view()),
+                name: tagName,
                 fileId: tagFile,
                 isUnnamed: isUnnamed,
                 options: &&opts
             })
         }
 
-        return _mod.addType(CType{kind: CTypeKind.Enum, name: &&tagName})
+        return _mod.addType(CType{kind: CTypeKind.Enum, name: tagName})
     }
 
     @private
@@ -1028,9 +1035,9 @@ pub class CDeclParser {
         var depth = 0.u32
         while !atEnd() {
             var t = peek()
-            if depth == 0 && (t == strview(",") || t == strview("}")) { break }
-            if t == strview("(") { depth += 1 }
-            else if t == strview(")") && depth > 0 { depth -= 1 }
+            if depth == 0 && (t == _syms.nComma || t == _syms.nRBrace) { break }
+            if t == _syms.nLParen { depth += 1 }
+            else if t == _syms.nRParen && depth > 0 { depth -= 1 }
             toks.push(peekTok())
             _pos += 1
         }
@@ -1043,9 +1050,9 @@ pub class CDeclParser {
         var depth = 0.u32
         while !atEnd() {
             var t = peek()
-            if depth == 0 && (t == strview(",") || t == strview(";") || t == strview("}")) { break }
-            if t == strview("(") || t == strview("[") { depth += 1 }
-            else if (t == strview(")") || t == strview("]")) && depth > 0 { depth -= 1 }
+            if depth == 0 && (t == _syms.nComma || t == _syms.nSemi || t == _syms.nRBrace) { break }
+            if t == _syms.nLParen || t == _syms.nLBracket { depth += 1 }
+            else if (t == _syms.nRParen || t == _syms.nRBracket) && depth > 0 { depth -= 1 }
             toks.push(peekTok())
             _pos += 1
         }
@@ -1058,13 +1065,13 @@ pub class CDeclParser {
         var curType = applyPointers(baseType, baseConst)
 
         // Grouped declarator `(*name)` or `(name)`
-        if eat(strview("(")) {
+        if eat(_syms.nLParen) {
             skipAttrsAndAsm()
             var innerPtrs = applyPointers(0.u32, false) // check if pointer-to-something
             var innerDecl = parseDeclarator(baseType, baseConst)
-            eat(strview(")"))
+            eat(_syms.nRParen)
             // Check suffix `(params)` or `[N]` that attaches to the inner pointer
-            var outer = parseDeclaratorSuffix(curType, innerDecl.name.view(), innerDecl.fileId)
+            var outer = parseDeclaratorSuffix(curType, innerDecl.name, innerDecl.fileId)
             if innerPtrs != 0 && outer.isFunc {
                 var fnTy = _mod.addType(CType{
                     kind: CTypeKind.Func,
@@ -1074,7 +1081,7 @@ pub class CDeclParser {
                 })
                 var ptrTy = wrapPointerChain(fnTy, innerPtrs)
                 return ParsedDeclarator{
-                    name: String(innerDecl.name.view()),
+                    name: innerDecl.name,
                     fileId: innerDecl.fileId,
                     typeIdx: ptrTy,
                     isFunc: false
@@ -1082,7 +1089,7 @@ pub class CDeclParser {
             }
             if innerPtrs != 0 {
                 return ParsedDeclarator{
-                    name: String(innerDecl.name.view()),
+                    name: innerDecl.name,
                     fileId: innerDecl.fileId,
                     typeIdx: wrapPointerChain(outer.typeIdx, innerPtrs),
                     isFunc: false
@@ -1091,27 +1098,27 @@ pub class CDeclParser {
             return outer
         }
 
-        var name = String("")
+        var name: Name = 0
         var fileId = 0.u32
         if !atEnd() && peekKind() == CTokKind.Ident {
-            name = String(peek())
+            name = peek()
             fileId = peekFileId()
             _pos += 1
         }
 
-        return parseDeclaratorSuffix(curType, name.view(), fileId)
+        return parseDeclaratorSuffix(curType, name, fileId)
     }
 
     @private
     func applyPointers(baseType: u32, baseConst: bool): u32 {
         var cur = baseType
         var first = true
-        while eat(strview("*")) || eat(strview("^")) {
+        while eat(_syms.nStar) || eat(_syms.nCaret) {
             var ptrConst = false
             while !atEnd() {
-                if eat(strview("const")) { ptrConst = true }
-                else if eat(strview("volatile")) || eat(strview("restrict")) ||
-                        eat(strview("__restrict")) || skipAttrsAndAsm() { continue }
+                if eat(_syms.nConst) { ptrConst = true }
+                else if eat(_syms.nVolatile) || eat(_syms.nRestrict) ||
+                        eat(_syms.nRestrictU) || skipAttrsAndAsm() { continue }
                 else { break }
             }
             cur = _mod.addType(CType{
@@ -1134,13 +1141,13 @@ pub class CDeclParser {
     }
 
     @private
-    func parseDeclaratorSuffix(baseType: u32, name: strview, fileId: u32): ParsedDeclarator {
+    func parseDeclaratorSuffix(baseType: u32, name: Name, fileId: u32): ParsedDeclarator {
         // Array dimensions `[N]` or `[]`
-        if peek() == strview("[") {
+        if peek() == _syms.nLBracket {
             var dims = Vector[(u64, bool)]()
-            while eat(strview("[")) {
-                while !atEnd() && (eat(strview("const")) || eat(strview("static")) || eat(strview("restrict"))) {}
-                if eat(strview("]")) {
+            while eat(_syms.nLBracket) {
+                while !atEnd() && (eat(_syms.nConst) || eat(_syms.nStatic) || eat(_syms.nRestrict)) {}
+                if eat(_syms.nRBracket) {
                     dims.push((0.u64, false))
                     continue
                 }
@@ -1148,15 +1155,15 @@ pub class CDeclParser {
                 var depth = 1.u32
                 while !atEnd() && depth > 0 {
                     var t = peek()
-                    if t == strview("[") { depth += 1 }
-                    else if t == strview("]") {
+                    if t == _syms.nLBracket { depth += 1 }
+                    else if t == _syms.nRBracket {
                         depth -= 1
                         if depth == 0 { _pos += 1; break }
                     }
                     exprToks.push(peekTok())
                     _pos += 1
                 }
-                var ev = CConstExprEval(&&exprToks)
+                var ev = CConstExprEval(@copy _names, &&exprToks, _syms, @copy _castKws)
                 var lenVal = ev.evalConst(&_constInts)
                 dims.push((ev.ok && lenVal >= 0 ? <u64>lenVal : 0.u64, ev.ok && lenVal >= 0))
             }
@@ -1171,22 +1178,22 @@ pub class CDeclParser {
                     ty = _mod.addType(CType{kind: CTypeKind.Pointer, inner: ty})
                 }
             }
-            return ParsedDeclarator{name: String(name), fileId: fileId, typeIdx: ty}
+            return ParsedDeclarator{name: name, fileId: fileId, typeIdx: ty}
         }
 
         // Function parameter list `(params)`
-        if eat(strview("(")) {
+        if eat(_syms.nLParen) {
             var params = Vector[CParamDecl]()
             var isVar = false
-            if !eat(strview(")")) {
-                if peek() == strview("void") && peek(1) == strview(")") {
+            if !eat(_syms.nRParen) {
+                if peek() == _syms.nVoid && peek(1) == _syms.nRParen {
                     _pos += 2
                 } else {
-                    while !atEnd() && peek() != strview(")") {
+                    while !atEnd() && peek() != _syms.nRParen {
                         var pStart = _pos
-                        if eat(strview("...")) {
+                        if eat(_syms.nEllipsis) {
                             isVar = true
-                            eat(strview(","))
+                            eat(_syms.nComma)
                             continue
                         }
                         skipAttrsAndAsm()
@@ -1201,21 +1208,19 @@ pub class CDeclParser {
                                 isVariadic: pd.isVariadic
                             })
                         }
-                        params.push(CParamDecl{name: String(pd.name.view()), typeIdx: pTy})
-                        if !eat(strview(",")) { break }
+                        params.push(CParamDecl{name: pd.name, typeIdx: pTy})
+                        if !eat(_syms.nComma) { break }
                         if _pos == pStart { _pos += 1 }
                     }
-                    eat(strview(")"))
+                    eat(_syms.nRParen)
                 }
             }
             // Function returning function pointer? `int (*foo(int))(int)`
-            if peek() == strview("(") {
-                skipBalanced(strview("("), strview(")"))
+            if peek() == _syms.nLParen {
+                skipBalanced(_syms.nLParen, _syms.nRParen)
             }
             var fnParams = Vector[CParamDecl]()
-            for (const p, _: params) {
-                fnParams.push(CParamDecl{name: String(p.name.view()), typeIdx: p.typeIdx})
-            }
+            for (const p, _: params) { fnParams.push(p.dup()) }
             var fnTy = _mod.addType(CType{
                 kind: CTypeKind.Func,
                 inner: baseType,
@@ -1223,7 +1228,7 @@ pub class CDeclParser {
                 isVariadic: isVar
             })
             return ParsedDeclarator{
-                name: String(name),
+                name: name,
                 fileId: fileId,
                 typeIdx: fnTy,
                 isFunc: true,
@@ -1233,7 +1238,7 @@ pub class CDeclParser {
             }
         }
 
-        return ParsedDeclarator{name: String(name), fileId: fileId, typeIdx: baseType}
+        return ParsedDeclarator{name: name, fileId: fileId, typeIdx: baseType}
     }
 
     @private

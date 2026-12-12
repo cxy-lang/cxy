@@ -4,40 +4,38 @@ module pp
 // stripping, #include / #include_next, #define (object & function-like, #, ##,
 // __VA_ARGS__), #undef, #if/#ifdef/#ifndef/#elif/#else/#endif, #pragma once,
 // defined, __has_include, __has_feature, __has_attribute, __has_builtin.
+// Uses interned `Name`s (`CToken` is POD) so all macro/directive tables key by `Name`.
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap, HashSet } from "stdlib/hash.cxy"
 import { readAll } from "stdlib/os.cxy"
-import { hexCharToValue } from "stdlib/utils.cxy"
+import { Name, Interner } from "../base/interner.cxy"
 import { dirName, joinPath, normalizePath, isRegularFileOnDisk } from "../engine/vfs.cxy"
-import { CTokKind, CToken, CConstExprEval } from "./const-eval.cxy"
+import { CTokKind, CToken, CSyms, initCSyms, makeCastKeywordSet, CConstExprEval } from "./const-eval.cxy"
 
-func makeHasBuiltins(): HashSet[strview] {
-    var s = HashSet[strview]()
-    s.insert(strview("__has_feature"))
-    s.insert(strview("__has_extension"))
-    s.insert(strview("__has_attribute"))
-    s.insert(strview("__has_builtin"))
-    s.insert(strview("__has_c_attribute"))
-    s.insert(strview("__is_identifier"))
+func makeHasBuiltinsSet(names: Interner): HashSet[Name] {
+    var s = HashSet[Name]()
+    s.insert(names.intern(strview("__has_feature")))
+    s.insert(names.intern(strview("__has_extension")))
+    s.insert(names.intern(strview("__has_attribute")))
+    s.insert(names.intern(strview("__has_builtin")))
+    s.insert(names.intern(strview("__has_c_attribute")))
+    s.insert(names.intern(strview("__is_identifier")))
     return &&s
 }
 
-func makeKnownAttrs(): HashSet[strview] {
-    var s = HashSet[strview]()
-    s.insert(strview("packed"))
-    s.insert(strview("__packed__"))
-    s.insert(strview("aligned"))
-    s.insert(strview("__aligned__"))
-    s.insert(strview("deprecated"))
-    s.insert(strview("noreturn"))
-    s.insert(strview("unused"))
-    s.insert(strview("always_inline"))
+func makeKnownAttrsSet(names: Interner): HashSet[Name] {
+    var s = HashSet[Name]()
+    s.insert(names.intern(strview("packed")))
+    s.insert(names.intern(strview("__packed__")))
+    s.insert(names.intern(strview("aligned")))
+    s.insert(names.intern(strview("__aligned__")))
+    s.insert(names.intern(strview("deprecated")))
+    s.insert(names.intern(strview("noreturn")))
+    s.insert(names.intern(strview("unused")))
+    s.insert(names.intern(strview("always_inline")))
     return &&s
 }
-
-var PP_HAS_BUILTINS = makeHasBuiltins()
-var PP_KNOWN_ATTRS = makeKnownAttrs()
 
 func isIdentStart(c: char): bool =>
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
@@ -46,8 +44,6 @@ func isIdentCont(c: char): bool =>
     isIdentStart(c) || (c >= '0' && c <= '9')
 
 func isDigit(c: char): bool => c >= '0' && c <= '9'
-
-func isHexDigit(c: char): bool => hexCharToValue(c) >= 0
 
 func isHorizWs(c: char): bool => c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f'
 
@@ -96,7 +92,7 @@ pub func spliceLines(src: strview): String {
     return &&out
 }
 
-pub func lexCSource(rawSrc: strview, fileId: u32 = 0): Vector[CToken] {
+pub func lexCSource(names: Interner, rawSrc: strview, fileId: u32 = 0): Vector[CToken] {
     var splicedOwned = hasLineSplice(rawSrc) ? spliceLines(rawSrc) : String("")
     var s = splicedOwned.empty() ? rawSrc : splicedOwned.view()
     var out = Vector[CToken]()
@@ -217,7 +213,7 @@ pub func lexCSource(rawSrc: strview, fileId: u32 = 0): Vector[CToken] {
 
         out.push(CToken{
             kind: kind,
-            text: String(s.substr(start, <i64>(i - start))),
+            text: names.intern(s.substr(start, <i64>(i - start))),
             line: line,
             fileId: fileId,
             atLineStart: atStart,
@@ -231,16 +227,16 @@ pub func lexCSource(rawSrc: strview, fileId: u32 = 0): Vector[CToken] {
 }
 
 pub struct CMacro {
-    name: String = String("")
+    name: Name = 0
     isFuncLike: bool = false
     isVariadic: bool = false
-    params: Vector[String] = Vector[String]()
+    params: Vector[Name] = Vector[Name]()
     body: Vector[CToken] = Vector[CToken]()
     isBuiltinDefined: bool = false
 }
 
 pub struct CMacroDef {
-    name: String = String("")
+    name: Name = 0
     fileId: u32 = 0
     tokens: Vector[CToken] = Vector[CToken]()
 }
@@ -252,21 +248,31 @@ struct CondFrame {
 }
 
 pub class CPreprocessor {
+    _names: Interner;
+    _syms: CSyms;
+    _castKws: HashSet[Name];
+    _hasBuiltins: HashSet[Name];
+    _knownAttrs: HashSet[Name];
     _sysDirs = Vector[String]();
-    _macros = HashMap[String, CMacro]();
-    _pragmaOnce = HashMap[String, bool]();
-    _guardMacro = HashMap[String, String]();
+    _macros = HashMap[Name, CMacro]();
+    _pragmaOnce = HashMap[u32, bool]();
+    _guardMacro = HashMap[u32, Name]();
     _includeEdges = HashMap[u32, Vector[u32]]();
     _files = Vector[String]();
     _fileToId = HashMap[String, u32]();
     _out = Vector[CToken]();
-    _objectMacrosOrder = Vector[String]();
-    _newObjectMacrosOrder = Vector[String]();
-    _newObjectMacrosSeen = HashMap[String, bool]();
-    _objectMacros = HashMap[String, CMacroDef]();
+    _objectMacrosOrder = Vector[Name]();
+    _newObjectMacrosOrder = Vector[Name]();
+    _newObjectMacrosSeen = HashMap[Name, bool]();
+    _objectMacros = HashMap[Name, CMacroDef]();
     _includeDepth: u32 = 0;
 
-    func `init`(sysDirs: Vector[String] = Vector[String]()) {
+    func `init`(names: Interner, sysDirs: Vector[String] = Vector[String]()) {
+        _names = names
+        _syms = initCSyms(_names)
+        _castKws = makeCastKeywordSet(_names)
+        _hasBuiltins = makeHasBuiltinsSet(_names)
+        _knownAttrs = makeKnownAttrsSet(_names)
         _sysDirs = &&sysDirs
         internFile(strview("<builtin>"))
         initBuiltinMacros()
@@ -288,14 +294,17 @@ pub class CPreprocessor {
     }
 
     @inline const func fileCount(): u64 => _files.size()
+    @inline const func syms(): CSyms => _syms
+    @inline func castKws(): HashSet[Name] => @copy _castKws
 
     @private
     func addBuiltinMacro(name: strview, val: strview): void {
-        var m = CMacro{name: String(name), isBuiltinDefined: true}
+        var nm = _names.intern(name)
+        var m = CMacro{name: nm, isBuiltinDefined: true}
         if !val.empty() {
-            m.body = lexCSource(val)
+            m.body = lexCSource(_names, val)
         }
-        _macros.insert(String(name), &&m)
+        _macros.insert(nm, &&m)
     }
 
     @private
@@ -386,29 +395,33 @@ pub class CPreprocessor {
     func defineExtraMacro(name: strview, val: strview): void {
         addBuiltinMacro(name, val)
         if !val.empty() {
-            var toks = lexCSource(val)
-            var key = String(name)
-            if !_objectMacros.[key] { _objectMacrosOrder.push(String(name)) }
-            _objectMacros.insert(&&key, CMacroDef{name: String(name), fileId: 0, tokens: &&toks})
+            var nm = _names.intern(name)
+            var toks = lexCSource(_names, val)
+            if !_objectMacros.[nm] { _objectMacrosOrder.push(nm) }
+            _objectMacros.insert(nm, CMacroDef{name: nm, fileId: 0, tokens: &&toks})
         }
     }
 
     func tokens(): Vector[CToken] {
         var res = Vector[CToken]()
-        for (const t, _: _out) {
-            res.push(t.copyTok())
-        }
+        for (const t, _: _out) { res.push(t.dup()) }
+        return &&res
+    }
+
+    func takeTokens(): Vector[CToken] {
+        var res = &&_out
+        _out = Vector[CToken]()
         return &&res
     }
 
     func objectMacros(): Vector[CMacroDef] {
         var res = Vector[CMacroDef]()
         for (const nm, _: _objectMacrosOrder) {
-            var defOpt = _objectMacros.[String(nm.view())]
+            var defOpt = _objectMacros.[nm]
             if defOpt {
                 var copyToks = Vector[CToken]()
-                for (const t, _: (*defOpt).tokens) { copyToks.push(t.copyTok()) }
-                res.push(CMacroDef{name: String(nm.view()), fileId: (*defOpt).fileId, tokens: &&copyToks})
+                for (const t, _: (*defOpt).tokens) { copyToks.push(t.dup()) }
+                res.push(CMacroDef{name: nm, fileId: (*defOpt).fileId, tokens: &&copyToks})
             }
         }
         return &&res
@@ -417,17 +430,17 @@ pub class CPreprocessor {
     func beginImport(): void {
         _out.clear()
         _newObjectMacrosOrder.clear()
-        _newObjectMacrosSeen = HashMap[String, bool]()
+        _newObjectMacrosSeen = HashMap[Name, bool]()
     }
 
     func newObjectMacros(): Vector[CMacroDef] {
         var res = Vector[CMacroDef]()
         for (const nm, _: _newObjectMacrosOrder) {
-            var defOpt = _objectMacros.[String(nm.view())]
+            var defOpt = _objectMacros.[nm]
             if defOpt {
                 var copyToks = Vector[CToken]()
-                for (const t, _: (*defOpt).tokens) { copyToks.push(t.copyTok()) }
-                res.push(CMacroDef{name: String(nm.view()), fileId: (*defOpt).fileId, tokens: &&copyToks})
+                for (const t, _: (*defOpt).tokens) { copyToks.push(t.dup()) }
+                res.push(CMacroDef{name: nm, fileId: (*defOpt).fileId, tokens: &&copyToks})
             }
         }
         return &&res
@@ -475,9 +488,9 @@ pub class CPreprocessor {
     func preprocessFile(path: strview, sysIdx: i32 = -1): !void {
         var norm = normalizePath(path)
         var fid = internFile(norm.view())
-        if _pragmaOnce.[norm] { return }
-        var guardOpt = _guardMacro.[norm]
-        if guardOpt && !!_macros.[@copy *guardOpt] { return }
+        if _pragmaOnce.[fid] { return }
+        var guardOpt = _guardMacro.[fid]
+        if guardOpt && !!_macros.[*guardOpt] { return }
         if _includeDepth >= 64 { return }
         var owned = String(norm.view())
         var text = readAll(owned.str())
@@ -488,17 +501,17 @@ pub class CPreprocessor {
 
     func preprocessText(src: strview, filePath: strview, sysIdx: i32 = -1): void {
         var fid = internFile(filePath)
-        var toks = lexCSource(src, fid)
+        var toks = lexCSource(_names, src, fid)
         var condStack = Vector[CondFrame]()
 
         // Detect classic multiple-include guard: `#ifndef GUARD ... #endif` spanning entire file
-        var guardCand = String("")
+        var guardCand: Name = 0
         var guardValid = false
         if toks.size() >= 3 &&
-           toks.[0].atLineStart && toks.[0].text.view() == strview("#") &&
-           toks.[1].text.view() == strview("ifndef") &&
+           toks.[0].atLineStart && toks.[0].text == _syms.nHash &&
+           toks.[1].text == _syms.nIfndef &&
            toks.[2].kind == CTokKind.Ident {
-            guardCand = String(toks.[2].text.view())
+            guardCand = toks.[2].text
             guardValid = true
         }
 
@@ -507,12 +520,12 @@ pub class CPreprocessor {
             if guardValid && i > 0 && condStack.empty() {
                 guardValid = false
             }
-            var tok = &toks.[<i32>i]
-            if tok.atLineStart && tok.text.view() == strview("#") {
+            var tok = toks.[<i32>i]
+            if tok.atLineStart && tok.text == _syms.nHash {
                 i += 1
                 var lineToks = Vector[CToken]()
                 while i < toks.size() && !toks.[<i32>i].atLineStart {
-                    lineToks.push(toks.[<i32>i].copyTok())
+                    lineToks.push(toks.[<i32>i].dup())
                     i += 1
                 }
                 handleDirective(&lineToks, filePath, fid, sysIdx, &condStack)
@@ -528,19 +541,20 @@ pub class CPreprocessor {
             // Collect all tokens on non-directive runs until the next `#` directive
             var chunk = Vector[CToken]()
             while i < toks.size() {
-                if toks.[<i32>i].atLineStart && toks.[<i32>i].text.view() == strview("#") {
+                var ct = toks.[<i32>i].dup()
+                if ct.atLineStart && ct.text == _syms.nHash {
                     break
                 }
-                chunk.push(toks.[<i32>i].copyTok())
+                chunk.push(ct)
                 i += 1
             }
             var expanded = expandTokenList(&chunk, 0)
             for (const et, _: expanded) {
-                _out.push(et.copyTok())
+                _out.push(et.dup())
             }
         }
-        if guardValid && !guardCand.empty() && condStack.empty() && !!_macros.[guardCand] {
-            _guardMacro.insert(normalizePath(filePath), &&guardCand)
+        if guardValid && guardCand != 0 && condStack.empty() && !!_macros.[guardCand] {
+            _guardMacro.insert(fid, guardCand)
         }
     }
 
@@ -559,15 +573,15 @@ pub class CPreprocessor {
         condStack: &Vector[CondFrame]
     ): void {
         if lineToks.empty() { return }
-        var dir = lineToks.[0].text.view()
+        var dir = lineToks.[0].text
         var active = currentActive(condStack)
 
-        if dir == strview("ifdef") || dir == strview("ifndef") {
+        if dir == _syms.nIfdef || dir == _syms.nIfndef {
             var cond = false
             if lineToks.size() >= 2 {
                 cond = !!_macros.[lineToks.[1].text]
             }
-            if dir == strview("ifndef") { cond = !cond }
+            if dir == _syms.nIfndef { cond = !cond }
             var frameActive = active && cond
             condStack.push(CondFrame{
                 parentActive: active,
@@ -577,13 +591,13 @@ pub class CPreprocessor {
             return
         }
 
-        if dir == strview("if") {
+        if dir == _syms.nIf {
             var cond = false
             if active {
                 var exprToks = Vector[CToken]()
                 var j = 1.u64
                 while j < lineToks.size() {
-                    exprToks.push(lineToks.[<i32>j].copyTok())
+                    exprToks.push(lineToks.[<i32>j].dup())
                     j += 1
                 }
                 cond = evalIfExpr(&exprToks, filePath, sysIdx) != 0
@@ -596,7 +610,7 @@ pub class CPreprocessor {
             return
         }
 
-        if dir == strview("elif") {
+        if dir == _syms.nElif {
             if condStack.empty() { return }
             var idx = <i32>(condStack.size() - 1)
             var pAct = condStack.[idx].parentActive
@@ -607,7 +621,7 @@ pub class CPreprocessor {
                 var exprToks = Vector[CToken]()
                 var j = 1.u64
                 while j < lineToks.size() {
-                    exprToks.push(lineToks.[<i32>j].copyTok())
+                    exprToks.push(lineToks.[<i32>j].dup())
                     j += 1
                 }
                 var cond = evalIfExpr(&exprToks, filePath, sysIdx) != 0
@@ -616,7 +630,7 @@ pub class CPreprocessor {
             return
         }
 
-        if dir == strview("else") {
+        if dir == _syms.nElse {
             if condStack.empty() { return }
             var idx = <i32>(condStack.size() - 1)
             var pAct = condStack.[idx].parentActive
@@ -626,35 +640,36 @@ pub class CPreprocessor {
             return
         }
 
-        if dir == strview("endif") {
+        if dir == _syms.nEndif {
             if !condStack.empty() { condStack.pop() }
             return
         }
 
         if !active { return }
 
-        if dir == strview("pragma") {
-            if lineToks.size() >= 2 && lineToks.[1].text.view() == strview("once") {
-                _pragmaOnce.insert(normalizePath(filePath), true)
+        if dir == _syms.nPragma {
+            if lineToks.size() >= 2 && lineToks.[1].text == _syms.nOnce {
+                _pragmaOnce.insert(curFileId, true)
             }
             return
         }
 
-        if dir == strview("undef") {
+        if dir == _syms.nUndef {
             if lineToks.size() >= 2 {
-                _macros.remove(lineToks.[1].text)
-                _objectMacros.remove(lineToks.[1].text)
+                var nm = lineToks.[1].text
+                _macros.remove(nm)
+                _objectMacros.remove(nm)
             }
             return
         }
 
-        if dir == strview("define") {
+        if dir == _syms.nDefine {
             handleDefine(lineToks)
             return
         }
 
-        if dir == strview("include") || dir == strview("include_next") {
-            var isNext = dir == strview("include_next")
+        if dir == _syms.nInclude || dir == _syms.nIncludeNext {
+            var isNext = dir == _syms.nIncludeNext
             var incSpec = extractIncludeSpec(lineToks, 1, filePath, sysIdx)
             if incSpec.0.empty() { return }
             var resolved = resolveInclude(incSpec.0.view(), incSpec.1, filePath, isNext ? sysIdx : -1)
@@ -670,55 +685,51 @@ pub class CPreprocessor {
     @private
     func handleDefine(lineToks: &const Vector[CToken]): void {
         if lineToks.size() < 2 { return }
-        var nameTok = &lineToks.[1]
-        var nm = String(nameTok.text.view())
-        var m = CMacro{name: String(nm.view())}
+        var nameTok = lineToks.[1]
+        var nm = nameTok.text
+        var m = CMacro{name: nm}
 
         var bodyStart = 2.u64
         // Function-like macro iff `(` has NO spaceBefore right after macro name
-        if lineToks.size() >= 3 && lineToks.[2].text.view() == strview("(") && !lineToks.[2].spaceBefore {
+        if lineToks.size() >= 3 && lineToks.[2].text == _syms.nLParen && !lineToks.[2].spaceBefore {
             m.isFuncLike = true
             var j = 3.u64
             while j < lineToks.size() {
-                var t = lineToks.[<i32>j].text.view()
+                var t = lineToks.[<i32>j].text
                 j += 1
-                if t == strview(")") { break }
-                if t == strview(",") { continue }
-                if t == strview("...") {
+                if t == _syms.nRParen { break }
+                if t == _syms.nComma { continue }
+                if t == _syms.nEllipsis {
                     m.isVariadic = true
                 } else {
-                    m.params.push(String(t))
+                    m.params.push(t)
                 }
-            }
-            // Handle GCC named variadic `args...`
-            if !m.params.empty() && m.isVariadic {
-                // Keep params as-is
             }
             bodyStart = j
         }
 
         while bodyStart < lineToks.size() {
-            m.body.push(lineToks.[<i32>bodyStart].copyTok())
+            m.body.push(lineToks.[<i32>bodyStart].dup())
             bodyStart += 1
         }
 
         if !m.isFuncLike {
             if !_objectMacros.[nm] {
-                _objectMacrosOrder.push(String(nm.view()))
+                _objectMacrosOrder.push(nm)
             }
             if !_newObjectMacrosSeen.[nm] {
-                _newObjectMacrosSeen.insert(String(nm.view()), true)
-                _newObjectMacrosOrder.push(String(nm.view()))
+                _newObjectMacrosSeen.insert(nm, true)
+                _newObjectMacrosOrder.push(nm)
             }
             var bodyCopy = Vector[CToken]()
-            for (const bt, _: m.body) { bodyCopy.push(bt.copyTok()) }
-            _objectMacros.insert(String(nm.view()), CMacroDef{
-                name: String(nm.view()),
+            for (const bt, _: m.body) { bodyCopy.push(bt.dup()) }
+            _objectMacros.insert(nm, CMacroDef{
+                name: nm,
                 fileId: nameTok.fileId,
                 tokens: &&bodyCopy
             })
         }
-        _macros.insert(String(nm.view()), &&m)
+        _macros.insert(nm, &&m)
     }
 
     @private
@@ -729,18 +740,18 @@ pub class CPreprocessor {
         sysIdx: i32
     ): (String, bool) {
         if startIdx >= toks.size() { return (String(""), false) }
-        var t0 = &toks.[<i32>startIdx]
+        var t0 = toks.[<i32>startIdx]
         if t0.kind == CTokKind.StringLit {
-            var tv = t0.text.view()
+            var tv = _names.lookup(t0.text)
             if tv.size() >= 2 {
                 return (String(tv.substr(1, <i64>(tv.size() - 2))), false)
             }
         }
-        if t0.text.view() == strview("<") {
+        if t0.text == _syms.nLt {
             var out = String()
             var j = startIdx + 1
-            while j < toks.size() && toks.[<i32>j].text.view() != strview(">") {
-                out << toks.[<i32>j].text.view()
+            while j < toks.size() && toks.[<i32>j].text != _syms.nGt {
+                out << _names.lookup(toks.[<i32>j].text)
                 j += 1
             }
             return (&&out, true)
@@ -748,20 +759,20 @@ pub class CPreprocessor {
         // Macro-expanded `#include HEADER`
         var sliceToks = Vector[CToken]()
         var k = startIdx
-        while k < toks.size() { sliceToks.push(toks.[<i32>k].copyTok()); k += 1 }
+        while k < toks.size() { sliceToks.push(toks.[<i32>k].dup()); k += 1 }
         var expanded = expandTokenList(&sliceToks, 0)
         if !expanded.empty() {
             if expanded.[0].kind == CTokKind.StringLit {
-                var tv = expanded.[0].text.view()
+                var tv = _names.lookup(expanded.[0].text)
                 if tv.size() >= 2 {
                     return (String(tv.substr(1, <i64>(tv.size() - 2))), false)
                 }
             }
-            if expanded.[0].text.view() == strview("<") {
+            if expanded.[0].text == _syms.nLt {
                 var out = String()
                 var j = 1.u64
-                while j < expanded.size() && expanded.[<i32>j].text.view() != strview(">") {
-                    out << expanded.[<i32>j].text.view()
+                while j < expanded.size() && expanded.[<i32>j].text != _syms.nGt {
+                    out << _names.lookup(expanded.[<i32>j].text)
                     j += 1
                 }
                 return (&&out, true)
@@ -804,12 +815,12 @@ pub class CPreprocessor {
         var pre = Vector[CToken]()
         var i = 0.u64
         while i < rawToks.size() {
-            var t = &rawToks.[<i32>i]
-            var tv = t.text.view()
-            if tv == strview("defined") {
+            var t = rawToks.[<i32>i].dup()
+            var tn = t.text
+            if tn == _syms.nDefined {
                 i += 1
                 var hasParen = false
-                if i < rawToks.size() && rawToks.[<i32>i].text.view() == strview("(") {
+                if i < rawToks.size() && rawToks.[<i32>i].text == _syms.nLParen {
                     hasParen = true
                     i += 1
                 }
@@ -818,62 +829,62 @@ pub class CPreprocessor {
                     isDef = !!_macros.[rawToks.[<i32>i].text]
                     i += 1
                 }
-                if hasParen && i < rawToks.size() && rawToks.[<i32>i].text.view() == strview(")") {
+                if hasParen && i < rawToks.size() && rawToks.[<i32>i].text == _syms.nRParen {
                     i += 1
                 }
-                pre.push(CToken{kind: CTokKind.Number, text: String(isDef ? "1" : "0")})
+                pre.push(CToken{kind: CTokKind.Number, text: isDef ? _syms.nOne : _syms.nZero})
                 continue
             }
-            if tv == strview("__has_include") || tv == strview("__has_include_next") {
-                var isNext = tv == strview("__has_include_next")
+            if tn == _syms.nHasInclude || tn == _syms.nHasIncludeNext {
+                var isNext = tn == _syms.nHasIncludeNext
                 i += 1
                 var inside = Vector[CToken]()
-                if i < rawToks.size() && rawToks.[<i32>i].text.view() == strview("(") {
+                if i < rawToks.size() && rawToks.[<i32>i].text == _syms.nLParen {
                     i += 1
                     var depth = 1.u32
                     while i < rawToks.size() && depth > 0 {
-                        var it = &rawToks.[<i32>i]
-                        if it.text.view() == strview("(") { depth += 1 }
-                        else if it.text.view() == strview(")") {
+                        var it = rawToks.[<i32>i].dup()
+                        if it.text == _syms.nLParen { depth += 1 }
+                        else if it.text == _syms.nRParen {
                             depth -= 1
                             if depth == 0 { i += 1; break }
                         }
-                        inside.push(it.copyTok())
+                        inside.push(it)
                         i += 1
                     }
                 }
                 var spec = extractIncludeSpec(&inside, 0, filePath, sysIdx)
                 var hit = !spec.0.empty() && !!resolveInclude(spec.0.view(), spec.1, filePath, isNext ? sysIdx : -1)
-                pre.push(CToken{kind: CTokKind.Number, text: String(hit ? "1" : "0")})
+                pre.push(CToken{kind: CTokKind.Number, text: hit ? _syms.nOne : _syms.nZero})
                 continue
             }
-            if PP_HAS_BUILTINS.contains(tv) {
+            if _hasBuiltins.contains(tn) {
                 i += 1
-                var argName = strview("")
-                if i < rawToks.size() && rawToks.[<i32>i].text.view() == strview("(") {
+                var argName: Name = 0
+                if i < rawToks.size() && rawToks.[<i32>i].text == _syms.nLParen {
                     i += 1
-                    if i < rawToks.size() { argName = rawToks.[<i32>i].text.view() }
+                    if i < rawToks.size() { argName = rawToks.[<i32>i].text }
                     var depth = 1.u32
                     while i < rawToks.size() && depth > 0 {
-                        if rawToks.[<i32>i].text.view() == strview("(") { depth += 1 }
-                        else if rawToks.[<i32>i].text.view() == strview(")") { depth -= 1 }
+                        if rawToks.[<i32>i].text == _syms.nLParen { depth += 1 }
+                        else if rawToks.[<i32>i].text == _syms.nRParen { depth -= 1 }
                         i += 1
                     }
                 }
-                var okVal = 0.i64
-                if tv == strview("__has_attribute") {
-                    if PP_KNOWN_ATTRS.contains(argName) { okVal = 1 }
-                } else if tv == strview("__is_identifier") {
-                    okVal = 1
+                var okVal = false
+                if tn == _syms.nHasAttribute {
+                    if _knownAttrs.contains(argName) { okVal = true }
+                } else if tn == _syms.nIsIdentifier {
+                    okVal = true
                 }
-                pre.push(CToken{kind: CTokKind.Number, text: String(okVal == 1 ? "1" : "0")})
+                pre.push(CToken{kind: CTokKind.Number, text: okVal ? _syms.nOne : _syms.nZero})
                 continue
             }
-            pre.push(t.copyTok())
+            pre.push(t)
             i += 1
         }
         var expanded = expandTokenList(&pre, 0)
-        var ev = CConstExprEval(&&expanded)
+        var ev = CConstExprEval(@copy _names, &&expanded, _syms, @copy _castKws)
         return ev.evalPp()
     }
 
@@ -881,21 +892,21 @@ pub class CPreprocessor {
     func expandTokenList(input: &const Vector[CToken], depth: u32): Vector[CToken] {
         if depth >= 32 {
             var fallback = Vector[CToken]()
-            for (const t, _: input) { fallback.push(t.copyTok()) }
+            for (const t, _: input) { fallback.push(t.dup()) }
             return &&fallback
         }
         var out = Vector[CToken]()
         var i = 0.u64
         while i < input.size() {
-            var t = &input.[<i32>i]
+            var t = input.[<i32>i].dup()
             if t.kind != CTokKind.Ident {
-                out.push(t.copyTok())
+                out.push(t)
                 i += 1
                 continue
             }
             var mOpt = _macros.[t.text]
-            if !mOpt || t.hideName.view() == t.text.view() {
-                out.push(t.copyTok())
+            if !mOpt || t.hideName == t.text {
+                out.push(t)
                 i += 1
                 continue
             }
@@ -904,20 +915,18 @@ pub class CPreprocessor {
                 i += 1
                 var rep = Vector[CToken]()
                 for (const bt, _: m.body) {
-                    var cp = bt.copyTok()
-                    if cp.text.view() == m.name.view() {
-                        cp.hideName = String(m.name.view())
-                    }
-                    rep.push(&&cp)
+                    var cp = bt.dup()
+                    if cp.text == m.name { cp.hideName = m.name }
+                    rep.push(cp)
                 }
                 var sub = expandTokenList(&rep, depth + 1)
-                for (const st, _: sub) { out.push(st.copyTok()) }
+                for (const st, _: sub) { out.push(st.dup()) }
                 continue
             }
 
             // Function-like macro requires `(` next
-            if i + 1 >= input.size() || input.[<i32>(i + 1)].text.view() != strview("(") {
-                out.push(t.copyTok())
+            if i + 1 >= input.size() || input.[<i32>(i + 1)].text != _syms.nLParen {
+                out.push(t)
                 i += 1
                 continue
             }
@@ -928,11 +937,11 @@ pub class CPreprocessor {
             var j = i + 2
             var parenDepth = 1.u32
             while j < input.size() && parenDepth > 0 {
-                var at = &input.[<i32>j]
-                if at.text.view() == strview("(") {
+                var at = input.[<i32>j].dup()
+                if at.text == _syms.nLParen {
                     parenDepth += 1
-                    curArg.push(at.copyTok())
-                } else if at.text.view() == strview(")") {
+                    curArg.push(at)
+                } else if at.text == _syms.nRParen {
                     parenDepth -= 1
                     if parenDepth == 0 {
                         if !curArg.empty() || !args.empty() {
@@ -941,12 +950,12 @@ pub class CPreprocessor {
                         j += 1
                         break
                     }
-                    curArg.push(at.copyTok())
-                } else if at.text.view() == strview(",") && parenDepth == 1 {
+                    curArg.push(at)
+                } else if at.text == _syms.nComma && parenDepth == 1 {
                     args.push(&&curArg)
                     curArg = Vector[CToken]()
                 } else {
-                    curArg.push(at.copyTok())
+                    curArg.push(at)
                 }
                 j += 1
             }
@@ -954,28 +963,28 @@ pub class CPreprocessor {
 
             var bodySubst = substituteMacroBody(m, &args, depth)
             var sub = expandTokenList(&bodySubst, depth + 1)
-            for (const st, _: sub) { out.push(st.copyTok()) }
+            for (const st, _: sub) { out.push(st.dup()) }
         }
         return &&out
     }
 
     @private
-    func findParamIdx(m: &const CMacro, name: strview): i32 {
+    func findParamIdx(m: &const CMacro, name: Name): i32 {
         for (const p, idx: m.params) {
-            if p.view() == name { return <i32>idx }
+            if p == name { return <i32>idx }
         }
         return -1
     }
 
     @private
-    func stringifyTokens(toks: &const Vector[CToken]): String {
+    func stringifyTokens(toks: &const Vector[CToken]): Name {
         var s = String("\"")
         for (const t, k: toks) {
             if k > 0 && t.spaceBefore { s << " " }
-            s << t.text.view()
+            s << _names.lookup(t.text)
         }
         s << "\""
-        return &&s
+        return _names.intern(s.view())
     }
 
     @private
@@ -987,11 +996,11 @@ pub class CPreprocessor {
         var out = Vector[CToken]()
         var k = 0.u64
         while k < m.body.size() {
-            var bt = &m.body.[<i32>k]
+            var bt = m.body.[<i32>k].dup()
             // `#param` stringification
-            if bt.text.view() == strview("#") && k + 1 < m.body.size() {
-                var nxt = &m.body.[<i32>(k + 1)]
-                var pIdx = findParamIdx(m, nxt.text.view())
+            if bt.text == _syms.nHash && k + 1 < m.body.size() {
+                var nxt = m.body.[<i32>(k + 1)]
+                var pIdx = findParamIdx(m, nxt.text)
                 if pIdx >= 0 && <u64>pIdx < args.size() {
                     out.push(CToken{
                         kind: CTokKind.StringLit,
@@ -1004,53 +1013,53 @@ pub class CPreprocessor {
             }
 
             // GNU `, ## __VA_ARGS__` elides comma when variadic args are empty
-            if bt.text.view() == strview(",") && k + 2 < m.body.size() &&
-               m.body.[<i32>(k + 1)].text.view() == strview("##") &&
-               m.body.[<i32>(k + 2)].text.view() == strview("__VA_ARGS__") {
+            if bt.text == _syms.nComma && k + 2 < m.body.size() &&
+               m.body.[<i32>(k + 1)].text == _syms.nHashHash &&
+               m.body.[<i32>(k + 2)].text == _syms.nVaArgs {
                 if args.size() <= m.params.size() {
                     k += 3
                     continue
                 }
-                out.push(bt.copyTok())
+                out.push(bt)
                 k += 2
                 continue
             }
 
             // `a ## b` token pasting
-            if k + 2 < m.body.size() && m.body.[<i32>(k + 1)].text.view() == strview("##") {
-                var rhsTok = &m.body.[<i32>(k + 2)]
-                var lhsStr = String(bt.text.view())
-                var rhsStr = String(rhsTok.text.view())
-                var lp = findParamIdx(m, bt.text.view())
+            if k + 2 < m.body.size() && m.body.[<i32>(k + 1)].text == _syms.nHashHash {
+                var rhsTok = m.body.[<i32>(k + 2)]
+                var lhsStr = _names.lookup(bt.text)
+                var rhsStr = _names.lookup(rhsTok.text)
+                var lp = findParamIdx(m, bt.text)
                 if lp >= 0 && <u64>lp < args.size() && !args.[lp].empty() {
-                    lhsStr = String(args.[lp].[0].text.view())
+                    lhsStr = _names.lookup(args.[lp].[0].text)
                 }
-                var rp = findParamIdx(m, rhsTok.text.view())
+                var rp = findParamIdx(m, rhsTok.text)
                 if rp >= 0 && <u64>rp < args.size() && !args.[rp].empty() {
-                    rhsStr = String(args.[rp].[0].text.view())
+                    rhsStr = _names.lookup(args.[rp].[0].text)
                 }
-                var pasted = String(lhsStr.view())
-                pasted << rhsStr.view()
-                var relexed = lexCSource(pasted.view())
+                var pasted = String(lhsStr)
+                pasted << rhsStr
+                var relexed = lexCSource(_names, pasted.view())
                 for (const rt, _: relexed) {
-                    var cp = rt.copyTok()
-                    if cp.text.view() == m.name.view() { cp.hideName = String(m.name.view()) }
-                    out.push(&&cp)
+                    var cp = rt.dup()
+                    if cp.text == m.name { cp.hideName = m.name }
+                    out.push(cp)
                 }
                 k += 3
                 continue
             }
 
             // `__VA_ARGS__`
-            if bt.text.view() == strview("__VA_ARGS__") {
+            if bt.text == _syms.nVaArgs {
                 var vStart = m.params.size()
                 var vi = vStart
                 while vi < args.size() {
                     if vi > vStart {
-                        out.push(CToken{kind: CTokKind.Punct, text: String(","), line: bt.line})
+                        out.push(CToken{kind: CTokKind.Punct, text: _syms.nComma, line: bt.line})
                     }
                     var expArg = expandTokenList(&args.[<i32>vi], depth + 1)
-                    for (const at, _: expArg) { out.push(at.copyTok()) }
+                    for (const at, _: expArg) { out.push(at.dup()) }
                     vi += 1
                 }
                 k += 1
@@ -1059,22 +1068,20 @@ pub class CPreprocessor {
 
             // Normal parameter substitution
             if bt.kind == CTokKind.Ident {
-                var pIdx = findParamIdx(m, bt.text.view())
+                var pIdx = findParamIdx(m, bt.text)
                 if pIdx >= 0 {
                     if <u64>pIdx < args.size() {
                         var expArg = expandTokenList(&args.[pIdx], depth + 1)
-                        for (const at, _: expArg) { out.push(at.copyTok()) }
+                        for (const at, _: expArg) { out.push(at.dup()) }
                     }
                     k += 1
                     continue
                 }
             }
 
-            var cp = bt.copyTok()
-            if cp.text.view() == m.name.view() {
-                cp.hideName = String(m.name.view())
-            }
-            out.push(&&cp)
+            var cp = bt
+            if cp.text == m.name { cp.hideName = m.name }
+            out.push(cp)
             k += 1
         }
         return &&out
