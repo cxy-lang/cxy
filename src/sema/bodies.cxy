@@ -23,6 +23,7 @@ import {
     MacroCallExpr, MacroDecl, DefinedExpr, TypeinfoExpr, SubstituteExpr, XformExpr,
     ArgList, ClosureExpr, CatchExpr, RangeExpr, CopyExpr, AttributedExpr,
     IteratorExpr, IteratorMethod,
+    LaunchExpr, AsyncExpr, AsyncTaskExpr, ModulePathExpr,
     SpreadExpr, SymbolExpr, ComptimeWhile, MacroSdlStmt
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
@@ -177,6 +178,9 @@ pub class BodyChecker[E] {
     - _expectedRet: TypeId = NO_TYPE;
     - _retIsThrows: bool = false;
     - _curFuncIsConst: bool = false;
+    - _curFuncIsTask: bool = false;
+    - _curTaskRetType: TypeId = NO_TYPE;
+    - _allowTaskCallAst: u32 = NO_ELEMENT;
     - _enclosingType: TypeId = NO_TYPE;
     - _hasExplicitReturn: bool = false;
     - _inferredFields = HashMap[DefId, TypeId]();
@@ -292,6 +296,8 @@ pub class BodyChecker[E] {
         _expectedRet = sig.retType
         _retIsThrows = sig.isThrows
         _curFuncIsConst = sig.isConst
+        _curFuncIsTask = sig.isTask
+        _curTaskRetType = sig.isTask ? sig.retType : NO_TYPE
 
         if fn.bodyExpr() {
             var expr = *fn.bodyExpr()
@@ -416,6 +422,8 @@ pub class BodyChecker[E] {
         _expectedRet = retTy
         _retIsThrows = sig.isThrows
         _curFuncIsConst = sig.isConst
+        _curFuncIsTask = sig.isTask
+        _curTaskRetType = sig.isTask ? retTy : NO_TYPE
 
         if fn.bodyExpr() {
             var expr = *fn.bodyExpr()
@@ -2220,6 +2228,10 @@ pub class BodyChecker[E] {
             case SyntaxKind.CatchExpr => return checkCatchExpr(*expr.to[CatchExpr](), expected)
             case SyntaxKind.ClosureExpr => return checkClosureExpr(*expr.to[ClosureExpr](), expected)
             case SyntaxKind.IteratorExpr => return checkIteratorExpr(*expr.to[IteratorExpr]())
+            case SyntaxKind.AsyncExpr => return checkAsyncExpr(*expr.to[AsyncExpr]())
+            case SyntaxKind.AsyncTaskExpr => return checkAsyncTaskExpr(*expr.to[AsyncTaskExpr]())
+            case SyntaxKind.LaunchExpr => return checkLaunchExpr(*expr.to[LaunchExpr]())
+            case SyntaxKind.ModulePathExpr => return checkModulePathExpr(*expr.to[ModulePathExpr]())
             case SyntaxKind.BlockStmt => {
                 checkBlock(*expr.to[BlockStmt]())
                 return _types.tVoid
@@ -2456,7 +2468,21 @@ pub class BodyChecker[E] {
                             return _types.tAuto
                         }
                     }
-                    case Sym.Typeat, Sym.BaseOf, Sym.Select, Sym.LambdaOf, Sym.CurrentTask =>
+                    case Sym.CurrentTask => {
+                        if !_curFuncIsTask {
+                            _out.diags.error(mc.span(), String("`currentTask!()` can only be used in a `@task` function"))
+                            return _types.tError
+                        }
+                        var taskDef = lookupCoroTaskDef()
+                        if taskDef == NO_DEF {
+                            _out.diags.error(mc.span(), String("`currentTask!()` requires '__currentTask' to be defined (import 'stdlib/coro.cxy')"))
+                            return _types.tError
+                        }
+                        var tArgs = Vector[TypeId]()
+                        tArgs.push(_curTaskRetType != NO_TYPE ? _curTaskRetType : _types.tVoid)
+                        return _types.reference(_types.nominal(taskDef, &&tArgs))
+                    }
+                    case Sym.Typeat, Sym.BaseOf, Sym.Select, Sym.LambdaOf =>
                         return _types.tAuto
                     ... => {}
                 }
@@ -3352,6 +3378,133 @@ pub class BodyChecker[E] {
         }
         popLocals()
         return okTy
+    }
+
+    - func lookupCoroTaskDef(): DefId {
+        var ctOpt = _scope.get(symName(Sym.BuiltinCurrentTask))
+        if !ctOpt { return NO_DEF }
+        var fsOpt = lookupFuncSig((*ctOpt).defId)
+        if !fsOpt { return NO_DEF }
+        var rt = _types.stripRef((*fsOpt).retType)
+        var rtd = _types.get(rt)
+        if rtd.kind == TypeKind.Nominal { return rtd.defId }
+        return NO_DEF
+    }
+
+    - func checkAsyncExpr(ae: AsyncExpr): TypeId {
+        if ae.body() {
+            var b = *ae.body()
+            if Stmt.canCast(b.kind()) {
+                checkStmt(*Stmt.castNode(&b))
+            } else if Expr.canCast(b.kind()) {
+                checkExpr(*Expr.castNode(&b), NO_TYPE)
+            }
+        }
+        return _types.tVoid
+    }
+
+    - func checkAsyncTaskExpr(ate: AsyncTaskExpr): TypeId {
+        if !ate.call() {
+            _out.diags.error(ate.span(), String("`@async` expects a function call"))
+            return _types.tError
+        }
+        var callExpr = *ate.call()
+        if callExpr.kind() != SyntaxKind.CallExpr {
+            _out.diags.error(callExpr.span(), String("`@async` expects a function call"))
+            return _types.tError
+        }
+        var ce = *callExpr.to[CallExpr]()
+        var savedAllow = _allowTaskCallAst
+        _allowTaskCallAst = ce.rawIndex()
+        var callTy = checkCallExpr(ce, NO_TYPE)
+        _allowTaskCallAst = savedAllow
+        if callTy == _types.tError { return _types.tError }
+
+        // Verify the resolved callee is marked `@task`
+        var calleeDef = _out.resolutionOf(ce.rawIndex())
+        if !calleeDef && ce.callee() {
+            calleeDef = _out.resolutionOf((*ce.callee()).rawIndex())
+        }
+        var isTaskCallee = false
+        if calleeDef {
+            var fsOpt = lookupFuncSig(*calleeDef)
+            if fsOpt && (*fsOpt).isTask { isTaskCallee = true }
+        }
+        if !isTaskCallee {
+            _out.diags.error(callExpr.span(), String("`@async` requires a function marked `@task`"))
+            return _types.tError
+        }
+
+        var taskDef = lookupCoroTaskDef()
+        if taskDef == NO_DEF {
+            _out.diags.error(ate.span(), String("`@async` requires '__currentTask' to be defined (import 'stdlib/coro.cxy')"))
+            return _types.tError
+        }
+        var innerTy = callTy
+        var ctd = _types.get(callTy)
+        if ctd.kind == TypeKind.Result {
+            innerTy = ctd.inner
+        }
+        var tArgs = Vector[TypeId]()
+        tArgs.push(innerTy)
+        return _types.nominal(taskDef, &&tArgs)
+    }
+
+    - func checkLaunchExpr(le: LaunchExpr): TypeId {
+        var launchOpt = _scope.get(symName(Sym.BuiltinThreadLaunch))
+        if !launchOpt {
+            _out.diags.error(le.span(), String("'launch' requires '__Thread_launch' to be defined (import 'stdlib/thread.cxy')"))
+            return _types.tError
+        }
+        pushLocals()
+        if le.body() {
+            var b = *le.body()
+            var savedRet = _expectedRet
+            var savedThrows = _retIsThrows
+            var savedConst = _curFuncIsConst
+            var savedTask = _curFuncIsTask
+            var savedHasRet = _hasExplicitReturn
+            var savedInferred = _out.inferredRet
+            _expectedRet = _types.tI32
+            _retIsThrows = false
+            _curFuncIsConst = false
+            _curFuncIsTask = false
+            _hasExplicitReturn = false
+            _out.inferredRet = NO_TYPE
+            if b.kind() == SyntaxKind.BlockStmt {
+                checkBlock(*b.to[BlockStmt]())
+            } else {
+                checkExpr(b, NO_TYPE)
+            }
+            _expectedRet = savedRet
+            _retIsThrows = savedThrows
+            _curFuncIsConst = savedConst
+            _curFuncIsTask = savedTask
+            _hasExplicitReturn = savedHasRet
+            _out.inferredRet = savedInferred
+        }
+        popLocals()
+        var fsOpt = lookupFuncSig((*launchOpt).defId)
+        if fsOpt {
+            var rt = (*fsOpt).retType
+            return (*fsOpt).isThrows ? _types.result(rt) : rt
+        }
+        return _types.tAuto
+    }
+
+    - func checkModulePathExpr(mp: ModulePathExpr): TypeId {
+        if !mp.inner() { return _types.tError }
+        var inner = *mp.inner()
+        var savedEnc = _enclosingType
+        var savedLocals = &&_locals
+        _enclosingType = NO_TYPE
+        _locals = Vector[LocalScopeFrame]()
+        var ty = checkExpr(inner, NO_TYPE)
+        var res = _out.resolutionOf(inner.rawIndex())
+        if res { _out.setResolution(mp.rawIndex(), *res) }
+        _enclosingType = savedEnc
+        _locals = &&savedLocals
+        return ty
     }
 
     - func checkClosureExpr(cl: ClosureExpr, expected: TypeId): TypeId {
@@ -4290,6 +4443,13 @@ pub class BodyChecker[E] {
         var fsOpt = lookupFuncSig(calleeDef)
         if fsOpt {
             var fs = *fsOpt
+            if fs.isTask && _allowTaskCallAst != ce.rawIndex() && _speculativeDepth == 0 {
+                _out.diags.error(
+                    callee.span(),
+                    f"'{_names.lookup(fs.name)}' is an `@task` function, it must be launched with `@async`"
+                )
+                return _types.tError
+            }
             if isRecvConst && fs.isMethod && !fs.isConst && _speculativeDepth == 0 &&
                savedRecvTy != NO_TYPE && savedMemName != 0 &&
                savedMemName != symName(Sym.Init) && savedMemName != symName(Sym.OpInit) {

@@ -19,6 +19,7 @@ import {
     TupleExpr, ArrayExpr, StructExpr, FieldInit, PrefixExpr, PostfixExpr,
     BinaryExpr, AssignExpr, TernaryExpr, CastExpr, MemberExpr,
     ImplicitMemberExpr, IndexExpr, CallExpr, MacroCallExpr, MacroDecl, ClosureExpr, IteratorExpr,
+    LaunchExpr, AsyncExpr, AsyncTaskExpr, ModulePathExpr,
     CatchExpr, RangeExpr, CopyExpr, AttributedExpr, ComptimeIf, ComptimeFor, ComptimeBlock,
     TypeinfoExpr, SubstituteExpr, DefinedExpr, SymbolExpr, XformExpr,
     PathType, PointerType, ConstType, FStringExpr, CBuildDecl, CCodeDecl, ConditionalImports,
@@ -60,6 +61,11 @@ import {
     lowerMacroCallByName as lowerMacroCallByNameImpl
 } from "./lower-macro.cxy"
 import { lowerClosureExpr as lowerClosureExprImpl } from "./lower-closure.cxy"
+import {
+    lowerAsyncExpr as lowerAsyncExprImpl,
+    lowerAsyncTaskExpr as lowerAsyncTaskExprImpl,
+    lowerLaunchExpr as lowerLaunchExprImpl
+} from "./lower-async.cxy"
 import {
     lowerIteratorStructType as lowerIteratorStructTypeImpl,
     reserveIteratorMethods as reserveIteratorMethodsImpl,
@@ -570,9 +576,13 @@ pub class IrLowerer : LowerCtx {
                 for (const p, _: d.elems) { ps.push(lowerType(p)) }
                 var ret = lowerType(d.flag ? makeResultTypeId(d.inner) : d.inner)
                 var fnPtrTy = _mod.types.pointer(_mod.types.funcType(&&ps, ret, false))
+                var dtorPs = Vector[IrTypeId]()
+                dtorPs.push(_mod.types.tVoidPtr)
+                var dtorPtrTy = _mod.types.pointer(_mod.types.funcType(&&dtorPs, _mod.types.tVoid, false))
                 var fs = Vector[IrField]()
-                fs.push(IrField{name: String("fn"), typeId: fnPtrTy, index: 0})
-                fs.push(IrField{name: String("env"), typeId: _mod.types.tVoidPtr, index: 1})
+                fs.push(IrField{name: String("env"), typeId: _mod.types.tVoidPtr, index: 0})
+                fs.push(IrField{name: String("fn"), typeId: fnPtrTy, index: 1})
+                fs.push(IrField{name: String("dtor"), typeId: dtorPtrTy, index: 2})
                 var nm = f"__cxy_cl_{key.view()}"
                 res = _mod.types.internStruct(IrTypeCategory.Closure, nm.view(), &&fs)
             }
@@ -2830,10 +2840,11 @@ pub class IrLowerer : LowerCtx {
                     tFn.emitStmt(tBB, IrStmt{tag: IrStmtTag.Return, retVal: cExpr})
                 }
                 var clIr = lowerType(dstBase)
-                var clA = b.fn.allocArgs2(
-                    b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: trampId}),
-                    b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: _mod.types.tVoidPtr})
-                )
+                var clArgs = Vector[IrExprId]()
+                clArgs.push(b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: _mod.types.tVoidPtr}))
+                clArgs.push(b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: trampId}))
+                clArgs.push(b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: _mod.types.tVoidPtr}))
+                var clA = b.fn.allocArgs(&clArgs)
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: clIr, args: clA.0, argsLen: clA.1})
             }
         }
@@ -2925,6 +2936,13 @@ pub class IrLowerer : LowerCtx {
             case SyntaxKind.TypedExpr => {
                 var tx = *e.to[TypedExpr]()
                 if tx.expr() {
+                    if !isValidCxyType(ty) && tx.typeNode() {
+                        var rt = resolveAstTypeNodeCt(this, *tx.typeNode())
+                        if isValidCxyType(rt) {
+                            ty = rt
+                            irTy = lowerType(ty)
+                        }
+                    }
                     var inner = lowerExpr(*tx.expr(), isDirectInit)
                     if isValidCxyType(ty) { _lastExprCxyType = ty }
                     return b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: irTy, lhs: inner})
@@ -3159,6 +3177,23 @@ pub class IrLowerer : LowerCtx {
             }
             case SyntaxKind.ClosureExpr => return lowerClosureExpr(*e.to[ClosureExpr](), ty, irTy)
             case SyntaxKind.IteratorExpr => return lowerIteratorExprImpl(this, *e.to[IteratorExpr](), ty, irTy)
+            case SyntaxKind.AsyncExpr => return lowerAsyncExprImpl(this, *e.to[AsyncExpr]())
+            case SyntaxKind.AsyncTaskExpr => return lowerAsyncTaskExprImpl(this, *e.to[AsyncTaskExpr](), ty, irTy)
+            case SyntaxKind.LaunchExpr => return lowerLaunchExprImpl(this, *e.to[LaunchExpr](), ty, irTy)
+            case SyntaxKind.ModulePathExpr => {
+                var mp = *e.to[ModulePathExpr]()
+                if mp.inner() {
+                    var savedOwner = _curOwnerDef
+                    var savedScopes = &&_scopes
+                    _curOwnerDef = NO_DEF
+                    _scopes = Vector[ScopeFrame]()
+                    var res = lowerExpr(*mp.inner(), isDirectInit)
+                    _curOwnerDef = savedOwner
+                    _scopes = &&savedScopes
+                    return res
+                }
+                return NO_IR_ID
+            }
             case SyntaxKind.BlockStmt => return lowerBlockExpr(this, *e.to[BlockStmt]())
             case SyntaxKind.DefinedExpr => {
                 var de = *e.to[DefinedExpr]()
@@ -3743,7 +3778,7 @@ pub class IrLowerer : LowerCtx {
         }
         if opK == SyntaxKind.LNot && od.kind == TypeKind.Func {
             _lastExprCxyType = _db.types.tBool
-            var fnPtr = b.fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: _mod.types.tVoidPtr, lhs: operand, memberIdx: 0, memberName: strview("fn")})
+            var fnPtr = b.fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: _mod.types.tVoidPtr, lhs: operand, memberIdx: 1, memberName: strview("fn")})
             var nullPtr = b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: _mod.types.tVoidPtr})
             return b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: _mod.types.tBool, bop: IrBinaryOp.Eq, lhs: fnPtr, rhs: nullPtr})
         }
@@ -4119,7 +4154,7 @@ pub class IrLowerer : LowerCtx {
             var isRNull = isRNullLit || (rd.kind == TypeKind.Primitive && rd.prim == PrimKind.Null)
             if (isLFunc && isRNull) || (isRFunc && isLNull) {
                 var clExpr = isLFunc ? l : r
-                var fnPtr = b.fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: _mod.types.tVoidPtr, lhs: clExpr, memberIdx: 0, memberName: strview("fn")})
+                var fnPtr = b.fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: _mod.types.tVoidPtr, lhs: clExpr, memberIdx: 1, memberName: strview("fn")})
                 var nullPtr = b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: _mod.types.tVoidPtr})
                 var cmpOp = opK == SyntaxKind.Equal ? IrBinaryOp.Eq : IrBinaryOp.Neq
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: _mod.types.tBool, bop: cmpOp, lhs: fnPtr, rhs: nullPtr})
@@ -4247,27 +4282,51 @@ pub class IrLowerer : LowerCtx {
 
     @private
     func lowerTernaryExpr(tx: TernaryExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
-        if !tx.cond() || !tx.thenExpr() || !tx.elseExpr() { return NO_IR_ID }
+        if !tx.cond() || !tx.elseExpr() { return NO_IR_ID }
         var sid = b.scopeId
         var tv = b.fn.freshTemp(irTy, sid)
         b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: tv, scopeId: sid})
 
         var condNode = *tx.cond()
-        var condVal = wrapTruthyCond(this, lowerExpr(condNode), exprType(condNode.rawIndex()))
         var thenBB = b.fn.addBlock(strview("tern_then"))
         var elseBB = b.fn.addBlock(strview("tern_else"))
         var mergeBB = b.fn.addBlock(strview("tern_merge"))
-        b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: condVal, target: thenBB, falseTarget: elseBB})
 
-        b.bb = thenBB
-        var tExpr = *tx.thenExpr()
-        var tVal = wrapForExpected(lowerExpr(tExpr), exprType(tExpr.rawIndex()), ty, false)
-        b.fn.emitStmt(b.bb, IrStmt{
-            tag: IrStmtTag.Assign,
-            lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tv}),
-            rhs: tVal
-        })
-        b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
+        if tx.thenExpr() {
+            var condVal = wrapTruthyCond(this, lowerExpr(condNode), exprType(condNode.rawIndex()))
+            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: condVal, target: thenBB, falseTarget: elseBB})
+
+            b.bb = thenBB
+            var tExpr = *tx.thenExpr()
+            var tVal = wrapForExpected(lowerExpr(tExpr), exprType(tExpr.rawIndex()), ty, false)
+            b.fn.emitStmt(b.bb, IrStmt{
+                tag: IrStmtTag.Assign,
+                lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tv}),
+                rhs: tVal
+            })
+            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
+        } else {
+            // Short-form Elvis operator: `cond ?: elseExpr` evaluates `cond` once.
+            var condRaw = lowerExpr(condNode)
+            var condTy = resolveExprCxyType(condNode.rawIndex(), _lastExprCxyType)
+            var condIr = b.exprType(condRaw)
+            var cv = b.initTemp(condIr, condRaw)
+            var condVal = wrapTruthyCond(this, b.varRef(cv, condIr), condTy)
+            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: condVal, target: thenBB, falseTarget: elseBB})
+
+            b.bb = thenBB
+            var cRef = b.varRef(cv, condIr)
+            if _mod.types.isDestructible(condIr) || _mod.types.needsCopy(condIr) {
+                cRef = b.fn.emitExpr(IrExpr{tag: IrExprTag.Move, typeId: condIr, lhs: cRef})
+            }
+            var tVal = wrapForExpected(cRef, condTy, ty, false)
+            b.fn.emitStmt(b.bb, IrStmt{
+                tag: IrStmtTag.Assign,
+                lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tv}),
+                rhs: tVal
+            })
+            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
+        }
 
         b.bb = elseBB
         var eExpr = *tx.elseExpr()
@@ -4461,7 +4520,7 @@ pub class IrLowerer : LowerCtx {
         if _db.types.get(recvTy).kind != TypeKind.Pointer && _db.types.get(recvTy).kind != TypeKind.Reference {
             var recvIr = lowerType(recvBase)
             var ve = &b.fn.exprs.[<i32>recvVal]
-            if ve.tag == IrExprTag.VarRef || ve.tag == IrExprTag.Member || ve.tag == IrExprTag.Deref || ve.tag == IrExprTag.Index {
+            if ve.tag == IrExprTag.VarRef || ve.tag == IrExprTag.GlobalRef || ve.tag == IrExprTag.Member || ve.tag == IrExprTag.Deref || ve.tag == IrExprTag.Index {
                 return b.addrOf(recvVal, _mod.types.pointer(recvIr))
             }
             var rTmp = b.initTemp(recvIr, recvVal)
