@@ -4,13 +4,14 @@ module ir_lower_call
 // auto-propagation, and `catch` expression lowering.
 
 import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
 import { TextRange } from "../base/text.cxy"
 import { Name, Sym, symName } from "../base/interner.cxy"
 import { SyntaxKind, demangleOpName } from "../syntax/kinds.cxy"
 import { SyntaxTree } from "../syntax/tree.cxy"
 import {
     SyntaxNode, Expr, TypeNode, BlockStmt, FuncDecl, ExceptionDecl, ParamList, PathExpr, MemberExpr, CallExpr, CatchExpr,
-    PrefixExpr, SpreadExpr, MacroCallExpr
+    PrefixExpr, SpreadExpr, MacroCallExpr, ModulePathExpr
 } from "../syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
 import { BindingKind } from "../sema/scope.cxy"
@@ -19,7 +20,7 @@ import { ModuleSignatures, decodeGenericArgLiteral } from "../sema/signatures.cx
 import { BodyResult } from "../sema/bodies.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
 import { IrExprId, IrVarId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr, BlockLabel } from "./ir.cxy"
-import { CtKind, LowerCtx } from "./lower-ctx.cxy"
+import { CtKind, ScopeFrame, ClosureCaptureInfo, LowerCtx } from "./lower-ctx.cxy"
 import { evalCtExpr, findCtVar } from "./lower-comptime.cxy"
 
 struct CallRetInfo {
@@ -892,7 +893,8 @@ func tryLowerPathMethodCall(
     pe: PathExpr,
     calleeDef: DefId,
     ty: TypeId,
-    irTy: IrTypeId
+    irTy: IrTypeId,
+    moduleOnly: bool = false
 ): IrExprId? {
     var rInfo = ctx._db.defs.info(calleeDef)
     if !rInfo || (*rInfo).kind != DefKind.Func || (*rInfo).parent == NO_DEF { return null }
@@ -902,16 +904,30 @@ func tryLowerPathMethodCall(
     var segs = pe.segments()
 
     if segs.size() >= 2 {
-        var recvPair = ctx.lowerPathPrefixHook(pe, segs.size() - 1, ctx._db.types.tError)
+        var recvPair = (NO_IR_ID, NO_TYPE)
+        if moduleOnly {
+            var savedOwner = ctx._curOwnerDef
+            var savedScopes = &&ctx._scopes
+            var savedCaps = &&ctx._closureCaptures
+            ctx._curOwnerDef = NO_DEF
+            ctx._scopes = Vector[ScopeFrame]()
+            ctx._closureCaptures = HashMap[Name, ClosureCaptureInfo]()
+            recvPair = ctx.lowerPathPrefixHook(pe, segs.size() - 1, ctx._db.types.tError)
+            ctx._curOwnerDef = savedOwner
+            ctx._scopes = &&savedScopes
+            ctx._closureCaptures = &&savedCaps
+        } else {
+            recvPair = ctx.lowerPathPrefixHook(pe, segs.size() - 1, ctx._db.types.tError)
+        }
         var recvTy = recvPair.1
         var fnTArgs = resolveCallFnTypeArgs(ctx, ce)
         var ownerArgs = ctx.resolveOwnerTypeArgs(recvTy, (*rInfo).parent)
         var recvVal = ctx.ensureMethodReceiverHook(recvPair.0, recvTy)
-        var isSuperRecv = segs.[0].name() && (*segs.[0].name()).kind() == SyntaxKind.KwSuper
+        var isSuperRecv = !moduleOnly && segs.[0].name() && (*segs.[0].name()).kind() == SyntaxKind.KwSuper
         return emitMethodCall(ctx, ce, calleeDef, (*rInfo).parent, recvVal, recvTy, &ownerArgs, &fnTArgs, &ret, !isSuperRecv)
     }
 
-    if segs.size() == 1 {
+    if !moduleOnly && segs.size() == 1 {
         var thisLoc = ctx.lookupLocal(symName(Sym.KwThis))
         if thisLoc {
             // Re-match overloaded method on `this` if arg0 was generic during BodyChecker
@@ -1335,25 +1351,44 @@ func tryLowerSynthesizedBuiltinCall(ctx: &LowerCtx, ce: CallExpr, callee: Expr):
 pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
     if !ce.callee() { return NO_IR_ID }
     var callee = *ce.callee()
+    var isModCallee = callee.kind() == SyntaxKind.ModulePathExpr && !!(*callee.to[ModulePathExpr]()).inner()
+    var effCallee = isModCallee ? *(*callee.to[ModulePathExpr]()).inner() : callee
 
     // 1. Resolve callee def (with fallback for generic receivers)
     var calleeRes = ctx._curBody.resolutionOf(ce.rawIndex())
     if !calleeRes { calleeRes = ctx._curBody.resolutionOf(callee.rawIndex()) }
+    if !calleeRes && isModCallee { calleeRes = ctx._curBody.resolutionOf(effCallee.rawIndex()) }
     var calleeTy = ctx.exprType(callee.rawIndex())
     if !calleeRes {
-        var fb = resolveFallbackMethodCallee(ctx, ce, callee, ty, irTy)
-        if fb.0 != NO_DEF { calleeRes = fb.0 }
-        ty = fb.1
-        irTy = fb.2
+        if isModCallee {
+            var savedOwner = ctx._curOwnerDef
+            var savedScopes = &&ctx._scopes
+            var savedCaps = &&ctx._closureCaptures
+            ctx._curOwnerDef = NO_DEF
+            ctx._scopes = Vector[ScopeFrame]()
+            ctx._closureCaptures = HashMap[Name, ClosureCaptureInfo]()
+            var fb = resolveFallbackMethodCallee(ctx, ce, effCallee, ty, irTy)
+            ctx._curOwnerDef = savedOwner
+            ctx._scopes = &&savedScopes
+            ctx._closureCaptures = &&savedCaps
+            if fb.0 != NO_DEF { calleeRes = fb.0 }
+            ty = fb.1
+            irTy = fb.2
+        } else {
+            var fb = resolveFallbackMethodCallee(ctx, ce, effCallee, ty, irTy)
+            if fb.0 != NO_DEF { calleeRes = fb.0 }
+            ty = fb.1
+            irTy = fb.2
+        }
     }
 
-    // 2b. Scope fallback for un-checked constructor calls inside comptime `#for`/`#if` blocks
+    // 2b. Scope fallback for un-checked constructor/function calls (comptime blocks, imported macros, `module.X(...)`)
     if !calleeRes && (!ctx.isValidCxyType(ty) || ctx._db.types.get(ty).kind != TypeKind.Nominal) &&
-       callee.kind() == SyntaxKind.PathExpr {
-        var cSegs = (*callee.to[PathExpr]()).segments()
+       effCallee.kind() == SyntaxKind.PathExpr {
+        var cSegs = (*effCallee.to[PathExpr]()).segments()
         if cSegs.size() == 1 && cSegs.[0].name() {
             var cNm = ctx._db.names.intern((*cSegs.[0].name()).text())
-            if !ctx.lookupLocal(cNm) && !ctx._closureCaptures.[cNm] {
+            if isModCallee || (!ctx.lookupLocal(cNm) && !ctx._closureCaptures.[cNm]) {
                 var cSc = ctx._curScope.get(cNm)
                 if cSc && (*cSc).kind == BindingKind.Def {
                     switch ((*cSc).defKind) {
@@ -1361,7 +1396,19 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
                             calleeRes = (*cSc).defId
                         }
                         case DefKind.Struct, DefKind.Class, DefKind.Exception => {
-                            ty = ctx._db.types.nominal((*cSc).defId)
+                            var gArgs = Vector[TypeId]()
+                            if cSegs.[0].genericArgs() {
+                                for (const ga, _: (*cSegs.[0].genericArgs()).args()) {
+                                    var litOpt = decodeGenericArgLiteral(ga, ctx._db.types, ctx._db.names)
+                                    if litOpt {
+                                        gArgs.push(*litOpt)
+                                    } else if TypeNode.canCast(ga.kind()) {
+                                        var gaTy = ctx.resolveAstTypeNodeCtHook(TypeNode{_tree: ga._tree, _index: ga._index})
+                                        if gaTy != NO_TYPE { gArgs.push(gaTy) }
+                                    }
+                                }
+                            }
+                            ty = ctx._db.types.nominal((*cSc).defId, &&gArgs)
                             irTy = ctx.lowerTypeHook(ty)
                             var argCount = 0.u64
                             if ce.args() { argCount = (*ce.args()).args().size() }
@@ -1384,8 +1431,8 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
     }
 
     // 2c. Base class `super(...)` constructor call
-    if callee.kind() == SyntaxKind.PathExpr {
-        var sSegs = (*callee.to[PathExpr]()).segments()
+    if !isModCallee && effCallee.kind() == SyntaxKind.PathExpr {
+        var sSegs = (*effCallee.to[PathExpr]()).segments()
         if sSegs.size() == 1 && sSegs.[0].name() && (*sSegs.[0].name()).text() == "super".s {
             var supRes = lowerSuperInitCall(ctx, ce)
             if supRes { return *supRes }
@@ -1394,23 +1441,23 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
 
     // 2d. Explicit synthesized `x.op__copy()` / `x.op__destructor()` calls
     if !calleeRes {
-        var synthRes = tryLowerSynthesizedBuiltinCall(ctx, ce, callee)
+        var synthRes = tryLowerSynthesizedBuiltinCall(ctx, ce, effCallee)
         if synthRes { return *synthRes }
     }
 
-    // 3. Constructor call `Class(args)` / `Struct(args)` / `Exception(args)`
+    // 3. Constructor call `Class(args)` / `Struct(args)` / `Exception(args)` (including `module.T(args)`)
     var td = ctx._db.types.get(ty)
-    if isConstructorCall(ctx, &td, callee, calleeRes) {
+    if isConstructorCall(ctx, &td, effCallee, calleeRes) {
         return lowerConstructorCall(ctx, ce, &td, irTy, calleeRes)
     }
 
     // 4. Instance method call via `PathExpr` or `MemberExpr`
-    if callee.kind() == SyntaxKind.PathExpr && calleeRes {
-        var m = tryLowerPathMethodCall(ctx, ce, *callee.to[PathExpr](), *calleeRes, ty, irTy)
+    if effCallee.kind() == SyntaxKind.PathExpr && calleeRes {
+        var m = tryLowerPathMethodCall(ctx, ce, *effCallee.to[PathExpr](), *calleeRes, ty, irTy, isModCallee)
         if m { return *m }
     }
-    if callee.kind() == SyntaxKind.MemberExpr && calleeRes {
-        var m = tryLowerMemberMethodCall(ctx, ce, *callee.to[MemberExpr](), *calleeRes, ty, irTy)
+    if effCallee.kind() == SyntaxKind.MemberExpr && calleeRes {
+        var m = tryLowerMemberMethodCall(ctx, ce, *effCallee.to[MemberExpr](), *calleeRes, ty, irTy)
         if m { return *m }
     }
 
@@ -1440,11 +1487,11 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
     if nomCall { return *nomCall }
 
     // 6. Direct free function or static method call
-    if !calleeRes && callee.kind() == SyntaxKind.PathExpr {
-        var pSegs2 = (*callee.to[PathExpr]()).segments()
+    if !calleeRes && effCallee.kind() == SyntaxKind.PathExpr {
+        var pSegs2 = (*effCallee.to[PathExpr]()).segments()
         if pSegs2.size() == 1 && pSegs2.[0].name() {
             var fNm2 = ctx._db.names.intern((*pSegs2.[0].name()).text())
-            if !ctx.lookupLocal(fNm2) && !ctx._closureCaptures.[fNm2] {
+            if isModCallee || (!ctx.lookupLocal(fNm2) && !ctx._closureCaptures.[fNm2]) {
                 var sc2 = ctx._curScope.get(fNm2)
                 if sc2 && (*sc2).kind == BindingKind.Def && (*sc2).defKind == DefKind.Func {
                     calleeRes = (*sc2).defId
@@ -1455,7 +1502,7 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
     if calleeRes {
         var rInfo = ctx._db.defs.info(*calleeRes)
         if rInfo && (*rInfo).kind == DefKind.Func {
-            return lowerDirectFuncCall(ctx, ce, callee, *calleeRes, ty, irTy)
+            return lowerDirectFuncCall(ctx, ce, effCallee, *calleeRes, ty, irTy)
         }
     }
 

@@ -34,7 +34,7 @@ import {
     primName, isIntPrim, isSignedIntPrim, isUnsignedIntPrim, isFloatPrim, cloneTypeIds
 } from "../sema/types.cxy"
 import {
-    ModuleSignatures, FuncSig, TypeDefSig, EnumSig, FieldSig, VarSig
+    ModuleSignatures, FuncSig, TypeDefSig, EnumSig, FieldSig, VarSig, ConstValKind
 } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
 import {
@@ -131,6 +131,24 @@ pub class IrLowerer : LowerCtx {
     func lowerEntry(entryFile: FileId): !IrModule {
         collectFileCBuilds(entryFile)
         var it = _db.items(entryFile)
+        var entrySigsAll = _db.signatures(entryFile)
+        var entryTree = _db.parse(entryFile)
+        var entrySpans = _db.itemSpans(entryFile)
+        for (const idx, _: it.topItems) {
+            var e = &it.items.[<i32>idx]
+            if e.kind == DefKind.Var {
+                var vsOpt = entrySigsAll.getVar(e.defId)
+                if vsOpt && (*vsOpt).constKind == ConstValKind.None {
+                    var spOpt = entrySpans.getDef(e.defId)
+                    var isExtVar = false
+                    if spOpt {
+                        var vdOpt = VarDecl.cast(entryTree, (*spOpt).astIndex)
+                        if vdOpt && (*vdOpt).isExtern() { isExtVar = true }
+                    }
+                    if !isExtVar { ensureGlobal(e.defId) }
+                }
+            }
+        }
 
         if _db.isTestMode() {
             lowerTestEntry(entryFile, it)
@@ -1662,7 +1680,7 @@ pub class IrLowerer : LowerCtx {
         globalInits: &const Vector[(IrGlobalId, IrFuncId)],
         gidToIdx: &const HashMap[u32, u64],
         states: &Vector[u8],
-        sorted: &Vector[IrFuncId]
+        sorted: &Vector[(IrGlobalId, IrFuncId)]
     ): void {
         var st: u8 = states.[<i32>idx]
         if st != 0.u8 { return }
@@ -1680,7 +1698,7 @@ pub class IrLowerer : LowerCtx {
             }
         }
         states.[<i32>idx] = 2.u8
-        sorted.push(fnId)
+        sorted.push((gid, fnId))
     }
 
     @private
@@ -1739,7 +1757,7 @@ pub class IrLowerer : LowerCtx {
                 states.push(0.u8)
                 k += 1
             }
-            var sorted = Vector[IrFuncId]()
+            var sorted = Vector[(IrGlobalId, IrFuncId)]()
             k = 0.u64
             while k < globalInits.size() {
                 visitGlobalInitOrder(k, &globalInits, &gidToIdx, &states, &sorted)
@@ -1752,17 +1770,72 @@ pub class IrLowerer : LowerCtx {
             iFn.entryBlock = initBB
             iFn.exitBlock = initExitBB
             iFn.emitStmt(initBB, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: 0})
-            for (const gFnId, _: sorted) {
+            for (const pair, _: sorted) {
                 var cExpr = iFn.emitExpr(IrExpr{
                     tag: IrExprTag.Call,
                     typeId: _mod.types.tVoid,
-                    lhs: iFn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: gFnId})
+                    lhs: iFn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: pair.1})
                 })
                 iFn.emitStmt(initBB, IrStmt{tag: IrStmtTag.Eval, lhs: cExpr})
             }
             iFn.emitStmt(initBB, IrStmt{tag: IrStmtTag.Branch, target: initExitBB})
             iFn.emitStmt(initExitBB, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: 0})
             iFn.emitStmt(initExitBB, IrStmt{tag: IrStmtTag.Return})
+
+            // Synthesize `__cxy_fini_globals` tearing down destructible globals in reverse init order
+            var finiGids = Vector[IrGlobalId]()
+            var fi = sorted.size()
+            while fi > 0 {
+                fi -= 1
+                var fgid = sorted.[<i32>fi].0
+                var g = &_mod.globals.[<i32>fgid]
+                if !g.isExtern && !(g.isConst && g.initExpr != NO_IR_ID) && _mod.types.isDestructible(g.typeId) {
+                    finiGids.push(fgid)
+                }
+            }
+            if !finiGids.empty() {
+                var finiFnId = _mod.addFunction(symName(Sym.CxyFiniGlobals), _mod.types.tVoid)
+                var fFn = _mod.getFunction(finiFnId)
+                fFn.isGlue = true
+                var fBB = fFn.addBlock(BlockLabel.Entry)
+                fFn.entryBlock = fBB
+                fFn.exitBlock = fBB
+                for (const fgid, _: finiGids) {
+                    var gTy = _mod.globals.[<i32>fgid].typeId
+                    var gRef = fFn.emitExpr(IrExpr{tag: IrExprTag.GlobalRef, typeId: gTy, globalId: fgid})
+                    emitFieldDrop(fFn, fBB, gRef, gTy)
+                    if _mod.types.isClassHandle(gTy) {
+                        var gLhs = fFn.emitExpr(IrExpr{tag: IrExprTag.GlobalRef, typeId: gTy, globalId: fgid})
+                        var nul = fFn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: gTy})
+                        fFn.emitStmt(fBB, IrStmt{tag: IrStmtTag.Assign, lhs: gLhs, rhs: nul})
+                    } else {
+                        var msFn = ensureMemsetFn()
+                        var gAddr = fFn.emitExpr(IrExpr{
+                            tag: IrExprTag.Cast,
+                            typeId: _mod.types.tVoidPtr,
+                            lhs: fFn.emitExpr(IrExpr{
+                                tag: IrExprTag.AddrOf,
+                                typeId: _mod.types.pointer(gTy),
+                                lhs: fFn.emitExpr(IrExpr{tag: IrExprTag.GlobalRef, typeId: gTy, globalId: fgid})
+                            })
+                        })
+                        var msA = fFn.allocArgs3(
+                            gAddr,
+                            fFn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tI32, intVal: 0}),
+                            fFn.emitExpr(IrExpr{tag: IrExprTag.Sizeof, typeId: _mod.types.tU64, elemType: gTy})
+                        )
+                        var msCall = fFn.emitExpr(IrExpr{
+                            tag: IrExprTag.Call,
+                            typeId: _mod.types.tVoidPtr,
+                            lhs: fFn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: msFn}),
+                            args: msA.0,
+                            argsLen: msA.1
+                        })
+                        fFn.emitStmt(fBB, IrStmt{tag: IrStmtTag.Eval, lhs: msCall})
+                    }
+                }
+                fFn.emitStmt(fBB, IrStmt{tag: IrStmtTag.Return})
+            }
         }
     }
 
@@ -3193,11 +3266,14 @@ pub class IrLowerer : LowerCtx {
                 if mp.inner() {
                     var savedOwner = _curOwnerDef
                     var savedScopes = &&_scopes
+                    var savedCaps = &&_closureCaptures
                     _curOwnerDef = NO_DEF
                     _scopes = Vector[ScopeFrame]()
+                    _closureCaptures = HashMap[Name, ClosureCaptureInfo]()
                     var res = lowerExpr(*mp.inner(), isDirectInit)
                     _curOwnerDef = savedOwner
                     _scopes = &&savedScopes
+                    _closureCaptures = &&savedCaps
                     return res
                 }
                 return NO_IR_ID
@@ -3492,7 +3568,7 @@ pub class IrLowerer : LowerCtx {
             }
         }
 
-        // 2b. Module-scope variable or namespace prefix (`g.method(...)`, `ns.g.method(...)`)
+        // 2b. Module-scope variable, enum option, or function (`g.method(...)`, `module.Level.INFO`, `module.fn`)
         var scOpt = _curScope.get(nm0)
         if scOpt {
             var scb = *scOpt
@@ -3512,6 +3588,39 @@ pub class IrLowerer : LowerCtx {
                     var curExpr = b.fn.emitExpr(IrExpr{tag: IrExprTag.GlobalRef, typeId: lowerType(curTy), globalId: gid})
                     return lowerMemberPathTail(curExpr, curTy, &segs, 1, count)
                 }
+            }
+            if scb.kind == BindingKind.Def && scb.defKind == DefKind.Enum && count == 2 && segs.[1].name() {
+                var eInfo = _db.defs.info(scb.defId)
+                if eInfo {
+                    var eSg = _db.signatures((*eInfo).file) catch ModuleSignatures((*eInfo).file)
+                    var esOpt = eSg.getEnum(scb.defId)
+                    if esOpt {
+                        var optNm = (*segs.[1].name()).interned(_db.names)
+                        for (const opt, _: (*esOpt).options) {
+                            if opt.name == optNm {
+                                var eTy = _db.types.nominal(scb.defId)
+                                return (b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: lowerType(eTy), intVal: opt.value}), eTy)
+                            }
+                        }
+                    }
+                }
+            }
+            if scb.kind == BindingKind.Def && scb.defKind == DefKind.Func && count == 1 && _curOwnerDef == NO_DEF {
+                var fid = enqueueFunc(scb.defId, Vector[TypeId]())
+                var fnTy = fullTy
+                if !isValidCxyType(fnTy) {
+                    var fInfo = _db.defs.info(scb.defId)
+                    if fInfo {
+                        var fSg = _db.signatures((*fInfo).file) catch ModuleSignatures((*fInfo).file)
+                        var fsOpt = fSg.getFunc(scb.defId)
+                        if fsOpt {
+                            var pTys = Vector[TypeId]()
+                            for (const fp, _: (*fsOpt).params) { pTys.push(fp.typeId) }
+                            fnTy = _db.types.funcType(&&pTys, (*fsOpt).retType, (*fsOpt).isThrows, false)
+                        }
+                    }
+                }
+                return (b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, typeId: lowerType(fnTy), funcId: fid}), fnTy)
             }
         }
 
