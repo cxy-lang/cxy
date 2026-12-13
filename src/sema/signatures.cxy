@@ -6,7 +6,7 @@ module signatures
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { TextRange } from "../base/text.cxy"
-import { Name, Sym, Interner, symName, isSym } from "../base/interner.cxy"
+import { Name, Sym, Interner, symName, asSym, isSym } from "../base/interner.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
 import { Hasher64 } from "../base/hash.cxy"
 import { parseIntLiteral, parseCharLiteral, unquoteString } from "../base/strings.cxy"
@@ -22,7 +22,7 @@ import {
     WhileStmt, Expr, CallExpr, StructExpr, PathExpr, PathSegment, SuffixExpr,
     PrefixExpr, CastExpr, TypedExpr, ParenExpr, TernaryExpr, BinaryExpr,
     MemberExpr, TypeinfoExpr,
-    MacroDecl, MacroCallExpr, ArrayExpr, SubstituteExpr
+    MacroDecl, MacroCallExpr, ArrayExpr, SubstituteExpr, SymbolExpr
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans, evalStaticCond } from "./items.cxy"
@@ -392,6 +392,7 @@ pub class TypeResolver[E] {
     - _comptimeInts = HashMap[Name, i64]();
     - _macroModuleScope: ModuleScope = null;
     - _ctHooks: ComptimeTypeHooks = null;
+    - _localSigs: ModuleSignatures = null;
 
     func `init`(
         file: FileId,
@@ -427,6 +428,10 @@ pub class TypeResolver[E] {
 
     func setComptimeHooks(hooks: ComptimeTypeHooks): void {
         _ctHooks = hooks
+    }
+
+    func setLocalSigs(sigs: ModuleSignatures): void {
+        _localSigs = sigs
     }
 
     func setMacroModuleScope(sc: ModuleScope): ModuleScope {
@@ -791,40 +796,13 @@ pub class TypeResolver[E] {
             }
             case SyntaxKind.SubstituteExpr, SyntaxKind.MacroCallExpr => {
                 var e = Expr.of(node.rawTree(), node.rawIndex())
-                if node.kind() == SyntaxKind.MacroCallExpr {
-                    var mc = *e.to[MacroCallExpr]()
-                    if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
-                        var msegs = (*(*mc.callee()).to[PathExpr]()).segments()
-                        if msegs.size() == 1 && msegs.[0].name() && isSym((*msegs.[0].name()).interned(_names), Sym.LambdaOf) {
-                            if mc.args() {
-                                for (const a0, _: (*mc.args()).args()) {
-                                    var fnTy = NO_TYPE
-                                    if a0.kind() == SyntaxKind.TypeinfoExpr {
-                                        var ti = *a0.to[TypeinfoExpr]()
-                                        if ti.typeNode() { fnTy = resolveTypeNode(*ti.typeNode()) }
-                                        else if ti.path() { fnTy = tryResolveExprPathAsType(*ti.path()) }
-                                    } else if TypeNode.canCast(a0.kind()) {
-                                        fnTy = resolveTypeNode(TypeNode.of(a0.rawTree(), a0.rawIndex()))
-                                    } else if a0.kind() == SyntaxKind.PathExpr {
-                                        fnTy = tryResolveExprPathAsType(*a0.to[PathExpr]())
-                                    }
-                                    if fnTy != NO_TYPE && fnTy != _types.tError {
-                                        var fd = _types.get(fnTy)
-                                        if fd.kind == TypeKind.Func {
-                                            var ps = cloneTypeIds(&fd.elems)
-                                            return _types.funcType(&&ps, fd.inner, fd.flag, fd.flag2, false)
-                                        }
-                                        return fnTy
-                                    }
-                                    break
-                                }
-                            }
-                        }
-                    }
-                }
                 if _ctHooks != null {
                     var ev = _ctHooks.evalType(e)
                     if ev { return *ev }
+                }
+                if node.kind() == SyntaxKind.MacroCallExpr {
+                    var mcTy = resolveTypeMacro(*e.to[MacroCallExpr]())
+                    if mcTy { return *mcTy }
                 }
                 if node.kind() == SyntaxKind.SubstituteExpr {
                     var sx = *e.to[SubstituteExpr]()
@@ -844,6 +822,159 @@ pub class TypeResolver[E] {
             ... => return _types.tError
         }
         return _types.tError
+    }
+
+    @private
+    func resolveTypeArgExpr(a: Expr): TypeId {
+        if a.kind() == SyntaxKind.TypeinfoExpr {
+            var ti = *a.to[TypeinfoExpr]()
+            if ti.typeNode() { return resolveTypeNode(*ti.typeNode()) }
+            if ti.path() { return tryResolveExprPathAsType(*ti.path()) }
+        } else if TypeNode.canCast(a.kind()) {
+            return resolveTypeNode(TypeNode.of(a.rawTree(), a.rawIndex()))
+        } else if a.kind() == SyntaxKind.PathExpr {
+            return tryResolveExprPathAsType(*a.to[PathExpr]())
+        }
+        return NO_TYPE
+    }
+
+    @private
+    func extractStaticNameArg(a: Expr): Name? {
+        if a.kind() == SyntaxKind.Literal {
+            var lit = *a.to[Literal]()
+            if lit.token() && (*lit.token()).kind() == SyntaxKind.StringLiteral {
+                var uq = unquoteString((*lit.token()).text())
+                return _names.intern(uq.view())
+            }
+        } else if a.kind() == SyntaxKind.SymbolExpr {
+            var se = *a.to[SymbolExpr]()
+            if se.name() { return (*se.name()).interned(_names) }
+        }
+        return null
+    }
+
+    @private
+    func resolveTypeMacro(mc: MacroCallExpr): TypeId? {
+        if !mc.callee() || (*mc.callee()).kind() != SyntaxKind.PathExpr { return null }
+        var msegs = (*(*mc.callee()).to[PathExpr]()).segments()
+        if msegs.size() != 1 || !msegs.[0].name() { return null }
+        var sym = asSym((*msegs.[0].name()).interned(_names))
+        var args = Vector[Expr]()
+        if mc.args() {
+            for (const a, _: (*mc.args()).args()) { args.push(a) }
+        }
+        switch (sym) {
+            case Sym.LambdaOf => {
+                if !args.empty() {
+                    var fnTy = resolveTypeArgExpr(@copy args.[0])
+                    if fnTy != NO_TYPE && fnTy != _types.tError {
+                        var fd = _types.get(_types.stripRef(fnTy))
+                        if fd.kind == TypeKind.Func {
+                            var ps = cloneTypeIds(&fd.elems)
+                            return _types.funcType(&&ps, fd.inner, fd.flag, fd.flag2, false)
+                        }
+                        return fnTy
+                    }
+                }
+            }
+            case Sym.TupleOf => {
+                if args.size() >= 2 {
+                    var elTy = resolveTypeArgExpr(@copy args.[0])
+                    var nv = evalConstIntExpr(@copy args.[1])
+                    if elTy != NO_TYPE && elTy != _types.tError && nv {
+                        var els = Vector[TypeId]()
+                        var i = 0.u64
+                        while i < *nv {
+                            els.push(elTy)
+                            i += 1
+                        }
+                        return _types.tuple(&&els, *nv == 1)
+                    }
+                }
+            }
+            case Sym.Typeat => {
+                if args.size() >= 2 {
+                    var t = resolveTypeArgExpr(@copy args.[0])
+                    var iv = evalConstIntExpr(@copy args.[1])
+                    if t != NO_TYPE && t != _types.tError && iv {
+                        var td = _types.get(_types.stripRef(t))
+                        if (td.kind == TypeKind.Tuple || td.kind == TypeKind.Union) && *iv < td.elems.size() {
+                            return td.elems.[<i32>(*iv)]
+                        }
+                    }
+                }
+            }
+            case Sym.BaseOf => {
+                if !args.empty() {
+                    var t = resolveTypeArgExpr(@copy args.[0])
+                    if t != NO_TYPE && t != _types.tError {
+                        var td = _types.get(_types.stripRef(t))
+                        if td.kind == TypeKind.TypeVar { return null }
+                        if td.kind == TypeKind.Nominal {
+                            var ownerFile = _env.defFile(td.defId)
+                            var sigsOpt: ModuleSignatures? = (ownerFile == _file && _localSigs != null)
+                                ? _localSigs
+                                : (_env.getSignatures(ownerFile) catch null)
+                            if sigsOpt {
+                                var esOpt = (*sigsOpt).enums.[td.defId]
+                                if esOpt {
+                                    return (*esOpt).baseType != NO_TYPE ? (*esOpt).baseType : _types.tI32
+                                }
+                                var tdOpt = (*sigsOpt).typeDefs.[td.defId]
+                                if tdOpt && (*tdOpt).baseType != NO_TYPE {
+                                    return td.elems.empty()
+                                        ? (*tdOpt).baseType
+                                        : _types.substitute((*tdOpt).baseType, td.defId, &td.elems)
+                                }
+                            }
+                        }
+                        return _types.tVoid
+                    }
+                }
+            }
+            case Sym.Select => {
+                if args.size() >= 2 {
+                    var t = resolveTypeArgExpr(@copy args.[0])
+                    var nmOpt = extractStaticNameArg(@copy args.[1])
+                    if t != NO_TYPE && t != _types.tError && nmOpt {
+                        var td = _types.get(_types.stripRef(t))
+                        if td.kind == TypeKind.Tuple {
+                            var defTy = args.size() >= 3 ? resolveTypeArgExpr(@copy args.[2]) : NO_TYPE
+                            var outElems = Vector[TypeId]()
+                            for (const mTy, _: td.elems) {
+                                var md = _types.get(_types.stripRef(mTy))
+                                var selTy = NO_TYPE
+                                if md.kind == TypeKind.Nominal {
+                                    var ownerFile = _env.defFile(md.defId)
+                                    var mOpt: ScopeBinding? = _env.getMember(ownerFile, md.defId, *nmOpt) catch null
+                                    if mOpt && (*mOpt).defKind == DefKind.TypeAlias {
+                                        var alOpt: TypeId? = null
+                                        if ownerFile == _file {
+                                            var locAl = _localAliases.[(*mOpt).defId]
+                                            if locAl { alOpt = *locAl }
+                                        }
+                                        if !alOpt {
+                                            alOpt = _env.getAliasTarget((*mOpt).file, (*mOpt).defId) catch null
+                                        }
+                                        if alOpt && *alOpt != NO_TYPE {
+                                            selTy = md.elems.empty() ? *alOpt : _types.substitute(*alOpt, md.defId, &md.elems)
+                                        }
+                                    }
+                                }
+                                if selTy == NO_TYPE {
+                                    if defTy != NO_TYPE && defTy != _types.tError { selTy = defTy }
+                                    else { return null }
+                                }
+                                outElems.push(selTy)
+                            }
+                            return _types.tuple(&&outElems, outElems.size() == 1)
+                        }
+                    }
+                }
+            }
+            ... => {}
+        }
+        return null
     }
 
     func resolvePathType(pt: PathType, moduleOnly: bool = false): TypeId {
@@ -1653,6 +1784,7 @@ pub class SignatureBuilder[E] {
         _defines = &&defines
         _out = ModuleSignatures(file)
         _res = TypeResolver[E](file, names, types, scope, env, _out.diags, tree, spans)
+        _res.setLocalSigs(_out)
         for (const entry, _: it.items) {
             var spOpt = spans.getDef(entry.defId)
             if spOpt && !_byAst.[(*spOpt).astIndex] {

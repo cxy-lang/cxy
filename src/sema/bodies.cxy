@@ -2977,6 +2977,11 @@ pub class BodyChecker[E] {
                                     if ty != NO_TYPE { return ty }
                                 }
                             }
+                            var evTy = _comptime.evalTypeExpr(@copy tArg)
+                            if evTy { return *evTy }
+                            if TypeNode.canCast(tArg.kind()) {
+                                return _typeRes.resolveTypeNode(TypeNode.of(tArg.rawTree(), tArg.rawIndex()))
+                            }
                             return _types.tAuto
                         }
                     }
@@ -3014,9 +3019,113 @@ pub class BodyChecker[E] {
                             return _types.pointer(_types.tVoid)
                         }
                     }
-                    case Sym.Unmanaged, Sym.Forcedrop, Sym.Zero, Sym.VarargsDef => {
+                    case Sym.Unmanaged, Sym.Zero, Sym.VarargsDef => {
                         if !args.empty() { return checkExpr(@copy args.[0], expected) }
                         return _types.tVoid
+                    }
+                    case Sym.Forcedrop => {
+                        if !args.empty() {
+                            var a0 = @copy args.[0]
+                            checkExpr(@copy a0, NO_TYPE)
+                            if _speculativeDepth == 0 && !isLvalueExpr(a0) {
+                                _out.diags.error(a0.span(), String("'__forcedrop!' requires an lvalue expression"))
+                            }
+                        }
+                        return _types.tVoid
+                    }
+                    case Sym.MkInteger => {
+                        if !args.empty() { checkExpr(@copy args.[0], NO_TYPE) }
+                        return _types.tI64
+                    }
+                    case Sym.Destructor => {
+                        var ps = Vector[TypeId]()
+                        ps.push(_types.pointer(_types.tVoid))
+                        return _types.funcType(&&ps, _types.tVoid, false, false, true)
+                    }
+                    case Sym.LShift => {
+                        if args.size() >= 2 {
+                            return checkLShiftMacro(&args)
+                        }
+                        if !args.empty() { return checkExpr(@copy args.[0], expected) }
+                        return _types.tError
+                    }
+                    case Sym.MkAstList, Sym.AstListAdd, Sym.MkFieldExpr => {
+                        if _speculativeDepth == 0 {
+                            @unused var _av = _comptime.evalMacroCall(mc)
+                        }
+                        return _types.tVoid
+                    }
+                    case Sym.AstPaste => {
+                        var pv = _comptime.evalMacroCall(mc)
+                        if pv.astExpr {
+                            var hasSnap = !pv.ctSnapshot.empty()
+                            if hasSnap { _cenv.pushSnapshot(&pv.ctSnapshot) }
+                            var pTy = checkExpr(*pv.astExpr, expected)
+                            if hasSnap { _cenv.popFrame() }
+                            return pTy
+                        }
+                        switch (pv.kind) {
+                            case ComptimeKind.Bool => return _types.tBool
+                            case ComptimeKind.Int => return _types.tI64
+                            case ComptimeKind.Float => return _types.tF64
+                            case ComptimeKind.Char => return _types.tChar
+                            case ComptimeKind.Str => return _types.tString
+                            ... => return _types.tAuto
+                        }
+                    }
+                    case Sym.MkStructExpr => {
+                        if args.size() >= 2 {
+                            var sTyOpt = _comptime.evalTypeExpr(@copy args.[0])
+                            var listVal = _comptime.evalExpr(@copy args.[1])
+                            if sTyOpt && listVal.kind == ComptimeKind.AstList {
+                                var sTy = *sTyOpt
+                                var sd = _types.get(_types.stripRef(sTy))
+                                var tdOpt = sd.kind == TypeKind.Nominal ? lookupTypeDefSig(sd.defId) : null
+                                for (const item, _: listVal.elems) {
+                                    if item.kind == ComptimeKind.FieldExpr && item.astExpr {
+                                        var fExp = NO_TYPE
+                                        if tdOpt {
+                                            for (const f, _: (*tdOpt).fields) {
+                                                if f.name == item.strVal {
+                                                    fExp = sd.elems.empty()
+                                                        ? f.typeId
+                                                        : _types.substitute(f.typeId, sd.defId, &sd.elems)
+                                                    break
+                                                }
+                                            }
+                                        }
+                                        var hasSnap = !item.ctSnapshot.empty()
+                                        if hasSnap { _cenv.pushSnapshot(&item.ctSnapshot) }
+                                        checkExpr(*item.astExpr, fExp)
+                                        if hasSnap { _cenv.popFrame() }
+                                    }
+                                }
+                                return sTy
+                            }
+                            if sTyOpt { return *sTyOpt }
+                        }
+                        return _types.tAuto
+                    }
+                    case Sym.MkTupleExpr => {
+                        if !args.empty() {
+                            var listVal = _comptime.evalExpr(@copy args.[0])
+                            if listVal.kind == ComptimeKind.AstList {
+                                var elemTypes = Vector[TypeId]()
+                                for (const item, _: listVal.elems) {
+                                    if item.astExpr {
+                                        var hasSnap = !item.ctSnapshot.empty()
+                                        if hasSnap { _cenv.pushSnapshot(&item.ctSnapshot) }
+                                        var eTy = concretizeLiteral(checkExpr(*item.astExpr, NO_TYPE))
+                                        if hasSnap { _cenv.popFrame() }
+                                        elemTypes.push(eTy)
+                                    } else {
+                                        elemTypes.push(_types.tAuto)
+                                    }
+                                }
+                                return _types.tuple(&&elemTypes, elemTypes.size() == 1)
+                            }
+                        }
+                        return _types.tAuto
                     }
                     case Sym.Assert => {
                         if !args.empty() { checkExpr(@copy args.[0], _types.tBool) }
@@ -3085,8 +3194,11 @@ pub class BodyChecker[E] {
                         tArgs.push(_curTaskRetType != NO_TYPE ? _curTaskRetType : _types.tVoid)
                         return _types.reference(_types.nominal(taskDef, &&tArgs))
                     }
-                    case Sym.Typeat, Sym.BaseOf, Sym.Select, Sym.LambdaOf =>
+                    case Sym.Typeat, Sym.TupleOf, Sym.BaseOf, Sym.Select, Sym.LambdaOf => {
+                        var evTy = _comptime.evalTypeExpr(Expr.of(mc.rawTree(), mc.rawIndex()))
+                        if evTy { return *evTy }
                         return _types.tAuto
+                    }
                     ... => {}
                 }
 
@@ -3143,6 +3255,95 @@ pub class BodyChecker[E] {
             ai += 1
         }
         return _types.tAuto
+    }
+
+    - func isLvalueExpr(e: Expr): bool {
+        switch (e.kind()) {
+            case SyntaxKind.PathExpr, SyntaxKind.MemberExpr, SyntaxKind.IndexExpr => return true
+            case SyntaxKind.PrefixExpr => {
+                var px = *e.to[PrefixExpr]()
+                return !!px.op() && (*px.op()).kind() == SyntaxKind.Mult
+            }
+            case SyntaxKind.ParenExpr => {
+                var p = *e.to[ParenExpr]()
+                return !!p.expr() && isLvalueExpr(*p.expr())
+            }
+            ... => return false
+        }
+    }
+
+    - func unwrapUnmanagedExpr(e: Expr): Expr {
+        if e.kind() == SyntaxKind.MacroCallExpr {
+            var mc = *e.to[MacroCallExpr]()
+            if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+                var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+                if segs.size() == 1 && segs.[0].name() && asSym((*segs.[0].name()).interned(_names)) == Sym.Unmanaged {
+                    if mc.args() {
+                        for (const a0, _: (*mc.args()).args()) {
+                            return a0
+                        }
+                    }
+                }
+            }
+        }
+        return e
+    }
+
+    - func flattenLShiftArgs(e: Expr, out: &Vector[Expr]): void {
+        if e.kind() == SyntaxKind.BinaryExpr {
+            var b = *e.to[BinaryExpr]()
+            if b.op() && (*b.op()).kind() == SyntaxKind.Shl && b.lhs() && b.rhs() {
+                flattenLShiftArgs(*b.lhs(), out)
+                flattenLShiftArgs(*b.rhs(), out)
+                return
+            }
+        }
+        out.push(e)
+    }
+
+    - func checkLShiftMacro(args: &const Vector[Expr]): TypeId {
+        var accTy = unwrapResultIfThrowing(checkExpr(@copy args.[0], NO_TYPE))
+        var rhsList = Vector[Expr]()
+        flattenLShiftArgs(@copy args.[1], &rhsList)
+        var opNm = _names.intern("<<".s)
+        var ri = 0.u64
+        while ri < rhsList.size() {
+            var rhsTy = unwrapResultIfThrowing(checkExpr(@copy rhsList.[<i32>ri], NO_TYPE))
+            var lVal = _types.stripRef(resolveNarrowed(accTy))
+            var rVal = _types.stripRef(resolveNarrowed(rhsTy))
+            if lVal == _types.tError || rVal == _types.tError { return _types.tError }
+            if lVal == _types.tAuto || rVal == _types.tAuto { ri += 1; continue }
+            var ld = _types.get(lVal)
+            if ld.kind == TypeKind.Nominal {
+                var cands = findAllMembersInHierarchy(ld.defId, opNm)
+                if !cands.empty() {
+                    var rArgs = Vector[TypeId]()
+                    rArgs.push(rVal)
+                    var matched = matchOverload(&cands, &ld.elems, &rArgs)
+                    if matched {
+                        var mFs = (*matched).1
+                        var ret = _types.substitute(mFs.retType, ld.defId, &ld.elems)
+                        if !mFs.genericParams.empty() {
+                            var inferred = Vector[TypeId]()
+                            var g = 0.u64
+                            while g < mFs.genericParams.size() { inferred.push(NO_TYPE); g += 1 }
+                            if !(*matched).2.empty() {
+                                unifyTypeVar((*matched).0, (*matched).2.[0], rVal, &inferred)
+                            }
+                            ret = _types.substitute(ret, (*matched).0, &inferred)
+                        }
+                        accTy = ret == _types.tAuto ? lVal : ret
+                    } else {
+                        accTy = lVal
+                    }
+                    ri += 1
+                    continue
+                }
+            }
+            accTy = concretizeLiteral(lVal)
+            ri += 1
+        }
+        return accTy
     }
 
     - func expandAndCheckUserMacro(
@@ -4096,6 +4297,7 @@ pub class BodyChecker[E] {
         var lhsTy = checkExpr(lhsExpr, NO_TYPE)
         var target = _types.stripRef(lhsTy)
         var rhsTy = checkExpr(rhsExpr, isCompound ? NO_TYPE : target)
+        lhsExpr = unwrapUnmanagedExpr(lhsExpr)
 
         // 1. Index assignment on a nominal container (`a.[i] = v` or value-indexed `a.[i] += v`)
         if lhsExpr.kind() == SyntaxKind.IndexExpr {

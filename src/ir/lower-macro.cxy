@@ -23,7 +23,8 @@ import { BodyResult } from "../sema/bodies.cxy"
 import { TypeId, NO_TYPE, TypeKind, cloneTypeIds } from "../sema/types.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
 import {
-    IrExprId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr, IrGlobalVar
+    IrExprId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr, IrStmt, IrStmtTag,
+    IrGlobalVar, BlockLabel
 } from "./ir.cxy"
 import { ComptimeKind } from "../sema/comptime.cxy"
 import { MacroArgBinding, MacroFrame, LowerCtx } from "./lower-ctx.cxy"
@@ -351,6 +352,255 @@ func lowerMkBcMacro(ctx: &LowerCtx, args: &const Vector[Expr], irTy: IrTypeId): 
     return NO_IR_ID
 }
 
+func zeroIrConst(ctx: &LowerCtx, irTy: IrTypeId): IrExprId {
+    var b = ctx.b
+    var td = ctx.mod.types.get(irTy)
+    switch (td.tag) {
+        case IrTypeTag.Pointer, IrTypeTag.Func => return b.nullConst(irTy)
+        case IrTypeTag.Struct, IrTypeTag.UntaggedUnion, IrTypeTag.Array =>
+            return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: irTy})
+        case IrTypeTag.F32, IrTypeTag.F64 => return b.floatConst(0.0, irTy)
+        case IrTypeTag.Bool => return b.boolConst(false)
+        ... => return b.intConst(0, irTy)
+    }
+}
+
+func lowerBitCountMacro(ctx: &LowerCtx, sym: Sym, argExpr: Expr): IrExprId {
+    var b = ctx.b
+    var raw = ctx.lowerExprHook(argExpr, false)
+    var valU64 = b.cast(raw, b.types.tU64)
+    ctx.lastExprCxyType = ctx.db.types.tI32
+    if sym == Sym.Popcount || sym == Sym.Parity {
+        var cNm = sym == Sym.Popcount ? "__builtin_popcountll".s : "__builtin_parityll".s
+        var cArgs = Vector[IrExprId]()
+        cArgs.push(valU64)
+        var a = b.fn.allocArgs(&cArgs)
+        return b.fn.emitExpr(IrExpr{
+            tag: IrExprTag.Call, typeId: b.types.tI32, lhs: NO_IR_ID,
+            strVal: cNm, args: a.0, argsLen: a.1
+        })
+    }
+    // `clz!` / `ctz!`: guard `0` -> `64` (matching Stage 0 and avoiding UB in `__builtin_c{l,t}zll(0)`)
+    var vTmp = b.initTemp(b.types.tU64, valU64)
+    var resTmp = b.fn.freshTemp(b.types.tI32, b.scopeId)
+    b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: resTmp, scopeId: b.scopeId})
+    var isZero = b.cmp(IrBinaryOp.Eq, b.varRef(vTmp, b.types.tU64), b.u64Const(0))
+    var zeroBB = b.fn.addBlock(BlockLabel.IfThen)
+    var nzBB = b.fn.addBlock(BlockLabel.IfElse)
+    var endBB = b.fn.addBlock(BlockLabel.IfEnd)
+    b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: isZero, target: zeroBB, falseTarget: nzBB})
+
+    b.bb = zeroBB
+    b.assignVar(resTmp, b.i32Const(64))
+    b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: endBB})
+
+    b.bb = nzBB
+    var cNm = sym == Sym.Clz ? "__builtin_clzll".s : "__builtin_ctzll".s
+    var cArgs = Vector[IrExprId]()
+    cArgs.push(b.varRef(vTmp, b.types.tU64))
+    var a = b.fn.allocArgs(&cArgs)
+    var cRes = b.fn.emitExpr(IrExpr{
+        tag: IrExprTag.Call, typeId: b.types.tI32, lhs: NO_IR_ID,
+        strVal: cNm, args: a.0, argsLen: a.1
+    })
+    b.assignVar(resTmp, cRes)
+    b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: endBB})
+
+    b.bb = endBB
+    return b.varRef(resTmp, b.types.tI32)
+}
+
+func lowerDestructorMacro(ctx: &LowerCtx, argExpr: Expr): IrExprId {
+    var b = ctx.b
+    var ps = Vector[TypeId]()
+    ps.push(ctx.db.types.pointer(ctx.db.types.tVoid))
+    var fnCxy = ctx.db.types.funcType(&&ps, ctx.db.types.tVoid, false, false, true)
+    var fnPtrIr = ctx.lowerTypeHook(fnCxy)
+    ctx.lastExprCxyType = fnCxy
+
+    var elemTy = ctx.db.types.stripRef(resolveTypeOrExprType(ctx, argExpr))
+    if !ctx.isValidCxyType(elemTy) { return b.nullConst(fnPtrIr) }
+    var elemIr = ctx.lowerTypeHook(elemTy)
+    var ed = ctx.mod.types.get(elemIr)
+    var dtorFn = ed.dtorFunc
+    if dtorFn == NO_IR_ID && ctx.mod.types.isClassHandle(elemIr) && ed.inner != NO_IR_TYPE {
+        dtorFn = ctx.mod.types.get(ed.inner).dtorFunc
+    }
+    if dtorFn != NO_IR_ID {
+        var fRef = b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: dtorFn})
+        return b.cast(fRef, fnPtrIr)
+    }
+    return b.nullConst(fnPtrIr)
+}
+
+func lowerForcedropMacro(ctx: &LowerCtx, argExpr: Expr): IrExprId {
+    var b = ctx.b
+    var val = ctx.lowerExprHook(argExpr, false)
+    if val == NO_IR_ID { return NO_IR_ID }
+    var e = &b.fn.exprs.[<i32>val]
+    if e.tag == IrExprTag.VarRef {
+        b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Drop, varId: e.varId})
+    } else {
+        b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Drop, lhs: val})
+    }
+    return NO_IR_ID
+}
+
+func isEmptyMacroParamExpr(ctx: &LowerCtx, argExpr: Expr): bool {
+    if ctx.macroFrames.empty() || argExpr.kind() != SyntaxKind.MacroCallExpr { return false }
+    var mc = *argExpr.to[MacroCallExpr]()
+    if mc.args() && !(*mc.args()).args().empty() { return false }
+    if !mc.callee() || (*mc.callee()).kind() != SyntaxKind.PathExpr { return false }
+    var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+    if segs.size() != 1 || !segs.[0].name() { return false }
+    var pNm = (*segs.[0].name()).interned(ctx.db.names)
+    var top = ctx.macroFrames.[<i32>(ctx.macroFrames.size() - 1)]
+    for (const bnd, _: top.bindings) {
+        if bnd.name == pNm {
+            return bnd.preboundIr == NO_IR_ID && !bnd.node && bnd.exprs.empty()
+        }
+    }
+    return false
+}
+
+func lowerVarargsDefMacro(ctx: &LowerCtx, args: &const Vector[Expr]): IrExprId {
+    if args.empty() { return NO_IR_ID }
+    if isEmptyMacroParamExpr(ctx, @copy args.[0]) {
+        if args.size() >= 2 { return ctx.lowerExprHook(@copy args.[1], false) }
+        return NO_IR_ID
+    }
+    return ctx.lowerExprHook(@copy args.[0], false)
+}
+
+func lowerLShiftRight(ctx: &LowerCtx, acc: IrExprId, accTy: TypeId, e: Expr): (IrExprId, TypeId) {
+    // Unwrap zero-arg macro parameter references (e.g. `lshift!(os, MSG!)` where `MSG` is `a << b << c`)
+    if !ctx.macroFrames.empty() && e.kind() == SyntaxKind.MacroCallExpr {
+        var mc = *e.to[MacroCallExpr]()
+        if !(mc.args() && !(*mc.args()).args().empty()) &&
+           mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+            var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+            if segs.size() == 1 && segs.[0].name() {
+                var pNm = (*segs.[0].name()).interned(ctx.db.names)
+                var top = @copy ctx.macroFrames.[<i32>(ctx.macroFrames.size() - 1)]
+                for (const bnd, _: top.bindings) {
+                    if bnd.name == pNm && bnd.preboundIr == NO_IR_ID && !bnd.node && !bnd.exprs.empty() {
+                        var innerE = @copy bnd.exprs.[0]
+                        ctx.macroFrames.pop()
+                        var saved = ctx.pushFileCtx(top.callFile, top.callTree, top.callSpans, top.callBody)
+                        var res = lowerLShiftRight(ctx, acc, accTy, innerE)
+                        ctx.popFileCtx(&&saved)
+                        ctx.macroFrames.push(&&top)
+                        return res
+                    }
+                }
+            }
+        }
+    }
+    if e.kind() == SyntaxKind.BinaryExpr {
+        var bin = *e.to[BinaryExpr]()
+        if bin.op() && (*bin.op()).kind() == SyntaxKind.Shl && bin.lhs() && bin.rhs() {
+            var mid = lowerLShiftRight(ctx, acc, accTy, *bin.lhs())
+            return lowerLShiftRight(ctx, mid.0, mid.1, *bin.rhs())
+        }
+    }
+    return ctx.lowerLShiftStepHook(acc, accTy, e)
+}
+
+func lowerLShiftMacro(ctx: &LowerCtx, leftExpr: Expr, rightExpr: Expr): IrExprId {
+    var acc = ctx.lowerExprHook(leftExpr, false)
+    var accTy = ctx.resolveExprCxyType(leftExpr.rawIndex(), ctx.lastExprCxyType)
+    var res = lowerLShiftRight(ctx, acc, accTy, rightExpr)
+    ctx.lastExprCxyType = res.1
+    return res.0
+}
+
+func lowerAstPasteMacro(ctx: &LowerCtx, mc: MacroCallExpr): IrExprId {
+    var b = ctx.b
+    var pv = evalCtExpr(ctx, Expr.of(mc.rawTree(), mc.rawIndex()))
+    if pv.astExpr {
+        var hasSnap = !pv.ctSnapshot.empty()
+        if hasSnap { ctx.ctEnv.pushSnapshot(&pv.ctSnapshot) }
+        var res = ctx.lowerExprHook(*pv.astExpr, false)
+        if hasSnap { ctx.ctEnv.popFrame() }
+        return res
+    }
+    switch (pv.kind) {
+        case ComptimeKind.Bool => { ctx.lastExprCxyType = ctx.db.types.tBool; return b.boolConst(pv.boolVal) }
+        case ComptimeKind.Int => { ctx.lastExprCxyType = ctx.db.types.tI64; return b.i64Const(pv.intVal) }
+        case ComptimeKind.Float => { ctx.lastExprCxyType = ctx.db.types.tF64; return b.floatConst(pv.floatVal, b.types.tF64) }
+        case ComptimeKind.Char => { ctx.lastExprCxyType = ctx.db.types.tChar; return b.charConst(pv.intVal, b.types.tChar) }
+        case ComptimeKind.Str => { ctx.lastExprCxyType = ctx.db.types.tString; return b.strConst(ctx.db.names.lookup(pv.strVal)) }
+        ... => return NO_IR_ID
+    }
+}
+
+func lowerMkStructExprMacro(ctx: &LowerCtx, typeArg: Expr, listArg: Expr): IrExprId {
+    var b = ctx.b
+    var sTy = ctx.db.types.stripRef(resolveTypeOrExprType(ctx, typeArg))
+    if !ctx.isValidCxyType(sTy) { return NO_IR_ID }
+    var sIr = ctx.lowerTypeHook(sTy)
+    var listVal = evalCtExpr(ctx, listArg)
+    var sd = ctx.db.types.get(sTy)
+    var fieldVals = Vector[IrExprId]()
+    if sd.kind == TypeKind.Nominal {
+        var infoOpt = ctx.db.defs.info(sd.defId)
+        var tdOpt = infoOpt
+            ? (ctx.db.signatures((*infoOpt).file) catch ModuleSignatures((*infoOpt).file)).getTypeDef(sd.defId)
+            : null
+        if tdOpt {
+            for (const f, _: (*tdOpt).fields) {
+                var fTy = sd.elems.empty() ? f.typeId : ctx.db.types.substitute(f.typeId, sd.defId, &sd.elems)
+                var fIr = ctx.lowerTypeHook(fTy)
+                var matched = false
+                if listVal.kind == ComptimeKind.AstList {
+                    for (const item, _: listVal.elems) {
+                        if item.kind == ComptimeKind.FieldExpr && item.strVal == f.name && item.astExpr {
+                            var hasSnap = !item.ctSnapshot.empty()
+                            if hasSnap { ctx.ctEnv.pushSnapshot(&item.ctSnapshot) }
+                            var v = ctx.lowerExprHook(*item.astExpr, true)
+                            var vTy = ctx.resolveExprCxyType((*item.astExpr).rawIndex(), ctx.lastExprCxyType)
+                            if hasSnap { ctx.ctEnv.popFrame() }
+                            fieldVals.push(ctx.wrapForExpectedHook(v, vTy, fTy, false))
+                            matched = true
+                            break
+                        }
+                    }
+                }
+                if !matched {
+                    fieldVals.push(zeroIrConst(ctx, fIr))
+                }
+            }
+        }
+    }
+    ctx.lastExprCxyType = sTy
+    return b.structConst(sIr, &&fieldVals)
+}
+
+func lowerMkTupleExprMacro(ctx: &LowerCtx, listArg: Expr): IrExprId {
+    var b = ctx.b
+    var listVal = evalCtExpr(ctx, listArg)
+    var elemVals = Vector[IrExprId]()
+    var elemCxyTypes = Vector[TypeId]()
+    if listVal.kind == ComptimeKind.AstList {
+        for (const item, _: listVal.elems) {
+            if item.astExpr {
+                var hasSnap = !item.ctSnapshot.empty()
+                if hasSnap { ctx.ctEnv.pushSnapshot(&item.ctSnapshot) }
+                var v = ctx.lowerExprHook(*item.astExpr, true)
+                var vTy = ctx.resolveExprCxyType((*item.astExpr).rawIndex(), ctx.lastExprCxyType)
+                if hasSnap { ctx.ctEnv.popFrame() }
+                if !ctx.isValidCxyType(vTy) { vTy = ctx.db.types.tI32 }
+                elemVals.push(v)
+                elemCxyTypes.push(vTy)
+            }
+        }
+    }
+    var tupCxy = ctx.db.types.tuple(&&elemCxyTypes, elemCxyTypes.size() == 1)
+    var tupIr = ctx.lowerTypeHook(tupCxy)
+    ctx.lastExprCxyType = tupCxy
+    return b.structConst(tupIr, &&elemVals)
+}
+
 // ---- AST-level lazy user macro frames & expansion
 
 func lookupMacroArgBinding(ctx: &LowerCtx, mNm: Name): IrExprId? {
@@ -450,7 +700,13 @@ pub func expandUserMacroWithBindings(
         if bSt.kind() == SyntaxKind.ExprStmt {
             beOpt = (*bSt.to[ExprStmt]()).expr()
         } else if bSt.kind() == SyntaxKind.BlockStmt {
-            bsOpt = bSt.to[BlockStmt]()
+            var blk = *bSt.to[BlockStmt]()
+            var stmts = blk.stmts()
+            if stmts.size() == 1 && stmts.[0].kind() == SyntaxKind.ExprStmt {
+                beOpt = (*stmts.[0].to[ExprStmt]()).expr()
+            } else {
+                bsOpt = blk
+            }
         }
     }
     if !beOpt && !bsOpt { return null }
@@ -643,7 +899,39 @@ pub func lowerMacroCallByName(
             return b.nullConst(irTy)
         }
         case Sym.CurrentTask => return lowerCurrentTaskMacro(ctx)
-        case Sym.HasMember, Sym.IsBaseOf => {
+        case Sym.Unchecked => {
+            if args.size() >= 2 {
+                var val = ctx.lowerExprHook(@copy args.[0], false)
+                var dstTy = resolveTypeOrExprType(ctx, @copy args.[1])
+                var dstIr = ctx.isValidCxyType(dstTy) ? ctx.lowerTypeHook(dstTy) : irTy
+                if ctx.isValidCxyType(dstTy) { ctx.lastExprCxyType = dstTy }
+                return b.cast(val, dstIr)
+            }
+        }
+        case Sym.Unmanaged => {
+            if !args.empty() { return ctx.lowerExprHook(@copy args.[0], true) }
+        }
+        case Sym.Forcedrop => {
+            if !args.empty() { return lowerForcedropMacro(ctx, @copy args.[0]) }
+        }
+        case Sym.VarargsDef => return lowerVarargsDefMacro(ctx, args)
+        case Sym.Destructor => {
+            if !args.empty() { return lowerDestructorMacro(ctx, @copy args.[0]) }
+        }
+        case Sym.LShift => {
+            if args.size() >= 2 { return lowerLShiftMacro(ctx, @copy args.[0], @copy args.[1]) }
+            if !args.empty() { return ctx.lowerExprHook(@copy args.[0], false) }
+        }
+        case Sym.Clz, Sym.Ctz, Sym.Popcount, Sym.Parity => {
+            if !args.empty() { return lowerBitCountMacro(ctx, asSym(mNm), @copy args.[0]) }
+        }
+        case Sym.MkStructExpr => {
+            if args.size() >= 2 { return lowerMkStructExprMacro(ctx, @copy args.[0], @copy args.[1]) }
+        }
+        case Sym.MkTupleExpr => {
+            if !args.empty() { return lowerMkTupleExprMacro(ctx, @copy args.[0]) }
+        }
+        case Sym.HasMember, Sym.HasType, Sym.IsBaseOf, Sym.MemberOf => {
             // Fallback when evaluated directly in a runtime expression
             return b.boolConst(false)
         }
@@ -707,9 +995,9 @@ pub func lowerMacroCall(ctx: &LowerCtx, mc: MacroCallExpr, ty: TypeId, irTy: IrT
         }
     }
 
-    // Comptime bool/int intrinsics (`has_member!`, `is_base_of!`, `indexof!`)
+    // Comptime bool/int/str/bit/hash/AST-builder intrinsics
     switch (asSym(mNm)) {
-        case Sym.HasMember, Sym.IsBaseOf, Sym.Indexof => {
+        case Sym.HasMember, Sym.HasType, Sym.IsBaseOf, Sym.MemberOf, Sym.Indexof => {
             var cv = evalCtExpr(ctx, Expr.of(mc.rawTree(), mc.rawIndex()))
             if cv.kind == ComptimeKind.Bool {
                 ctx.lastExprCxyType = ctx.db.types.tBool
@@ -720,6 +1008,39 @@ pub func lowerMacroCall(ctx: &LowerCtx, mc: MacroCallExpr, ty: TypeId, irTy: IrT
                 return ctx.b.i64Const(cv.intVal)
             }
         }
+        case Sym.Clz, Sym.Ctz, Sym.Popcount, Sym.Parity => {
+            var cv = evalCtExpr(ctx, Expr.of(mc.rawTree(), mc.rawIndex()))
+            if cv.kind == ComptimeKind.Int {
+                ctx.lastExprCxyType = ctx.db.types.tI32
+                return ctx.b.i32Const(<i32>cv.intVal)
+            }
+        }
+        case Sym.Hash => {
+            var cv = evalCtExpr(ctx, Expr.of(mc.rawTree(), mc.rawIndex()))
+            if cv.kind == ComptimeKind.Int {
+                ctx.lastExprCxyType = ctx.db.types.tU64
+                return ctx.b.u64Const(<u64>cv.intVal)
+            }
+        }
+        case Sym.MkInteger => {
+            var cv = evalCtExpr(ctx, Expr.of(mc.rawTree(), mc.rawIndex()))
+            if cv.kind == ComptimeKind.Int {
+                ctx.lastExprCxyType = ctx.db.types.tI64
+                return ctx.b.i64Const(cv.intVal)
+            }
+        }
+        case Sym.MkStr => {
+            var cv = evalCtExpr(ctx, Expr.of(mc.rawTree(), mc.rawIndex()))
+            if cv.kind == ComptimeKind.Str {
+                ctx.lastExprCxyType = ctx.db.types.tString
+                return ctx.b.strConst(ctx.db.names.lookup(cv.strVal))
+            }
+        }
+        case Sym.MkAstList, Sym.AstListAdd, Sym.MkFieldExpr => {
+            @unused var _cv = evalCtExpr(ctx, Expr.of(mc.rawTree(), mc.rawIndex()))
+            return NO_IR_ID
+        }
+        case Sym.AstPaste => return lowerAstPasteMacro(ctx, mc)
         ... => {}
     }
 

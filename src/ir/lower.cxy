@@ -104,6 +104,88 @@ pub class IrLowerer : LowerCtx {
     func lowerTypeHook(ty: TypeId): IrTypeId => lowerType(ty)
     func wrapForExpectedHook(val: IrExprId, srcTy: TypeId, dstTy: TypeId, isRefSlot: bool): IrExprId =>
         wrapForExpected(val, srcTy, dstTy, isRefSlot)
+    func lowerLShiftStepHook(lhsVal: IrExprId, lhsTy: TypeId, rhsExpr: Expr): (IrExprId, TypeId) {
+        var rVal = lowerExpr(rhsExpr)
+        var rTy = resolveExprCxyType(rhsExpr.rawIndex(), lastExprCxyType)
+        var lTy = lhsTy
+        var lStrip = db.types.get(db.types.stripRef(lTy))
+        if lStrip.kind == TypeKind.Result {
+            lTy = lStrip.inner
+            lStrip = db.types.get(db.types.stripRef(lTy))
+        }
+        if db.types.get(db.types.stripRef(rTy)).kind == TypeKind.Result {
+            rTy = db.types.get(db.types.stripRef(rTy)).inner
+        }
+        if lStrip.kind == TypeKind.Nominal {
+            var opDef = findMethodOnDef(lStrip.defId, symName(Sym.RawOpLShift))
+            if opDef != NO_DEF {
+                var opInfo = db.defs.info(opDef)
+                if opInfo {
+                    var sg = db.signatures((*opInfo).file) catch ModuleSignatures((*opInfo).file)
+                    var tdMatch = sg.getTypeDef(lStrip.defId)
+                    if tdMatch && isValidCxyType(rTy) {
+                        var rBase = db.types.stripRef(rTy)
+                        for (const md, _: (*tdMatch).methods) {
+                            var mi = db.defs.info(md)
+                            if !mi || (*mi).name != symName(Sym.RawOpLShift) { continue }
+                            var fsM = sg.getFunc(md)
+                            if fsM && (*fsM).params.size() == 1 &&
+                               db.types.stripRef((*fsM).params.[0].typeId) == rBase {
+                                opDef = md
+                                opInfo = mi
+                                break
+                            }
+                        }
+                    }
+                    var fnTypeArgs = Vector[TypeId]()
+                    var fsOpt = sg.getFunc(opDef)
+                    if fsOpt && (*fsOpt).genericParams.size() == 1 && isValidCxyType(rTy) {
+                        fnTypeArgs.push(db.types.stripRef(rTy))
+                    }
+                    var ownerDef0 = (*opInfo).parent != NO_DEF ? (*opInfo).parent : lStrip.defId
+                    var combinedArgs = resolveOwnerTypeArgs(lTy, ownerDef0)
+                    for (const fa, _: fnTypeArgs) { combinedArgs.push(fa) }
+                    var mIr = enqueueFunc(opDef, &&combinedArgs)
+                    var lRecv = ensureMethodReceiver(lhsVal, lTy)
+                    var callRetTy = lTy
+                    var callRetIr = lowerType(lTy)
+                    if fsOpt && !(*fsOpt).params.empty() {
+                        var p0Ty = (*fsOpt).params.[0].typeId
+                        if lStrip.defId != NO_DEF && !lStrip.elems.empty() {
+                            p0Ty = db.types.substitute(p0Ty, lStrip.defId, &lStrip.elems)
+                        }
+                        if !fnTypeArgs.empty() {
+                            p0Ty = db.types.substitute(p0Ty, opDef, &fnTypeArgs)
+                        }
+                        rVal = wrapForExpected(rVal, rTy, p0Ty, db.types.get(p0Ty).kind == TypeKind.Reference)
+                        var rt = (*fsOpt).retType
+                        if lStrip.defId != NO_DEF && !lStrip.elems.empty() {
+                            rt = db.types.substitute(rt, lStrip.defId, &lStrip.elems)
+                        }
+                        if !fnTypeArgs.empty() {
+                            rt = db.types.substitute(rt, opDef, &fnTypeArgs)
+                        }
+                        if isValidCxyType(rt) {
+                            callRetTy = rt
+                            callRetIr = lowerType(rt)
+                        }
+                    }
+                    var callArgs = Vector[IrExprId]()
+                    callArgs.push(lRecv)
+                    callArgs.push(rVal)
+                    var fnRef = b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: mIr})
+                    var cA = b.fn.allocArgs(&callArgs)
+                    var cRes = b.fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: callRetIr, lhs: fnRef, args: cA.0, argsLen: cA.1})
+                    lastExprCxyType = callRetTy
+                    return (cRes, callRetTy)
+                }
+            }
+        }
+        var resIr = b.exprType(lhsVal)
+        var shlVal = b.binary(IrBinaryOp.Shl, lhsVal, rVal, resIr)
+        lastExprCxyType = lTy
+        return (shlVal, lTy)
+    }
     func enqueueFuncHook(defId: DefId, typeArgs: Vector[TypeId], overrideName: strview): IrFuncId =>
         enqueueFunc(defId, &&typeArgs, overrideName)
     func enqueueVariadicFuncHook(
@@ -4244,6 +4326,17 @@ pub class IrLowerer : LowerCtx {
 
         // 2b. Module-scope variable, enum option, or function (`g.method(...)`, `module.Level.INFO`, `module.fn`)
         var scOpt = curScope.get(nm0)
+        if !scOpt && !macroFrames.empty() {
+            var fi = macroFrames.size()
+            while !scOpt && fi > 0 {
+                fi -= 1
+                var callFile = macroFrames.[<i32>fi].callFile
+                if callFile != NO_FILE && callFile != curFile {
+                    var callScOpt: ModuleScope? = db.scope(callFile) catch null
+                    if callScOpt { scOpt = (*callScOpt).get(nm0) }
+                }
+            }
+        }
         if scOpt {
             var scb = *scOpt
             if scb.kind == BindingKind.Def && scb.defKind == DefKind.Var {
@@ -5631,6 +5724,21 @@ pub class IrLowerer : LowerCtx {
         var lExpr = *ax.lhs()
         var rExpr = *ax.rhs()
         var opK = (*ax.op()).kind()
+        var isUnmanaged = false
+        if lExpr.kind() == SyntaxKind.MacroCallExpr {
+            var mc = *lExpr.to[MacroCallExpr]()
+            if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+                var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+                if segs.size() == 1 && segs.[0].name() &&
+                   (*segs.[0].name()).interned(db.names) == symName(Sym.Unmanaged) && mc.args() {
+                    for (const a0, _: (*mc.args()).args()) {
+                        lExpr = a0
+                        isUnmanaged = true
+                        break
+                    }
+                }
+            }
+        }
         var opAssignDef = curBody.resolutionOf(ax.rawIndex())
         if opAssignDef {
             var opInfo = db.defs.info(*opAssignDef)
@@ -5671,7 +5779,7 @@ pub class IrLowerer : LowerCtx {
         } else {
             rhs = wrapForExpected(rhs, rCxyTy, lCxyTy, false)
         }
-        b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: rhs})
+        b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: rhs, isUnmanaged: isUnmanaged})
         return isStmt ? NO_IR_ID : lhs
     }
 

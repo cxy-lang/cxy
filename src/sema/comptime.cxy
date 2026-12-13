@@ -49,6 +49,8 @@ pub enum ComptimeKind : u8 {
     AttrArgs,
     VarRef,
     ParamPack,
+    AstList,
+    FieldExpr,
     Error
 }
 
@@ -97,6 +99,8 @@ pub class ComptimeVal {
     attrArgs = Vector[Name]();
     attrNamedArgs = Vector[(Name, Name, bool)]();
     packVars = Vector[(u32, TypeId)]();
+    astExpr: Expr? = null;
+    ctSnapshot = Vector[(Name, ComptimeVal)]();
 
     func `init`(kind: ComptimeKind = ComptimeKind.Void) {
         this.kind = kind
@@ -231,11 +235,92 @@ pub class ComptimeVal {
             case ComptimeKind.Float => return floatVal != 0.0
             case ComptimeKind.Str, ComptimeKind.Ident => return strVal != 0
             case ComptimeKind.Type => return typeVal != NO_TYPE
-            case ComptimeKind.Tuple, ComptimeKind.Array => return !elems.empty()
-            case ComptimeKind.MemberMeta, ComptimeKind.AttrMap, ComptimeKind.VarRef, ComptimeKind.ParamPack => return true
+            case ComptimeKind.Tuple, ComptimeKind.Array, ComptimeKind.AstList => return !elems.empty()
+            case ComptimeKind.MemberMeta, ComptimeKind.AttrMap, ComptimeKind.VarRef,
+                 ComptimeKind.ParamPack, ComptimeKind.FieldExpr => return true
             ... => return false
         }
         return false
+    }
+}
+
+pub func ctClz64(v: u64): i64 {
+    if v == 0 { return 64 }
+    var n = 0.i64
+    var x = v
+    while (x & 0x8000000000000000.u64) == 0 {
+        n += 1
+        x = x << 1
+    }
+    return n
+}
+
+pub func ctCtz64(v: u64): i64 {
+    if v == 0 { return 64 }
+    var n = 0.i64
+    var x = v
+    while (x & 1.u64) == 0 {
+        n += 1
+        x = x >> 1
+    }
+    return n
+}
+
+pub func ctPopcount64(v: u64): i64 {
+    var n = 0.i64
+    var x = v
+    while x != 0 {
+        n += <i64>(x & 1.u64)
+        x = x >> 1
+    }
+    return n
+}
+
+pub func fnvHashU8(h: u32, x: u8): u32 => (h ^ <u32>x) * 0x01000193.u32
+pub func fnvHashU32(h: u32, x: u32): u32 {
+    var r = fnvHashU8(h, <u8>(x & 0xFF.u32))
+    r = fnvHashU8(r, <u8>((x >> 8) & 0xFF.u32))
+    r = fnvHashU8(r, <u8>((x >> 16) & 0xFF.u32))
+    return fnvHashU8(r, <u8>((x >> 24) & 0xFF.u32))
+}
+pub func fnvHashU64(h: u32, x: u64): u32 {
+    var r = fnvHashU32(h, <u32>(x & 0xFFFFFFFF.u64))
+    return fnvHashU32(r, <u32>(x >> 32))
+}
+pub func fnvHashStr(h: u32, s: strview): u32 {
+    var r = h
+    var i = 0.u64
+    while i < s.size() {
+        r = fnvHashU8(r, <u8>s.[i])
+        i += 1
+    }
+    return r
+}
+
+func evalComptimeHash(v: &const ComptimeVal, names: Interner): u64? {
+    var h = 0x811c9dc5.u32
+    switch (v.kind) {
+        case ComptimeKind.Bool => return <u64>fnvHashU8(h, v.boolVal ? 1.u8 : 0.u8)
+        case ComptimeKind.Char => return <u64>fnvHashU32(h, <u32>v.intVal)
+        case ComptimeKind.Int => {
+            var lo = <u64>v.intVal
+            var hi = v.intVal < 0 ? 0xFFFFFFFFFFFFFFFF.u64 : 0.u64
+            return <u64>fnvHashU64(fnvHashU64(h, lo), hi)
+        }
+        case ComptimeKind.Int128, ComptimeKind.UInt128 => {
+            var lo = <u64>v.u128Val
+            var hi = <u64>(v.u128Val >> 64)
+            return <u64>fnvHashU64(fnvHashU64(h, lo), hi)
+        }
+        case ComptimeKind.Float => {
+            var fv = v.floatVal
+            var bits: u64 = *(ptrof fv !: ^u64)
+            return <u64>fnvHashU64(h, bits)
+        }
+        case ComptimeKind.Str, ComptimeKind.Ident => {
+            return <u64>fnvHashStr(h, names.lookup(v.strVal))
+        }
+        ... => return null
     }
 }
 
@@ -297,6 +382,25 @@ pub class ComptimeEnv {
 
     const func isDefined(name: Name): bool {
         return !!get(name)
+    }
+
+    const func snapshotLocals(): Vector[(Name, ComptimeVal)] {
+        var out = Vector[(Name, ComptimeVal)]()
+        for (const frame, _: _frames) {
+            for (const k, v: frame) {
+                if v.kind != ComptimeKind.AstList {
+                    out.push((k, @copy v))
+                }
+            }
+        }
+        return &&out
+    }
+
+    func pushSnapshot(snap: &const Vector[(Name, ComptimeVal)]): void {
+        pushFrame()
+        for (const entry, _: snap) {
+            setLocal(entry.0, @copy entry.1)
+        }
     }
 }
 
@@ -1762,6 +1866,278 @@ pub class ComptimeEvaluator[E] {
                 }
                 return ComptimeVal.makeError()
             }
+            case Sym.MkStr => {
+                if !args.empty() {
+                    var sv = evalExpr(@copy args.[0])
+                    if sv.kind == ComptimeKind.Str || sv.kind == ComptimeKind.Ident {
+                        return ComptimeVal.makeStr(sv.strVal)
+                    }
+                    if sv.kind == ComptimeKind.Int {
+                        var txt = f"{sv.intVal}"
+                        return ComptimeVal.makeStr(_names.intern(txt.view()))
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.MkInteger => {
+                if !args.empty() {
+                    var iv = evalExpr(@copy args.[0])
+                    if iv.kind == ComptimeKind.Int || iv.kind == ComptimeKind.Char {
+                        return ComptimeVal.makeInt(iv.intVal)
+                    }
+                    if iv.kind == ComptimeKind.Bool {
+                        return ComptimeVal.makeInt(iv.boolVal ? 1 : 0)
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.Clz => {
+                if !args.empty() {
+                    var iv = evalExpr(@copy args.[0])
+                    if iv.kind == ComptimeKind.Int { return ComptimeVal.makeInt(ctClz64(<u64>iv.intVal)) }
+                    if iv.kind == ComptimeKind.Int128 || iv.kind == ComptimeKind.UInt128 {
+                        return ComptimeVal.makeInt(ctClz64(<u64>iv.u128Val))
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.Ctz => {
+                if !args.empty() {
+                    var iv = evalExpr(@copy args.[0])
+                    if iv.kind == ComptimeKind.Int { return ComptimeVal.makeInt(ctCtz64(<u64>iv.intVal)) }
+                    if iv.kind == ComptimeKind.Int128 || iv.kind == ComptimeKind.UInt128 {
+                        return ComptimeVal.makeInt(ctCtz64(<u64>iv.u128Val))
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.Popcount => {
+                if !args.empty() {
+                    var iv = evalExpr(@copy args.[0])
+                    if iv.kind == ComptimeKind.Int { return ComptimeVal.makeInt(ctPopcount64(<u64>iv.intVal)) }
+                    if iv.kind == ComptimeKind.Int128 || iv.kind == ComptimeKind.UInt128 {
+                        return ComptimeVal.makeInt(ctPopcount64(<u64>iv.u128Val))
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.Parity => {
+                if !args.empty() {
+                    var iv = evalExpr(@copy args.[0])
+                    if iv.kind == ComptimeKind.Int { return ComptimeVal.makeInt(ctPopcount64(<u64>iv.intVal) & 1) }
+                    if iv.kind == ComptimeKind.Int128 || iv.kind == ComptimeKind.UInt128 {
+                        return ComptimeVal.makeInt(ctPopcount64(<u64>iv.u128Val) & 1)
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.Hash => {
+                if !args.empty() {
+                    var hv = evalExpr(@copy args.[0])
+                    var code = evalComptimeHash(&hv, _names)
+                    if code { return ComptimeVal.makeInt(<i64>*code) }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.MemberOf => {
+                if args.size() >= 2 {
+                    var lv = evalExpr(@copy args.[0])
+                    var rv = evalExpr(@copy args.[1])
+                    if lv.kind == ComptimeKind.Type && rv.kind == ComptimeKind.Type {
+                        var lt = _types.stripRef(lv.typeVal)
+                        var rt = _types.stripRef(rv.typeVal)
+                        var ld = _types.get(lt)
+                        var rd = _types.get(rt)
+                        if ld.kind == TypeKind.TypeVar || rd.kind == TypeKind.TypeVar {
+                            return ComptimeVal.makeError()
+                        }
+                        if rd.kind == TypeKind.Union || rd.kind == TypeKind.Tuple {
+                            for (const el, _: rd.elems) {
+                                if sameType(_types.stripRef(el), lt) {
+                                    return ComptimeVal.makeBool(true)
+                                }
+                            }
+                            return ComptimeVal.makeBool(false)
+                        }
+                        return ComptimeVal.makeBool(false)
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.BaseOf => {
+                if !args.empty() {
+                    var tv = evalExpr(@copy args.[0])
+                    if tv.kind == ComptimeKind.Type {
+                        var tBase = _types.stripRef(tv.typeVal)
+                        var td = _types.get(tBase)
+                        if td.kind == TypeKind.TypeVar { return ComptimeVal.makeError() }
+                        if td.kind == TypeKind.Nominal {
+                            var inf = _defs.info(td.defId)
+                            if inf && (*inf).kind == DefKind.Enum {
+                                var esOpt = lookupEnumSig(td.defId)
+                                if esOpt && (*esOpt).baseType != NO_TYPE {
+                                    return ComptimeVal.makeType((*esOpt).baseType)
+                                }
+                                return ComptimeVal.makeType(_types.tI32)
+                            }
+                            var sigOpt = lookupTypeDefSig(td.defId)
+                            if sigOpt && (*sigOpt).baseType != NO_TYPE {
+                                var bTy = td.elems.empty()
+                                    ? (*sigOpt).baseType
+                                    : _types.substitute((*sigOpt).baseType, td.defId, &td.elems)
+                                return ComptimeVal.makeType(bTy)
+                            }
+                        }
+                        return ComptimeVal.makeType(_types.tVoid)
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.TupleOf => {
+                if args.size() >= 2 {
+                    var tv = evalExpr(@copy args.[0])
+                    var nv = evalExpr(@copy args.[1])
+                    if tv.kind == ComptimeKind.Type && nv.kind == ComptimeKind.Int && nv.intVal >= 0 {
+                        var elTy = tv.typeVal
+                        var els = Vector[TypeId]()
+                        var i = 0.i64
+                        while i < nv.intVal {
+                            els.push(elTy)
+                            i += 1
+                        }
+                        return ComptimeVal.makeType(_types.tuple(&&els, nv.intVal == 1))
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.Select => {
+                if args.size() >= 2 {
+                    var tv = evalExpr(@copy args.[0])
+                    var nv = evalExpr(@copy args.[1])
+                    if tv.kind == ComptimeKind.Type && (nv.kind == ComptimeKind.Str || nv.kind == ComptimeKind.Ident) {
+                        var td = _types.get(_types.stripRef(tv.typeVal))
+                        if td.kind == TypeKind.TypeVar { return ComptimeVal.makeError() }
+                        if td.kind == TypeKind.Tuple {
+                            var defTy = NO_TYPE
+                            if args.size() >= 3 {
+                                var dv = evalExpr(@copy args.[2])
+                                if dv.kind == ComptimeKind.Type { defTy = dv.typeVal }
+                            }
+                            var outElems = Vector[TypeId]()
+                            for (const mTy, _: td.elems) {
+                                var md = _types.get(_types.stripRef(mTy))
+                                var selTy = NO_TYPE
+                                if md.kind == TypeKind.Nominal {
+                                    var mOpt: ScopeBinding? = _env.getMember(_env.defFile(md.defId), md.defId, nv.strVal) catch null
+                                    if mOpt && (*mOpt).defKind == DefKind.TypeAlias {
+                                        var alOpt: TypeId? = _env.getAliasTarget((*mOpt).file, (*mOpt).defId) catch null
+                                        if alOpt && *alOpt != NO_TYPE {
+                                            selTy = md.elems.empty() ? *alOpt : _types.substitute(*alOpt, md.defId, &md.elems)
+                                        }
+                                    }
+                                }
+                                if selTy == NO_TYPE {
+                                    if defTy != NO_TYPE {
+                                        selTy = defTy
+                                    } else {
+                                        var mFmt = _types.format(mTy, _names, _defs)
+                                        _diags.error(
+                                            mc.span(),
+                                            f"tuple member '{mFmt}' does not have a type alias named '{_names.lookup(nv.strVal)}'"
+                                        )
+                                        return ComptimeVal.makeError()
+                                    }
+                                }
+                                outElems.push(selTy)
+                            }
+                            return ComptimeVal.makeType(_types.tuple(&&outElems, outElems.size() == 1))
+                        }
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.LambdaOf => {
+                if !args.empty() {
+                    var tv = evalExpr(@copy args.[0])
+                    if tv.kind == ComptimeKind.Type {
+                        var fd = _types.get(_types.stripRef(tv.typeVal))
+                        if fd.kind == TypeKind.Func {
+                            var ps = cloneTypeIds(&fd.elems)
+                            return ComptimeVal.makeType(_types.funcType(&&ps, fd.inner, fd.flag, fd.flag2, false))
+                        }
+                        return ComptimeVal.makeType(tv.typeVal)
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.MkAstList => return ComptimeVal(ComptimeKind.AstList)
+            case Sym.MkFieldExpr => {
+                if args.size() >= 2 {
+                    var nv = evalExpr(@copy args.[0])
+                    var fNm = (nv.kind == ComptimeKind.Str || nv.kind == ComptimeKind.Ident)
+                        ? nv.strVal
+                        : _names.intern(args.[0].text())
+                    var fv = ComptimeVal(ComptimeKind.FieldExpr)
+                    fv.strVal = fNm
+                    fv.astExpr = @copy args.[1]
+                    fv.ctSnapshot = _cenv.snapshotLocals()
+                    return &&fv
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.AstListAdd => {
+                if args.size() >= 2 && args.[0].kind() == SyntaxKind.PathExpr {
+                    var lSegs = (*args.[0].to[PathExpr]()).segments()
+                    if lSegs.size() == 1 && lSegs.[0].name() {
+                        var lNm = (*lSegs.[0].name()).interned(_names)
+                        var listOpt = _cenv.get(lNm)
+                        if listOpt && (*listOpt).kind == ComptimeKind.AstList {
+                            var itemArg = @copy args.[1]
+                            var itemVal = evalExpr(@copy itemArg)
+                            if itemVal.kind != ComptimeKind.FieldExpr {
+                                itemVal = ComptimeVal(ComptimeKind.Void)
+                                itemVal.astExpr = &&itemArg
+                                itemVal.ctSnapshot = _cenv.snapshotLocals()
+                            }
+                            (*listOpt).elems.push(&&itemVal)
+                            return ComptimeVal.makeVoid()
+                        }
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.AstPaste => {
+                if !args.empty() && args.[0].kind() == SyntaxKind.PathExpr {
+                    var pSegs = (*args.[0].to[PathExpr]()).segments()
+                    if pSegs.size() == 1 && pSegs.[0].name() {
+                        var pNm = (*pSegs.[0].name()).interned(_names)
+                        var vOpt = _cenv.get(pNm)
+                        if vOpt { return *vOpt }
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.MkStructExpr => {
+                if args.size() >= 2 {
+                    var tv = evalExpr(@copy args.[0])
+                    if tv.kind == ComptimeKind.Type {
+                        return ComptimeVal.makeType(tv.typeVal)
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.MkTupleExpr => {
+                if !args.empty() && args.[0].kind() == SyntaxKind.PathExpr {
+                    var pSegs = (*args.[0].to[PathExpr]()).segments()
+                    if pSegs.size() == 1 && pSegs.[0].name() {
+                        var vOpt = _cenv.get((*pSegs.[0].name()).interned(_names))
+                        if vOpt && (*vOpt).kind == ComptimeKind.AstList {
+                            return *vOpt
+                        }
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
             case Sym.Require => {
                 if !args.empty() {
                     var cv = evalExpr(@copy args.[0])
@@ -1801,8 +2177,26 @@ pub class ComptimeEvaluator[E] {
                         }
                         if d.kind == TypeKind.Nominal {
                             var nm = nv.strVal
-                            var mOpt: ScopeBinding? = _env.getMember(_env.defFile(d.defId), d.defId, nm) catch null
-                            return ComptimeVal.makeBool(!!mOpt && (*mOpt).defKind == DefKind.TypeAlias)
+                            var curDef = d.defId
+                            var depth = 0.u32
+                            while curDef != NO_DEF && depth < 16 {
+                                var mOpt: ScopeBinding? = _env.getMember(_env.defFile(curDef), curDef, nm) catch null
+                                if mOpt {
+                                    var dk = (*mOpt).defKind
+                                    if dk == DefKind.TypeAlias || dk == DefKind.Struct ||
+                                       dk == DefKind.Class || dk == DefKind.Enum || dk == DefKind.Interface {
+                                        return ComptimeVal.makeBool(true)
+                                    }
+                                    return ComptimeVal.makeBool(false)
+                                }
+                                var sigOpt = lookupTypeDefSig(curDef)
+                                if !sigOpt || (*sigOpt).baseType == NO_TYPE { break }
+                                var baseD = _types.get(_types.stripRef((*sigOpt).baseType))
+                                if baseD.kind != TypeKind.Nominal { break }
+                                curDef = baseD.defId
+                                depth += 1
+                            }
+                            return ComptimeVal.makeBool(false)
                         }
                         return ComptimeVal.makeBool(false)
                     }
