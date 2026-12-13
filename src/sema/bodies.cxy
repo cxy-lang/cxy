@@ -11,7 +11,7 @@ import { Name, Sym, Interner, symName, asSym } from "../base/interner.cxy"
 import { parseIntLiteral128, i128MaxBits, i128MinBits } from "../base/strings.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
 import { Hasher64 } from "../base/hash.cxy"
-import { SyntaxKind, demangleOpName } from "../syntax/kinds.cxy"
+import { SyntaxKind, demangleOpName, compoundAssignOpNames } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
     SyntaxNode, SyntaxToken, SourceFile, Item, Member, Stmt, Expr, TypeNode,
@@ -185,6 +185,7 @@ pub class BodyChecker[E] {
     - _expectedRet: TypeId = NO_TYPE;
     - _retIsThrows: bool = false;
     - _curFuncIsConst: bool = false;
+    - _curFuncIsStatic: bool = false;
     - _curFuncIsTask: bool = false;
     - _curTaskRetType: TypeId = NO_TYPE;
     - _allowTaskCallAst: u32 = NO_ELEMENT;
@@ -341,6 +342,7 @@ pub class BodyChecker[E] {
         _expectedRet = sig.retType
         _retIsThrows = sig.isThrows
         _curFuncIsConst = sig.isConst
+        _curFuncIsStatic = pushedOwner && !sig.isMethod
         _curFuncIsTask = sig.isTask
         _curTaskRetType = sig.isTask ? sig.retType : NO_TYPE
 
@@ -470,6 +472,7 @@ pub class BodyChecker[E] {
         _expectedRet = retTy
         _retIsThrows = sig.isThrows
         _curFuncIsConst = sig.isConst
+        _curFuncIsStatic = pushedOwner && !sig.isMethod
         _curFuncIsTask = sig.isTask
         _curTaskRetType = sig.isTask ? retTy : NO_TYPE
 
@@ -3658,10 +3661,8 @@ pub class BodyChecker[E] {
             curTy = _enclosingType
         } else if tok0.kind() == SyntaxKind.KwSuper {
             curConst = _curFuncIsConst
-            if _enclosingType != NO_TYPE {
-                var tdOpt = lookupTypeDefSig(_types.get(_enclosingType).defId)
-                if tdOpt { curTy = (*tdOpt).baseType }
-            }
+            var supTy = resolveSuperBaseType()
+            if supTy != NO_TYPE { curTy = supTy }
         } else if tok0.kind() == SyntaxKind.KwThisClass {
             return false
         } else {
@@ -3901,46 +3902,240 @@ pub class BodyChecker[E] {
         return isExprConst(recv)
     }
 
+    - func resolveSuperBaseType(): TypeId {
+        if _enclosingType == NO_TYPE { return NO_TYPE }
+        var encD = _types.get(_enclosingType)
+        if encD.kind != TypeKind.Nominal { return NO_TYPE }
+        var tdOpt = lookupTypeDefSig(encD.defId)
+        if !tdOpt || (*tdOpt).baseType == NO_TYPE { return NO_TYPE }
+        var baseTy = (*tdOpt).baseType
+        if !encD.elems.empty() {
+            baseTy = _types.substitute(baseTy, encD.defId, &encD.elems)
+        }
+        return baseTy
+    }
+
+    - func resolveSubstMethodRet(
+        opDef: DefId,
+        fs: &const FuncSig,
+        recvDef: DefId,
+        recvElems: &const Vector[TypeId],
+        fallback: TypeId
+    ): TypeId {
+        var opRet = fs.retType
+        if opRet == NO_TYPE || opRet == _types.tAuto {
+            opRet = _env.getInferredRet(opDef)
+        }
+        if opRet != NO_TYPE && opRet != _types.tAuto && opRet != _types.tError {
+            if !recvElems.empty() {
+                opRet = _types.substitute(opRet, recvDef, recvElems)
+                var opInf = _defs.info(opDef)
+                var opOwner = opInf ? (*opInf).parent : NO_DEF
+                if opOwner != NO_DEF && opOwner != recvDef {
+                    opRet = _types.substitute(opRet, opOwner, recvElems)
+                }
+            }
+            if fs.isThrows { opRet = _types.result(opRet) }
+            return opRet
+        }
+        return fallback
+    }
+
+    - func checkPrimitiveCompoundAssign(
+        span: TextRange,
+        opKind: SyntaxKind,
+        lhsTy: TypeId,
+        rhsTy: TypeId
+    ): bool {
+        var lBase = resolveNarrowed(_types.stripRef(lhsTy))
+        var rBase = resolveNarrowed(_types.stripRef(rhsTy))
+        if lBase == NO_TYPE || rBase == NO_TYPE || lBase == _types.tError || rBase == _types.tError ||
+           lBase == _types.tAuto || rBase == _types.tAuto {
+            return true
+        }
+        var ld = _types.get(lBase)
+        var rd = _types.get(rBase)
+        if ld.kind == TypeKind.TypeVar || rd.kind == TypeKind.TypeVar { return true }
+        var isBitOrShift = opKind == SyntaxKind.BAndEqual || opKind == SyntaxKind.BOrEqual ||
+                           opKind == SyntaxKind.BXorEqual || opKind == SyntaxKind.ShlEqual ||
+                           opKind == SyntaxKind.ShrEqual
+        if ld.kind == TypeKind.Pointer && (opKind == SyntaxKind.PlusEqual || opKind == SyntaxKind.MinusEqual) {
+            if _types.isInteger(rBase) || isIntTV(rBase) { return true }
+        }
+        var ok = isBitOrShift
+            ? (isNumericWithNarrowing(lBase) && !_types.isNumeric(lBase) ? true :
+               ((_types.isInteger(lBase) || isIntTV(lBase) || isEnumNominal(lBase)) &&
+                (_types.isInteger(rBase) || isIntTV(rBase) || isEnumNominal(rBase))))
+            : (isNumericWithNarrowing(lBase) && isNumericWithNarrowing(rBase))
+        if !ok && _speculativeDepth == 0 {
+            var ops = compoundAssignOpNames(opKind)
+            var lFmt = _types.format(lBase, _names, _defs)
+            var rFmt = _types.format(rBase, _names, _defs)
+            _out.diags.error(span, f"operator '{ops.0}' cannot be applied to types '{lFmt}' and '{rFmt}'")
+        }
+        return ok
+    }
+
+    - func isEnumNominal(ty: TypeId): bool {
+        var d = _types.get(_types.stripRef(ty))
+        if d.kind != TypeKind.Nominal { return false }
+        var info = _defs.info(d.defId)
+        return !!info && (*info).kind == DefKind.Enum
+    }
+
+    - func checkCompoundAssignNominal(
+        a: AssignExpr,
+        lhsExpr: Expr,
+        target: TypeId,
+        rhsExpr: Expr,
+        rhsTy: TypeId,
+        opKind: SyntaxKind
+    ): TypeId {
+        var td = _types.get(target)
+        var ops = compoundAssignOpNames(opKind)
+        var recvConst = isExprConst(lhsExpr)
+        var mArgs = Vector[TypeId]()
+        mArgs.push(_types.stripRef(rhsTy))
+        var argNodes = Vector[Expr]()
+        argNodes.push(@copy rhsExpr)
+
+        // Priority 1: explicit compound-assignment overload (`func `+=`(rhs)`)
+        var compNm = _names.intern(ops.0)
+        var compCands = findAllMembersInHierarchy(td.defId, compNm)
+        if !compCands.empty() {
+            var matched = matchOverload(&compCands, &td.elems, &mArgs, recvConst)
+            if matched {
+                var opDef = (*matched).0
+                _out.setResolution(a.rawIndex(), opDef)
+                warnIfDeprecated(a.span(), opDef, DefKind.Func)
+                checkMatchedNoCopy(&(*matched).1, td.defId, &td.elems, &argNodes, &mArgs)
+                return resolveSubstMethodRet(opDef, &(*matched).1, td.defId, &td.elems, target)
+            }
+            if recvConst && _speculativeDepth == 0 {
+                var anyMatch = matchOverload(&compCands, &td.elems, &mArgs, false)
+                if anyMatch {
+                    _out.diags.error(a.span(), f"cannot call non-const method '{ops.0}' on a const receiver")
+                    return _types.tError
+                }
+            }
+        }
+
+        // Priority 2: binary-operator overload fallback (`a += b` -> `a = a + b`)
+        var binNm = _names.intern(ops.1)
+        var binCands = findAllMembersInHierarchy(td.defId, binNm)
+        if !binCands.empty() {
+            if recvConst && _speculativeDepth == 0 {
+                _out.diags.error(a.span(), String("lhs of assignment expression is a constant"))
+                return _types.tError
+            }
+            var matched = matchOverload(&binCands, &td.elems, &mArgs, false)
+            if matched {
+                var opDef = (*matched).0
+                var opRet = resolveSubstMethodRet(opDef, &(*matched).1, td.defId, &td.elems, target)
+                if isAssignable(target, opRet) {
+                    _out.setResolution(a.rawIndex(), opDef)
+                    warnIfDeprecated(a.span(), opDef, DefKind.Func)
+                    checkMatchedNoCopy(&(*matched).1, td.defId, &td.elems, &argNodes, &mArgs)
+                    return target
+                }
+                if _speculativeDepth == 0 {
+                    reportTypeMismatch(a.span(), target, opRet, "compound assignment result type mismatch")
+                }
+                return _types.tError
+            }
+        }
+
+        if _speculativeDepth == 0 && rhsTy != _types.tError && rhsTy != _types.tAuto {
+            var tFmt = _types.format(target, _names, _defs)
+            _out.diags.error(a.span(), f"type '{tFmt}' does not overload '{ops.0}' operator")
+        }
+        return _types.tError
+    }
+
     - func checkAssignExpr(a: AssignExpr): TypeId {
         if !a.lhs() || !a.rhs() { return _types.tError }
+        var opKind = a.op() ? (*a.op()).kind() : SyntaxKind.Assign
+        var isCompound = opKind != SyntaxKind.Assign
         var lhsExpr = *a.lhs()
+        var rhsExpr = *a.rhs()
         var lhsTy = checkExpr(lhsExpr, NO_TYPE)
-        var rhsTy = checkExpr(*a.rhs(), _types.stripRef(lhsTy))
         var target = _types.stripRef(lhsTy)
+        var rhsTy = checkExpr(rhsExpr, isCompound ? NO_TYPE : target)
+
+        // 1. Index assignment on a nominal container (`a.[i] = v` or value-indexed `a.[i] += v`)
         if lhsExpr.kind() == SyntaxKind.IndexExpr {
             var ix = *lhsExpr.to[IndexExpr]()
             if ix.base() && ix.index() {
                 var bTy = _out.typeOf((*ix.base()).rawIndex()) ?? NO_TYPE
                 var iTy = _out.typeOf((*ix.index()).rawIndex()) ?? NO_TYPE
-                var bd = _types.get(_types.stripRef(bTy))
-                if bd.kind == TypeKind.Nominal {
+                var baseUnwrap = _types.stripRef(bTy)
+                var bd = _types.get(baseUnwrap)
+                if bd.kind == TypeKind.Nominal && !isEnumNominal(baseUnwrap) {
                     var opAssignNm = symName(Sym.RawOpIndexAssign)
                     var cands = findAllMembersInHierarchy(bd.defId, opAssignNm)
-                    if !cands.empty() {
-                        var recvConst = isCallReceiverConst(*ix.base())
+                    var recvConst = isCallReceiverConst(*ix.base())
+                    var lhsIsMutRef = _types.get(lhsTy).kind == TypeKind.Reference && !_types.get(lhsTy).flag
+
+                    if !isCompound {
+                        if !cands.empty() {
+                            var mArgs = Vector[TypeId]()
+                            mArgs.push(_types.stripRef(iTy))
+                            mArgs.push(_types.stripRef(rhsTy))
+                            var matched = matchOverload(&cands, &bd.elems, &mArgs, recvConst)
+                            if matched {
+                                var opDef = (*matched).0
+                                _out.setResolution(a.rawIndex(), opDef)
+                                warnIfDeprecated(a.span(), opDef, DefKind.Func)
+                                var argNodes = Vector[Expr]()
+                                argNodes.push(*ix.index())
+                                argNodes.push(@copy rhsExpr)
+                                checkMatchedNoCopy(&(*matched).1, bd.defId, &bd.elems, &argNodes, &mArgs)
+                                return resolveSubstMethodRet(opDef, &(*matched).1, bd.defId, &bd.elems, target)
+                            }
+                            if recvConst && _speculativeDepth == 0 {
+                                var anyMatch = matchOverload(&cands, &bd.elems, &mArgs, false)
+                                if anyMatch {
+                                    _out.diags.error(a.span(), String("cannot call non-const method '[]=' on a const receiver"))
+                                    return _types.tError
+                                }
+                            }
+                            if _speculativeDepth == 0 && rhsTy != _types.tError && iTy != _types.tError {
+                                var fsOpt = lookupFuncSig(cands.[0].0)
+                                if fsOpt {
+                                    var subParams = Vector[TypeId]()
+                                    for (const ps, _: (*fsOpt).params) {
+                                        subParams.push(_types.substitute(ps.typeId, bd.defId, &bd.elems))
+                                    }
+                                    var argNodes = Vector[Expr]()
+                                    argNodes.push(*ix.index())
+                                    argNodes.push(@copy rhsExpr)
+                                    checkCallArgs(a.span(), *fsOpt, &subParams, &argNodes, &mArgs)
+                                }
+                            }
+                            return _types.tError
+                        }
+                        if !lhsIsMutRef && lhsTy != _types.tError && lhsTy != _types.tAuto && _speculativeDepth == 0 {
+                            var tFmt = _types.format(baseUnwrap, _names, _defs)
+                            _out.diags.error(a.span(), f"cannot assign to index expression, type '{tFmt}' does not overload '[]='")
+                            return _types.tError
+                        }
+                    } else if !lhsIsMutRef {
+                        // Value-indexed compound assignment (`grid.[i] += v` via `[]` + `[]=`)
+                        if cands.empty() {
+                            if lhsTy != _types.tError && lhsTy != _types.tAuto && _speculativeDepth == 0 {
+                                var tFmt = _types.format(baseUnwrap, _names, _defs)
+                                _out.diags.error(a.span(), f"cannot assign to index expression, type '{tFmt}' does not overload '[]='")
+                            }
+                            return _types.tError
+                        }
+                        var valOk = checkPrimitiveCompoundAssign(a.span(), opKind, target, rhsTy)
+                        if !valOk { return _types.tError }
                         var mArgs = Vector[TypeId]()
                         mArgs.push(_types.stripRef(iTy))
-                        mArgs.push(_types.stripRef(rhsTy))
+                        mArgs.push(target)
                         var matched = matchOverload(&cands, &bd.elems, &mArgs, recvConst)
                         if matched {
-                            var opDef = (*matched).0
-                            _out.setResolution(a.rawIndex(), opDef)
-                            var opRet = (*matched).1.retType
-                            if opRet == NO_TYPE || opRet == _types.tAuto {
-                                opRet = _env.getInferredRet(opDef)
-                            }
-                            if opRet != NO_TYPE && opRet != _types.tAuto && opRet != _types.tError {
-                                if !bd.elems.empty() {
-                                    opRet = _types.substitute(opRet, bd.defId, &bd.elems)
-                                    var opInf = _defs.info(opDef)
-                                    var opOwner = opInf ? (*opInf).parent : NO_DEF
-                                    if opOwner != NO_DEF && opOwner != bd.defId {
-                                        opRet = _types.substitute(opRet, opOwner, &bd.elems)
-                                    }
-                                }
-                                if (*matched).1.isThrows { opRet = _types.result(opRet) }
-                                return opRet
-                            }
+                            _out.setResolution(a.rawIndex(), (*matched).0)
                             return target
                         }
                         if recvConst && _speculativeDepth == 0 {
@@ -3950,18 +4145,35 @@ pub class BodyChecker[E] {
                                 return _types.tError
                             }
                         }
+                        return _types.tError
                     }
                 }
             }
         }
+
+        // 2. Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
+        if isCompound {
+            var td = _types.get(target)
+            if td.kind == TypeKind.Nominal && !isEnumNominal(target) {
+                return checkCompoundAssignNominal(a, lhsExpr, target, rhsExpr, rhsTy, opKind)
+            }
+            if _speculativeDepth == 0 && lhsTy != _types.tError && lhsTy != _types.tAuto && isExprConst(lhsExpr) {
+                _out.diags.error(a.span(), String("lhs of assignment expression is a constant"))
+                return _types.tError
+            }
+            checkPrimitiveCompoundAssign(a.span(), opKind, lhsTy, rhsTy)
+            return target
+        }
+
+        // 3. Plain assignment (`=`)
         if _speculativeDepth == 0 && lhsTy != _types.tError && lhsTy != _types.tAuto && isExprConst(lhsExpr) {
             _out.diags.error(a.span(), String("lhs of assignment expression is a constant"))
             return _types.tError
         }
         if !isAssignable(lhsTy, rhsTy) {
-            reportTypeMismatch((*a.rhs()).span(), lhsTy, rhsTy, "assignment type mismatch")
+            reportTypeMismatch(rhsExpr.span(), lhsTy, rhsTy, "assignment type mismatch")
         }
-        checkNotNoCopy(a.span(), *a.rhs(), rhsTy, lhsTy)
+        checkNotNoCopy(a.span(), rhsExpr, rhsTy, lhsTy)
         return target
     }
 
@@ -4516,12 +4728,22 @@ pub class BodyChecker[E] {
                 _out.diags.error(tok0.span(), String("'super' used outside of a class"))
                 return _types.tError
             }
-            var tdOpt = lookupTypeDefSig(_types.get(_enclosingType).defId)
-            if tdOpt && (*tdOpt).baseType != NO_TYPE {
-                curTy = (*tdOpt).baseType
+            if _curFuncIsStatic {
+                _out.diags.error(tok0.span(), String("'super' cannot be used in a static method"))
+                return _types.tError
+            }
+            var baseTy = resolveSuperBaseType()
+            if baseTy != NO_TYPE {
+                curTy = baseTy
                 curDef = _types.get(curTy).defId
             } else {
-                curTy = _types.tError
+                if _speculativeDepth == 0 {
+                    _out.diags.error(
+                        tok0.span(),
+                        String("keyword 'super' can only be used within a class which extends a base class")
+                    )
+                }
+                return _types.tError
             }
         } else {
             var nm0 = _names.intern(tok0.text())
@@ -5196,7 +5418,7 @@ pub class BodyChecker[E] {
                     isTypeCtor = true
                 }
                 var segs = (*effCallee.to[PathExpr]()).segments()
-                if !segs.empty() && segs.[0].name() {
+                if segs.size() == 1 && segs.[0].name() {
                     var tk = (*segs.[0].name()).kind()
                     if tk == SyntaxKind.KwThisClass || tk == SyntaxKind.KwSuper {
                         isTypeCtor = true
@@ -5386,6 +5608,17 @@ pub class BodyChecker[E] {
                     f"'{_names.lookup(fs.name)}' is an `@task` function, it must be launched with `@async`"
                 )
                 return _types.tError
+            }
+            if !fs.hasBody && fs.isVirtual && _speculativeDepth == 0 &&
+               effCallee.kind() == SyntaxKind.PathExpr {
+                var spSegs = (*effCallee.to[PathExpr]()).segments()
+                if spSegs.size() == 2 && spSegs.[0].name() && (*spSegs.[0].name()).kind() == SyntaxKind.KwSuper {
+                    _out.diags.error(
+                        callee.span(),
+                        f"cannot call abstract method '{_names.lookup(fs.name)}' via 'super'"
+                    )
+                    return _types.tError
+                }
             }
             if isRecvConst && fs.isMethod && !fs.isConst && _speculativeDepth == 0 &&
                savedRecvTy != NO_TYPE && savedMemName != 0 &&
