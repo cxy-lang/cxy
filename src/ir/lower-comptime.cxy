@@ -12,14 +12,14 @@ import { SyntaxKind, mangleOpName, demangleOpName } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
     SyntaxNode, Stmt, Expr, TypeNode, BlockStmt, StructDecl, ClassDecl,
-    EnumDecl, FieldDecl, VarDecl, Literal, PathExpr, ParenExpr, PrefixExpr, BinaryExpr,
+    EnumDecl, FieldDecl, VarDecl, Literal, PathExpr, PathSegment, AstList, ParenExpr, PrefixExpr, BinaryExpr,
     AssignExpr, MemberExpr, IndexExpr, MacroCallExpr, RangeExpr, ComptimeFor,
     ComptimeWhile, ComptimeBlock, TypeinfoExpr, SubstituteExpr, DefinedExpr, SymbolExpr,
     PathType, ArrayType, PointerType, ConstType, ReferenceType, OptionalType, FuncType,
     AttributeList, ForBinding, MemberList
 } from "../syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans, evalStaticCond } from "../sema/items.cxy"
-import { BindingKind } from "../sema/scope.cxy"
+import { BindingKind, ScopeBinding, ModuleExports } from "../sema/scope.cxy"
 import {
     TypeId, NO_TYPE, PrimKind, TypeKind, isIntPrim, isSignedIntPrim,
     isUnsignedIntPrim, isFloatPrim, isNumericPrim, bitsToFloat
@@ -191,6 +191,93 @@ func unwrapLiteralCtVal(ctx: &LowerCtx, v: CtVal): CtVal {
     return v
 }
 
+func resolvePathSegsAsTypeCt(ctx: &LowerCtx, segs: &const AstList[PathSegment], isModType: bool): TypeId {
+    if segs.empty() || !segs.[0].name() { return NO_TYPE }
+    var tok0 = *segs.[0].name()
+    var nm0 = tok0.interned(ctx._db.names)
+    if segs.size() == 1 {
+        var rt = NO_TYPE
+        if isModType {
+            var scOpt = ctx._curScope.get(nm0)
+            if scOpt && (*scOpt).kind == BindingKind.Def {
+                rt = ctx._db.types.nominal((*scOpt).defId)
+            }
+        } else {
+            rt = resolveNamedComptimeType(ctx, tok0.text())
+        }
+        if rt != NO_TYPE {
+            if segs.[0].genericArgs() && ctx._db.types.get(rt).kind == TypeKind.Nominal {
+                var gArgs = Vector[TypeId]()
+                for (const ga, _: (*segs.[0].genericArgs()).args()) {
+                    var litOpt = decodeGenericArgLiteral(ga, ctx._db.types, ctx._db.names)
+                    if litOpt {
+                        gArgs.push(*litOpt)
+                    } else if TypeNode.canCast(ga.kind()) {
+                        var gat = resolveAstTypeNodeCt(ctx, TypeNode{_tree: ga._tree, _index: ga._index})
+                        if gat != NO_TYPE { gArgs.push(gat) }
+                    }
+                }
+                if !gArgs.empty() {
+                    return ctx._db.types.nominal(ctx._db.types.get(rt).defId, &&gArgs)
+                }
+            }
+            return rt
+        }
+        return NO_TYPE
+    }
+    // Multi-segment path (`mod.Outer[T].Inner` or `Outer[i32].Inner` or `Holder.Pair.Deep`)
+    var scOpt = ctx._curScope.get(nm0)
+    if !scOpt { return NO_TYPE }
+    var cur = *scOpt
+    var allArgs = Vector[TypeId]()
+    var si = 0.u64
+    while si < segs.size() {
+        var seg = segs.[<i32>si]
+        if si > 0 {
+            if !seg.name() { return NO_TYPE }
+            var segNm = (*seg.name()).interned(ctx._db.names)
+            if cur.kind == BindingKind.ModuleNs {
+                var exOpt: ModuleExports? = ctx._db.exports(cur.file) catch null
+                if !exOpt { return NO_TYPE }
+                var nxt = (*exOpt).get(segNm)
+                if !nxt { return NO_TYPE }
+                cur = *nxt
+            } else {
+                var mOpt: ScopeBinding? = ctx._db.resolveMember(cur.file, cur.defId, segNm) catch null
+                if !mOpt { return NO_TYPE }
+                cur = *mOpt
+            }
+        }
+        if cur.kind != BindingKind.ModuleNs && seg.genericArgs() {
+            for (const ga, _: (*seg.genericArgs()).args()) {
+                var litOpt = decodeGenericArgLiteral(ga, ctx._db.types, ctx._db.names)
+                if litOpt {
+                    allArgs.push(*litOpt)
+                } else if TypeNode.canCast(ga.kind()) {
+                    var gat = resolveAstTypeNodeCt(ctx, TypeNode{_tree: ga._tree, _index: ga._index})
+                    if gat != NO_TYPE { allArgs.push(gat) }
+                }
+            }
+        }
+        si += 1
+    }
+    if cur.kind == BindingKind.ModuleNs { return NO_TYPE }
+    if cur.defKind == DefKind.TypeAlias {
+        var sgOpt: ModuleSignatures? = ctx._db.signatures(cur.file) catch null
+        var alOpt = sgOpt ? (*sgOpt).getAlias(cur.defId) : null
+        if alOpt && (*alOpt).target != NO_TYPE {
+            return !allArgs.empty() ? ctx._db.types.substitute((*alOpt).target, cur.defId, &allArgs) : (*alOpt).target
+        }
+        return NO_TYPE
+    }
+    if cur.defKind == DefKind.Struct || cur.defKind == DefKind.Class ||
+       cur.defKind == DefKind.Interface || cur.defKind == DefKind.Enum ||
+       cur.defKind == DefKind.Exception {
+        return ctx._db.types.nominal(cur.defId, &&allArgs)
+    }
+    return NO_TYPE
+}
+
 pub func resolveAstTypeNodeCt(ctx: &LowerCtx, tn: TypeNode): TypeId {
     switch (tn.kind()) {
         case SyntaxKind.SubstituteExpr => {
@@ -276,35 +363,8 @@ pub func resolveAstTypeNodeCt(ctx: &LowerCtx, tn: TypeNode): TypeId {
                 isModType = true
             }
             var segs = pt.segments()
-            if segs.size() == 1 && segs.[0].name() {
-                var rt = NO_TYPE
-                if isModType {
-                    var scOpt = ctx._curScope.get((*segs.[0].name()).interned(ctx._db.names))
-                    if scOpt && (*scOpt).kind == BindingKind.Def {
-                        rt = ctx._db.types.nominal((*scOpt).defId)
-                    }
-                } else {
-                    rt = resolveNamedComptimeType(ctx, (*segs.[0].name()).text())
-                }
-                if rt != NO_TYPE {
-                    if segs.[0].genericArgs() && ctx._db.types.get(rt).kind == TypeKind.Nominal {
-                        var gArgs = Vector[TypeId]()
-                        for (const ga, _: (*segs.[0].genericArgs()).args()) {
-                            var litOpt = decodeGenericArgLiteral(ga, ctx._db.types, ctx._db.names)
-                            if litOpt {
-                                gArgs.push(*litOpt)
-                            } else if TypeNode.canCast(ga.kind()) {
-                                var gat = resolveAstTypeNodeCt(ctx, TypeNode{_tree: ga._tree, _index: ga._index})
-                                if gat != NO_TYPE { gArgs.push(gat) }
-                            }
-                        }
-                        if !gArgs.empty() {
-                            return ctx._db.types.nominal(ctx._db.types.get(rt).defId, &&gArgs)
-                        }
-                    }
-                    return rt
-                }
-            }
+            var rt = resolvePathSegsAsTypeCt(ctx, &segs, isModType)
+            if rt != NO_TYPE { return rt }
             if !isModType {
                 var rt2 = resolveNamedComptimeType(ctx, tn.text())
                 if rt2 != NO_TYPE { return rt2 }
@@ -329,27 +389,8 @@ pub func resolveComptimeTypeinfo(ctx: &LowerCtx, e: Expr): TypeId {
         }
         if ti.path() {
             var segs = (*ti.path()).segments()
-            if segs.size() == 1 && segs.[0].name() {
-                var rt = resolveNamedComptimeType(ctx, (*segs.[0].name()).text())
-                if rt != NO_TYPE {
-                    if segs.[0].genericArgs() && ctx._db.types.get(rt).kind == TypeKind.Nominal {
-                        var gArgs = Vector[TypeId]()
-                        for (const ga, _: (*segs.[0].genericArgs()).args()) {
-                            var litOpt = decodeGenericArgLiteral(ga, ctx._db.types, ctx._db.names)
-                            if litOpt {
-                                gArgs.push(*litOpt)
-                            } else if TypeNode.canCast(ga.kind()) {
-                                var gat = resolveAstTypeNodeCt(ctx, TypeNode{_tree: ga._tree, _index: ga._index})
-                                if gat != NO_TYPE { gArgs.push(gat) }
-                            }
-                        }
-                        if !gArgs.empty() {
-                            return ctx._db.types.nominal(ctx._db.types.get(rt).defId, &&gArgs)
-                        }
-                    }
-                    return rt
-                }
-            }
+            var rt = resolvePathSegsAsTypeCt(ctx, &segs, false)
+            if rt != NO_TYPE { return rt }
         }
     }
     if e.kind() == SyntaxKind.MacroCallExpr {

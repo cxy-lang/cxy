@@ -27,7 +27,7 @@ import {
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans, evalStaticCond } from "./items.cxy"
 import { BindingKind, ScopeBinding, ModuleExports, ModuleScope } from "./scope.cxy"
-import { TypeId, NO_TYPE, PrimKind, TypeKind, TypeTable } from "./types.cxy"
+import { TypeId, NO_TYPE, PrimKind, TypeKind, TypeTable, cloneTypeIds } from "./types.cxy"
 
 // Decode a literal syntax node (with optional unary negation) into a compile-time `TypeKind.Literal`.
 pub func decodeLiteralType(lit: Literal, negate: bool, types: TypeTable, names: Interner): TypeId {
@@ -345,10 +345,22 @@ pub class ModuleSignatures {
     }
 }
 
+func cloneGenericParamSig(gp: &const GenericParamSig): GenericParamSig {
+    return GenericParamSig{
+        name: gp.name,
+        typeVar: gp.typeVar,
+        constraints: cloneTypeIds(&gp.constraints),
+        defaultType: gp.defaultType,
+        isVariadic: gp.isVariadic
+    }
+}
+
 struct GenericEnvFrame {
     ownerDef: DefId = NO_DEF
     selfType: TypeId = NO_TYPE
     vars: HashMap[Name, TypeId] = HashMap[Name, TypeId]()
+    params: Vector[GenericParamSig] = Vector[GenericParamSig]()
+    outerRemaps: Vector[(DefId, Vector[TypeId])] = Vector[(DefId, Vector[TypeId])]()
 }
 
 // Cycle-free hook allowing `ComptimeEvaluator` (in `comptime.cxy`) to resolve
@@ -422,18 +434,71 @@ pub class TypeResolver[E] {
         _comptimeInts.clear()
     }
 
-    func pushFrame(ownerDef: DefId, selfType: TypeId, gps: &const Vector[GenericParamSig]): void {
+    func pushFrame(
+        ownerDef: DefId,
+        selfType: TypeId,
+        gps: &const Vector[GenericParamSig],
+        remaps: Vector[(DefId, Vector[TypeId])] = Vector[(DefId, Vector[TypeId])]()
+    ): void {
         var map = HashMap[Name, TypeId]()
+        var ps = Vector[GenericParamSig]()
         for (const gp, _: gps) {
             if gp.name != 0 && gp.typeVar != NO_TYPE {
                 map.insert(gp.name, gp.typeVar)
             }
+            ps.push(cloneGenericParamSig(gp))
         }
         _genStack.push(GenericEnvFrame{
             ownerDef: ownerDef,
             selfType: selfType,
-            vars: &&map
+            vars: &&map,
+            params: &&ps,
+            outerRemaps: &&remaps
         })
+    }
+
+    func inheritEnclosingGenericParams(
+        childDef: DefId
+    ): (Vector[GenericParamSig], Vector[(DefId, Vector[TypeId])]) {
+        var inherited = Vector[GenericParamSig]()
+        var remaps = Vector[(DefId, Vector[TypeId])]()
+        if _genStack.empty() { return (&&inherited, &&remaps) }
+        var top = &_genStack.[<i32>(_genStack.size() - 1)]
+        if top.params.empty() { return (&&inherited, &&remaps) }
+        var newVars = Vector[TypeId]()
+        var idx = 0.u32
+        for (const gp, _: top.params) {
+            var tv = _types.typeVar(childDef, idx, gp.name)
+            newVars.push(tv)
+            inherited.push(GenericParamSig{
+                name: gp.name,
+                typeVar: tv,
+                constraints: cloneTypeIds(&gp.constraints),
+                defaultType: gp.defaultType,
+                isVariadic: gp.isVariadic
+            })
+            idx += 1
+        }
+        // Carry forward ancestor remaps composed with `top.ownerDef -> newVars`
+        for (const rm, _: top.outerRemaps) {
+            var composed = Vector[TypeId]()
+            for (const vt, _: rm.1) {
+                composed.push(_types.substitute(vt, top.ownerDef, &newVars))
+            }
+            remaps.push((rm.0, &&composed))
+        }
+        remaps.push((top.ownerDef, &&newVars))
+        return (&&inherited, &&remaps)
+    }
+
+    func remapOuterTypeVars(ty: TypeId): TypeId {
+        if ty == NO_TYPE || ty == _types.tError || _genStack.empty() { return ty }
+        var top = &_genStack.[<i32>(_genStack.size() - 1)]
+        var out = ty
+        for (const rm, _: top.outerRemaps) {
+            out = _types.substitute(out, rm.0, &rm.1)
+        }
+        return out
     }
 
     func pushInstantiatedFrame(
@@ -492,12 +557,13 @@ pub class TypeResolver[E] {
 
     func resolveGenericParams(
         ownerDef: DefId,
-        gpListOpt: GenericParamList?
+        gpListOpt: GenericParamList?,
+        startIdx: u32 = 0
     ): Vector[GenericParamSig] {
         var out = Vector[GenericParamSig]()
         if !gpListOpt { return &&out }
         var gpList = *gpListOpt
-        var idx = 0.u32
+        var idx = startIdx
         for (const gp, _: gpList.params()) {
             var nm = gp.name() ? _names.intern((*gp.name()).text()) : 0.u32
             var tv = _types.typeVar(ownerDef, idx, nm)
@@ -775,7 +841,7 @@ pub class TypeResolver[E] {
                 }
             }
 
-            // 1b. Check enclosing type members (e.g. `type Id = i32` inside `struct Outer`)
+            // 1b. Check enclosing type members (e.g. `type Id = i32` or nested `struct Inner` inside `struct Outer`)
             var frameIdx = _genStack.size()
             while frameIdx > 0 {
                 frameIdx -= 1
@@ -784,18 +850,30 @@ pub class TypeResolver[E] {
                     var memOpt: ScopeBinding? = _env.getMember(_file, ownerDef, name0) catch null
                     if memOpt && ((*memOpt).defKind == DefKind.TypeAlias ||
                                   (*memOpt).defKind == DefKind.Struct ||
-                                  (*memOpt).defKind == DefKind.Class) {
+                                  (*memOpt).defKind == DefKind.Class ||
+                                  (*memOpt).defKind == DefKind.Enum) {
                         if (*memOpt).defKind == DefKind.TypeAlias {
                             var locAl = _localAliases.[(*memOpt).defId]
-                            if locAl { return *locAl }
+                            if locAl { return remapOuterTypeVars(*locAl) }
+                            var envAl: TypeId? = _env.getAliasTarget(_file, (*memOpt).defId) catch null
+                            if envAl && *envAl != NO_TYPE {
+                                return remapOuterTypeVars(*envAl)
+                            }
                         }
                         var tArgs = Vector[TypeId]()
+                        if (*memOpt).defKind == DefKind.Struct || (*memOpt).defKind == DefKind.Class {
+                            var ownerFrame = &_genStack.[<i32>frameIdx]
+                            for (const gp, _: ownerFrame.params) {
+                                var tv = ownerFrame.vars.[gp.name]
+                                tArgs.push(tv ? *tv : gp.typeVar)
+                            }
+                        }
                         if seg0.genericArgs() {
                             for (const ga, _: (*seg0.genericArgs()).args()) {
                                 tArgs.push(resolveGenericArgNode(ga))
                             }
                         }
-                        return _types.nominal((*memOpt).defId, &&tArgs)
+                        return remapOuterTypeVars(_types.nominal((*memOpt).defId, &&tArgs))
                     }
                 }
             }
@@ -813,9 +891,10 @@ pub class TypeResolver[E] {
             return _types.tAuto
         }
 
-        // Walk remaining segments (`ns.Struct` or `Outer.Inner`)
+        // Walk remaining segments (`ns.Struct` or `Outer[T].Inner`)
         var ownerDefForAlias = NO_DEF
         var ownerArgsForAlias = Vector[TypeId]()
+        var outerArgs = Vector[TypeId]()
         var i = 1.u64
         while i < segs.size() {
             var seg = segs.[<i32>i]
@@ -840,7 +919,9 @@ pub class TypeResolver[E] {
                 ownerArgsForAlias = Vector[TypeId]()
                 if prevSeg.genericArgs() {
                     for (const ga, _: (*prevSeg.genericArgs()).args()) {
-                        ownerArgsForAlias.push(resolveGenericArgNode(ga))
+                        var gTy = resolveGenericArgNode(ga)
+                        ownerArgsForAlias.push(gTy)
+                        outerArgs.push(gTy)
                     }
                 }
                 var nextOpt: ScopeBinding? = _env.getMember(cur.file, cur.defId, segName) catch null
@@ -928,7 +1009,10 @@ pub class TypeResolver[E] {
                     return _types.tError
                 }
             }
-            return _types.nominal(cur.defId, &&typeArgs)
+            var allArgs = Vector[TypeId]()
+            for (const oa, _: outerArgs) { allArgs.push(oa) }
+            for (const ta, _: typeArgs) { allArgs.push(ta) }
+            return _types.nominal(cur.defId, &&allArgs)
         }
 
         _diags.error(pt.span(), f"'{_names.lookup(cur.name)}' is not a type")
@@ -947,6 +1031,7 @@ pub class TypeResolver[E] {
         if !curOpt { return NO_TYPE }
         var cur = *curOpt
         if cur.kind == BindingKind.CImportNs { return _types.tAuto }
+        var outerArgs = Vector[TypeId]()
         var i = 1.u64
         while i < segs.size() {
             var seg = segs.[<i32>i]
@@ -962,6 +1047,12 @@ pub class TypeResolver[E] {
                 cur = *nextOpt
                 if cur.kind == BindingKind.CImportNs { return _types.tAuto }
             } else {
+                var prevSeg = segs.[<i32>(i - 1)]
+                if prevSeg.genericArgs() {
+                    for (const ga, _: (*prevSeg.genericArgs()).args()) {
+                        outerArgs.push(resolveGenericArgNode(ga))
+                    }
+                }
                 var nextOpt: ScopeBinding? = _env.getMember(cur.file, cur.defId, segName) catch null
                 if !nextOpt { return NO_TYPE }
                 cur = *nextOpt
@@ -975,6 +1066,7 @@ pub class TypeResolver[E] {
         }
         var lastSeg = segs.[<i32>(segs.size() - 1)]
         var typeArgs = Vector[TypeId]()
+        for (const oa, _: outerArgs) { typeArgs.push(oa) }
         if lastSeg.genericArgs() {
             for (const ga, _: (*lastSeg.genericArgs()).args()) {
                 typeArgs.push(resolveGenericArgNode(ga))
@@ -1012,6 +1104,7 @@ pub class TypeResolver[E] {
              cur.defKind == DefKind.Interface || cur.defKind == DefKind.Enum ||
              cur.defKind == DefKind.Exception || cur.defKind == DefKind.TypeAlias)
 
+        var outerArgs = Vector[TypeId]()
         var i = 1.u64
         while i < segs.size() {
             var seg = segs.[<i32>i]
@@ -1034,6 +1127,12 @@ pub class TypeResolver[E] {
                    nk != DefKind.Enum && nk != DefKind.Exception && nk != DefKind.TypeAlias {
                     break
                 }
+                var prevSeg = segs.[<i32>(i - 1)]
+                if prevSeg.genericArgs() {
+                    for (const ga, _: (*prevSeg.genericArgs()).args()) {
+                        outerArgs.push(resolveGenericArgNode(ga))
+                    }
+                }
                 cur = *nextOpt
             }
             if cur.kind != BindingKind.ModuleNs &&
@@ -1050,6 +1149,7 @@ pub class TypeResolver[E] {
 
         var typeSeg = segs.[<i32>lastTypeIdx]
         var typeArgs = Vector[TypeId]()
+        for (const oa, _: outerArgs) { typeArgs.push(oa) }
         if typeSeg.genericArgs() {
             for (const ga, _: (*typeSeg.genericArgs()).args()) {
                 typeArgs.push(resolveGenericArgNode(ga))
@@ -1699,6 +1799,14 @@ pub class SignatureBuilder[E] {
                     ns.genericParams(), ns.inheritance(), ns.members(), ns.attrs(), ns.isIterator()
                 )
             }
+            case SyntaxKind.ClassDecl => {
+                var nc = *m.to[ClassDecl]()
+                buildStructOrClass(
+                    nc.rawIndex(), DefKind.Class, nc.name(),
+                    nc.genericParams(), nc.inheritance(), nc.members(), nc.attrs()
+                )
+            }
+            case SyntaxKind.EnumDecl => buildEnum(*m.to[EnumDecl]())
             case SyntaxKind.ComptimeIf => {
                 buildComptimeIfMembers(*m.to[ComptimeIf](), fields, methods)
             }
@@ -1755,14 +1863,20 @@ pub class SignatureBuilder[E] {
         var defId = defForAst(rawIdx)
         if defId == NO_DEF { return }
         var nm = nameTok ? _names.intern((*nameTok).text()) : 0.u32
-        var gps = _res.resolveGenericParams(defId, gpOpt)
+        var inh = _res.inheritEnclosingGenericParams(defId)
+        var gps = &&inh.0
+        var remaps = &&inh.1
+        var ownGps = _res.resolveGenericParams(defId, gpOpt, <u32>gps.size())
+        for (const og, _: ownGps) {
+            gps.push(cloneGenericParamSig(og))
+        }
 
         var selfArgs = Vector[TypeId]()
         for (const gp, _: gps) {
             selfArgs.push(gp.typeVar)
         }
         var selfTy = _types.nominal(defId, &&selfArgs)
-        _res.pushFrame(defId, selfTy, &gps)
+        _res.pushFrame(defId, selfTy, &gps, &&remaps)
 
         var baseTy = NO_TYPE
         var ifaces = Vector[TypeId]()
@@ -1819,6 +1933,39 @@ pub class SignatureBuilder[E] {
         _out.addAlias(TypeAliasSig{defId: defId, name: nm, target: target})
     }
 
+    - func buildEnum(e: EnumDecl): void {
+        var defId = defForAst(e.rawIndex())
+        if defId == NO_DEF { return }
+        var nm = e.name() ? _names.intern((*e.name()).text()) : 0.u32
+        var baseTy = e.baseType() ? _res.resolveTypeNode(*e.baseType()) : _types.tI32
+        var opts = Vector[EnumOptionSig]()
+        if e.members() {
+            var nextVal = 0.i64
+            for (const o, _: (*e.members()).options()) {
+                var oDef = defForAst(o.rawIndex())
+                var oName = o.name() ? _names.intern((*o.name()).text()) : 0.u32
+                var optVal = nextVal
+                if o.value() {
+                    var ev = _res.evalConstI64Expr(*o.value())
+                    if ev { optVal = *ev }
+                }
+                opts.push(EnumOptionSig{
+                    defId: oDef,
+                    name: oName,
+                    hasValue: !!o.value(),
+                    value: optVal
+                })
+                nextVal = optVal + 1
+            }
+        }
+        _out.addEnum(EnumSig{
+            defId: defId,
+            name: nm,
+            baseType: baseTy,
+            options: &&opts
+        })
+    }
+
     - func buildTopItem(it: Item): void {
         switch (it.kind()) {
             case SyntaxKind.FuncDecl => {
@@ -1845,40 +1992,7 @@ pub class SignatureBuilder[E] {
                     iface.genericParams(), null, iface.members(), iface.attrs()
                 )
             }
-            case SyntaxKind.EnumDecl => {
-                var e = *it.to[EnumDecl]()
-                var defId = defForAst(e.rawIndex())
-                if defId != NO_DEF {
-                    var nm = e.name() ? _names.intern((*e.name()).text()) : 0.u32
-                    var baseTy = e.baseType() ? _res.resolveTypeNode(*e.baseType()) : _types.tI32
-                    var opts = Vector[EnumOptionSig]()
-                    if e.members() {
-                        var nextVal = 0.i64
-                        for (const o, _: (*e.members()).options()) {
-                            var oDef = defForAst(o.rawIndex())
-                            var oName = o.name() ? _names.intern((*o.name()).text()) : 0.u32
-                            var optVal = nextVal
-                            if o.value() {
-                                var ev = _res.evalConstI64Expr(*o.value())
-                                if ev { optVal = *ev }
-                            }
-                            opts.push(EnumOptionSig{
-                                defId: oDef,
-                                name: oName,
-                                hasValue: !!o.value(),
-                                value: optVal
-                            })
-                            nextVal = optVal + 1
-                        }
-                    }
-                    _out.addEnum(EnumSig{
-                        defId: defId,
-                        name: nm,
-                        baseType: baseTy,
-                        options: &&opts
-                    })
-                }
-            }
+            case SyntaxKind.EnumDecl => buildEnum(*it.to[EnumDecl]())
             case SyntaxKind.TypeAlias => buildTypeAlias(*it.to[TypeAlias]())
             case SyntaxKind.ExceptionDecl => {
                 var ex = *it.to[ExceptionDecl]()
