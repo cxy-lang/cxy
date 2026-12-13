@@ -607,6 +607,11 @@ pub class TypeResolver[E] {
     func resolveGenericArgNode(node: SyntaxNode): TypeId {
         var litTy = decodeGenericArgLiteral(node, _types, _names)
         if litTy { return *litTy }
+        if node.kind() == SyntaxKind.TypeinfoExpr {
+            var ti = *node.to[TypeinfoExpr]()
+            if ti.typeNode() { return resolveTypeNode(*ti.typeNode()) }
+            if ti.path() { return tryResolveExprPathAsType(*ti.path()) }
+        }
         if TypeNode.canCast(node.kind()) {
             return resolveTypeNode(TypeNode{_tree: node._tree, _index: node._index})
         }
@@ -780,6 +785,37 @@ pub class TypeResolver[E] {
             }
             case SyntaxKind.SubstituteExpr, SyntaxKind.MacroCallExpr => {
                 var e = Expr{_tree: node._tree, _index: node._index}
+                if node.kind() == SyntaxKind.MacroCallExpr {
+                    var mc = *e.to[MacroCallExpr]()
+                    if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+                        var msegs = (*(*mc.callee()).to[PathExpr]()).segments()
+                        if msegs.size() == 1 && msegs.[0].name() && isSym((*msegs.[0].name()).interned(_names), Sym.LambdaOf) {
+                            if mc.args() {
+                                for (const a0, _: (*mc.args()).args()) {
+                                    var fnTy = NO_TYPE
+                                    if a0.kind() == SyntaxKind.TypeinfoExpr {
+                                        var ti = *a0.to[TypeinfoExpr]()
+                                        if ti.typeNode() { fnTy = resolveTypeNode(*ti.typeNode()) }
+                                        else if ti.path() { fnTy = tryResolveExprPathAsType(*ti.path()) }
+                                    } else if TypeNode.canCast(a0.kind()) {
+                                        fnTy = resolveTypeNode(TypeNode{_tree: a0._tree, _index: a0._index})
+                                    } else if a0.kind() == SyntaxKind.PathExpr {
+                                        fnTy = tryResolveExprPathAsType(*a0.to[PathExpr]())
+                                    }
+                                    if fnTy != NO_TYPE && fnTy != _types.tError {
+                                        var fd = _types.get(fnTy)
+                                        if fd.kind == TypeKind.Func {
+                                            var ps = cloneTypeIds(&fd.elems)
+                                            return _types.funcType(&&ps, fd.inner, fd.flag, fd.flag2, false)
+                                        }
+                                        return fnTy
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
                 if _ctHooks != null {
                     var ev = _ctHooks.evalType(e)
                     if ev { return *ev }
@@ -953,11 +989,12 @@ pub class TypeResolver[E] {
             var arOpt = _env.getGenericArity(cur.defId)
             if arOpt && !typeArgs.empty() {
                 var maxP = (*arOpt).0
+                var hasVar = (*arOpt).2
                 if maxP == 0 {
                     _diags.error(pt.span(), f"type '{_names.lookup(cur.name)}' is not generic")
                     return _types.tError
                 }
-                if typeArgs.size() > <u64>maxP {
+                if !hasVar && typeArgs.size() > <u64>maxP {
                     _diags.error(pt.span(), f"too many generic arguments for '{_names.lookup(cur.name)}': expected at most {maxP}, got {typeArgs.size()}")
                     return _types.tError
                 }
@@ -993,14 +1030,17 @@ pub class TypeResolver[E] {
            cur.defKind == DefKind.Interface || cur.defKind == DefKind.Enum ||
            cur.defKind == DefKind.Exception {
             var arOpt = _env.getGenericArity(cur.defId)
+            var hasVar = false
+            var maxP = 0.u16
             if arOpt {
-                var maxP = (*arOpt).0
+                maxP = (*arOpt).0
                 var minP = (*arOpt).1
+                hasVar = (*arOpt).2
                 if !typeArgs.empty() && maxP == 0 {
                     _diags.error(pt.span(), f"type '{_names.lookup(cur.name)}' is not generic")
                     return _types.tError
                 }
-                if typeArgs.size() > <u64>maxP {
+                if !hasVar && typeArgs.size() > <u64>maxP {
                     _diags.error(pt.span(), f"too many generic arguments for '{_names.lookup(cur.name)}': expected at most {maxP}, got {typeArgs.size()}")
                     return _types.tError
                 }
@@ -1011,7 +1051,22 @@ pub class TypeResolver[E] {
             }
             var allArgs = Vector[TypeId]()
             for (const oa, _: outerArgs) { allArgs.push(oa) }
-            for (const ta, _: typeArgs) { allArgs.push(ta) }
+            if hasVar && maxP > 0 {
+                var fixed = <u64>(maxP - 1)
+                var pi = 0.u64
+                while pi < fixed && pi < typeArgs.size() {
+                    allArgs.push(typeArgs.[<i32>pi])
+                    pi += 1
+                }
+                var packElems = Vector[TypeId]()
+                while pi < typeArgs.size() {
+                    packElems.push(typeArgs.[<i32>pi])
+                    pi += 1
+                }
+                allArgs.push(_types.tuple(&&packElems, true))
+            } else {
+                for (const ta, _: typeArgs) { allArgs.push(ta) }
+            }
             return _types.nominal(cur.defId, &&allArgs)
         }
 
@@ -1073,6 +1128,14 @@ pub class TypeResolver[E] {
             }
         }
         if cur.defKind == DefKind.TypeAlias {
+            if cur.file == _file {
+                var locAl = _localAliases.[cur.defId]
+                if locAl {
+                    var res = *locAl
+                    if !typeArgs.empty() { return _types.substitute(res, cur.defId, &typeArgs) }
+                    return res
+                }
+            }
             var alOpt: TypeId? = _env.getAliasTarget(cur.file, cur.defId) catch null
             if alOpt && *alOpt != NO_TYPE {
                 if !typeArgs.empty() { return _types.substitute(*alOpt, cur.defId, &typeArgs) }
@@ -1383,6 +1446,16 @@ pub class TypeResolver[E] {
             case SyntaxKind.StructExpr => {
                 var se = *initExpr.to[StructExpr]()
                 if se.path() { return tryResolveExprPathAsType(*se.path()) }
+            }
+            case SyntaxKind.PathExpr => {
+                var pe = *initExpr.to[PathExpr]()
+                var segs = pe.segments()
+                if segs.size() >= 2 {
+                    var pref = tryResolveExprPathPrefixAsType(pe)
+                    if pref.0 != NO_TYPE && pref.0 != _types.tError && pref.1 < segs.size() {
+                        return pref.0
+                    }
+                }
             }
             case SyntaxKind.SuffixExpr => {
                 var sf = *initExpr.to[SuffixExpr]()

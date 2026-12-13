@@ -1,200 +1,76 @@
 module ir_lower_async
 
 // Coroutine & thread lowering: `async { ... }` (`AsyncExpr`), `@async call(...)`
-// (`AsyncTaskExpr`), `currentTask!()`, and `launch { ... }` (`LaunchExpr`).
-// Mirrors Stage 0 `stdlib/coro.cxy` (`__async`, `__task_spawn`, `__async_task`)
-// and `stdlib/thread.cxy` (`__Thread_launch`).
+// (`AsyncTaskExpr`), and `launch { ... }` (`LaunchExpr`).
+// Expands `stdlib/coro.cxy`'s own macros (`__async`, `__cxy_coro_setjmp`,
+// `__cxy_coro_setsp`) directly without duplicating target-specific inline asm.
 
 import { Vector } from "stdlib/vector.cxy"
 import { unquoteString } from "../base/strings.cxy"
-import { Name, Sym, symName } from "../base/interner.cxy"
+import { Sym, symName } from "../base/interner.cxy"
 import { TextRange } from "../base/text.cxy"
 import { SyntaxKind } from "../syntax/kinds.cxy"
+import { CallExpr, AsyncExpr, AsyncTaskExpr, LaunchExpr } from "../syntax/ast.cxy"
+import { FileId, NO_FILE } from "../engine/vfs.cxy"
+import { NO_DEF } from "../sema/items.cxy"
+import { TypeId, TypeKind, cloneTypeIds } from "../sema/types.cxy"
+import { IrTypeId } from "./types.cxy"
 import {
-    Stmt, Expr, BlockStmt, CallExpr, AsyncExpr, AsyncTaskExpr, LaunchExpr
-} from "../syntax/ast.cxy"
-import { FileId, NO_FILE, joinPath } from "../engine/vfs.cxy"
-import { DefId, NO_DEF, ItemTree } from "../sema/items.cxy"
-import { TypeId, NO_TYPE, TypeKind, cloneTypeIds } from "../sema/types.cxy"
-import { IrTypeId, NO_IR_TYPE } from "./types.cxy"
-import {
-    IrExprId, IrVarId, IrBlockId, IrFuncId, NO_IR_ID,
-    IrExprTag, IrStmtTag, IrBinaryOp, IrExpr, IrStmt, IrAsmOperand, BlockLabel
+    IrExprId, IrVarId, NO_IR_ID,
+    IrExprTag, IrBinaryOp, IrExpr, BlockLabel
 } from "./ir.cxy"
-import { LowerCtx } from "./lower-ctx.cxy"
+import { MacroArgBinding, LowerCtx } from "./lower-ctx.cxy"
+import { findCoroFile, findTopDefInFile, expandUserMacroWithBindings } from "./lower-macro.cxy"
 import { lowerLaunchClosure } from "./lower-closure.cxy"
 
-func findCoroFile(ctx: &LowerCtx): FileId {
-    var ctOpt = ctx._curScope.get(symName(Sym.BuiltinCurrentTask))
-    if ctOpt && (*ctOpt).file != NO_FILE {
-        return (*ctOpt).file
-    }
-    if !ctx._db.vfs.stdlibDir().empty() {
-        var cPath = joinPath(ctx._db.vfs.stdlibDir(), "stdlib/coro.cxy".s)
-        var fOpt = ctx._db.vfs.hasFileOnDiskOrVfs(cPath.view())
-        if fOpt { return *fOpt }
-    }
-    return NO_FILE
-}
-
-func findTopDefInFile(ctx: &LowerCtx, file: FileId, targetNm: Name): DefId {
-    if file == NO_FILE { return NO_DEF }
-    var itOpt: ItemTree? = ctx._db.items(file) catch null
-    if !itOpt { return NO_DEF }
-    for (const idx, _: (*itOpt).topItems) {
-        var entry = &(*itOpt).items.[<i32>idx]
-        if entry.name == targetNm || entry.aliasName == targetNm {
-            return entry.defId
-        }
-    }
-    return NO_DEF
-}
-
-func isArm64Target(ctx: &LowerCtx): bool {
-    var v = ctx._db.defines.[symName(Sym.__aarch64__)]
-    return !!v && *v
-}
-
-// Emits inline asm matching `stdlib/coro.cxy`'s `__cxy_coro_setjmp(ptrof sched->running->ctx)`.
-// Returns a boolean IrExprId that is true when `ret == 0` (child branch).
+// Expands `stdlib/coro.cxy`'s `__cxy_coro_setjmp(ptrof sched.running.ctx) == 0`.
 func emitCoroSetjmpIsZero(
     ctx: &LowerCtx,
+    coroFile: FileId,
     schedVar: IrVarId,
     schedIr: IrTypeId,
     coroPtrIr: IrTypeId,
-    ctxFieldIr: IrTypeId
+    ctxFieldIr: IrTypeId,
+    span: TextRange
 ): IrExprId {
-    var runningPtr = ctx.b.member(ctx.b.varRef(schedVar, schedIr), ctx._db.names.intern("running".s), coroPtrIr)
-    var ctxField = ctx.b.member(runningPtr, ctx._db.names.intern("ctx".s), ctxFieldIr)
+    var runningPtr = ctx.b.member(ctx.b.varRef(schedVar, schedIr), symName(Sym.CoroRunning), coroPtrIr)
+    var ctxField = ctx.b.member(runningPtr, symName(Sym.MacroCtxParam), ctxFieldIr)
     var ctxPtr = ctx.b.addrOf(ctxField, ctx._mod.types.pointer(ctxFieldIr))
 
-    var outputs = Vector[IrAsmOperand]()
-    var inputs = Vector[IrAsmOperand]()
-    var clobbers = Vector[strview]()
+    var setjmpDef = findTopDefInFile(ctx, coroFile, symName(Sym.CoroSetjmp))
+    if setjmpDef == NO_DEF { return ctx.b.boolConst(false) }
 
-    if isArm64Target(ctx) {
-        var retVar = ctx.b.fn.freshTemp(ctx._mod.types.tI64, ctx.b.scopeId)
-        ctx.b.fn.vars.[<i32>retVar].isVolatile = true
-        ctx.b.fn.vars.[<i32>retVar].reg = "x0".s
-        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: retVar, scopeId: ctx.b.scopeId})
-        ctx.b.assignVar(retVar, ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx._mod.types.tI64, intVal: 0}))
-
-        outputs.push(IrAsmOperand{
-            constraint: "=&r".s,
-            expr: ctx.b.varRef(retVar, ctx._mod.types.tI64)
-        })
-        inputs.push(IrAsmOperand{
-            constraint: "r".s,
-            expr: ctxPtr
-        })
-        clobbers.push("memory".s)
-        clobbers.push("x16".s)
-        clobbers.push("x17".s)
-        clobbers.push("x2".s)
-        var asmTxt = """
-            adr x17, LJMPRET$=
-            mov $0, #0
-            mov x16, $1
-            mov x2, sp
-            stp x17, x2, [x16]
-            stp x19, x20, [x16, #16]
-            stp x21, x22, [x16, #32]
-            stp x23, x24, [x16, #48]
-            stp x25, x26, [x16, #64]
-            stp x27, x28, [x16, #80]
-            stp x29, x30, [x16, #96]
-            stp d8,  d9,  [x16, #112]
-            stp d10, d11, [x16, #128]
-            stp d12, d13, [x16, #144]
-            stp d14, d15, [x16, #160]
-            LJMPRET$=:
-            """.s
-        var ad = ctx.b.fn.allocAsm(asmTxt, &outputs, &inputs, &clobbers, true, false)
-        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.InlineAsm, asmData: ad})
-        return ctx.b.fn.emitExpr(IrExpr{
-            tag: IrExprTag.Binary,
-            typeId: ctx._mod.types.tBool,
-            bop: IrBinaryOp.Eq,
-            lhs: ctx.b.varRef(retVar, ctx._mod.types.tI64),
-            rhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx._mod.types.tI64, intVal: 0})
-        })
-    }
-
-    // x86_64
-    var retVar = ctx.b.fn.freshTemp(ctx._mod.types.tI32, ctx.b.scopeId)
-    ctx.b.fn.vars.[<i32>retVar].isVolatile = true
-    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: retVar, scopeId: ctx.b.scopeId})
-    ctx.b.assignVar(retVar, ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx._mod.types.tI32, intVal: 0}))
-
-    outputs.push(IrAsmOperand{
-        constraint: "=&r".s,
-        expr: ctx.b.varRef(retVar, ctx._mod.types.tI32)
+    var bindings = Vector[MacroArgBinding]()
+    bindings.push(MacroArgBinding{
+        name: symName(Sym.MacroCtxParam),
+        preboundIr: ctxPtr,
+        preboundTy: ctx._db.types.pointer(ctx._db.types.tVoid)
     })
-    inputs.push(IrAsmOperand{
-        constraint: "r".s,
-        expr: ctxPtr
-    })
-    clobbers.push("memory".s)
-    clobbers.push("rcx".s)
-    clobbers.push("rsi".s)
-    clobbers.push("rdi".s)
-    clobbers.push("r8".s)
-    clobbers.push("r9".s)
-    clobbers.push("r10".s)
-    clobbers.push("r11".s)
-    clobbers.push("cc".s)
-    var asmTxt = """
-            lea LJMPRET$=(%rip), %rcx
-            xor $0, $0
-            movq %rbx,   ($1)
-            movq %rbp,  8($1)
-            movq %r12, 16($1)
-            movq %r13, 24($1)
-            movq %r14, 32($1)
-            movq %r15, 40($1)
-            movq %rsp, 48($1)
-            movq %rcx, 56($1)
-            LJMPRET$=:
-            """.s
-    var ad = ctx.b.fn.allocAsm(asmTxt, &outputs, &inputs, &clobbers, true, false)
-    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.InlineAsm, asmData: ad})
-    return ctx.b.fn.emitExpr(IrExpr{
-        tag: IrExprTag.Binary,
-        typeId: ctx._mod.types.tBool,
-        bop: IrBinaryOp.Eq,
-        lhs: ctx.b.varRef(retVar, ctx._mod.types.tI32),
-        rhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx._mod.types.tI32, intVal: 0})
-    })
+    var resOpt = expandUserMacroWithBindings(ctx, setjmpDef, coroFile, &&bindings, span, ctx._mod.types.tI64)
+    var resVal = resOpt && *resOpt != NO_IR_ID ? *resOpt : ctx.b.i64Const(1)
+    var resIr = ctx.b.exprType(resVal)
+    return ctx.b.cmp(IrBinaryOp.Eq, resVal, ctx.b.intConst(0, resIr))
 }
 
-// Emits inline asm matching `stdlib/coro.cxy`'s `__cxy_coro_setsp(cr !: ^void)`.
-func emitCoroSetsp(ctx: &LowerCtx, crVar: IrVarId, crIr: IrTypeId): void {
-    var emptyOut = Vector[IrAsmOperand]()
-    var emptyClob = Vector[strview]()
+// Expands `stdlib/coro.cxy`'s `__cxy_coro_setsp(cr !: ^void)`.
+func emitCoroSetsp(
+    ctx: &LowerCtx,
+    coroFile: FileId,
+    crVar: IrVarId,
+    crIr: IrTypeId,
+    span: TextRange
+): void {
+    var setspDef = findTopDefInFile(ctx, coroFile, symName(Sym.CoroSetsp))
+    if setspDef == NO_DEF { return }
 
-    // 1. Force frame pointer via `@volatile asm("" : : "r"(alloca!(#u64)))`
-    var allocE = ctx.b.fn.emitExpr(IrExpr{
-        tag: IrExprTag.Alloca,
-        typeId: ctx._mod.types.tVoidPtr,
-        elemType: ctx._mod.types.tU64
-    })
-    var in1 = Vector[IrAsmOperand]()
-    in1.push(IrAsmOperand{constraint: "r".s, expr: allocE})
-    var ad1 = ctx.b.fn.allocAsm("".s, &emptyOut, &in1, &emptyClob, true, false)
-    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.InlineAsm, asmData: ad1})
-
-    // 2. Switch SP to `cr`
     var crVoid = ctx.b.cast(ctx.b.varRef(crVar, crIr), ctx._mod.types.tVoidPtr)
-    var in2 = Vector[IrAsmOperand]()
-    if isArm64Target(ctx) {
-        in2.push(IrAsmOperand{constraint: "r".s, expr: crVoid})
-        var ad2 = ctx.b.fn.allocAsm("mov sp, $0".s, &emptyOut, &in2, &emptyClob, true, false)
-        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.InlineAsm, asmData: ad2})
-    } else {
-        in2.push(IrAsmOperand{constraint: "rax".s, expr: crVoid})
-        var ad2 = ctx.b.fn.allocAsm("leaq (%rax), %rsp".s, &emptyOut, &in2, &emptyClob, true, false)
-        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.InlineAsm, asmData: ad2})
-    }
+    var bindings = Vector[MacroArgBinding]()
+    bindings.push(MacroArgBinding{
+        name: symName(Sym.MacroXParam),
+        preboundIr: crVoid,
+        preboundTy: ctx._db.types.pointer(ctx._db.types.tVoid)
+    })
+    @unused var _ = expandUserMacroWithBindings(ctx, setspDef, coroFile, &&bindings, span, ctx._mod.types.tVoid)
 }
 
 func emitPrologueCall(
@@ -233,7 +109,7 @@ func resolveCoroFieldTypes(ctx: &LowerCtx, coroFile: FileId): (IrTypeId, IrTypeI
     var coroPtrIr = ctx._mod.types.pointer(coroIr)
     var ctxFieldIr = ctx._mod.types.tVoidPtr
     var cd = ctx._mod.types.get(coroIr)
-    var ctxFieldNm = ctx._db.names.intern("ctx".s)
+    var ctxFieldNm = symName(Sym.MacroCtxParam)
     for (const f, _: cd.fields) {
         if f.name == ctxFieldNm {
             ctxFieldIr = f.typeId
@@ -243,57 +119,29 @@ func resolveCoroFieldTypes(ctx: &LowerCtx, coroFile: FileId): (IrTypeId, IrTypeI
     return (schedIr, coroPtrIr, ctxFieldIr)
 }
 
-// Lower `async ["name"] body` -> spawns a fire-and-forget coroutine via `stdlib/coro.cxy`.
+// Lower `async ["name"] body` -> expands `stdlib/coro.cxy`'s `macro __async(CALL, NAME)`.
 pub func lowerAsyncExpr(ctx: &LowerCtx, ae: AsyncExpr): IrExprId {
     var coroFile = findCoroFile(ctx)
     if coroFile == NO_FILE { return NO_IR_ID }
-    var getSchedDef = findTopDefInFile(ctx, coroFile, symName(Sym.GetScheduler))
-    var exitDef = findTopDefInFile(ctx, coroFile, symName(Sym.CoroExit))
-    if getSchedDef == NO_DEF || exitDef == NO_DEF { return NO_IR_ID }
+    var asyncDef = findTopDefInFile(ctx, coroFile, symName(Sym.CoroAsync))
+    if asyncDef == NO_DEF { return NO_IR_ID }
 
-    var ft = resolveCoroFieldTypes(ctx, coroFile)
-    var schedIr = ft.0
-    var coroPtrIr = ft.1
-    var ctxFieldIr = ft.2
-
-    var getSchedIr = ctx.enqueueFuncHook(getSchedDef, Vector[TypeId](), "".s)
-    var exitIr = ctx.enqueueFuncHook(exitDef, Vector[TypeId](), "".s)
-
-    // var __sched = __get_scheduler() (borrowed ref to global scheduler -> non-owning)
-    var schedVar = ctx.b.declTemp(schedIr)
-    ctx.b.fn.vars.[<i32>schedVar].isRefParam = true
-    var schedCall = ctx.b.call(getSchedIr, Vector[IrExprId](), schedIr)
-    ctx.b.assignVar(schedVar, schedCall)
-
-    var isChild = emitCoroSetjmpIsZero(ctx, schedVar, schedIr, coroPtrIr, ctxFieldIr)
-    var childBB = ctx.b.addBlock(BlockLabel.AsyncChild)
-    var endBB = ctx.b.addBlock(BlockLabel.AsyncEnd)
-    ctx.b.branchIf(isChild, childBB, endBB)
-
-    ctx.b.bb = childBB
     var nameExpr = ctx.b.nullConst(ctx._mod.types.tCString)
     if ae.name() {
         var nmStr = unquoteString((*ae.name()).text())
         nameExpr = ctx.b.strConst(nmStr.view())
     }
-    var crVar = emitPrologueCall(ctx, coroFile, schedVar, schedIr, coroPtrIr, nameExpr, ae.span())
-    emitCoroSetsp(ctx, crVar, coroPtrIr)
-
-    if ae.body() {
-        var b = *ae.body()
-        if b.kind() == SyntaxKind.BlockStmt {
-            ctx.lowerBlockStmtHook(*b.to[BlockStmt](), true)
-        } else if Stmt.canCast(b.kind()) {
-            ctx.lowerStmtHook(*Stmt.castNode(&b))
-        } else if Expr.canCast(b.kind()) {
-            var ev = ctx.lowerExprHook(*Expr.castNode(&b), false)
-            if ev != NO_IR_ID { ctx.b.eval(ev) }
-        }
-    }
-    ctx.b.eval(ctx.b.call(exitIr, Vector[IrExprId](), ctx._mod.types.tVoid))
-    ctx.b.branch(endBB)
-
-    ctx.b.bb = endBB
+    var bindings = Vector[MacroArgBinding]()
+    bindings.push(MacroArgBinding{
+        name: symName(Sym.MacroCallParam),
+        node: ae.body()
+    })
+    bindings.push(MacroArgBinding{
+        name: symName(Sym.MacroNameParam),
+        preboundIr: nameExpr,
+        preboundTy: ctx._db.types.tString
+    })
+    @unused var _ = expandUserMacroWithBindings(ctx, asyncDef, coroFile, &&bindings, ae.span(), ctx._mod.types.tVoid)
     return NO_IR_ID
 }
 
@@ -344,7 +192,7 @@ pub func lowerAsyncTaskExpr(ctx: &LowerCtx, ate: AsyncTaskExpr, taskTy: TypeId, 
     ctx.b.assignVar(schedVar, ctx.b.call(getSchedIr, Vector[IrExprId](), schedIr))
 
     // 3. setjmp
-    var isChild = emitCoroSetjmpIsZero(ctx, schedVar, schedIr, coroPtrIr, ctxFieldIr)
+    var isChild = emitCoroSetjmpIsZero(ctx, coroFile, schedVar, schedIr, coroPtrIr, ctxFieldIr, ate.span())
     var childBB = ctx.b.addBlock(BlockLabel.TaskChild)
     var endBB = ctx.b.addBlock(BlockLabel.TaskEnd)
     ctx.b.branchIf(isChild, childBB, endBB)
@@ -362,7 +210,7 @@ pub func lowerAsyncTaskExpr(ctx: &LowerCtx, ate: AsyncTaskExpr, taskTy: TypeId, 
     attachArgs.push(ctx.b.varRef(taskVar, taskIr))
     attachArgs.push(ctx.b.varRef(crVar, coroPtrIr))
     ctx.b.eval(ctx.b.call(attachIr, &&attachArgs, ctx._mod.types.tVoid))
-    emitCoroSetsp(ctx, crVar, coroPtrIr)
+    emitCoroSetsp(ctx, coroFile, crVar, coroPtrIr, ate.span())
 
     // Determine whether the target `@task` function throws
     var calleeDef = ctx._curBody.resolutionOf(ce.rawIndex())
@@ -458,24 +306,6 @@ pub func lowerAsyncTaskExpr(ctx: &LowerCtx, ate: AsyncTaskExpr, taskTy: TypeId, 
     ctx.b.bb = endBB
     ctx._lastExprCxyType = taskTy
     return ctx.b.move(ctx.b.varRef(taskVar, taskIr), taskIr)
-}
-
-// Lower `currentTask!()` inside a `@task` function -> `__currentTask[R]()`.
-pub func lowerCurrentTaskMacro(ctx: &LowerCtx): IrExprId {
-    var coroFile = findCoroFile(ctx)
-    if coroFile == NO_FILE { return NO_IR_ID }
-    var curTaskDef = findTopDefInFile(ctx, coroFile, symName(Sym.BuiltinCurrentTask))
-    var taskDef = findTopDefInFile(ctx, coroFile, symName(Sym.TaskType))
-    if curTaskDef == NO_DEF || taskDef == NO_DEF { return NO_IR_ID }
-
-    var rTy = ctx._curRetCxyType != NO_TYPE ? ctx._curRetCxyType : ctx._db.types.tVoid
-    var rArgs = Vector[TypeId]()
-    rArgs.push(rTy)
-    var taskTy = ctx._db.types.nominal(taskDef, cloneTypeIds(&rArgs))
-    var taskIr = ctx.lowerTypeHook(taskTy)
-    var curTaskIr = ctx.enqueueFuncHook(curTaskDef, &&rArgs, "".s)
-    ctx._lastExprCxyType = ctx._db.types.reference(taskTy)
-    return ctx.b.call(curTaskIr, Vector[IrExprId](), taskIr)
 }
 
 // Lower `launch ["name"] [captures] body` -> `__Thread_launch(escapingClosure)`.

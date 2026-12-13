@@ -63,7 +63,7 @@ pub interface BodyEnv {
         typeArgs: &const Vector[TypeId]
     ): TypeId
     func defFile(defId: DefId): FileId
-    func getGenericArity(defId: DefId): (u16, u16)?
+    func getGenericArity(defId: DefId): (u16, u16, bool)?
 }
 
 pub struct InstantiationReq {
@@ -1139,9 +1139,9 @@ pub class BodyChecker[E] {
             }
             return isAssignable(dst, sd.inner)
         }
-        // Mutable reference coerces to &const reference; &const reference cannot bind to &T
+        // Reference-to-reference assignability (mirrors stage0 types.c:189,272:
+        // stage0 allows &const T -> &T, relied on by stdlib/http.cxy Request(sock.address()))
         if dd.kind == TypeKind.Reference && sd.kind == TypeKind.Reference {
-            if !dd.flag && sd.flag { return false }
             if dd.inner == sd.inner || dd.inner == _types.tAuto || sd.inner == _types.tAuto {
                 return true
             }
@@ -2104,13 +2104,29 @@ pub class BodyChecker[E] {
                         }
                     } else {
                         var iterPair = inferIterElementType(iterTy)
-                        if names.size() >= 1 {
-                            var nm = _names.intern(names.[0].text())
-                            addLocal(nm, iterPair.0, NO_DEF, fb.isConst())
+                        var isValHashMap = false
+                        var iterStripD = _types.get(_types.stripRef(iterTy))
+                        if iterStripD.kind == TypeKind.Nominal && iterStripD.elems.size() >= 2 && iterStripD.elems.[1] != _types.tVoid {
+                            var iterInf = _defs.info(iterStripD.defId)
+                            if iterInf && asSym((*iterInf).name) == Sym.HashMap {
+                                isValHashMap = true
+                            }
                         }
-                        if names.size() >= 2 {
-                            var idxNm = _names.intern(names.[1].text())
-                            addLocal(idxNm, iterPair.1, NO_DEF, true)
+                        if isValHashMap && names.size() == 1 {
+                            var kvElems = Vector[TypeId]()
+                            kvElems.push(iterPair.0)
+                            kvElems.push(iterPair.1)
+                            var nm = _names.intern(names.[0].text())
+                            addLocal(nm, _types.tuple(&&kvElems), NO_DEF, fb.isConst())
+                        } else {
+                            if names.size() >= 1 {
+                                var nm = _names.intern(names.[0].text())
+                                addLocal(nm, iterPair.0, NO_DEF, fb.isConst())
+                            }
+                            if names.size() >= 2 {
+                                var idxNm = _names.intern(names.[1].text())
+                                addLocal(idxNm, iterPair.1, NO_DEF, true)
+                            }
                         }
                     }
                 }
@@ -2767,8 +2783,23 @@ pub class BodyChecker[E] {
             case SyntaxKind.LaunchExpr => return checkLaunchExpr(*expr.to[LaunchExpr]())
             case SyntaxKind.ModulePathExpr => return checkModulePathExpr(*expr.to[ModulePathExpr](), expected)
             case SyntaxKind.BlockStmt => {
-                checkBlock(*expr.to[BlockStmt]())
-                return _types.tVoid
+                var blk = *expr.to[BlockStmt]()
+                pushLocals()
+                var resTy = _types.tVoid
+                var stmts = blk.stmts()
+                var si = 0.u64
+                while si < stmts.size() {
+                    var st = stmts.[<i32>si]
+                    if si + 1 == stmts.size() && st.kind() == SyntaxKind.ExprStmt {
+                        var es = *st.to[ExprStmt]()
+                        if es.expr() { resTy = checkExpr(*es.expr(), expected) }
+                    } else {
+                        checkStmt(st)
+                    }
+                    si += 1
+                }
+                popLocals()
+                return resTy
             }
             case SyntaxKind.RangeExpr => {
                 var r = *expr.to[RangeExpr]()
@@ -3892,7 +3923,24 @@ pub class BodyChecker[E] {
                         mArgs.push(_types.stripRef(rhsTy))
                         var matched = matchOverload(&cands, &bd.elems, &mArgs, recvConst)
                         if matched {
-                            _out.setResolution(a.rawIndex(), (*matched).0)
+                            var opDef = (*matched).0
+                            _out.setResolution(a.rawIndex(), opDef)
+                            var opRet = (*matched).1.retType
+                            if opRet == NO_TYPE || opRet == _types.tAuto {
+                                opRet = _env.getInferredRet(opDef)
+                            }
+                            if opRet != NO_TYPE && opRet != _types.tAuto && opRet != _types.tError {
+                                if !bd.elems.empty() {
+                                    opRet = _types.substitute(opRet, bd.defId, &bd.elems)
+                                    var opInf = _defs.info(opDef)
+                                    var opOwner = opInf ? (*opInf).parent : NO_DEF
+                                    if opOwner != NO_DEF && opOwner != bd.defId {
+                                        opRet = _types.substitute(opRet, opOwner, &bd.elems)
+                                    }
+                                }
+                                if (*matched).1.isThrows { opRet = _types.result(opRet) }
+                                return opRet
+                            }
                             return target
                         }
                         if recvConst && _speculativeDepth == 0 {
@@ -3940,7 +3988,7 @@ pub class BodyChecker[E] {
             var exTy = _types.tString
             var exSc = _scope.get(symName(Sym.Exception))
             if exSc { exTy = _types.nominal((*exSc).defId) }
-            addLocal(_names.intern(tok.text()), exTy, NO_DEF, true)
+            addLocal(_names.intern(tok.text()), exTy, NO_DEF, false)
         }
         if c.handler() {
             var h = *c.handler()
@@ -4365,6 +4413,19 @@ pub class BodyChecker[E] {
                 _out.diags.error((*se.path()).span(), f"unsupported type used with struct initializer, '{tyFmt}' is not a struct")
                 return _types.tError
             }
+            if !se.path() {
+                var fNames = Vector[Name]()
+                var fTypes = Vector[TypeId]()
+                for (const fi, _: se.fields()) {
+                    var vTy = fi.value() ? concretizeLiteral(checkExpr(*fi.value(), NO_TYPE)) : _types.tError
+                    var fnm = fi.name() ? _names.intern((*fi.name()).text()) : 0.u32
+                    if fnm != 0 {
+                        fNames.push(fnm)
+                        fTypes.push(vTy)
+                    }
+                }
+                return _types.anonStruct(&&fNames, &&fTypes)
+            }
             for (const fi, _: se.fields()) {
                 if fi.value() { checkExpr(*fi.value(), NO_TYPE) }
             }
@@ -4678,13 +4739,18 @@ pub class BodyChecker[E] {
             var tdOpt = lookupTypeDefSig(defId)
             var maxParams = tdOpt ? (*tdOpt).genericParams.size() : (infoOpt ? <u64>(*infoOpt).genericParamCount : 0.u64)
             var minParams = infoOpt ? <u64>(*infoOpt).requiredGenericParamCount : 0.u64
+            var hasVar = infoOpt ? (*infoOpt).hasVariadicGenericParam : false
+            if !hasVar && tdOpt && !(*tdOpt).genericParams.empty() &&
+               (*tdOpt).genericParams.[<i32>((*tdOpt).genericParams.size() - 1)].isVariadic {
+                hasVar = true
+            }
             var nm = infoOpt ? _names.lookup((*infoOpt).name) : "type".s
             if !explicitArgs.empty() {
                 if maxParams == 0 {
                     _out.diags.error(span, f"type '{nm}' is not generic")
                     return _types.tError
                 }
-                if explicitArgs.size() > maxParams {
+                if !hasVar && explicitArgs.size() > maxParams {
                     _out.diags.error(span, f"too many generic arguments for '{nm}': expected at most {maxParams}, got {explicitArgs.size()}")
                     return _types.tError
                 }
@@ -4693,14 +4759,37 @@ pub class BodyChecker[E] {
                 _out.diags.error(span, f"missing generic arguments for '{nm}': expected at least {minParams}, got {explicitArgs.size()}")
                 return _types.tError
             }
-            var fullArgs = cloneTypeIds(explicitArgs)
-            if tdOpt && fullArgs.size() < (*tdOpt).genericParams.size() {
-                var gi = fullArgs.size()
-                while gi < (*tdOpt).genericParams.size() {
-                    var defTy = (*tdOpt).genericParams.[<i32>gi].defaultType
-                    if defTy == NO_TYPE { break }
-                    fullArgs.push(_types.substitute(defTy, defId, &fullArgs))
-                    gi += 1
+            var fullArgs = Vector[TypeId]()
+            if hasVar && maxParams > 0 {
+                var fixed = maxParams - 1
+                var pi = 0.u64
+                while pi < fixed && pi < explicitArgs.size() {
+                    fullArgs.push(explicitArgs.[<i32>pi])
+                    pi += 1
+                }
+                if tdOpt {
+                    while fullArgs.size() < fixed && fullArgs.size() < (*tdOpt).genericParams.size() {
+                        var defTy = (*tdOpt).genericParams.[<i32>fullArgs.size()].defaultType
+                        if defTy == NO_TYPE { break }
+                        fullArgs.push(_types.substitute(defTy, defId, &fullArgs))
+                    }
+                }
+                var packElems = Vector[TypeId]()
+                while pi < explicitArgs.size() {
+                    packElems.push(explicitArgs.[<i32>pi])
+                    pi += 1
+                }
+                fullArgs.push(_types.tuple(&&packElems, true))
+            } else {
+                fullArgs = cloneTypeIds(explicitArgs)
+                if tdOpt && fullArgs.size() < (*tdOpt).genericParams.size() {
+                    var gi = fullArgs.size()
+                    while gi < (*tdOpt).genericParams.size() {
+                        var defTy = (*tdOpt).genericParams.[<i32>gi].defaultType
+                        if defTy == NO_TYPE { break }
+                        fullArgs.push(_types.substitute(defTy, defId, &fullArgs))
+                        gi += 1
+                    }
                 }
             }
             return _types.nominal(defId, &&fullArgs)

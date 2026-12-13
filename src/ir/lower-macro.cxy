@@ -12,14 +12,15 @@ import { Name, Sym, asSym, symName } from "../base/interner.cxy"
 import { SyntaxKind } from "../syntax/kinds.cxy"
 import { SyntaxTree } from "../syntax/tree.cxy"
 import {
-    Expr, ExprStmt, BlockStmt, Literal, BinaryExpr, PathExpr, MacroCallExpr,
+    Stmt, Expr, ExprStmt, BlockStmt, Literal, BinaryExpr, PathExpr, MacroCallExpr,
     MacroDecl, TypeNode
 } from "../syntax/ast.cxy"
-import { FileId } from "../engine/vfs.cxy"
-import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
+import { FileId, NO_FILE, joinPath } from "../engine/vfs.cxy"
+import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans } from "../sema/items.cxy"
 import { BindingKind, ModuleExports } from "../sema/scope.cxy"
 import { ConstValKind, ModuleSignatures } from "../sema/signatures.cxy"
-import { TypeId, NO_TYPE, TypeKind } from "../sema/types.cxy"
+import { BodyResult } from "../sema/bodies.cxy"
+import { TypeId, NO_TYPE, TypeKind, cloneTypeIds } from "../sema/types.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
 import {
     IrExprId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr, IrGlobalVar
@@ -30,7 +31,50 @@ import {
     evalCtExpr, evalComptimeTypeCond, resolveComptimeTypeinfo,
     resolveAstTypeNodeCt
 } from "./lower-comptime.cxy"
-import { lowerCurrentTaskMacro } from "./lower-async.cxy"
+
+pub func findCoroFile(ctx: &LowerCtx): FileId {
+    var ctOpt = ctx._curScope.get(symName(Sym.BuiltinCurrentTask))
+    if ctOpt && (*ctOpt).file != NO_FILE {
+        return (*ctOpt).file
+    }
+    if !ctx._db.vfs.stdlibDir().empty() {
+        var cPath = joinPath(ctx._db.vfs.stdlibDir(), "stdlib/coro.cxy".s)
+        var fOpt = ctx._db.vfs.hasFileOnDiskOrVfs(cPath.view())
+        if fOpt { return *fOpt }
+    }
+    return NO_FILE
+}
+
+pub func findTopDefInFile(ctx: &LowerCtx, file: FileId, targetNm: Name): DefId {
+    if file == NO_FILE { return NO_DEF }
+    var itOpt: ItemTree? = ctx._db.items(file) catch null
+    if !itOpt { return NO_DEF }
+    for (const idx, _: (*itOpt).topItems) {
+        var entry = &(*itOpt).items.[<i32>idx]
+        if entry.name == targetNm || entry.aliasName == targetNm {
+            return entry.defId
+        }
+    }
+    return NO_DEF
+}
+
+// Lower `currentTask!()` inside a `@task` function -> `__currentTask[R]()`.
+func lowerCurrentTaskMacro(ctx: &LowerCtx): IrExprId {
+    var coroFile = findCoroFile(ctx)
+    if coroFile == NO_FILE { return NO_IR_ID }
+    var curTaskDef = findTopDefInFile(ctx, coroFile, symName(Sym.BuiltinCurrentTask))
+    var taskDef = findTopDefInFile(ctx, coroFile, symName(Sym.TaskType))
+    if curTaskDef == NO_DEF || taskDef == NO_DEF { return NO_IR_ID }
+
+    var rTy = ctx._curRetCxyType != NO_TYPE ? ctx._curRetCxyType : ctx._db.types.tVoid
+    var rArgs = Vector[TypeId]()
+    rArgs.push(rTy)
+    var taskTy = ctx._db.types.nominal(taskDef, cloneTypeIds(&rArgs))
+    var taskIr = ctx.lowerTypeHook(taskTy)
+    var curTaskIr = ctx.enqueueFuncHook(curTaskDef, &&rArgs, "".s)
+    ctx._lastExprCxyType = ctx._db.types.reference(taskTy)
+    return ctx.b.call(curTaskIr, Vector[IrExprId](), taskIr)
+}
 
 // ---- Source location helpers (respecting active user-macro call site)
 
@@ -314,10 +358,36 @@ func lookupMacroArgBinding(ctx: &LowerCtx, mNm: Name): IrExprId? {
     var top = @copy ctx._macroFrames.[<i32>(ctx._macroFrames.size() - 1)]
     for (const bnd, _: top.bindings) {
         if bnd.name == mNm {
+            if bnd.preboundIr != NO_IR_ID {
+                if ctx.isValidCxyType(bnd.preboundTy) {
+                    ctx._lastExprCxyType = bnd.preboundTy
+                }
+                return bnd.preboundIr
+            }
+            if bnd.node {
+                var nd = *bnd.node
+                ctx._macroFrames.pop()
+                var saved = ctx.pushFileCtx(top.callFile, top.callTree, top.callSpans, top.callBody)
+                var val = NO_IR_ID
+                var argTy = NO_TYPE
+                if nd.kind() == SyntaxKind.BlockStmt {
+                    ctx.lowerBlockStmtHook(*nd.to[BlockStmt](), true)
+                } else if Stmt.canCast(nd.kind()) {
+                    ctx.lowerStmtHook(*Stmt.castNode(&nd))
+                } else if Expr.canCast(nd.kind()) {
+                    var argE = *Expr.castNode(&nd)
+                    val = ctx.lowerExprHook(argE, false)
+                    argTy = ctx.resolveExprCxyType(argE.rawIndex(), ctx._lastExprCxyType)
+                }
+                ctx.popFileCtx(&&saved)
+                ctx._macroFrames.push(&&top)
+                if ctx.isValidCxyType(argTy) { ctx._lastExprCxyType = argTy }
+                return val
+            }
             if bnd.exprs.empty() { return NO_IR_ID }
             var argE = @copy bnd.exprs.[0]
             ctx._macroFrames.pop()
-            var saved = ctx.pushFileCtx(top.callFile, top.callTree, top.callSpans)
+            var saved = ctx.pushFileCtx(top.callFile, top.callTree, top.callSpans, top.callBody)
             var val = ctx.lowerExprHook(argE, false)
             var argTy = ctx.resolveExprCxyType(argE.rawIndex(), ctx._lastExprCxyType)
             ctx.popFileCtx(&&saved)
@@ -356,13 +426,14 @@ func lowerCHeaderMacro(
     return b.intConst(0, cMacIr)
 }
 
-func expandUserMacro(
+pub func expandUserMacroWithBindings(
     ctx: &LowerCtx,
     mDef: DefId,
     mFile: FileId,
-    args: &const Vector[Expr],
+    bindings: Vector[MacroArgBinding],
     callSpan: TextRange,
-    irTy: IrTypeId
+    irTy: IrTypeId,
+    hasParams: bool = true
 ): IrExprId? {
     var mTreeOpt: SyntaxTree? = mFile == ctx._curFile ? ctx._curTree : (ctx._db.parse(mFile) catch null)
     var mSpansOpt: ItemSpans? = mFile == ctx._curFile ? ctx._curSpans : (ctx._db.itemSpans(mFile) catch null)
@@ -383,6 +454,52 @@ func expandUserMacro(
         }
     }
     if !beOpt && !bsOpt { return null }
+
+    var frame = MacroFrame(ctx._curFile, ctx._curTree, ctx._curSpans, ctx._curBody, callSpan, &&bindings)
+    ctx._macroFrames.push(frame)
+
+    var mv = NO_IR_ID
+    if beOpt {
+        var be = *beOpt
+        if be.kind() == SyntaxKind.Literal && !hasParams {
+            mv = ctx.lowerLiteralHook(*be.to[Literal](), irTy)
+        } else if mFile == ctx._curFile {
+            mv = ctx.lowerExprHook(be, false)
+        } else {
+            var saved = ctx.pushFileCtx(mFile, *mTreeOpt, *mSpansOpt, BodyResult(NO_DEF, mFile))
+            mv = ctx.lowerExprHook(be, false)
+            ctx.popFileCtx(&&saved)
+        }
+    } else if bsOpt {
+        var bs = *bsOpt
+        if mFile == ctx._curFile {
+            ctx.lowerBlockStmtHook(bs, true)
+        } else {
+            var saved = ctx.pushFileCtx(mFile, *mTreeOpt, *mSpansOpt, BodyResult(NO_DEF, mFile))
+            ctx.lowerBlockStmtHook(bs, true)
+            ctx.popFileCtx(&&saved)
+        }
+    }
+
+    if !ctx._macroFrames.empty() { ctx._macroFrames.pop() }
+    return mv
+}
+
+func expandUserMacro(
+    ctx: &LowerCtx,
+    mDef: DefId,
+    mFile: FileId,
+    args: &const Vector[Expr],
+    callSpan: TextRange,
+    irTy: IrTypeId
+): IrExprId? {
+    var mTreeOpt: SyntaxTree? = mFile == ctx._curFile ? ctx._curTree : (ctx._db.parse(mFile) catch null)
+    var mSpansOpt: ItemSpans? = mFile == ctx._curFile ? ctx._curSpans : (ctx._db.itemSpans(mFile) catch null)
+    var mSp = mSpansOpt ? (*mSpansOpt).getDef(mDef) : null
+    if !mTreeOpt || !mSp { return null }
+
+    var mOpt = MacroDecl.cast(*mTreeOpt, (*mSp).astIndex)
+    if !mOpt { return null }
 
     var bindings = Vector[MacroArgBinding]()
     var hasParams = false
@@ -408,34 +525,7 @@ func expandUserMacro(
             pi += 1
         }
     }
-    var frame = MacroFrame(ctx._curFile, ctx._curTree, ctx._curSpans, callSpan, &&bindings)
-    ctx._macroFrames.push(frame)
-
-    var mv = NO_IR_ID
-    if beOpt {
-        var be = *beOpt
-        if be.kind() == SyntaxKind.Literal && !hasParams {
-            mv = ctx.lowerLiteralHook(*be.to[Literal](), irTy)
-        } else if mFile == ctx._curFile {
-            mv = ctx.lowerExprHook(be, false)
-        } else {
-            var saved = ctx.pushFileCtx(mFile, *mTreeOpt, *mSpansOpt)
-            mv = ctx.lowerExprHook(be, false)
-            ctx.popFileCtx(&&saved)
-        }
-    } else if bsOpt {
-        var bs = *bsOpt
-        if mFile == ctx._curFile {
-            ctx.lowerBlockStmtHook(bs, true)
-        } else {
-            var saved = ctx.pushFileCtx(mFile, *mTreeOpt, *mSpansOpt)
-            ctx.lowerBlockStmtHook(bs, true)
-            ctx.popFileCtx(&&saved)
-        }
-    }
-
-    if !ctx._macroFrames.empty() { ctx._macroFrames.pop() }
-    return mv
+    return expandUserMacroWithBindings(ctx, mDef, mFile, &&bindings, callSpan, irTy, hasParams)
 }
 
 // ---- Top-level macro dispatcher

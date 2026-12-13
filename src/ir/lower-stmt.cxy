@@ -243,6 +243,7 @@ pub func lowerBlockStmt(ctx: &LowerCtx, blk: BlockStmt, newScope: bool = true): 
 // value of its final expression statement if present.
 pub func lowerBlockExpr(ctx: &LowerCtx, blk: BlockStmt): IrExprId {
     if ctx.b.fn.blockHasTerminator(ctx.b.bb) { return NO_IR_ID }
+    var outerSid = ctx.b.scopeId
     ctx.b.fn.nextScopeId += 1
     var sid = ctx.b.fn.nextScopeId
     ctx.pushScope(sid)
@@ -260,6 +261,7 @@ pub func lowerBlockExpr(ctx: &LowerCtx, blk: BlockStmt): IrExprId {
     }
 
     var result = NO_IR_ID
+    var resCxyTy = NO_TYPE
     var i = 0.u64
     while i < stmts.size() {
         if ctx.b.fn.blockHasTerminator(ctx.b.bb) { break }
@@ -269,6 +271,7 @@ pub func lowerBlockExpr(ctx: &LowerCtx, blk: BlockStmt): IrExprId {
             var es = *ExprStmt.cast(ctx._curTree, chIdx)
             if es.expr() {
                 result = ctx.lowerExprHook(*es.expr(), false)
+                resCxyTy = ctx.resolveExprCxyType((*es.expr()).rawIndex(), ctx._lastExprCxyType)
             }
         } else {
             lowerStmt(ctx, Stmt{_tree: ctx._curTree, _index: chIdx})
@@ -276,12 +279,31 @@ pub func lowerBlockExpr(ctx: &LowerCtx, blk: BlockStmt): IrExprId {
         i += 1
     }
 
+    var outExpr = result
+    if result != NO_IR_ID && !ctx.b.fn.blockHasTerminator(ctx.b.bb) {
+        var resIr = ctx.b.fn.exprs.[<i32>result].typeId
+        if resIr != NO_IR_TYPE && resIr != ctx._mod.types.tVoid {
+            var outVar = ctx.b.fn.freshTemp(resIr, outerSid)
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: outVar, scopeId: outerSid})
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                tag: IrStmtTag.Assign,
+                lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: resIr, varId: outVar}),
+                rhs: result
+            })
+            var outRef = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: resIr, varId: outVar})
+            outExpr = (ctx._mod.types.isDestructible(resIr) || ctx._mod.types.needsCopy(resIr))
+                ? ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.Move, typeId: resIr, lhs: outRef})
+                : outRef
+        }
+    }
+
     if !ctx.b.fn.blockHasTerminator(ctx.b.bb) {
         emitScopeDefers(ctx, ctx._scopes.size() - 1)
         ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: sid})
     }
     ctx.popScope()
-    return result
+    if ctx.isValidCxyType(resCxyTy) { ctx._lastExprCxyType = resCxyTy }
+    return outExpr
 }
 
 pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
@@ -311,9 +333,12 @@ pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
                 var val = ctx.lowerExprHook(rExpr, false)
                 if val != NO_IR_ID {
                     var rTy = ctx.resolveExprCxyType(rExpr.rawIndex(), ctx._lastExprCxyType)
-                    if ctx.b.fn.exprs.[<i32>val].tag == IrExprTag.VarRef {
+                    if ctx.b.fn.exprs.[<i32>val].tag == IrExprTag.VarRef &&
+                       ctx._db.types.get(rTy).kind != TypeKind.Reference {
                         var rvid = ctx.b.fn.exprs.[<i32>val].varId
-                        if <u64>rvid < ctx.b.fn.vars.size() && !ctx.b.fn.vars.[<i32>rvid].isParam &&
+                        if <u64>rvid < ctx.b.fn.vars.size() &&
+                           !ctx.b.fn.vars.[<i32>rvid].isParam &&
+                           !ctx.b.fn.vars.[<i32>rvid].isRefParam &&
                            (ctx._mod.types.isDestructible(ctx.b.fn.vars.[<i32>rvid].typeId) ||
                             ctx._mod.types.needsCopy(ctx.b.fn.vars.[<i32>rvid].typeId)) {
                             val = ctx.b.fn.emitExpr(IrExpr{
@@ -667,6 +692,34 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
     }
 }
 
+func lowerCondNode(ctx: &LowerCtx, cn: SyntaxNode): IrExprId {
+    if cn.kind() == SyntaxKind.VarDecl {
+        var vd = *cn.to[VarDecl]()
+        lowerVarDecl(ctx, vd)
+        if vd.names() {
+            var vNames = (*vd.names()).idents()
+            if !vNames.empty() {
+                var vNm = ctx._db.names.intern(vNames.[0].text())
+                var loc = ctx.lookupLocal(vNm)
+                if loc {
+                    var vRef = ctx.b.fn.emitExpr(IrExpr{
+                        tag: IrExprTag.VarRef,
+                        typeId: ctx.lowerTypeHook((*loc).1),
+                        varId: (*loc).0
+                    })
+                    return wrapTruthyCond(ctx, vRef, (*loc).1)
+                }
+            }
+        }
+        return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx._mod.types.tBool, boolVal: true})
+    }
+    if Expr.canCast(cn.kind()) {
+        var cExpr = *Expr.castNode(&cn)
+        return wrapTruthyCond(ctx, ctx.lowerExprHook(cExpr, false), ctx.exprType(cExpr.rawIndex()))
+    }
+    return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx._mod.types.tBool, boolVal: true})
+}
+
 func lowerIfStmt(ctx: &LowerCtx, ifs: IfStmt): void {
     if ifs.isComptime() {
         var take = false
@@ -678,18 +731,22 @@ func lowerIfStmt(ctx: &LowerCtx, ifs: IfStmt): void {
         else if !take && ifs.elseBranch() { lowerStmt(ctx, *ifs.elseBranch()) }
         return
     }
+    var hasVarCond = ifs.cond() && (*ifs.cond()).kind() == SyntaxKind.VarDecl
+    var condSid = 0.u32
+    if hasVarCond {
+        ctx.b.fn.nextScopeId += 1
+        condSid = ctx.b.fn.nextScopeId
+        ctx.pushScope(condSid)
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: condSid})
+    }
+
     var thenBB = ctx.b.fn.addBlock(BlockLabel.IfThen)
     var elseBB = ifs.elseBranch() ? ctx.b.fn.addBlock(BlockLabel.IfElse) : NO_IR_ID
     var mergeBB = ctx.b.fn.addBlock(BlockLabel.IfEnd)
 
-    var condVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx._mod.types.tBool, boolVal: true})
-    if ifs.cond() {
-        var cn = *ifs.cond()
-        if Expr.canCast(cn.kind()) {
-            var cExpr = *Expr.castNode(&cn)
-            condVal = wrapTruthyCond(ctx, ctx.lowerExprHook(cExpr, false), ctx.exprType(cExpr.rawIndex()))
-        }
-    }
+    var condVal = ifs.cond()
+        ? lowerCondNode(ctx, *ifs.cond())
+        : ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx._mod.types.tBool, boolVal: true})
     var fTarget = elseBB != NO_IR_ID ? elseBB : mergeBB
     ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: condVal, target: thenBB, falseTarget: fTarget})
 
@@ -707,6 +764,10 @@ func lowerIfStmt(ctx: &LowerCtx, ifs: IfStmt): void {
         }
     }
     ctx.b.bb = mergeBB
+    if hasVarCond {
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: condSid})
+        ctx.popScope()
+    }
 }
 
 func lowerWhileStmt(ctx: &LowerCtx, ws: WhileStmt): void {
@@ -719,26 +780,41 @@ func lowerWhileStmt(ctx: &LowerCtx, ws: WhileStmt): void {
     var condBB = ctx.b.fn.addBlock(BlockLabel.WhileCond)
     var bodyBB = ctx.b.fn.addBlock(BlockLabel.WhileBody)
     var endBB = ctx.b.fn.addBlock(BlockLabel.WhileEnd)
+    var hasVarCond = ws.cond() && (*ws.cond()).kind() == SyntaxKind.VarDecl
 
     ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: condBB})
     ctx.b.bb = condBB
-    var condVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx._mod.types.tBool, boolVal: true})
-    if ws.cond() {
-        var wcn = *ws.cond()
-        if Expr.canCast(wcn.kind()) {
-            var cExpr = *Expr.castNode(&wcn)
-            condVal = wrapTruthyCond(ctx, ctx.lowerExprHook(cExpr, false), ctx.exprType(cExpr.rawIndex()))
-        }
+    var condSid = 0.u32
+    var exitFailBB = endBB
+    if hasVarCond {
+        ctx.b.fn.nextScopeId += 1
+        condSid = ctx.b.fn.nextScopeId
+        ctx.pushScope(condSid)
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: condSid})
+        exitFailBB = ctx.b.fn.addBlock(BlockLabel.IfEnd)
     }
-    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: condVal, target: bodyBB, falseTarget: endBB})
+    var condVal = ws.cond()
+        ? lowerCondNode(ctx, *ws.cond())
+        : ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx._mod.types.tBool, boolVal: true})
+    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: condVal, target: bodyBB, falseTarget: exitFailBB})
 
-    ctx._loops.push(LoopFrame{breakBlock: endBB, continueBlock: condBB, scopeDepth: ctx._scopes.size()})
+    var loopScopeDepth = hasVarCond ? ctx._scopes.size() - 1 : ctx._scopes.size()
+    ctx._loops.push(LoopFrame{breakBlock: endBB, continueBlock: condBB, scopeDepth: loopScopeDepth})
     ctx.b.bb = bodyBB
     if ws.body() { lowerStmt(ctx, *ws.body()) }
     if !ctx.b.fn.blockHasTerminator(ctx.b.bb) {
+        if hasVarCond {
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: condSid})
+        }
         ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: condBB})
     }
     ctx._loops.pop()
+    if hasVarCond {
+        ctx.b.bb = exitFailBB
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: condSid})
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: endBB})
+        ctx.popScope()
+    }
     ctx.b.bb = endBB
 }
 
@@ -1068,7 +1144,7 @@ func lowerCollectionFor(ctx: &LowerCtx, fs: ForStmt, iterExpr: Expr): void {
         endV = emitI64FieldLen(ctx, colVar, colIr, symName(Sym.FieldSize), outerSid)
     } else if isHashMap {
         mapKeyTy = sd.elems.size() >= 1 ? ctx.substType(sd.elems.[0]) : ctx._db.types.tError
-        if nm == symName(Sym.HashMap) && sd.elems.size() >= 2 {
+        if nm == symName(Sym.HashMap) && sd.elems.size() >= 2 && ctx.substType(sd.elems.[1]) != ctx._db.types.tVoid {
             mapValTy = ctx.substType(sd.elems.[1])
             hasMapValues = true
         }
@@ -1177,7 +1253,26 @@ func lowerCollectionFor(ctx: &LowerCtx, fs: ForStmt, iterExpr: Expr): void {
                 rhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ctx._mod.types.tI64, varId: iv})
             }) :
             ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ctx._mod.types.tI64, varId: iv})
-        bindForLoopVars(ctx, fs, iterSid, kExpr, mapKeyTy, vExpr, mapValTy)
+        var hasSingleBinding = fs.binding() && (*fs.binding()).names().size() == 1
+        if hasMapValues && hasSingleBinding {
+            var elems = Vector[TypeId]()
+            elems.push(mapKeyTy)
+            elems.push(mapValTy)
+            var tupCxyTy = ctx._db.types.tuple(&&elems)
+            var tupIrTy = ctx.lowerTypeHook(tupCxyTy)
+            var wK = ctx.wrapForExpectedHook(kExpr, mapKeyTy, mapKeyTy, false)
+            var wV = ctx.wrapForExpectedHook(vExpr, mapValTy, mapValTy, false)
+            var tupArgs = ctx.b.fn.allocArgs2(wK, wV)
+            var tupExpr = ctx.b.fn.emitExpr(IrExpr{
+                tag: IrExprTag.StructConst,
+                typeId: tupIrTy,
+                args: tupArgs.0,
+                argsLen: tupArgs.1
+            })
+            bindSingleForVar(ctx, (*fs.binding()).names().[0].text(), tupExpr, tupCxyTy, iterSid)
+        } else {
+            bindForLoopVars(ctx, fs, iterSid, kExpr, mapKeyTy, vExpr, mapValTy)
+        }
     } else {
         var elemIr = ctx.lowerTypeHook(elemCxyTy)
         var idxExpr = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ctx._mod.types.tI64, varId: iv})

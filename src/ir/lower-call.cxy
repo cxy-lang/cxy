@@ -14,7 +14,7 @@ import {
     PrefixExpr, SpreadExpr, MacroCallExpr, ModulePathExpr
 } from "../syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
-import { BindingKind } from "../sema/scope.cxy"
+import { BindingKind, ModuleExports } from "../sema/scope.cxy"
 import { TypeId, NO_TYPE, PrimKind, TypeKind, TypeData, cloneTypeIds } from "../sema/types.cxy"
 import { ModuleSignatures, decodeGenericArgLiteral } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
@@ -391,7 +391,7 @@ func tryExpandVariadicMacroArg(
         if bnd.name == nm && bnd.isVariadic {
             var curAi = ai
             ctx._macroFrames.pop()
-            var saved = ctx.pushFileCtx(top.callFile, top.callTree, top.callSpans)
+            var saved = ctx.pushFileCtx(top.callFile, top.callTree, top.callSpans, top.callBody)
             for (const argE, _: bnd.exprs) {
                 var aCopy = @copy argE
                 var aVal = ctx.lowerExprHook(aCopy, false)
@@ -1316,6 +1316,17 @@ func lowerDirectFuncCall(
 ): IrExprId {
     var rInfo = *ctx._db.defs.info(fnDef)
     var fsOpt = ctx.lookupFuncSig(fnDef)
+    if !ctx.isValidCxyType(ty) {
+        var rawRet = fsOpt ? (*fsOpt).retType : NO_TYPE
+        if rawRet == NO_TYPE || rawRet == ctx._db.types.tAuto {
+            var br = ctx._db.body(fnDef) catch BodyResult(fnDef, rInfo.file)
+            if ctx.isValidCxyType(br.inferredRet) { rawRet = br.inferredRet }
+        }
+        if ctx.isValidCxyType(rawRet) {
+            ty = (fsOpt && (*fsOpt).isThrows) ? ctx._db.types.result(rawRet) : rawRet
+            irTy = ctx.lowerTypeHook(ty)
+        }
+    }
     var ret = computeCallRetInfo(ctx, ty, irTy, fsOpt ? (*fsOpt).isThrows : false)
 
     var tArgs = Vector[TypeId]()
@@ -1325,13 +1336,18 @@ func lowerDirectFuncCall(
             var hasSubst = false
             var astGArgs = Vector[TypeId]()
             for (const ga, _: (*pSegs3.[<i32>(pSegs3.size() - 1)].genericArgs()).args()) {
-                if ga.kind() == SyntaxKind.SubstituteExpr { hasSubst = true }
+                if ga.kind() == SyntaxKind.SubstituteExpr || ga.kind() == SyntaxKind.MacroCallExpr || ga.kind() == SyntaxKind.TypeinfoExpr {
+                    hasSubst = true
+                }
                 var litOpt = decodeGenericArgLiteral(ga, ctx._db.types, ctx._db.names)
                 if litOpt {
                     astGArgs.push(*litOpt)
                 } else if TypeNode.canCast(ga.kind()) {
                     var gaTy = ctx.resolveAstTypeNodeCtHook(TypeNode{_tree: ga._tree, _index: ga._index})
                     if gaTy != NO_TYPE { astGArgs.push(gaTy) }
+                } else if Expr.canCast(ga.kind()) {
+                    var cv = evalCtExpr(ctx, *Expr.castNode(&ga))
+                    if cv.kind == ComptimeKind.Type && cv.typeVal != NO_TYPE { astGArgs.push(cv.typeVal) }
                 }
             }
             if hasSubst && !astGArgs.empty() { tArgs = &&astGArgs }
@@ -1628,6 +1644,18 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
     if !calleeRes { calleeRes = ctx._curBody.resolutionOf(callee.rawIndex()) }
     if !calleeRes && isModCallee { calleeRes = ctx._curBody.resolutionOf(effCallee.rawIndex()) }
     var calleeTy = ctx.exprType(callee.rawIndex())
+    if !calleeRes && effCallee.kind() == SyntaxKind.SubstituteExpr {
+        var cv = evalCtExpr(ctx, effCallee)
+        if cv.kind == ComptimeKind.Type && cv.typeVal != NO_TYPE {
+            var td = ctx._db.types.get(cv.typeVal)
+            if td.kind == TypeKind.Nominal {
+                calleeRes = td.defId
+                calleeTy = cv.typeVal
+                ty = cv.typeVal
+                irTy = ctx.lowerTypeHook(cv.typeVal)
+            }
+        }
+    }
     if !calleeRes {
         if isModCallee {
             var savedOwner = ctx._curOwnerDef
@@ -1674,6 +1702,9 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
                                     } else if TypeNode.canCast(ga.kind()) {
                                         var gaTy = ctx.resolveAstTypeNodeCtHook(TypeNode{_tree: ga._tree, _index: ga._index})
                                         if gaTy != NO_TYPE { gArgs.push(gaTy) }
+                                    } else if Expr.canCast(ga.kind()) {
+                                        var cv = evalCtExpr(ctx, *Expr.castNode(&ga))
+                                        if cv.kind == ComptimeKind.Type && cv.typeVal != NO_TYPE { gArgs.push(cv.typeVal) }
                                     }
                                 }
                             }
@@ -1694,6 +1725,34 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
                         }
                         ... => {}
                     }
+                }
+            }
+        } else if cSegs.size() >= 2 && cSegs.[0].name() {
+            var nsNm = ctx._db.names.intern((*cSegs.[0].name()).text())
+            var nsSc = ctx._curScope.get(nsNm)
+            if nsSc && (*nsSc).kind == BindingKind.ModuleNs {
+                var curFile = (*nsSc).file
+                var si = 1.u64
+                while si < cSegs.size() {
+                    if !cSegs.[<i32>si].name() { break }
+                    var exOpt: ModuleExports? = ctx._db.exports(curFile) catch null
+                    if !exOpt { break }
+                    var nextOpt = (*exOpt).get(ctx._db.names.intern((*cSegs.[<i32>si].name()).text()))
+                    if !nextOpt { break }
+                    if si + 1 == cSegs.size() {
+                        if (*nextOpt).kind == BindingKind.Def && (*nextOpt).defKind == DefKind.Func {
+                            calleeRes = (*nextOpt).defId
+                            var cfs = ctx.lookupFuncSig((*nextOpt).defId)
+                            if cfs && ctx.isValidCxyType((*cfs).retType) {
+                                ty = (*cfs).retType
+                                irTy = ctx.lowerTypeHook(ty)
+                            }
+                        }
+                        break
+                    }
+                    if (*nextOpt).kind != BindingKind.ModuleNs { break }
+                    curFile = (*nextOpt).file
+                    si += 1
                 }
             }
         }

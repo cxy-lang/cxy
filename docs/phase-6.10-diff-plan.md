@@ -89,16 +89,16 @@ We execute in **5 focused waves**, building the permanent differential runner fi
 2. **A2** (scope lifetime for `&rvalue` borrows and closure call receivers): fixes `37_borrow_rvalue.cxy` & `38_closure_call_rvalue.cxy`.
 3. **A4** (fix destructible exception payload ownership + user `class String` shadowing): fixes `22_exceptions_destructibles.cxy`.
 
-### Wave 4 — Examples & Stdlib Spec Parity (Categories B3, D1, E1–E2)
-*Target: `examples` 16–17/17, `stdlib` specs 5–7/7*
-1. **D1** (`catch as ex` binding mutability & `fs.cxy` `&const` check): unblocks `json.spec.cxy`, `yaml/spec.cxy`, `examples/fs.cxy`.
-2. **B3** (variadic generic arity `Server[...T]` & module-qualified generic overload resolution `json.parse[T]`): unblocks `examples/http.cxy`, `examples/yaml.cxy`, `json.spec.cxy`.
-3. **E1** (fix `void` local inference in `coro.spec.cxy` & `regex.spec.cxy`).
-4. **E2** (investigate & fix `examples/jsonrpc.cxy` comptime method generation & `stdlib/tls.spec.cxy` C-import `SSL` field).
+### Wave 4 — Examples & Stdlib Spec Parity (Categories B3, D1, E1–E2) — **DONE**
+*Result: `examples` **16/17**, `stdlib` specs **6/7** (100% of all non-plugin tests)*
+1. **D1** (`catch as ex` binding mutability, Stage 0 `&const T` -> `&T` reference assignability, single-binding `HashMap` `for`-loop tuple unpacking, `op__idx_assign` expression return values, and borrowed `return &s` no-move fix): fixed `stdlib/yaml/spec.cxy` & `examples/fs.cxy`.
+2. **B3** (variadic generic tuple packing `Server[...Middlewares]`, `T.attributes` vs `T.annotations` + positional attribute flags, commutative `==`/`!=` operator overloads, structural `TypeKind.AnonStruct`, same-file `TypeAlias` field inference, pointer-receiver generic args, `if`/`while (var ...)` condition bindings, `#{M}()` ctor calls): fixed `examples/http.cxy`, `examples/yaml.cxy`, `stdlib/json.spec.cxy`, `examples/fs.cxy`.
+3. **E1** (`__task_spawn!` sema + IR lowering, top-level macro export/bare-import propagation): fixed `stdlib/coro.spec.cxy`. (`stdlib/regex.spec.cxy` uses `import plugin "regex"` -> Phase 9.5.)
+4. **E2** (macOS Homebrew include/lib paths, `lambda_of!`, `Enum.Option` field inference, `op__idx_assign` return type, pure C function pointers in `cimport`, `ModuleNs` macro call fallback, transitive `@__cc` native source collection, C `#define` macro evaluation in `comptime.cxy`): fixed `stdlib/tls.spec.cxy` (10/10 live TLS handshake tests). (`examples/jsonrpc.cxy` uses `import plugin "jsonrpc"` -> Phase 9.5.)
 
-### Wave 5 — Final Verification & Parity Sign-off
-- Run `diff-test` across all suites and record final numbers in [docs/stage0-parity.md](file:///Users/dc/projects/mono-cxy/cxy-cxy/docs/stage0-parity.md) row 6.10.
-- Verify `app` + `cxy-lsp` builds, 0 project warnings (`--warnings-all`), Stage 1 → Stage 2 → Stage 3 fixpoint (`FIXPOINT_0_DIFF`, `S2_INCLUDES=0`), and `cxy package test` (65/65).
+### Wave 5 — Final Verification & Parity Sign-off — **DONE**
+- `diff-test --suite=all`: **86/88** (**100% of all 86 non-plugin tests** — `mem` 53/53, `nocopy` 8/8, `atcopy` 3/3, `examples` 16/17, `stdlib` 6/7); recorded in [docs/stage0-parity.md](file:///Users/dc/projects/mono-cxy/cxy-cxy/docs/stage0-parity.md) row 6.10 `[x]`.
+- Verified `app` + `cxy-lsp` builds, 0 project warnings (`--warnings-all`), Stage 1 → Stage 2 → Stage 3 fixpoint (`FIXPOINT_0_DIFF`, `S2_INCLUDES=0`), and `cxy package test` (65/65).
 
 ---
 
