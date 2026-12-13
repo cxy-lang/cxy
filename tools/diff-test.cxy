@@ -1,0 +1,458 @@
+// Differential test runner (Phase 6.10): compares Stage 1 (`./.cxy/build/cxy`)
+// against Stage 0 (`cxy`) across:
+//   - P7 runtime parity: `../cxy/tests/lang/mem/[0-9]*.cxy` (exit code + stdout)
+//   - Full compile parity: `../cxy/tests/lang/middle/nocopy/*.cxy`
+//   - P3 diagnostic parity: `../cxy/tests/lang/middle/atcopy/*.cxy`
+//   - Examples codegen parity: `../cxy/examples/*.cxy`
+//   - Stdlib specs: `../cxy/src/cxy/stdlib/*.spec.cxy` + `yaml/spec.cxy`
+//
+// Usage:
+//   diff-test [--suite all|mem|nocopy|atcopy|diag|examples|stdlib]
+//             [--stage0 cxy] [--stage1 ./.cxy/build/cxy] [--cxy-root ../cxy]
+//             [--filter substr] [-v] [file.cxy...]
+
+import { Vector } from "stdlib/vector.cxy"
+import { execvp } from "stdlib/os.cxy"
+import { RootCommand, Command, Flag, PositionalArg } from "stdlib/args.cxy"
+import "dirent.h" as dirent
+import "poll.h" as pollh
+import "sys/wait.h" as syswait
+import "unistd.h" as unistd
+
+struct RunResult {
+    exitCode: i32 = -1
+    out: String = String("")
+    err: String = String("")
+}
+
+struct SuiteStats {
+    name: String = String("")
+    passed: u32 = 0
+    total: u32 = 0
+}
+
+struct DiffConfig {
+    stage0: String = String("cxy")
+    stage1: String = String("./.cxy/build/cxy")
+    cxyRoot: String = String("../cxy")
+    filter: String = String("")
+    verbose: bool = false
+}
+
+// Deadlock-free capture of both stdout and stderr from a spawned child process.
+func runCapture(cmd: string, argv: [string]): RunResult {
+    var proc = execvp(cmd, argv) catch {
+        return RunResult{exitCode: -1, out: String(""), err: String("execvp failed")}
+    }
+    var outS = proc.stdout()
+    var errS = proc.stderr()
+    var outFd = outS.fd
+    var errFd = errS.fd
+
+    var outBuf = String("")
+    var errBuf = String("")
+    var outOpen = outFd >= 0
+    var errOpen = errFd >= 0
+    var chunk: [char, 4096] = []
+
+    while outOpen || errOpen {
+        var fds: [pollh.pollfd, 2] = []
+        var nfds = 0.u32
+        var outIdx = -1.i32
+        var errIdx = -1.i32
+        if outOpen {
+            outIdx = <i32>nfds
+            fds.[nfds] = pollh.pollfd{fd: outFd, events: <i16>(POLLIN!), revents: 0}
+            nfds += 1
+        }
+        if errOpen {
+            errIdx = <i32>nfds
+            fds.[nfds] = pollh.pollfd{fd: errFd, events: <i16>(POLLIN!), revents: 0}
+            nfds += 1
+        }
+        var pr = pollh.poll(ptrof fds.[0], <pollh.nfds_t>nfds, -1)
+        if pr < 0 { break }
+
+        if outIdx >= 0 && (fds.[outIdx].revents & (POLLIN! | POLLHUP! | POLLERR!)) != 0 {
+            var n = unistd.read(outFd, ptrof chunk.[0] !: ^void, 4096)
+            if n > 0 {
+                outBuf.append(ptrof chunk.[0] !: ^const char, <u64>n)
+            } else {
+                outOpen = false
+            }
+        }
+        if errIdx >= 0 && (fds.[errIdx].revents & (POLLIN! | POLLHUP! | POLLERR!)) != 0 {
+            var n = unistd.read(errFd, ptrof chunk.[0] !: ^void, 4096)
+            if n > 0 {
+                errBuf.append(ptrof chunk.[0] !: ^const char, <u64>n)
+            } else {
+                errOpen = false
+            }
+        }
+    }
+
+    var status = 0.i32
+    var pid = proc.pid()
+    var wret = syswait.waitpid(pid, ptrof status, 0)
+    var rc = -1.i32
+    if wret == pid {
+        var sig = status & 0x7f
+        if sig == 0 {
+            rc = (status >> 8) & 0xff
+        } else {
+            rc = 128 + sig
+        }
+    }
+    return RunResult{exitCode: rc, out: &&outBuf, err: &&errBuf}
+}
+
+func firstErrorLine(out: &const String, err: &const String): String {
+    var sources: [strview, 2] = [err.view(), out.view()]
+    var si = 0.u64
+    while si < 2 {
+        var v = sources.[<i32>si]
+        var pos = 0.u64
+        while pos < v.size() {
+            var nl = pos
+            while nl < v.size() && v.[nl] != '\n' { nl += 1 }
+            var line = v.substr(<i64>pos, <i64>(nl - pos))
+            if !!line.find("error:".s) || !!line.find("error[".s) || !!line.find("panic:".s) || !!line.find("fatal:".s) {
+                var lim = line.size() > 160 ? 160.u64 : line.size()
+                return String(line.substr(0, <i64>lim))
+            }
+            pos = nl + 1
+        }
+        si += 1
+    }
+    // Fall back to last non-empty line
+    var fallback = !err.empty() ? err.view() : out.view()
+    var end = fallback.size()
+    while end > 0 && (fallback.[end - 1] == '\n' || fallback.[end - 1] == '\r' || fallback.[end - 1] == ' ') {
+        end -= 1
+    }
+    var start = end
+    while start > 0 && fallback.[start - 1] != '\n' { start -= 1 }
+    var line = fallback.substr(<i64>start, <i64>(end - start))
+    var lim = line.size() > 160 ? 160.u64 : line.size()
+    return String(line.substr(0, <i64>lim))
+}
+
+func baseName(path: strview): strview {
+    var i = path.size()
+    while i > 0 {
+        i -= 1
+        if path.[i] == '/' {
+            return path.substr(<i64>(i + 1))
+        }
+    }
+    return path
+}
+
+func strLess(a: strview, b: strview): bool {
+    var n = a.size() < b.size() ? a.size() : b.size()
+    var i = 0.u64
+    while i < n {
+        if a.[i] != b.[i] { return a.[i] < b.[i] }
+        i += 1
+    }
+    return a.size() < b.size()
+}
+
+func sortStrings(items: &Vector[String]): void {
+    var i = 1.u64
+    while i < items.size() {
+        var j = i
+        while j > 0 && strLess(items.[<i32>j].view(), items.[<i32>(j - 1)].view()) {
+            var tmp = String(items.[<i32>j].view())
+            items.[<i32>j] = String(items.[<i32>(j - 1)].view())
+            items.[<i32>(j - 1)] = &&tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+func listCxyFiles(dir: strview, digitsOnly: bool): Vector[String] {
+    var out = Vector[String]()
+    var dOwned = String(dir)
+    var d = dirent.opendir(dOwned.str() !: ^const char)
+    if d == null { return &&out }
+    while true {
+        var ent = dirent.readdir(d)
+        if ent == null { break }
+        var nm = strview((ptrof ent.d_name.[0]) !: string)
+        if !nm.endswith(".cxy".s) { continue }
+        if digitsOnly {
+            if nm.empty() || nm.[0] < '0' || nm.[0] > '9' { continue }
+        }
+        out.push(f"{dir}/{nm}")
+    }
+    dirent.closedir(d)
+    sortStrings(&out)
+    return &&out
+}
+
+func matchesFilter(cfg: &const DiffConfig, path: strview): bool {
+    if cfg.filter.empty() { return true }
+    return !!path.find(cfg.filter.view())
+}
+
+func unlinkIfExists(path: &const String): void {
+    unistd.unlink(path.str() !: ^const char)
+}
+
+func diffOneRuntimeFile(cfg: &const DiffConfig, path: &const String): (bool, String) {
+    var b0 = String("/tmp/cxy_diff_s0")
+    var b1 = String("/tmp/cxy_diff_s1")
+    var c0 = String("/tmp/cxy_diff_s0.c")
+    var c1 = String("/tmp/cxy_diff_s1.c")
+    unlinkIfExists(&b0)
+    unlinkIfExists(&b1)
+    unlinkIfExists(&c0)
+    unlinkIfExists(&c1)
+
+    var a0: [string, 6] = [cfg.stage0.str(), "dev", path.str(), "-o", b0.str(), null]
+    var r0 = runCapture(cfg.stage0.str(), slice!(a0, 6))
+
+    var a1: [string, 6] = [cfg.stage1.str(), "dev", path.str(), "-o", b1.str(), null]
+    var r1 = runCapture(cfg.stage1.str(), slice!(a1, 6))
+
+    if r0.exitCode != 0 {
+        unlinkIfExists(&b0)
+        unlinkIfExists(&b1)
+        unlinkIfExists(&c0)
+        unlinkIfExists(&c1)
+        if r1.exitCode != 0 {
+            return (true, String("both-rejected"))
+        }
+        return (false, String("s0-fail / s1-pass"))
+    }
+    if r1.exitCode != 0 {
+        unlinkIfExists(&b0)
+        unlinkIfExists(&b1)
+        unlinkIfExists(&c0)
+        unlinkIfExists(&c1)
+        var msg = firstErrorLine(&r1.out, &r1.err)
+        return (false, f"s1-compile-fail: {msg}")
+    }
+
+    var runA0: [string, 2] = [b0.str(), null]
+    var x0 = runCapture(b0.str(), slice!(runA0, 2))
+    var runA1: [string, 2] = [b1.str(), null]
+    var x1 = runCapture(b1.str(), slice!(runA1, 2))
+
+    unlinkIfExists(&b0)
+    unlinkIfExists(&b1)
+    unlinkIfExists(&c0)
+    unlinkIfExists(&c1)
+
+    if x0.exitCode != x1.exitCode {
+        var em = firstErrorLine(&x1.out, &x1.err)
+        return (false, f"exit-diff s0={x0.exitCode} s1={x1.exitCode} {em}")
+    }
+    if x0.out.view() != x1.out.view() {
+        return (false, f"stdout-diff s0={x0.out.size()}B s1={x1.out.size()}B")
+    }
+    if !!x1.err.view().find("panic:".s) && !x0.err.view().find("panic:".s) {
+        var em = firstErrorLine(&x1.out, &x1.err)
+        return (false, f"s1-panic: {em}")
+    }
+    return (true, f"ok (rc={x0.exitCode}, {x0.out.size()}B, s1err={x1.err.size()}B)")
+}
+
+func runMemSuite(cfg: &const DiffConfig): SuiteStats {
+    var stats = SuiteStats{name: String("mem (P7 runtime)")}
+    var dir = f"{cfg.cxyRoot}/tests/lang/mem"
+    var files = listCxyFiles(dir.view(), true)
+    println("=== Suite: ", stats.name, " (", files.size(), " files) ===")
+    for (const f, _: files) {
+        if !matchesFilter(cfg, f.view()) { continue }
+        stats.total += 1
+        var res = diffOneRuntimeFile(cfg, &f)
+        if res.0 {
+            stats.passed += 1
+            if cfg.verbose { println("  PASS ", baseName(f.view()), " [", res.1, "]") }
+        } else {
+            println("  FAIL ", baseName(f.view()), " [", res.1, "]")
+        }
+    }
+    println("  -> ", stats.passed, "/", stats.total, " passed\n")
+    return &&stats
+}
+
+func runDiagSuite(cfg: &const DiffConfig, label: strview, relDir: strview, stageFlag: strview): SuiteStats {
+    var stats = SuiteStats{name: String(label)}
+    var dir = f"{cfg.cxyRoot}/{relDir}"
+    var files = listCxyFiles(dir.view(), false)
+    var stFlag = String(stageFlag)
+    println("=== Suite: ", stats.name, " (", files.size(), " files) ===")
+    for (const f, _: files) {
+        if !matchesFilter(cfg, f.view()) { continue }
+        stats.total += 1
+        var a0: [string, 5] = [cfg.stage0.str(), "dev", f.str(), stFlag.str(), null]
+        var r0 = runCapture(cfg.stage0.str(), slice!(a0, 5))
+        var a1: [string, 5] = [cfg.stage1.str(), "dev", f.str(), stFlag.str(), null]
+        var r1 = runCapture(cfg.stage1.str(), slice!(a1, 5))
+        var ok0 = r0.exitCode == 0
+        var ok1 = r1.exitCode == 0
+        if ok0 == ok1 {
+            stats.passed += 1
+            if cfg.verbose { println("  PASS ", baseName(f.view())) }
+        } else {
+            var em = ok1 ? firstErrorLine(&r0.out, &r0.err) : firstErrorLine(&r1.out, &r1.err)
+            println("  FAIL ", baseName(f.view()), " [s0=", ok0, " s1=", ok1, "] ", em)
+        }
+    }
+    println("  -> ", stats.passed, "/", stats.total, " passed\n")
+    return &&stats
+}
+
+func runExamplesSuite(cfg: &const DiffConfig): SuiteStats {
+    var stats = SuiteStats{name: String("examples (codegen)")}
+    var dir = f"{cfg.cxyRoot}/examples"
+    var files = listCxyFiles(dir.view(), false)
+    println("=== Suite: ", stats.name, " ===")
+    for (const f, _: files) {
+        if !matchesFilter(cfg, f.view()) { continue }
+        var a0: [string, 5] = [cfg.stage0.str(), "dev", f.str(), "--last-stage=TypeCheck", null]
+        var r0 = runCapture(cfg.stage0.str(), slice!(a0, 5))
+        if r0.exitCode != 0 { continue }
+        stats.total += 1
+        var a1: [string, 5] = [cfg.stage1.str(), "dev", f.str(), "--last-stage=Codegen", null]
+        var r1 = runCapture(cfg.stage1.str(), slice!(a1, 5))
+        if r1.exitCode == 0 {
+            stats.passed += 1
+            if cfg.verbose { println("  PASS ", baseName(f.view())) }
+        } else {
+            var em = firstErrorLine(&r1.out, &r1.err)
+            println("  FAIL ", baseName(f.view()), " [", em, "]")
+        }
+    }
+    println("  -> ", stats.passed, "/", stats.total, " passed\n")
+    return &&stats
+}
+
+func runStdlibSpecsSuite(cfg: &const DiffConfig): SuiteStats {
+    var stats = SuiteStats{name: String("stdlib specs (cxy test)")}
+    var stdDir = f"{cfg.cxyRoot}/src/cxy/stdlib"
+    var allFiles = listCxyFiles(stdDir.view(), false)
+    var specs = Vector[String]()
+    for (const f, _: allFiles) {
+        if f.view().endswith(".spec.cxy".s) {
+            specs.push(String(f.view()))
+        }
+    }
+    var yamlSpec = f"{stdDir}/yaml/spec.cxy"
+    specs.push(&&yamlSpec)
+
+    println("=== Suite: ", stats.name, " (", specs.size(), " files) ===")
+    for (const f, _: specs) {
+        if !matchesFilter(cfg, f.view()) { continue }
+        stats.total += 1
+        var a1: [string, 4] = [cfg.stage1.str(), "test", f.str(), null]
+        var r1 = runCapture(cfg.stage1.str(), slice!(a1, 4))
+        if r1.exitCode == 0 {
+            stats.passed += 1
+            if cfg.verbose { println("  PASS ", baseName(f.view())) }
+        } else {
+            var em = firstErrorLine(&r1.out, &r1.err)
+            println("  FAIL ", f, " [rc=", r1.exitCode, "] ", em)
+        }
+    }
+    println("  -> ", stats.passed, "/", stats.total, " passed\n")
+    return &&stats
+}
+
+func main(args: [string]): i32 {
+    var root = RootCommand("diff-test", "Differential test runner comparing cxy-cxy (Stage 1) against Stage 0")
+    var suiteFlag = Flag("suite", "Suite to run: all, mem, nocopy, atcopy, diag, examples, stdlib", "all".s)
+    root.addFlag(&&suiteFlag) catch discard
+    var s0Flag = Flag("stage0", "Stage 0 compiler binary", "cxy".s)
+    root.addFlag(&&s0Flag) catch discard
+    var s1Flag = Flag("stage1", "Stage 1 compiler binary", "./.cxy/build/cxy".s)
+    root.addFlag(&&s1Flag) catch discard
+    var rootFlag = Flag("cxy-root", "Path to Stage 0 cxy repository", "../cxy".s)
+    root.addFlag(&&rootFlag) catch discard
+    var filterFlag = Flag("filter", "Only run test files whose path contains this substring", "".s)
+    root.addFlag(&&filterFlag) catch discard
+    var verboseFlag = Flag("verbose", 'v', "Print passing tests too", false)
+    root.addFlag(&&verboseFlag) catch discard
+    root.addArg(PositionalArg("files", "Optional explicit .cxy files to diff (P7 runtime)", false, true)) catch discard
+
+    root.setAction((cmd: &Command): i32 => {
+        var cfg = DiffConfig{
+            stage0: String(cmd.flagValues.getString("stage0".s)),
+            stage1: String(cmd.flagValues.getString("stage1".s)),
+            cxyRoot: String(cmd.flagValues.getString("cxy-root".s)),
+            filter: String(cmd.flagValues.getString("filter".s)),
+            verbose: cmd.flagValues.getBool("verbose".s)
+        }
+
+        if !cmd.args.empty() {
+            var passed = 0.u32
+            var total = 0.u32
+            for (const arg, _: cmd.args) {
+                var p = String(arg)
+                total += 1
+                var res = diffOneRuntimeFile(&cfg, &p)
+                if res.0 {
+                    passed += 1
+                    println("  PASS ", p, " [", res.1, "]")
+                } else {
+                    println("  FAIL ", p, " [", res.1, "]")
+                }
+            }
+            println("Summary: ", passed, "/", total, " passed")
+            return passed == total ? 0 : 1
+        }
+
+        var suite = cmd.flagValues.getString("suite".s)
+        var allStats = Vector[SuiteStats]()
+        if suite == "all".s || suite == "mem".s {
+            allStats.push(runMemSuite(&cfg))
+        }
+        if suite == "all".s || suite == "diag".s || suite == "nocopy".s {
+            allStats.push(runDiagSuite(&cfg, "nocopy (compile)".s, "tests/lang/middle/nocopy".s, "--last-stage=Codegen".s))
+        }
+        if suite == "all".s || suite == "diag".s || suite == "atcopy".s {
+            allStats.push(runDiagSuite(&cfg, "atcopy (TypeCheck)".s, "tests/lang/middle/atcopy".s, "--last-stage=TypeCheck".s))
+        }
+        if suite == "all".s || suite == "examples".s {
+            allStats.push(runExamplesSuite(&cfg))
+        }
+        if suite == "all".s || suite == "stdlib".s {
+            allStats.push(runStdlibSpecsSuite(&cfg))
+        }
+
+        println("================ Differential Summary ================")
+        var totPass = 0.u32
+        var totAll = 0.u32
+        for (const s, _: allStats) {
+            println("  ", s.name, ": ", s.passed, "/", s.total)
+            totPass += s.passed
+            totAll += s.total
+        }
+        println("------------------------------------------------------")
+        println("  TOTAL: ", totPass, "/", totAll, " passed (", totAll - totPass, " failed)")
+        return totPass == totAll ? 0 : 1
+    })
+
+    var restStrings = Vector[string]()
+    var idx = 1.u64
+    while (idx < len!(args)) {
+        restStrings.push(args.[idx])
+        idx += 1
+    }
+    var rest = slice!(restStrings.data(), restStrings.size())
+    var parsed = root.parse(rest) catch {
+        stderr << "diff-test: " << ex!.what() << "\n"
+        return 2
+    }
+    if !parsed.1 {
+        if parsed.0.flagValues.getBool("help".s) {
+            parsed.0.help(&stdout)
+        }
+        return 0
+    }
+    return parsed.0.execute()
+}
