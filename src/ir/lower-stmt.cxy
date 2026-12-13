@@ -22,7 +22,7 @@ import { BodyResult } from "../sema/bodies.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
 import {
     IrExprId, IrVarId, IrBlockId, IrFuncId, NO_IR_ID,
-    IrBinaryOp, IrExprTag, IrExpr, IrStmtTag, IrStmt, IrSwitchCase, IrAsmOperand, BlockLabel, IrVar, tupleFieldName
+    IrBinaryOp, IrExprTag, IrExpr, IrStmtTag, IrStmt, IrSwitchCase, IrAsmOperand, BlockLabel, IrVar, IrFunction, tupleFieldName
 } from "./ir.cxy"
 import { ComptimeKind } from "../sema/comptime.cxy"
 import { LoopFrame, LowerCtx } from "./lower-ctx.cxy"
@@ -358,9 +358,37 @@ pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
         case SyntaxKind.RaiseStmt => {
             var rz = *st.to[RaiseStmt]()
             if ctx._curRetIsThrows && ctx._curRetVar != NO_IR_ID {
-                var errVal = rz.expr() ?
-                    ctx.lowerExprHook(*rz.expr(), false) :
-                    ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: ctx._mod.types.tVoidPtr})
+                var errVal = NO_IR_ID
+                if rz.expr() {
+                    errVal = ctx.lowerExprHook(*rz.expr(), false)
+                    if errVal != NO_IR_ID && <u64>errVal < ctx.b.fn.exprs.size() {
+                        var ee = &ctx.b.fn.exprs.[<i32>errVal]
+                        if ctx._mod.types.isClassHandle(ee.typeId) &&
+                           ee.tag != IrExprTag.Move && ee.tag != IrExprTag.Malloc &&
+                           ee.tag != IrExprTag.Copy && ee.tag != IrExprTag.NullConst {
+                            errVal = ctx.b.fn.emitExpr(IrExpr{
+                                tag: IrExprTag.Copy,
+                                typeId: ee.typeId,
+                                lhs: errVal
+                            })
+                        }
+                    }
+                } else if ctx._curCatchExVar != NO_IR_ID {
+                    var getFnId = NO_IR_ID
+                    var existingGet = ctx._mod.findFunction(symName(Sym.SmartPtrGet))
+                    if existingGet {
+                        getFnId = *existingGet
+                    } else {
+                        getFnId = ctx._mod.addFunction(symName(Sym.SmartPtrGet), ctx._mod.types.tVoidPtr)
+                        var gfn = ctx._mod.getFunction(getFnId)
+                        gfn.isExtern = true
+                        gfn.isHint = true
+                        gfn.addParam(symName(Sym.PtrVar), ctx._mod.types.tVoidPtr)
+                    }
+                    errVal = ctx.b.call1(getFnId, ctx.b.varRef(ctx._curCatchExVar, ctx._mod.types.tVoidPtr), ctx._mod.types.tVoidPtr)
+                } else {
+                    errVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: ctx._mod.types.tVoidPtr})
+                }
                 errVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: ctx._mod.types.tVoidPtr, lhs: errVal})
                 var errTmp = ctx.b.initTemp(ctx._mod.types.tVoidPtr, errVal)
                 if rz.expr() {
@@ -520,6 +548,27 @@ func applyVarAttrs(ctx: &LowerCtx, v: &IrVar, attrsOpt: AttributeList?): void {
 
 // ---- Variable declarations, if, while
 
+func promoteBorrowedTemp(fn: &IrFunction, eid: IrExprId): void {
+    var cur = eid
+    var guard = 0.u32
+    while cur != NO_IR_ID && <u64>cur < fn.exprs.size() && guard < 16 {
+        guard += 1
+        var e = &fn.exprs.[<i32>cur]
+        if e.tag == IrExprTag.VarRef {
+            if <u64>e.varId < fn.vars.size() && fn.vars.[<i32>e.varId].isTemp {
+                fn.vars.[<i32>e.varId].isScopeOwned = true
+            }
+            return
+        }
+        if e.tag == IrExprTag.AddrOf || e.tag == IrExprTag.Cast ||
+           e.tag == IrExprTag.Member || e.tag == IrExprTag.Index {
+            cur = e.lhs
+            continue
+        }
+        return
+    }
+}
+
 func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
     if vd.isComptime() {
         if vd.names() && vd.init() {
@@ -590,6 +639,9 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
         ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: vid, scopeId: sid})
         if initVal != NO_IR_ID {
             initVal = ctx.wrapForExpectedHook(initVal, infTy, ty, false)
+            if ctx._db.types.get(ty).kind == TypeKind.Reference {
+                promoteBorrowedTemp(ctx.b.fn, initVal)
+            }
             var lhs = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: vid})
             ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: initVal})
         }
@@ -606,6 +658,9 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
         if initVal != NO_IR_ID {
             var srcTy = ctx.resolveExprCxyType(initExpr.rawIndex(), ctx._lastExprCxyType)
             initVal = ctx.wrapForExpectedHook(initVal, srcTy, ty, false)
+            if ctx._db.types.get(ty).kind == TypeKind.Reference {
+                promoteBorrowedTemp(ctx.b.fn, initVal)
+            }
             var lhs = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: vid})
             ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: initVal})
         }

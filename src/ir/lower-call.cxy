@@ -75,10 +75,13 @@ pub func maybeUnwrapThrows(
     var resUnionIr = ctx._mod.types.get(resIr).fields.[1].typeId
     var errU = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Val), resUnionIr, 1)
     var errPtr = ctx.b.member(errU, symName(Sym.Tuple1), ctx._mod.types.tVoidPtr, 1)
-    ctx.emitExceptionTracePush(errPtr, callSpan)
+    var errTmp = ctx.b.initTemp(ctx._mod.types.tVoidPtr, errPtr)
+    var errTagSlot = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Tag), ctx._mod.types.tU32, 0)
+    ctx.b.assign(errTagSlot, ctx.b.u32Const(2))
+    ctx.emitExceptionTracePush(ctx.b.varRef(errTmp, ctx._mod.types.tVoidPtr), callSpan)
 
     var retUnionIr = ctx._mod.types.get(ctx.b.fn.retType).fields.[1].typeId
-    var ruA = ctx.b.fn.allocArgs1(errPtr)
+    var ruA = ctx.b.fn.allocArgs1(ctx.b.varRef(errTmp, ctx._mod.types.tVoidPtr))
     var ruInit = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: retUnionIr, memberIdx: 1, args: ruA.0, argsLen: ruA.1})
     var rsArgs = Vector[IrExprId]()
     rsArgs.push(ctx.b.u32Const(1))
@@ -91,7 +94,11 @@ pub func maybeUnwrapThrows(
     ctx._lastExprCxyType = okTy
     if okIrTy == ctx._mod.types.tVoid { return NO_IR_ID }
     var okU = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Val), resUnionIr, 1)
-    return ctx.b.member(okU, symName(Sym.Tuple0), okIrTy, 0)
+    var okPayload = ctx.b.member(okU, symName(Sym.Tuple0), okIrTy, 0)
+    var okTmp = ctx.b.initTemp(okIrTy, okPayload)
+    var okTagSlot = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Tag), ctx._mod.types.tU32, 0)
+    ctx.b.assign(okTagSlot, ctx.b.u32Const(2))
+    return ctx.b.varRef(okTmp, okIrTy)
 }
 
 pub func lowerCatchExpr(ctx: &LowerCtx, c: CatchExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
@@ -141,8 +148,12 @@ pub func lowerCatchExpr(ctx: &LowerCtx, c: CatchExpr, ty: TypeId, irTy: IrTypeId
         var okPayload = ctx.b.member(valU, symName(Sym.Tuple0), ctx.lowerTypeHook(okInnerTy), 0)
         if okInnerTy != ty {
             okPayload = ctx.wrapForExpectedHook(okPayload, okInnerTy, ty, false)
+            ctx.b.assignVar(outVar, okPayload)
+        } else {
+            ctx.b.assignVar(outVar, okPayload)
+            var okTagSlot = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Tag), ctx._mod.types.tU32, 0)
+            ctx.b.assign(okTagSlot, ctx.b.u32Const(2))
         }
-        ctx.b.assignVar(outVar, okPayload)
     }
     ctx.b.branch(mergeBB)
 
@@ -172,7 +183,8 @@ pub func lowerCatchExpr(ctx: &LowerCtx, c: CatchExpr, ty: TypeId, irTy: IrTypeId
         var castEx = ctx.b.cast(ctx.b.varRef(exTmp, ctx._mod.types.tVoidPtr), exIrTy)
         var bindVar = ctx.b.initTemp(exIrTy, castEx)
         ctx.b.fn.vars.[<i32>bindVar].isRefParam = true
-        ctx.pushScope(0)
+        ctx.b.fn.nextScopeId += 1
+        ctx.pushScope(ctx.b.fn.nextScopeId)
         ctx.bindLocal(bNm, bindVar, exCxyTy)
         pushedBindScope = true
     }
@@ -1440,8 +1452,25 @@ func lowerIndirectOrClosureCall(
         var isPurePtr = cd.count != 0 || (calleeVal != NO_IR_ID && ctx._mod.types.get(ctx.b.fn.exprs.[<i32>calleeVal].typeId).tag == IrTypeTag.Pointer)
         var fnTarget = calleeVal
         if !isPurePtr {
-            var envPtr = ctx.b.member(calleeVal, symName(Sym.Env), ctx._mod.types.tVoidPtr, 0)
-            fnTarget = ctx.b.member(ctx.lowerExprHook(callee, false), symName(Sym.Fn), ctx._mod.types.tVoidPtr, 1)
+            var ceTag = ctx.b.fn.exprs.[<i32>calleeVal].tag
+            var clIr = ctx.b.fn.exprs.[<i32>calleeVal].typeId
+            var envPtr = NO_IR_ID
+            if ceTag == IrExprTag.VarRef {
+                var clVid = ctx.b.fn.exprs.[<i32>calleeVal].varId
+                envPtr = ctx.b.member(ctx.b.varRef(clVid, clIr), symName(Sym.Env), ctx._mod.types.tVoidPtr, 0)
+                fnTarget = ctx.b.member(ctx.b.varRef(clVid, clIr), symName(Sym.Fn), ctx._mod.types.tVoidPtr, 1)
+            } else if ceTag == IrExprTag.Member || ceTag == IrExprTag.GlobalRef ||
+                      ceTag == IrExprTag.Index || ceTag == IrExprTag.Deref {
+                var clPtrIr = ctx._mod.types.pointer(clIr)
+                var clPtrVid = ctx.b.initTemp(clPtrIr, ctx.b.addrOf(calleeVal, clPtrIr))
+                envPtr = ctx.b.member(ctx.b.varRef(clPtrVid, clPtrIr), symName(Sym.Env), ctx._mod.types.tVoidPtr, 0)
+                fnTarget = ctx.b.member(ctx.b.varRef(clPtrVid, clPtrIr), symName(Sym.Fn), ctx._mod.types.tVoidPtr, 1)
+            } else {
+                var clVid = ctx.b.declTemp(clIr)
+                ctx.b.assignVar(clVid, calleeVal)
+                envPtr = ctx.b.member(ctx.b.varRef(clVid, clIr), symName(Sym.Env), ctx._mod.types.tVoidPtr, 0)
+                fnTarget = ctx.b.member(ctx.b.varRef(clVid, clIr), symName(Sym.Fn), ctx._mod.types.tVoidPtr, 1)
+            }
             args.push(envPtr)
         }
         if ce.args() {

@@ -10,7 +10,7 @@ import { Name, Sym, symName } from "../base/interner.cxy"
 import { SyntaxKind } from "../syntax/kinds.cxy"
 import { NO_ELEMENT } from "../syntax/tree.cxy"
 import {
-    ClosureExpr, LaunchExpr, BlockStmt, PathExpr, VarDecl, ForBinding
+    ClosureExpr, LaunchExpr, CaptureList, ParamList, Expr, BlockStmt, PathExpr, VarDecl, ForBinding
 } from "../syntax/ast.cxy"
 import { TypeId, TypeKind, TypeData } from "../sema/types.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory, IrField } from "./types.cxy"
@@ -103,10 +103,15 @@ func scanClosureBodyPaths(
     }
 }
 
-func collectClosureCaptures(ctx: &LowerCtx, cl: ClosureExpr): Vector[CapturedItem] {
+func collectCaptures(
+    ctx: &LowerCtx,
+    capturesOpt: CaptureList?,
+    paramsOpt: ParamList?,
+    bodyOpt: Expr?
+): Vector[CapturedItem] {
     var shadowed = HashMap[Name, bool]()
-    if cl.params() {
-        for (const p, _: (*cl.params()).params()) {
+    if paramsOpt {
+        for (const p, _: (*paramsOpt).params()) {
             if p.name() { shadowed.insert(ctx._db.names.intern((*p.name()).text()), true) }
         }
     }
@@ -114,11 +119,11 @@ func collectClosureCaptures(ctx: &LowerCtx, cl: ClosureExpr): Vector[CapturedIte
     var seenCaps = HashMap[Name, bool]()
     var capItems = Vector[CapturedItem]()
     var hasDefaultCap = false
-    var defaultIsRef = true
+    var defaultIsRef = false
     var defaultIsMove = false
 
-    if cl.captures() {
-        for (const cp, _: (*cl.captures()).captures()) {
+    if capturesOpt {
+        for (const cp, _: (*capturesOpt).captures()) {
             if cp.name() {
                 var cTok = *cp.name()
                 var cNm = ctx._db.names.intern(cTok.text())
@@ -141,17 +146,17 @@ func collectClosureCaptures(ctx: &LowerCtx, cl: ClosureExpr): Vector[CapturedIte
         }
     }
 
-    if cl.body() && (!cl.captures() || hasDefaultCap) {
-        scanClosureBodyPaths(ctx, (*cl.body()).rawIndex(), &shadowed, &seenCaps, &capItems, defaultIsRef, defaultIsMove)
+    if bodyOpt && (!capturesOpt || hasDefaultCap) {
+        scanClosureBodyPaths(ctx, (*bodyOpt).rawIndex(), &shadowed, &seenCaps, &capItems, defaultIsRef, defaultIsMove)
     }
     return &&capItems
 }
 
-// Allocate and populate the closure environment struct in the enclosing function.
-// Returns (envStructIr, envPtrIr, envVar).
+// Allocate and populate the heap-managed closure environment struct in the enclosing function.
+// Returns (envStructIr, envPtrIr, heapEnvVar).
 func buildClosureEnv(
     ctx: &LowerCtx,
-    closureIdx: u32,
+    envName: strview,
     capItems: &const Vector[CapturedItem]
 ): (IrTypeId, IrTypeId, IrVarId) {
     if capItems.empty() {
@@ -165,15 +170,21 @@ func buildClosureEnv(
         envFields.push(IrField{name: item.nm, typeId: fIr, index: ci})
         ci += 1
     }
-    var envNm = f"__cxy_env_{closureIdx}"
-    var envStructIr = ctx._mod.types.internStruct(IrTypeCategory.Struct, ctx._db.names.intern(envNm.view()), &&envFields)
+    var envStructIr = ctx._mod.types.internStruct(IrTypeCategory.Struct, ctx._db.names.intern(envName), &&envFields)
+    synthesizeEscapingEnvDtor(ctx, envStructIr)
     var envPtrIr = ctx._mod.types.pointer(envStructIr)
 
-    var envVar = ctx.b.declTemp(envStructIr)
+    var heapEnvVar = ctx.b.declTemp(envPtrIr)
+    var allocExpr = ctx.b.fn.emitExpr(IrExpr{
+        tag: IrExprTag.Malloc,
+        typeId: envPtrIr,
+        elemType: envStructIr
+    })
+    ctx.b.assignVar(heapEnvVar, allocExpr)
     for (const item, _: capItems) {
         var baseIr = ctx.lowerTypeHook(item.outerTy)
         var fIr = item.isRef ? ctx._mod.types.pointer(baseIr) : baseIr
-        var lhs = ctx.b.member(ctx.b.varRef(envVar, envStructIr), item.nm, fIr)
+        var lhs = ctx.b.member(ctx.b.varRef(heapEnvVar, envPtrIr), item.nm, fIr)
         var outerRef = ctx.b.varRef(item.outerVid, baseIr)
         var rhs = outerRef
         if item.isRef {
@@ -185,16 +196,19 @@ func buildClosureEnv(
         }
         ctx.b.assign(lhs, rhs)
     }
-    return (envStructIr, envPtrIr, envVar)
+    return (envStructIr, envPtrIr, heapEnvVar)
 }
 
 func emitClosureFunction(
     ctx: &LowerCtx,
     fnName: Name,
-    cl: ClosureExpr,
-    td: &const TypeData,
+    paramsOpt: ParamList?,
+    bodyOpt: Expr?,
+    tdOpt: &const TypeData,
+    hasFuncTd: bool,
     retTy: TypeId,
     retIr: IrTypeId,
+    defaultZeroRet: bool,
     envPtrIr: IrTypeId,
     capItems: &const Vector[CapturedItem]
 ): IrFuncId {
@@ -228,12 +242,12 @@ func emitClosureFunction(
     ctx.b.scopeEnter(0)
 
     var rawEnvParam = clFn.addParam(symName(Sym.EnvParam), ctx._mod.types.tVoidPtr)
-    if cl.params() {
+    if paramsOpt {
         var pi = 0.u64
-        for (const p, _: (*cl.params()).params()) {
+        for (const p, _: (*paramsOpt).params()) {
             if p.name() {
-                var pTy = (td.kind == TypeKind.Func && pi < td.elems.size())
-                    ? td.elems.[<i32>pi]
+                var pTy = (hasFuncTd && tdOpt.kind == TypeKind.Func && pi < tdOpt.elems.size())
+                    ? tdOpt.elems.[<i32>pi]
                     : ctx._db.types.tI32
                 var pIr = ctx.lowerTypeHook(pTy)
                 var pNm = ctx._db.names.intern((*p.name()).text())
@@ -265,15 +279,26 @@ func emitClosureFunction(
     ctx._curRetVar = retIr != ctx._mod.types.tVoid
         ? ctx.b.declLocal(symName(Sym.RetTmp), retIr)
         : NO_IR_ID
+    if defaultZeroRet && ctx._curRetVar != NO_IR_ID {
+        ctx.b.assignVar(ctx._curRetVar, ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: retIr, intVal: 0}))
+    }
 
-    if cl.body() {
-        var bExpr = *cl.body()
+    if bodyOpt {
+        var bExpr = *bodyOpt
         if bExpr.kind() == SyntaxKind.BlockStmt {
             ctx.lowerBlockStmtHook(*bExpr.to[BlockStmt](), false)
         } else {
             var v = ctx.lowerExprHook(bExpr, false)
-            if ctx._curRetVar != NO_IR_ID && v != NO_IR_ID {
-                ctx.b.assignVar(ctx._curRetVar, v)
+            if v != NO_IR_ID {
+                if defaultZeroRet {
+                    if ctx.b.fn.exprs.[<i32>v].typeId == retIr {
+                        ctx.b.assignVar(ctx._curRetVar, v)
+                    } else {
+                        ctx.b.eval(v)
+                    }
+                } else if ctx._curRetVar != NO_IR_ID {
+                    ctx.b.assignVar(ctx._curRetVar, v)
+                }
             }
         }
     }
@@ -300,28 +325,42 @@ func emitClosureFunction(
     return clFnId
 }
 
+func buildClosureStruct(
+    ctx: &LowerCtx,
+    clIr: IrTypeId,
+    envPtrIr: IrTypeId,
+    heapEnvVar: IrVarId,
+    clFnId: IrFuncId
+): IrExprId {
+    var stArgs = Vector[IrExprId]()
+    if heapEnvVar != NO_IR_ID {
+        stArgs.push(ctx.b.cast(ctx.b.varRef(heapEnvVar, envPtrIr), ctx._mod.types.tVoidPtr))
+        stArgs.push(ctx.b.funcRef(clFnId))
+        stArgs.push(ctx.b.funcRef(ensureEnvDropThunk(ctx)))
+    } else {
+        stArgs.push(ctx.b.nullConst(ctx._mod.types.tVoidPtr))
+        stArgs.push(ctx.b.funcRef(clFnId))
+        stArgs.push(ctx.b.nullConst(ctx._mod.types.tVoidPtr))
+    }
+    return ctx.b.structConst(clIr, &&stArgs)
+}
+
 pub func lowerClosureExpr(ctx: &LowerCtx, cl: ClosureExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
     var n = ctx._closureCounter
     ctx._closureCounter += 1
     var fnName = f"__cxy_closure_{n}"
+    var envName = f"__cxy_env_{n}"
     var td = ctx._db.types.get(ty)
     var retTy = td.kind == TypeKind.Func ? td.inner : ctx._db.types.tVoid
     var retIr = ctx.lowerTypeHook(retTy)
 
-    var capItems = collectClosureCaptures(ctx, cl)
-    var env = buildClosureEnv(ctx, n, &capItems)
-    var clFnId = emitClosureFunction(ctx, ctx._db.names.intern(fnName.view()), cl, &td, retTy, retIr, env.1, &capItems)
-
-    var stArgs = Vector[IrExprId]()
-    if env.2 != NO_IR_ID {
-        var eAddr = ctx.b.addrOf(ctx.b.varRef(env.2, env.0), env.1)
-        stArgs.push(ctx.b.cast(eAddr, ctx._mod.types.tVoidPtr))
-    } else {
-        stArgs.push(ctx.b.nullConst(ctx._mod.types.tVoidPtr))
-    }
-    stArgs.push(ctx.b.funcRef(clFnId))
-    stArgs.push(ctx.b.nullConst(ctx._mod.types.tVoidPtr))
-    return ctx.b.structConst(irTy, &&stArgs)
+    var capItems = collectCaptures(ctx, cl.captures(), cl.params(), cl.body())
+    var env = buildClosureEnv(ctx, envName.view(), &capItems)
+    var clFnId = emitClosureFunction(
+        ctx, ctx._db.names.intern(fnName.view()), cl.params(), cl.body(),
+        &td, true, retTy, retIr, false, env.1, &capItems
+    )
+    return buildClosureStruct(ctx, irTy, env.1, env.2, clFnId)
 }
 
 func ensureSmartPtrDropForClosure(ctx: &LowerCtx): IrFuncId {
@@ -435,178 +474,13 @@ pub func lowerLaunchClosure(ctx: &LowerCtx, le: LaunchExpr, clIr: IrTypeId): IrE
     var n = ctx._closureCounter
     ctx._closureCounter += 1
     var fnName = f"__cxy_launch_{n}"
-
-    var shadowed = HashMap[Name, bool]()
-    var seenCaps = HashMap[Name, bool]()
-    var capItems = Vector[CapturedItem]()
-    var hasDefaultCap = false
-    var defaultIsRef = false
-    var defaultIsMove = false
-
-    if le.captures() {
-        for (const cp, _: (*le.captures()).captures()) {
-            if cp.name() {
-                var cTok = *cp.name()
-                var cNm = ctx._db.names.intern(cTok.text())
-                var loc = ctx.lookupLocal(cNm)
-                if loc && !seenCaps.[cNm] {
-                    seenCaps.insert(cNm, true)
-                    capItems.push(CapturedItem{
-                        nm: cNm,
-                        outerVid: (*loc).0,
-                        outerTy: (*loc).1,
-                        isRef: cp.isRef(),
-                        isMove: cp.isMove()
-                    })
-                }
-            } else {
-                hasDefaultCap = true
-                defaultIsRef = cp.isRef()
-                defaultIsMove = cp.isMove()
-            }
-        }
-    }
-    if le.body() && (!le.captures() || hasDefaultCap) {
-        scanClosureBodyPaths(ctx, (*le.body()).rawIndex(), &shadowed, &seenCaps, &capItems, defaultIsRef, defaultIsMove)
-    }
-
-    var envStructIr = NO_IR_TYPE
-    var envPtrIr = ctx._mod.types.tVoidPtr
-    var heapEnvVar = NO_IR_ID
-    var dtorThunkId = NO_IR_ID
-
-    if !capItems.empty() {
-        var envFields = Vector[IrField]()
-        var ci = 0.u32
-        for (const item, _: capItems) {
-            var baseIr = ctx.lowerTypeHook(item.outerTy)
-            var fIr = item.isRef ? ctx._mod.types.pointer(baseIr) : baseIr
-            envFields.push(IrField{name: item.nm, typeId: fIr, index: ci})
-            ci += 1
-        }
-        var envNm = f"__cxy_launch_env_{n}"
-        envStructIr = ctx._mod.types.internStruct(IrTypeCategory.Struct, ctx._db.names.intern(envNm.view()), &&envFields)
-        synthesizeEscapingEnvDtor(ctx, envStructIr)
-        envPtrIr = ctx._mod.types.pointer(envStructIr)
-        heapEnvVar = ctx.b.declTemp(envPtrIr)
-        var allocExpr = ctx.b.fn.emitExpr(IrExpr{
-            tag: IrExprTag.Malloc,
-            typeId: envPtrIr,
-            elemType: envStructIr
-        })
-        ctx.b.assignVar(heapEnvVar, allocExpr)
-        for (const item, _: capItems) {
-            var baseIr = ctx.lowerTypeHook(item.outerTy)
-            var fIr = item.isRef ? ctx._mod.types.pointer(baseIr) : baseIr
-            var lhs = ctx.b.member(ctx.b.varRef(heapEnvVar, envPtrIr), item.nm, fIr)
-            var outerRef = ctx.b.varRef(item.outerVid, baseIr)
-            var rhs = outerRef
-            if item.isRef {
-                rhs = ctx.b.addrOf(outerRef, fIr)
-            } else if item.isMove {
-                rhs = ctx.b.move(outerRef, fIr)
-            } else {
-                rhs = ctx.wrapForExpectedHook(outerRef, item.outerTy, item.outerTy, false)
-            }
-            ctx.b.assign(lhs, rhs)
-        }
-        dtorThunkId = ensureEnvDropThunk(ctx)
-    }
-
-    // Emit thread entry closure function `func(void *__env) -> i32`
-    var retIr = ctx._mod.types.tI32
-    var clFnId = ctx._mod.addFunction(ctx._db.names.intern(fnName.view()), retIr)
-
-    var savedFn = ctx.b.fn
-    var savedBB = ctx.b.bb
-    var savedScopeId = ctx.b.scopeId
-    var savedRetVar = ctx._curRetVar
-    var savedRetCxyTy = ctx._curRetCxyType
-    var savedRetThrows = ctx._curRetIsThrows
-    var savedScopes = &&ctx._scopes
-    var savedCaps = &&ctx._closureCaptures
-
-    ctx._scopes = Vector[ScopeFrame]()
-    ctx.b.scopeId = 0
-    ctx._closureCaptures = HashMap[Name, ClosureCaptureInfo]()
-
-    var clFn = ctx._mod.getFunction(clFnId)
-    ctx.b.fn = clFn
-    ctx._curRetIsThrows = false
-    ctx._curRetCxyType = ctx._db.types.tI32
-
-    var entryBB = ctx.b.addBlock(BlockLabel.Entry)
-    var exitBB = ctx.b.addBlock(BlockLabel.Exit)
-    clFn.entryBlock = entryBB
-    clFn.exitBlock = exitBB
-    ctx.b.bb = entryBB
-    ctx.pushScope(0)
-    ctx.b.scopeEnter(0)
-
-    var rawEnvParam = clFn.addParam(symName(Sym.EnvParam), ctx._mod.types.tVoidPtr)
-    if !capItems.empty() {
-        var typedEnvVar = ctx.b.declLocal(symName(Sym.EnvTyped), envPtrIr)
-        var castEnv = ctx.b.cast(ctx.b.varRef(rawEnvParam, ctx._mod.types.tVoidPtr), envPtrIr)
-        ctx.b.assignVar(typedEnvVar, castEnv)
-        for (const item, _: capItems) {
-            var baseIr = ctx.lowerTypeHook(item.outerTy)
-            var fIr = item.isRef ? ctx._mod.types.pointer(baseIr) : baseIr
-            ctx._closureCaptures.insert(item.nm, ClosureCaptureInfo{
-                envPtrVar: typedEnvVar,
-                envPtrType: envPtrIr,
-                fieldName: item.nm,
-                fieldIrType: fIr,
-                cxyType: item.outerTy,
-                isRef: item.isRef
-            })
-        }
-    }
-
-    ctx._curRetVar = ctx.b.declLocal(symName(Sym.RetTmp), retIr)
-    ctx.b.assignVar(ctx._curRetVar, ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: retIr, intVal: 0}))
-
-    if le.body() {
-        var bExpr = *le.body()
-        if bExpr.kind() == SyntaxKind.BlockStmt {
-            ctx.lowerBlockStmtHook(*bExpr.to[BlockStmt](), false)
-        } else {
-            var v = ctx.lowerExprHook(bExpr, false)
-            if v != NO_IR_ID {
-                var vIr = ctx.b.fn.exprs.[<i32>v].typeId
-                if vIr == retIr {
-                    ctx.b.assignVar(ctx._curRetVar, v)
-                } else {
-                    ctx.b.eval(v)
-                }
-            }
-        }
-    }
-
-    ctx.b.branchIfOpen(exitBB)
-    ctx.b.bb = exitBB
-    ctx.b.scopeExit(0)
-    ctx.b.ret(ctx.b.varRef(ctx._curRetVar, retIr))
-
-    ctx.b.fn = savedFn
-    ctx.b.bb = savedBB
-    ctx.b.scopeId = savedScopeId
-    ctx._curRetVar = savedRetVar
-    ctx._curRetCxyType = savedRetCxyTy
-    ctx._curRetIsThrows = savedRetThrows
-    ctx._scopes = &&savedScopes
-    ctx._closureCaptures = &&savedCaps
-
-    var stArgs = Vector[IrExprId]()
-    if heapEnvVar != NO_IR_ID {
-        stArgs.push(ctx.b.cast(ctx.b.varRef(heapEnvVar, envPtrIr), ctx._mod.types.tVoidPtr))
-    } else {
-        stArgs.push(ctx.b.nullConst(ctx._mod.types.tVoidPtr))
-    }
-    stArgs.push(ctx.b.funcRef(clFnId))
-    if dtorThunkId != NO_IR_ID {
-        stArgs.push(ctx.b.funcRef(dtorThunkId))
-    } else {
-        stArgs.push(ctx.b.nullConst(ctx._mod.types.tVoidPtr))
-    }
-    return ctx.b.structConst(clIr, &&stArgs)
+    var envName = f"__cxy_launch_env_{n}"
+    var capItems = collectCaptures(ctx, le.captures(), null, le.body())
+    var env = buildClosureEnv(ctx, envName.view(), &capItems)
+    var dummyTd = ctx._db.types.get(ctx._db.types.tI32)
+    var clFnId = emitClosureFunction(
+        ctx, ctx._db.names.intern(fnName.view()), null, le.body(),
+        &dummyTd, false, ctx._db.types.tI32, ctx._mod.types.tI32, true, env.1, &capItems
+    )
+    return buildClosureStruct(ctx, clIr, env.1, env.2, clFnId)
 }

@@ -94,8 +94,9 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 | 7.1 | Explicit reachability pass pruning dead globals/functions/types | [x] | [ ] | `reachability.c` |
 | 7.2 | `static` linkage for internal C functions + `__attribute__((constructor))` for `@moduleInit`/`@moduleFini` | [x] | [ ] | `generate.c:emitFunctionLinkage` |
 | 7.3 | `#line` directives emitted under `-g` | [x] | [ ] | `generate.c:emitLineDirective` |
-| 7.4 | Full `--memory-trace` (`mm_trace.h`, `__TypeInfo`, `__Site`, `__cxy_roots`, `@memtrace(callsite)`, `-lcxy-trace`) | [x] | [ ] | Currently only emits `#define ENABLE_MEMORY_TRACE 1` |
+| 7.4 | Borrowed-ref debug check (`__mm_ref`) & full `--memory-trace` (`mm_trace.h`, `__Site`, `__cxy_sites`, `*_trace`, `@memtrace(callsite)`) | [x] | [ ] | `cxy-cxy` currently only emits `#define ENABLE_MEMORY_TRACE 1`; missing `mm_trace.h` embed, `__mm_ref` on borrowed class loads/returns, `__Site` tables, and `*_trace` calls |
 | 7.5 | Per-module C translation unit emission (`emitC(unit) -> cc`) | [ ] | [ ] | `design.md` §5.6 (both currently emit single C file) |
+| 7.6 | Full Stage 0 parity re-audit (codegen, runtime hooks, CLI flags, diagnostics, stdlib) | — | [ ] | Post-6.10 deep sweep against Stage 0 `generate.c` / `runtime/` / `middle/` to catch remaining subtle gaps |
 
 ### Phase 8 — CLI, `cxy package` & Bootstrap Seed
 | # | Feature | Stage 0 | cxy-cxy | Notes |
