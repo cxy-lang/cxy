@@ -57,6 +57,11 @@ pub interface BodyEnv {
     func getAliasTarget(file: FileId, defId: DefId): !TypeId?
     func getConstInt(file: FileId, defId: DefId): !i64?
     func getInferredRet(defId: DefId): TypeId
+    func getInstantiatedRet(
+        defId: DefId,
+        ownerTypeArgs: &const Vector[TypeId],
+        typeArgs: &const Vector[TypeId]
+    ): TypeId
     func defFile(defId: DefId): FileId
     func getGenericArity(defId: DefId): (u16, u16)?
 }
@@ -1387,6 +1392,88 @@ pub class BodyChecker[E] {
         return false
     }
 
+    - func isClassDefId(defId: DefId): bool {
+        var info = _defs.info(defId)
+        if !info { return false }
+        return (*info).kind == DefKind.Class || (*info).kind == DefKind.Exception
+    }
+
+    - func checkCastExpr(c: CastExpr): TypeId {
+        var srcTy = c.expr() ? unwrapResultIfThrowing(checkExpr(*c.expr(), NO_TYPE)) : _types.tError
+        var dstTy = c.typeNode() ? _typeRes.resolveTypeNode(*c.typeNode()) : _types.tError
+        if dstTy == NO_TYPE || dstTy == _types.tError { return _types.tError }
+        if c.isBitCast() || c.isPrefixCast() {
+            return dstTy
+        }
+        if srcTy == NO_TYPE || srcTy == _types.tError || srcTy == _types.tAuto || dstTy == _types.tAuto {
+            return dstTy
+        }
+
+        var srcBase = _types.stripRef(resolveNarrowed(srcTy))
+        var dstBase = _types.stripRef(dstTy)
+        var sd = _types.get(srcBase)
+        var dd = _types.get(dstBase)
+
+        if sd.kind == TypeKind.Nominal && !isAssignable(dstTy, srcTy) {
+            var isClassSrc = isClassDefId(sd.defId)
+            var isClassDst = dd.kind == TypeKind.Nominal && isClassDefId(dd.defId)
+            var castCands = findAllMembersInHierarchy(sd.defId, symName(Sym.RawOpCast))
+            if !castCands.empty() {
+                var castDef = castCands.[0].0
+                var fsOpt = lookupFuncSig(castDef)
+                if fsOpt {
+                    var fs = *fsOpt
+                    var fnArgs = Vector[TypeId]()
+                    if !fs.genericParams.empty() { fnArgs.push(dstTy) }
+                    _out.setResolution(c.rawIndex(), castDef)
+                    if !fnArgs.empty() {
+                        _out.setCallTypeArgs(c.rawIndex(), cloneTypeIds(&fnArgs))
+                    }
+                    var retTy = _types.substitute(fs.retType, sd.defId, &sd.elems)
+                    if !fnArgs.empty() {
+                        retTy = _types.substitute(retTy, castDef, &fnArgs)
+                    }
+                    if retTy == _types.tAuto {
+                        retTy = _env.getInstantiatedRet(castDef, &sd.elems, &fnArgs)
+                    }
+                    if _speculativeDepth == 0 {
+                        _out.instantiations.push(InstantiationReq{
+                            defId: castDef,
+                            ownerTypeArgs: cloneTypeIds(&sd.elems),
+                            typeArgs: cloneTypeIds(&fnArgs),
+                            variadicTypes: Vector[TypeId](),
+                            callSpan: c.span()
+                        })
+                    }
+                    if fs.isThrows && retTy != NO_TYPE && retTy != _types.tAuto && _types.get(retTy).kind != TypeKind.Result {
+                        retTy = _types.result(retTy)
+                    }
+                    if retTy != NO_TYPE && retTy != _types.tAuto {
+                        return retTy
+                    }
+                    return dstTy
+                }
+            }
+            if isClassSrc && isClassDst {
+                if sd.defId != dd.defId && isNominalSubtype(dd.defId, sd.defId) {
+                    if _types.get(dstTy).kind == TypeKind.Reference {
+                        return _types.optional(dstTy)
+                    }
+                    return dstTy
+                }
+                if !isNominalSubtype(sd.defId, dd.defId) {
+                    if _speculativeDepth == 0 {
+                        var sFmt = _types.format(srcTy, _names, _defs, true)
+                        var dFmt = _types.format(dstTy, _names, _defs, true)
+                        _out.diags.error(c.span(), f"type '{sFmt}' cannot be cast to type '{dFmt}'")
+                    }
+                    return _types.tError
+                }
+            }
+        }
+        return dstTy
+    }
+
     - func isNominalSubtype(subDef: DefId, superDef: DefId): bool {
         if subDef == superDef { return true }
         var cur = subDef
@@ -2635,12 +2722,7 @@ pub class BodyChecker[E] {
                 if sc { return _types.nominal((*sc).defId) }
                 return _types.tString
             }
-            case SyntaxKind.CastExpr => {
-                var c = *expr.to[CastExpr]()
-                if c.expr() { checkExpr(*c.expr(), NO_TYPE) }
-                if c.typeNode() { return _typeRes.resolveTypeNode(*c.typeNode()) }
-                return _types.tError
-            }
+            case SyntaxKind.CastExpr => return checkCastExpr(*expr.to[CastExpr]())
             case SyntaxKind.PathExpr => return checkPathExpr(*expr.to[PathExpr](), expected)
             case SyntaxKind.MemberExpr => return checkMemberExpr(*expr.to[MemberExpr]())
             case SyntaxKind.CallExpr => return checkCallExpr(*expr.to[CallExpr](), expected)
@@ -3371,6 +3453,16 @@ pub class BodyChecker[E] {
         }
 
         var lhsTy = unwrapResultIfThrowing(checkExpr(*b.lhs(), expected))
+        if op == SyntaxKind.KwIs {
+            if b.rhsTypeNode() {
+                var tn = *b.rhsTypeNode()
+                var rTy = _typeRes.resolveTypeNode(tn)
+                _out.setExprType(tn.rawIndex(), rTy)
+            } else if b.rhs() {
+                checkExpr(*b.rhs(), lhsTy)
+            }
+            return _types.tBool
+        }
         var rhsTy = b.rhs() ? unwrapResultIfThrowing(checkExpr(*b.rhs(), lhsTy)) : _types.tError
 
         var lVal = _types.stripRef(resolveNarrowed(lhsTy))
