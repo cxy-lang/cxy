@@ -723,6 +723,17 @@ func lowerCondNode(ctx: &LowerCtx, cn: SyntaxNode): IrExprId {
     return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx.mod.types.tBool, boolVal: true})
 }
 
+func extractBranchHint(attrsOpt: AttributeList?): i8 {
+    if !attrsOpt { return 0 }
+    for (const a, _: (*attrsOpt).attributes()) {
+        if !a.name() { continue }
+        var an = *a.name()
+        if an.isSym(Sym.Likely) { return 1 }
+        if an.isSym(Sym.Unlikely) { return -1 }
+    }
+    return 0
+}
+
 func lowerIfStmt(ctx: &LowerCtx, ifs: IfStmt): void {
     if ifs.isComptime() {
         var take = false
@@ -751,7 +762,8 @@ func lowerIfStmt(ctx: &LowerCtx, ifs: IfStmt): void {
         ? lowerCondNode(ctx, *ifs.cond())
         : ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx.mod.types.tBool, boolVal: true})
     var fTarget = elseBB != NO_IR_ID ? elseBB : mergeBB
-    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: condVal, target: thenBB, falseTarget: fTarget})
+    var hint = extractBranchHint(ifs.attrs())
+    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: condVal, target: thenBB, falseTarget: fTarget, likelyHint: hint})
 
     ctx.b.bb = thenBB
     if ifs.thenBranch() { lowerStmt(ctx, *ifs.thenBranch()) }
@@ -799,7 +811,8 @@ func lowerWhileStmt(ctx: &LowerCtx, ws: WhileStmt): void {
     var condVal = ws.cond()
         ? lowerCondNode(ctx, *ws.cond())
         : ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx.mod.types.tBool, boolVal: true})
-    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: condVal, target: bodyBB, falseTarget: exitFailBB})
+    var wHint = extractBranchHint(ws.attrs())
+    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: condVal, target: bodyBB, falseTarget: exitFailBB, likelyHint: wHint})
 
     var loopScopeDepth = hasVarCond ? ctx.scopes.size() - 1 : ctx.scopes.size()
     ctx.loops.push(LoopFrame{breakBlock: endBB, continueBlock: condBB, scopeDepth: loopScopeDepth})
@@ -1619,6 +1632,8 @@ func lowerNumericRangeFor(ctx: &LowerCtx, fs: ForStmt, startVal: IrExprId, endVa
 
 struct SwitchBuild {
     cases = Vector[IrSwitchCase]()
+    ranges = Vector[(i64, i64, IrBlockId)]()
+    strCases = Vector[(Name, IrBlockId)]()
     defaultBB: IrBlockId = 0
 }
 
@@ -1644,6 +1659,34 @@ func collectSwitchItemChildren(ctx: &LowerCtx, node: SyntaxNode): Vector[SyntaxN
     var out = Vector[SyntaxNode]()
     out.push(node)
     return &&out
+}
+
+func recordSwitchCaseExpr(
+    ctx: &LowerCtx,
+    cex: Expr,
+    swCondTy: TypeId,
+    cbb: IrBlockId,
+    sb: &SwitchBuild
+): void {
+    if cex.kind() == SyntaxKind.BinaryExpr {
+        var bx = *cex.to[BinaryExpr]()
+        if bx.op() && (*bx.op()).kind() == SyntaxKind.DotDot && bx.lhs() && bx.rhs() {
+            var lo = evalConstInt(ctx, *bx.lhs(), swCondTy)
+            var hi = evalConstInt(ctx, *bx.rhs(), swCondTy)
+            sb.ranges.push((lo, hi, cbb))
+            return
+        }
+    }
+    if cex.kind() == SyntaxKind.Literal {
+        var lit = *cex.to[Literal]()
+        if lit.token() && (*lit.token()).kind() == SyntaxKind.StringLiteral {
+            var uq = unquoteString((*lit.token()).text())
+            sb.strCases.push((ctx.db.names.intern(uq.view()), cbb))
+            return
+        }
+    }
+    var val = evalConstInt(ctx, cex, swCondTy)
+    sb.cases.push(IrSwitchCase{value: val, target: cbb})
 }
 
 func lowerSwitchItems(
@@ -1678,15 +1721,13 @@ func lowerSwitchItems(
                             if Expr.canCast(ck) {
                                 var chNode = SyntaxNode.of(ctx.curTree, rawCh)
                                 var cex = *Expr.castNode(&chNode)
-                                var val = evalConstInt(ctx, cex, swCondTy)
-                                sb.cases.push(IrSwitchCase{value: val, target: cbb})
+                                recordSwitchCaseExpr(ctx, cex, swCondTy, cbb, sb)
                                 matchedAny = true
                             }
                             rawCh = ctx.curTree.nextSibling(rawCh)
                         }
                         if !matchedAny && c.expr() {
-                            var val = evalConstInt(ctx, *c.expr(), swCondTy)
-                            sb.cases.push(IrSwitchCase{value: val, target: cbb})
+                            recordSwitchCaseExpr(ctx, *c.expr(), swCondTy, cbb, sb)
                         }
                     }
                     j += 1
@@ -1789,6 +1830,58 @@ func lowerSwitchStmt(ctx: &LowerCtx, sw: SwitchStmt): void {
 
     var topItems = collectSwitchChildren(ctx, sw.rawIndex())
     lowerSwitchItems(ctx, &topItems, swCondTy, mergeBB, &sb)
+    if !sb.strCases.empty() {
+        var strcmpFn = ctx.ensureStrcmpFn()
+        ctx.b.bb = headerBB
+        var cStr = ctx.wrapForExpectedHook(condVal, swCondTy, ctx.db.types.tString, false)
+        var sTmp = ctx.b.initTemp(ctx.mod.types.tCString, cStr)
+        var si = 0.u64
+        while si < sb.strCases.size() {
+            var sc = sb.strCases.[<i32>si]
+            var nextBB = (si + 1 < sb.strCases.size()) ? ctx.b.fn.addBlock(BlockLabel.SwCase) : sb.defaultBB
+            var cArgs = Vector[IrExprId]()
+            cArgs.push(ctx.b.varRef(sTmp, ctx.mod.types.tCString))
+            cArgs.push(ctx.b.strConst(ctx.db.names.lookup(sc.0)))
+            var cmpCall = ctx.b.call(strcmpFn, &&cArgs, ctx.mod.types.tI32)
+            var eq = ctx.b.cmp(IrBinaryOp.Eq, cmpCall, ctx.b.i32Const(0))
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: eq, target: sc.1, falseTarget: nextBB})
+            ctx.b.bb = nextBB
+            si += 1
+        }
+        ctx.b.bb = mergeBB
+        return
+    }
+    if !sb.ranges.empty() {
+        var condIr = ctx.b.exprType(condVal)
+        ctx.b.bb = headerBB
+        var cTmp = ctx.b.initTemp(condIr, condVal)
+        var rangeStartBB = headerBB
+        if !sb.cases.empty() {
+            rangeStartBB = ctx.b.fn.addBlock(BlockLabel.SwCase)
+            var swC = ctx.b.fn.allocCases(&sb.cases)
+            ctx.b.fn.emitStmt(headerBB, IrStmt{
+                tag: IrStmtTag.Switch,
+                cond: ctx.b.varRef(cTmp, condIr),
+                cases: swC.0,
+                casesLen: swC.1,
+                target: rangeStartBB
+            })
+        }
+        ctx.b.bb = rangeStartBB
+        var ri = 0.u64
+        while ri < sb.ranges.size() {
+            var rc = sb.ranges.[<i32>ri]
+            var nextBB = (ri + 1 < sb.ranges.size()) ? ctx.b.fn.addBlock(BlockLabel.SwCase) : sb.defaultBB
+            var ge = ctx.b.cmp(IrBinaryOp.Geq, ctx.b.varRef(cTmp, condIr), ctx.b.intConst(rc.0, condIr))
+            var le = ctx.b.cmp(IrBinaryOp.Leq, ctx.b.varRef(cTmp, condIr), ctx.b.intConst(rc.1, condIr))
+            var inRng = ctx.b.binary(IrBinaryOp.LAnd, ge, le, ctx.mod.types.tBool)
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: inRng, target: rc.2, falseTarget: nextBB})
+            ctx.b.bb = nextBB
+            ri += 1
+        }
+        ctx.b.bb = mergeBB
+        return
+    }
     var swC = ctx.b.fn.allocCases(&sb.cases)
     ctx.b.fn.emitStmt(headerBB, IrStmt{tag: IrStmtTag.Switch, cond: condVal, cases: swC.0, casesLen: swC.1, target: sb.defaultBB})
     ctx.b.bb = mergeBB

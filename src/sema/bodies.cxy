@@ -8,7 +8,7 @@ import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { TextRange } from "../base/text.cxy"
 import { Name, Sym, Interner, symName, asSym } from "../base/interner.cxy"
-import { parseIntLiteral128, i128MaxBits, i128MinBits } from "../base/strings.cxy"
+import { parseIntLiteral128, i128MaxBits, i128MinBits, unquoteString } from "../base/strings.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
 import { Hasher64 } from "../base/hash.cxy"
 import { SyntaxKind, demangleOpName, compoundAssignOpNames } from "../syntax/kinds.cxy"
@@ -36,6 +36,7 @@ import {
 } from "./types.cxy"
 import {
     ModuleSignatures, FuncSig, TypeDefSig, EnumSig, FieldSig, VarSig,
+    SIG_FUNC_ATTR_NODISCARD, SIG_FUNC_ATTR_EXPLICIT, SIG_FUNC_ATTR_TESTONLY,
     TypeResolver, hasAttrSym, extractAlignAttr
 } from "./signatures.cxy"
 import {
@@ -155,10 +156,17 @@ struct LocalBinding {
     typeId: TypeId = NO_TYPE
     defId: DefId = NO_DEF
     isConst: bool = false
+    isNonEscapingClosure: bool = false
 }
 
 struct LocalScopeFrame {
     vars: Vector[LocalBinding] = Vector[LocalBinding]()
+}
+
+struct IntBounds {
+    hasBounds: bool = false
+    min: i64 = 0
+    max: i64 = 0
 }
 
 struct NarrowFrame {
@@ -205,6 +213,7 @@ pub class BodyChecker[E] {
     - _inCatchBlock: bool = false;
     - _inCatchHandler: bool = false;
     - _catchExpectedTy: TypeId = NO_TYPE;
+    - _inTestContext: bool = false;
     - _narrowStack = Vector[NarrowFrame]();
 
     func `init`(
@@ -326,7 +335,9 @@ pub class BodyChecker[E] {
         pushLocals()
         for (const p, _: sig.params) {
             if p.name != 0 {
-                addLocal(p.name, p.typeId, NO_DEF, p.isConst)
+                var pd = _types.get(_types.stripRef(p.typeId))
+                var nonEsc = pd.kind == TypeKind.Func && pd.count == 0 && !p.isEscaping
+                addLocal(p.name, p.typeId, NO_DEF, p.isConst, nonEsc)
             }
         }
         if fn.params() {
@@ -346,6 +357,9 @@ pub class BodyChecker[E] {
         _curFuncIsStatic = pushedOwner && !sig.isMethod
         _curFuncIsTask = sig.isTask
         _curTaskRetType = sig.isTask ? sig.retType : NO_TYPE
+        var itFnIdx = _it.findByDef(fnDefId)
+        var isTestHelperFn = itFnIdx && _it.items.[<i32>*itFnIdx].testTag != 0
+        _inTestContext = ((sig.funcAttrs & SIG_FUNC_ATTR_TESTONLY) != 0) || isTestHelperFn
 
         if fn.bodyExpr() {
             var expr = *fn.bodyExpr()
@@ -528,7 +542,9 @@ pub class BodyChecker[E] {
         pushLocals()
         _expectedRet = _types.tVoid
         _retIsThrows = true
+        _inTestContext = true
         checkBlock(*(*tdOpt).body())
+        _inTestContext = false
         popLocals()
         _out.computeHash()
         return _out
@@ -998,13 +1014,30 @@ pub class BodyChecker[E] {
         }
     }
 
-    - func addLocal(name: Name, ty: TypeId, defId: DefId, isConst: bool): void {
+    - func addLocal(name: Name, ty: TypeId, defId: DefId, isConst: bool, isNonEscapingClosure: bool = false): void {
         if _locals.empty() || name == 0 { return }
         var idx = <i32>(_locals.size() - 1)
         var frame = _locals.[idx]
-        frame.vars.push(LocalBinding{name: name, typeId: ty, defId: defId, isConst: isConst})
+        frame.vars.push(LocalBinding{
+            name: name, typeId: ty, defId: defId, isConst: isConst,
+            isNonEscapingClosure: isNonEscapingClosure
+        })
         if ty != NO_TYPE && ty != _types.tAuto && ty != _types.tError {
             _comptime.setLocalType(name, ty)
+        }
+    }
+
+    - func checkNotNonEscapingClosure(expr: Expr, action: strview): void {
+        if _speculativeDepth > 0 || expr.kind() != SyntaxKind.PathExpr { return }
+        var segs = (*expr.to[PathExpr]()).segments()
+        if segs.size() != 1 || !segs.[0].name() { return }
+        var nm = (*segs.[0].name()).interned(_names)
+        var loc = lookupLocal(nm)
+        if loc && (*loc).isNonEscapingClosure {
+            _out.diags.error(
+                expr.span(),
+                f"cannot {action} non-escaping closure parameter '{_names.lookup(nm)}' to an escaping destination"
+            )
         }
     }
 
@@ -1314,6 +1347,11 @@ pub class BodyChecker[E] {
             return dd.inner == sd.inner
         }
 
+        // Empty tuple `()` accepts `null` zero-initializer (e.g. `stdlib/http.cxy` empty `XformType` `deps = null`)
+        if dd.kind == TypeKind.Tuple && dd.elems.empty() && sd.kind == TypeKind.Primitive && sd.prim == PrimKind.Null {
+            return true
+        }
+
         // Element-wise tuple assignability
         if dd.kind == TypeKind.Tuple && sd.kind == TypeKind.Tuple && dd.elems.size() == sd.elems.size() {
             var i = 0.u64
@@ -1418,6 +1456,7 @@ pub class BodyChecker[E] {
             var fsOpt = lookupFuncSig(b.defId)
             if !fsOpt { continue }
             var fs = *fsOpt
+            if (fs.funcAttrs & SIG_FUNC_ATTR_EXPLICIT) != 0 { continue }
             var reqCount = 0.u64
             for (const p, _: fs.params) {
                 if !p.hasDefault && !p.isVariadic { reqCount += 1 }
@@ -1668,6 +1707,213 @@ pub class BodyChecker[E] {
 
     // ---- statements
 
+    - func intTypeBounds(ty: TypeId): IntBounds {
+        var d = _types.get(_types.stripRef(ty))
+        if d.kind == TypeKind.Primitive {
+            switch (d.prim) {
+                case PrimKind.Bool => return IntBounds{hasBounds: true, min: 0, max: 1}
+                case PrimKind.I8 => return IntBounds{hasBounds: true, min: -128, max: 127}
+                case PrimKind.U8, PrimKind.Char => return IntBounds{hasBounds: true, min: 0, max: 255}
+                case PrimKind.I16 => return IntBounds{hasBounds: true, min: -32768, max: 32767}
+                case PrimKind.U16 => return IntBounds{hasBounds: true, min: 0, max: 65535}
+                case PrimKind.I32 => return IntBounds{hasBounds: true, min: -2147483648, max: 2147483647}
+                case PrimKind.U32, PrimKind.Wchar => return IntBounds{hasBounds: true, min: 0, max: 4294967295}
+                ... => return IntBounds{}
+            }
+        }
+        return IntBounds{}
+    }
+
+    - func evalSwitchIntConst(e: Expr, condTy: TypeId): i64? {
+        var cv = _comptime.evalExpr(@copy e)
+        if cv.kind == ComptimeKind.Int || cv.kind == ComptimeKind.Char { return cv.intVal }
+        if cv.kind == ComptimeKind.Bool { return cv.boolVal ? 1.i64 : 0.i64 }
+        // Implicit enum member `.Red` or `Color.Red`
+        var cBase = _types.stripRef(condTy)
+        var cd = _types.get(cBase)
+        if cd.kind == TypeKind.Nominal {
+            var esOpt = lookupEnumSig(cd.defId)
+            if esOpt {
+                var optNm = 0.u32
+                if e.kind() == SyntaxKind.ImplicitMemberExpr {
+                    var ime = *e.to[ImplicitMemberExpr]()
+                    if ime.name() { optNm = (*ime.name()).interned(_names) }
+                } else if e.kind() == SyntaxKind.MemberExpr {
+                    var me = *e.to[MemberExpr]()
+                    if me.member() {
+                        var msegs = (*me.member()).segments()
+                        if !msegs.empty() && msegs.[0].name() {
+                            optNm = (*msegs.[0].name()).interned(_names)
+                        }
+                    }
+                } else if e.kind() == SyntaxKind.PathExpr {
+                    var pe = *e.to[PathExpr]()
+                    var psegs = pe.segments()
+                    if !psegs.empty() && psegs.[<i32>(psegs.size() - 1)].name() {
+                        optNm = (*psegs.[<i32>(psegs.size() - 1)].name()).interned(_names)
+                    }
+                }
+                if optNm != 0 {
+                    for (const opt, _: (*esOpt).options) {
+                        if opt.name == optNm { return opt.value }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    - func checkSwitchStmt(sw: SwitchStmt): void {
+        var condTy = sw.cond() ? unwrapResultIfThrowing(checkExpr(*sw.cond(), NO_TYPE)) : _types.tError
+        var condVal = _types.stripRef(resolveNarrowed(condTy))
+        var isValidCond = condVal == _types.tError || condVal == _types.tAuto || isStringLike(condVal) || isEnumNominal(condVal)
+        if !isValidCond {
+            var cd = _types.get(condVal)
+            if cd.kind == TypeKind.TypeVar { isValidCond = true }
+            else if cd.kind == TypeKind.Primitive {
+                isValidCond = isIntPrim(cd.prim) || cd.prim == PrimKind.Bool ||
+                              cd.prim == PrimKind.Char || cd.prim == PrimKind.Wchar
+            }
+        }
+        if !isValidCond && _speculativeDepth == 0 && sw.cond() {
+            var cFmt = _types.format(condTy, _names, _defs)
+            _out.diags.error(
+                (*sw.cond()).span(),
+                f"switch match expression type must be an integral or string type, got '{cFmt}'"
+            )
+        }
+
+        var bounds = intTypeBounds(condVal)
+        var seenRanges = Vector[(i64, i64)]()
+        var seenStrs = Vector[Name]()
+        var hasDefault = false
+
+        for (const c, _: sw.cases()) {
+            if c.isDefault() {
+                if hasDefault && _speculativeDepth == 0 {
+                    _out.diags.error(c.span(), String("duplicate default case in switch statement"))
+                }
+                hasDefault = true
+            } else if c.expr() {
+                var ce = *c.expr()
+                var isRange = false
+                if ce.kind() == SyntaxKind.BinaryExpr {
+                    var bx = *ce.to[BinaryExpr]()
+                    if bx.op() && (*bx.op()).kind() == SyntaxKind.DotDot && bx.lhs() && bx.rhs() {
+                        isRange = true
+                        var lTy = checkExpr(*bx.lhs(), condTy)
+                        var rTy = checkExpr(*bx.rhs(), condTy)
+                        if condTy != _types.tError && !isAssignable(condTy, lTy) {
+                            reportTypeMismatch((*bx.lhs()).span(), condTy, lTy, "case range start type mismatch")
+                        }
+                        if condTy != _types.tError && !isAssignable(condTy, rTy) {
+                            reportTypeMismatch((*bx.rhs()).span(), condTy, rTy, "case range end type mismatch")
+                        }
+                        var loOpt = evalSwitchIntConst(*bx.lhs(), condVal)
+                        var hiOpt = evalSwitchIntConst(*bx.rhs(), condVal)
+                        if loOpt && hiOpt {
+                            var lo = *loOpt
+                            var hi = *hiOpt
+                            if lo > hi && _speculativeDepth == 0 {
+                                _out.diags.error(ce.span(), f"switch case range start ({lo}) must be less than or equal to end ({hi})")
+                            } else if bounds.hasBounds && (lo < bounds.min || hi > bounds.max) && _speculativeDepth == 0 {
+                                var cFmt = _types.format(condVal, _names, _defs)
+                                _out.diags.error(
+                                    ce.span(),
+                                    f"switch case range ({lo}..{hi}) is out of '{cFmt}' values range"
+                                )
+                            } else {
+                                var dup = false
+                                for (const prev, _: seenRanges) {
+                                    if !(hi < prev.0 || lo > prev.1) { dup = true; break }
+                                }
+                                if dup && _speculativeDepth == 0 {
+                                    _out.diags.error(ce.span(), String("duplicate or overlapping case match on switch statement"))
+                                }
+                                seenRanges.push((lo, hi))
+                            }
+                        } else if _speculativeDepth == 0 && condVal != _types.tAuto && _types.get(condVal).kind != TypeKind.TypeVar {
+                            _out.diags.error(ce.span(), String("switch case range bounds must be compile-time integral literals"))
+                        }
+                    }
+                }
+                if !isRange {
+                    var eTy = checkExpr(ce, condTy)
+                    if condTy != _types.tError && !isAssignable(condTy, eTy) {
+                        reportTypeMismatch(ce.span(), condTy, eTy, "case expression type mismatch")
+                    }
+                    var ivOpt = evalSwitchIntConst(ce, condVal)
+                    if ivOpt {
+                        var v = *ivOpt
+                        if bounds.hasBounds && (v < bounds.min || v > bounds.max) && _speculativeDepth == 0 {
+                            var cFmt = _types.format(condVal, _names, _defs)
+                            _out.diags.error(
+                                ce.span(),
+                                f"switch case integral value {v} is out of '{cFmt}' values range"
+                            )
+                        } else {
+                            var dup = false
+                            for (const prev, _: seenRanges) {
+                                if v >= prev.0 && v <= prev.1 { dup = true; break }
+                            }
+                            if dup && _speculativeDepth == 0 {
+                                _out.diags.error(ce.span(), String("duplicate case match on switch statement prohibited"))
+                            }
+                            seenRanges.push((v, v))
+                        }
+                    } else if ce.kind() == SyntaxKind.Literal {
+                        var lit = *ce.to[Literal]()
+                        if lit.token() && (*lit.token()).kind() == SyntaxKind.StringLiteral {
+                            var uq = unquoteString((*lit.token()).text())
+                            var sNm = _names.intern(uq.view())
+                            var dup = false
+                            for (const prevS, _: seenStrs) {
+                                if prevS == sNm { dup = true; break }
+                            }
+                            if dup && _speculativeDepth == 0 {
+                                _out.diags.error(ce.span(), String("duplicate case match on switch statement prohibited"))
+                            }
+                            seenStrs.push(sNm)
+                        }
+                    }
+                }
+            }
+            if c.body() { checkStmt(*c.body()) }
+        }
+
+        // Enum exhaustiveness warning when no default/`...` case is present
+        var hasComptimeCases = false
+        var swCh = _tree.firstChild(sw.rawIndex())
+        while swCh != NO_ELEMENT {
+            var ck = _tree.kind(swCh)
+            if ck == SyntaxKind.ComptimeFor || ck == SyntaxKind.ComptimeIf || ck == SyntaxKind.ComptimeWhile {
+                hasComptimeCases = true
+                break
+            }
+            swCh = _tree.nextSibling(swCh)
+        }
+        if !hasDefault && !hasComptimeCases && _speculativeDepth == 0 && isEnumNominal(condVal) {
+            var cd = _types.get(condVal)
+            var esOpt = lookupEnumSig(cd.defId)
+            if esOpt {
+                for (const opt, _: (*esOpt).options) {
+                    var found = false
+                    for (const rng, _: seenRanges) {
+                        if opt.value >= rng.0 && opt.value <= rng.1 { found = true; break }
+                    }
+                    if !found {
+                        var eFmt = _types.format(condVal, _names, _defs)
+                        _out.diags.warning(
+                            sw.span(),
+                            f"switch on enum '{eFmt}' is not exhaustive (missing '{_names.lookup(opt.name)}')"
+                        )
+                        break
+                    }
+                }
+            }
+        }
+    }
+
     - func checkBlock(blk: BlockStmt): void {
         pushLocals()
         for (const st, _: blk.stmts()) {
@@ -1862,12 +2108,44 @@ pub class BodyChecker[E] {
         }
     }
 
+    - func checkNoDiscardResult(expr: Expr, exprTy: TypeId): void {
+        if _speculativeDepth > 0 { return }
+        if expr.kind() == SyntaxKind.CallExpr {
+            var ce = *expr.to[CallExpr]()
+            var resOpt = _out.resolutionOf(expr.rawIndex())
+            if !resOpt && ce.callee() {
+                resOpt = _out.resolutionOf((*ce.callee()).rawIndex())
+            }
+            if resOpt {
+                var fsOpt = lookupFuncSig(*resOpt)
+                if fsOpt && ((*fsOpt).funcAttrs & SIG_FUNC_ATTR_NODISCARD) != 0 {
+                    _out.diags.error(expr.span(), f"the result of '{_names.lookup((*fsOpt).name)}' must be used")
+                    return
+                }
+            }
+        }
+        if expr.kind() == SyntaxKind.AssignExpr || exprTy == NO_TYPE || exprTy == _types.tError || exprTy == _types.tAuto {
+            return
+        }
+        var td = _types.get(exprTy)
+        if td.kind == TypeKind.Nominal {
+            var tdOpt = lookupTypeDefSig(td.defId)
+            if tdOpt && (*tdOpt).isNoDiscard {
+                _out.diags.error(expr.span(), f"the result of type '{_types.format(exprTy, _names, _defs)}' must be used")
+            }
+        }
+    }
+
     - func checkStmt(st: Stmt): void {
         switch (st.kind()) {
             case SyntaxKind.BlockStmt => checkBlock(*st.to[BlockStmt]())
             case SyntaxKind.ExprStmt => {
                 var es = *st.to[ExprStmt]()
-                if es.expr() { checkExpr(*es.expr(), NO_TYPE) }
+                if es.expr() {
+                    var e = *es.expr()
+                    var eTy = unwrapResultIfThrowing(checkExpr(e, NO_TYPE))
+                    checkNoDiscardResult(e, eTy)
+                }
             }
             case SyntaxKind.VarDecl => checkVarDecl(*st.to[VarDecl]())
             case SyntaxKind.ReturnStmt => {
@@ -1876,6 +2154,7 @@ pub class BodyChecker[E] {
                 if r.expr() {
                     var expr = *r.expr()
                     var valTy = unwrapResultIfThrowing(checkExpr(expr, _expectedRet != _types.tAuto ? _expectedRet : NO_TYPE))
+                    checkNotNonEscapingClosure(expr, "return".s)
                     if _expectedRet == _types.tAuto {
                         if _out.inferredRet == NO_TYPE || _out.inferredRet == _types.tNull || _out.inferredRet == _types.tAuto {
                             if valTy != _types.tNull && valTy != _types.tAuto {
@@ -2173,18 +2452,7 @@ pub class BodyChecker[E] {
                 popLocals()
             }
             case SyntaxKind.SwitchStmt => {
-                var sw = *st.to[SwitchStmt]()
-                var condTy = sw.cond() ? checkExpr(*sw.cond(), NO_TYPE) : _types.tError
-                for (const c, _: sw.cases()) {
-                    if c.expr() {
-                        var ce = *c.expr()
-                        var eTy = checkExpr(ce, condTy)
-                        if condTy != _types.tError && !isAssignable(condTy, eTy) {
-                            reportTypeMismatch(ce.span(), condTy, eTy, "case expression type mismatch")
-                        }
-                    }
-                    if c.body() { checkStmt(*c.body()) }
-                }
+                checkSwitchStmt(*st.to[SwitchStmt]())
             }
             case SyntaxKind.MatchStmt => {
                 var ms = *st.to[MatchStmt]()
@@ -2879,10 +3147,157 @@ pub class BodyChecker[E] {
                 }
                 return _types.tAuto
             }
-            case SyntaxKind.XformExpr => return _types.tAuto
+            case SyntaxKind.XformExpr => return checkXformExpr(*expr.to[XformExpr]())
             ... => return _types.tError
         }
         return _types.tError
+    }
+
+    - func evalXformIterItems(iterExpr: Expr): (bool, Vector[ComptimeVal]) {
+        var items = Vector[ComptimeVal]()
+        if iterExpr.kind() == SyntaxKind.RangeExpr {
+            var rx = *iterExpr.to[RangeExpr]()
+            var rawCh = _tree.firstChild(rx.rawIndex())
+            var startVal = 0.i64
+            var hasStart = false
+            while rawCh != NO_ELEMENT && _tree.kind(rawCh) != SyntaxKind.DotDot {
+                if Expr.canCast(_tree.kind(rawCh)) {
+                    var sNode = SyntaxNode.of(_tree, rawCh)
+                    var sv = _comptime.evalExpr(*Expr.castNode(&sNode))
+                    if sv.kind != ComptimeKind.Int { return (false, &&items) }
+                    startVal = sv.intVal
+                    hasStart = true
+                    break
+                }
+                rawCh = _tree.nextSibling(rawCh)
+            }
+            if !rx.end() { return (false, &&items) }
+            var evEnd = _comptime.evalExpr(*rx.end())
+            if evEnd.kind != ComptimeKind.Int { return (false, &&items) }
+            if hasStart && startVal > evEnd.intVal {
+                _out.diags.error(iterExpr.span(), String("transform range start must be less than or equal to stop"))
+                return (false, &&items)
+            }
+            var k = startVal
+            while k < evEnd.intVal {
+                items.push(ComptimeVal.makeInt(k))
+                k += 1
+            }
+            return (true, &&items)
+        }
+        if iterExpr.kind() == SyntaxKind.BinaryExpr {
+            var bx = *iterExpr.to[BinaryExpr]()
+            if bx.op() && (*bx.op()).kind() == SyntaxKind.DotDot && bx.lhs() && bx.rhs() {
+                var sv = _comptime.evalExpr(*bx.lhs())
+                var ev = _comptime.evalExpr(*bx.rhs())
+                if sv.kind != ComptimeKind.Int || ev.kind != ComptimeKind.Int {
+                    return (false, &&items)
+                }
+                if sv.intVal > ev.intVal {
+                    _out.diags.error(iterExpr.span(), String("transform range start must be less than or equal to stop"))
+                    return (false, &&items)
+                }
+                var k = sv.intVal
+                while k < ev.intVal {
+                    items.push(ComptimeVal.makeInt(k))
+                    k += 1
+                }
+                return (true, &&items)
+            }
+        }
+        var cv = _comptime.evalExpr(@copy iterExpr)
+        if cv.kind == ComptimeKind.Array || cv.kind == ComptimeKind.Tuple {
+            var ci = 0.i32
+            while <u64>ci < cv.elems.size() {
+                items.push(@copy cv.elems.[ci])
+                ci += 1
+            }
+            return (true, &&items)
+        }
+        var iterTy = _types.stripRef(unwrapResultIfThrowing(checkExpr(@copy iterExpr, NO_TYPE)))
+        var id = _types.get(iterTy)
+        if id.kind == TypeKind.Array {
+            var k = 0.u64
+            while k < id.count {
+                items.push(ComptimeVal.makeInt(<i64>k))
+                k += 1
+            }
+            return (true, &&items)
+        }
+        if id.kind == TypeKind.Tuple {
+            var k = 0.u64
+            while k < id.elems.size() {
+                items.push(ComptimeVal.makeInt(<i64>k))
+                k += 1
+            }
+            return (true, &&items)
+        }
+        if id.kind == TypeKind.TypeVar || iterTy == _types.tAuto {
+            return (false, &&items)
+        }
+        if iterTy != _types.tError && _speculativeDepth == 0 {
+            var tFmt = _types.format(iterTy, _names, _defs)
+            _out.diags.error(
+                iterExpr.span(),
+                f"unsupported expression of type '{tFmt}' for transform expression, expecting a tuple, array, or range"
+            )
+        }
+        return (false, &&items)
+    }
+
+    - func checkXformExpr(xf: XformExpr): TypeId {
+        if !xf.varName() || !xf.iter() || !xf.body() { return _types.tError }
+        var iterRes = evalXformIterItems(*xf.iter())
+        if !iterRes.0 { return _types.tAuto }
+        var items = &&iterRes.1
+        var varNm = (*xf.varName()).interned(_names)
+        var elemTypes = Vector[TypeId]()
+        _cenv.pushFrame()
+        var xi = 0.i32
+        while <u64>xi < items.size() {
+            var it = @copy items.[xi]
+            xi += 1
+            _cenv.setLocal(varNm, @copy it)
+            if it.kind == ComptimeKind.Int {
+                _typeRes.setComptimeInt(varNm, it.intVal)
+            } else if it.kind == ComptimeKind.Type {
+                _typeRes.setComptimeType(varNm, it.typeVal)
+            }
+            if xf.cond() {
+                var condVal = _comptime.evalExpr(*xf.cond())
+                if condVal.kind == ComptimeKind.Error {
+                    _cenv.popFrame()
+                    return _types.tAuto
+                }
+                if condVal.kind != ComptimeKind.Bool {
+                    if _speculativeDepth == 0 {
+                        _out.diags.error((*xf.cond()).span(), String("comptime transform condition must evaluate to a boolean"))
+                    }
+                    _cenv.popFrame()
+                    return _types.tError
+                }
+                if !condVal.boolVal { continue }
+            }
+            pushLocals()
+            var locTy = it.kind == ComptimeKind.Int ? _types.tI64 : concretizeLiteral(comptimeValType(&it))
+            addLocal(varNm, locTy, NO_DEF, true)
+            var bTy = concretizeLiteral(unwrapResultIfThrowing(checkExpr(*xf.body(), NO_TYPE)))
+            popLocals()
+            if xf.isArray() && !elemTypes.empty() && bTy != _types.tError && bTy != _types.tAuto &&
+               elemTypes.[0] != _types.tError && elemTypes.[0] != _types.tAuto &&
+               !isAssignable(elemTypes.[0], bTy) {
+                if _speculativeDepth == 0 {
+                    reportTypeMismatch((*xf.body()).span(), elemTypes.[0], bTy, "array transform element type mismatch")
+                }
+            }
+            elemTypes.push(bTy)
+        }
+        _cenv.popFrame()
+        if xf.isArray() {
+            var elTy = elemTypes.empty() ? _types.tI32 : elemTypes.[0]
+            return _types.array(elTy, elemTypes.size())
+        }
+        return _types.tuple(&&elemTypes, elemTypes.size() == 1)
     }
 
     - func checkMacroCallExpr(mc: MacroCallExpr, expected: TypeId): TypeId {
@@ -4411,6 +4826,14 @@ pub class BodyChecker[E] {
             reportTypeMismatch(rhsExpr.span(), lhsTy, rhsTy, "assignment type mismatch")
         }
         checkNotNoCopy(a.span(), rhsExpr, rhsTy, lhsTy)
+        if lhsExpr.kind() == SyntaxKind.MemberExpr {
+            checkNotNonEscapingClosure(rhsExpr, "assign".s)
+        } else if lhsExpr.kind() == SyntaxKind.PathExpr {
+            var lSegs = (*lhsExpr.to[PathExpr]()).segments()
+            if lSegs.size() == 1 && lSegs.[0].name() && !lookupLocal((*lSegs.[0].name()).interned(_names)) {
+                checkNotNonEscapingClosure(rhsExpr, "assign".s)
+            }
+        }
         return target
     }
 
@@ -4998,6 +5421,7 @@ pub class BodyChecker[E] {
                     reportTypeMismatch(valExpr.span(), fExpected, valTy, "field initializer type mismatch")
                 }
                 checkNotNoCopy(valExpr.span(), valExpr, valTy, fExpected)
+                checkNotNonEscapingClosure(valExpr, "store".s)
             }
         }
         return targetTy
@@ -5241,32 +5665,47 @@ pub class BodyChecker[E] {
         if _speculativeDepth > 0 || defId == NO_DEF { return }
         if kind == DefKind.Func {
             var fsOpt = lookupFuncSig(defId)
-            if fsOpt && (*fsOpt).isDeprecated {
-                var nm = _names.lookup((*fsOpt).name)
-                if (*fsOpt).deprecatedMsg != 0 {
-                    _out.diags.warning(span, f"'{nm}' is deprecated: {_names.lookup((*fsOpt).deprecatedMsg)}")
-                } else {
-                    _out.diags.warning(span, f"'{nm}' is deprecated")
+            if fsOpt {
+                if (*fsOpt).isDeprecated {
+                    var nm = _names.lookup((*fsOpt).name)
+                    if (*fsOpt).deprecatedMsg != 0 {
+                        _out.diags.warning(span, f"'{nm}' is deprecated: {_names.lookup((*fsOpt).deprecatedMsg)}")
+                    } else {
+                        _out.diags.warning(span, f"'{nm}' is deprecated")
+                    }
+                }
+                if !_inTestContext && ((*fsOpt).funcAttrs & SIG_FUNC_ATTR_TESTONLY) != 0 {
+                    _out.diags.error(span, f"'{_names.lookup((*fsOpt).name)}' is marked '@testonly' and can only be used in tests")
                 }
             }
         } else if kind == DefKind.Struct || kind == DefKind.Class || kind == DefKind.Interface {
             var tdOpt = lookupTypeDefSig(defId)
-            if tdOpt && (*tdOpt).isDeprecated {
-                var nm = _names.lookup((*tdOpt).name)
-                if (*tdOpt).deprecatedMsg != 0 {
-                    _out.diags.warning(span, f"'{nm}' is deprecated: {_names.lookup((*tdOpt).deprecatedMsg)}")
-                } else {
-                    _out.diags.warning(span, f"'{nm}' is deprecated")
+            if tdOpt {
+                if (*tdOpt).isDeprecated {
+                    var nm = _names.lookup((*tdOpt).name)
+                    if (*tdOpt).deprecatedMsg != 0 {
+                        _out.diags.warning(span, f"'{nm}' is deprecated: {_names.lookup((*tdOpt).deprecatedMsg)}")
+                    } else {
+                        _out.diags.warning(span, f"'{nm}' is deprecated")
+                    }
+                }
+                if !_inTestContext && (*tdOpt).isTestOnly {
+                    _out.diags.error(span, f"'{_names.lookup((*tdOpt).name)}' is marked '@testonly' and can only be used in tests")
                 }
             }
         } else if kind == DefKind.Var {
             var vsOpt = lookupVarSig(defId)
-            if vsOpt && (*vsOpt).isDeprecated {
-                var nm = _names.lookup((*vsOpt).name)
-                if (*vsOpt).deprecatedMsg != 0 {
-                    _out.diags.warning(span, f"'{nm}' is deprecated: {_names.lookup((*vsOpt).deprecatedMsg)}")
-                } else {
-                    _out.diags.warning(span, f"'{nm}' is deprecated")
+            if vsOpt {
+                if (*vsOpt).isDeprecated {
+                    var nm = _names.lookup((*vsOpt).name)
+                    if (*vsOpt).deprecatedMsg != 0 {
+                        _out.diags.warning(span, f"'{nm}' is deprecated: {_names.lookup((*vsOpt).deprecatedMsg)}")
+                    } else {
+                        _out.diags.warning(span, f"'{nm}' is deprecated")
+                    }
+                }
+                if !_inTestContext && (*vsOpt).isTestOnly {
+                    _out.diags.error(span, f"'{_names.lookup((*vsOpt).name)}' is marked '@testonly' and can only be used in tests")
                 }
             }
         }
@@ -5585,6 +6024,17 @@ pub class BodyChecker[E] {
             return _types.tError
         }
         if me.substitute() {
+            var sub = *me.substitute()
+            var cv = _comptime.evalExpr(Expr.of(sub.rawTree(), sub.rawIndex()))
+            if cv.kind == ComptimeKind.Int && cv.intVal >= 0 {
+                var d = _types.get(_types.stripRef(unwrapResultIfThrowing(baseTy)))
+                if d.kind == TypeKind.Tuple && <u64>cv.intVal < d.elems.size() {
+                    return d.elems.[<i32>cv.intVal]
+                }
+            } else if cv.kind == ComptimeKind.Str || cv.kind == ComptimeKind.Ident {
+                var res = resolveMemberType(baseTy, cv.strVal, me.span(), &Vector[TypeId]())
+                if res.0 != NO_TYPE && res.0 != _types.tError { return res.0 }
+            }
             return _types.tAuto
         }
         if me.member() {
@@ -6191,6 +6641,9 @@ pub class BodyChecker[E] {
                 reportTypeMismatch(argNodes.[<i32>i].span(), pTy, aTy, "argument type mismatch")
             }
             checkNotNoCopy(argNodes.[<i32>i].span(), @copy argNodes.[<i32>i], aTy, pTy)
+            if i < fs.params.size() && fs.params.[<i32>i].isEscaping {
+                checkNotNonEscapingClosure(@copy argNodes.[<i32>i], "pass".s)
+            }
             i += 1
         }
     }

@@ -22,7 +22,7 @@ import {
     WhileStmt, Expr, CallExpr, StructExpr, PathExpr, PathSegment, SuffixExpr,
     PrefixExpr, CastExpr, TypedExpr, ParenExpr, TernaryExpr, BinaryExpr,
     MemberExpr, TypeinfoExpr,
-    MacroDecl, MacroCallExpr, ArrayExpr, SubstituteExpr, SymbolExpr
+    MacroDecl, MacroCallExpr, ArrayExpr, SubstituteExpr, SymbolExpr, XformType
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans, evalStaticCond } from "./items.cxy"
@@ -93,6 +93,9 @@ pub const SIG_FUNC_ATTR_MODULE_INIT: u16   = 1.u16 << 7
 pub const SIG_FUNC_ATTR_MODULE_FINI: u16   = 1.u16 << 8
 pub const SIG_FUNC_ATTR_TRANSIENT: u16     = 1.u16 << 9
 pub const SIG_FUNC_ATTR_PURE: u16          = 1.u16 << 10
+pub const SIG_FUNC_ATTR_NODISCARD: u16     = 1.u16 << 11
+pub const SIG_FUNC_ATTR_EXPLICIT: u16      = 1.u16 << 12
+pub const SIG_FUNC_ATTR_TESTONLY: u16      = 1.u16 << 13
 
 pub struct ParamSig {
     name: Name = 0
@@ -102,6 +105,7 @@ pub struct ParamSig {
     isVariadic: bool = false
     isUnused: bool = false
     isTransient: bool = false
+    isEscaping: bool = false
 }
 
 pub struct FuncSig {
@@ -126,6 +130,8 @@ pub struct FuncSig {
     isDeprecated: bool = false
     deprecatedMsg: Name = 0
     funcAttrs: u16 = 0
+    section: Name = 0
+    linkage: Name = 0
     funcType: TypeId = NO_TYPE
 }
 
@@ -156,6 +162,9 @@ pub struct TypeDefSig {
     isPacked: bool = false
     isNoCopy: bool = false
     isFinal: bool = false
+    isNoDiscard: bool = false
+    isPoco: bool = false
+    isTestOnly: bool = false
     isDeprecated: bool = false
     deprecatedMsg: Name = 0
     isComplete: bool = true
@@ -200,9 +209,12 @@ pub struct VarSig {
     isUsed: bool = false
     isUnused: bool = false
     isPure: bool = false
+    isTestOnly: bool = false
     isDeprecated: bool = false
     deprecatedMsg: Name = 0
     align: u32 = 0
+    section: Name = 0
+    linkage: Name = 0
     constKind: ConstValKind = ConstValKind.None
     intVal: i64 = 0
     floatVal: f64 = 0.0
@@ -375,6 +387,7 @@ pub class ComptimeTypeHooks {
     func `init`() {}
     virtual func evalType(expr: Expr): TypeId? => null
     virtual func evalInt(expr: Expr): i64? => null
+    virtual func evalXformType(xt: XformType): TypeId? => null
 }
 
 pub class TypeResolver[E] {
@@ -817,11 +830,138 @@ pub class TypeResolver[E] {
                 return _types.tAuto
             }
             case SyntaxKind.XformType => {
-                return _types.tAuto
+                var xt = *node.to[XformType]()
+                if _ctHooks != null {
+                    var ev = _ctHooks.evalXformType(xt)
+                    if ev { return *ev }
+                }
+                if !xt.target() || !xt.elem() || !xt.result() { return _types.tAuto }
+                var tTy = resolveTypeNode(*xt.target())
+                var td = _types.get(_types.stripRef(tTy))
+                if td.kind == TypeKind.TypeVar || tTy == _types.tAuto { return _types.tAuto }
+                if td.kind != TypeKind.Tuple {
+                    _diags.error(
+                        (*xt.target()).span(),
+                        f"unsupported type '{_types.format(tTy, _names, null)}', type transforms only support tuple types"
+                    )
+                    return _types.tError
+                }
+                var elemNm = (*xt.elem()).interned(_names)
+                var idxNm = xt.index() ? (*xt.index()).interned(_names) : 0.u32
+                var outElems = Vector[TypeId]()
+                var ei = 0.u64
+                while ei < td.elems.size() {
+                    var mTy = td.elems.[<i32>ei]
+                    var frameVars = HashMap[Name, TypeId]()
+                    frameVars.insert(elemNm, mTy)
+                    _genStack.push(GenericEnvFrame{ownerDef: NO_DEF, selfType: NO_TYPE, vars: &&frameVars})
+                    if idxNm != 0 { _comptimeInts.insert(idxNm, <i64>ei) }
+                    var includeElem = true
+                    if xt.cond() {
+                        var bOpt = evalSimpleTypeCond(*xt.cond(), elemNm, mTy)
+                        if bOpt {
+                            includeElem = *bOpt
+                        } else {
+                            var cv = evalConstI64Expr(*xt.cond())
+                            if cv { includeElem = *cv != 0 }
+                        }
+                    }
+                    if includeElem {
+                        outElems.push(resolveTypeNode(*xt.result()))
+                    }
+                    _genStack.pop()
+                    ei += 1
+                }
+                return _types.tuple(&&outElems, outElems.size() == 1)
             }
             ... => return _types.tError
         }
         return _types.tError
+    }
+
+    @private
+    func evalSimpleTypeCond(e: Expr, elemNm: Name, elemTy: TypeId): bool? {
+        switch (e.kind()) {
+            case SyntaxKind.ParenExpr => {
+                var p = *e.to[ParenExpr]()
+                if p.expr() { return evalSimpleTypeCond(*p.expr(), elemNm, elemTy) }
+            }
+            case SyntaxKind.PrefixExpr => {
+                var px = *e.to[PrefixExpr]()
+                if px.op() && (*px.op()).kind() == SyntaxKind.LNot && px.operand() {
+                    var sub = evalSimpleTypeCond(*px.operand(), elemNm, elemTy)
+                    if sub { return !(*sub) }
+                }
+            }
+            case SyntaxKind.BinaryExpr => {
+                var bx = *e.to[BinaryExpr]()
+                if bx.op() && bx.lhs() && bx.rhs() {
+                    var ok = (*bx.op()).kind()
+                    if ok == SyntaxKind.LAnd || ok == SyntaxKind.LOr {
+                        var lv = evalSimpleTypeCond(*bx.lhs(), elemNm, elemTy)
+                        var rv = evalSimpleTypeCond(*bx.rhs(), elemNm, elemTy)
+                        if lv && rv { return ok == SyntaxKind.LAnd ? (*lv && *rv) : (*lv || *rv) }
+                    }
+                    var li = evalConstI64Expr(*bx.lhs())
+                    var ri = evalConstI64Expr(*bx.rhs())
+                    if li && ri {
+                        switch (ok) {
+                            case SyntaxKind.Equal => return *li == *ri
+                            case SyntaxKind.NotEqual => return *li != *ri
+                            case SyntaxKind.Less => return *li < *ri
+                            case SyntaxKind.LessEqual => return *li <= *ri
+                            case SyntaxKind.Greater => return *li > *ri
+                            case SyntaxKind.GreaterEqual => return *li >= *ri
+                            ... => {}
+                        }
+                    }
+                }
+            }
+            case SyntaxKind.PathExpr => {
+                var pe = *e.to[PathExpr]()
+                var segs = pe.segments()
+                if segs.size() == 2 && segs.[0].name() && segs.[1].name() &&
+                   (*segs.[0].name()).interned(_names) == elemNm {
+                    return evalSimpleTypeProp(asSym((*segs.[1].name()).interned(_names)), elemTy)
+                }
+            }
+            case SyntaxKind.MemberExpr => {
+                var me = *e.to[MemberExpr]()
+                if me.base() && (*me.base()).kind() == SyntaxKind.PathExpr && me.member() {
+                    var bSegs = (*(*me.base()).to[PathExpr]()).segments()
+                    var mSegs = (*me.member()).segments()
+                    if bSegs.size() == 1 && bSegs.[0].name() && (*bSegs.[0].name()).interned(_names) == elemNm &&
+                       mSegs.size() == 1 && mSegs.[0].name() {
+                        return evalSimpleTypeProp(asSym((*mSegs.[0].name()).interned(_names)), elemTy)
+                    }
+                }
+            }
+            ... => {}
+        }
+        return null
+    }
+
+    @private
+    func evalSimpleTypeProp(prop: Sym, elemTy: TypeId): bool? {
+        var td = _types.get(_types.stripRef(elemTy))
+        switch (prop) {
+            case Sym.IsPrimitive => return td.kind == TypeKind.Primitive
+            case Sym.IsVoid => return td.kind == TypeKind.Primitive && td.prim == PrimKind.Void
+            case Sym.IsBoolean => return td.kind == TypeKind.Primitive && td.prim == PrimKind.Bool
+            case Sym.IsString => return td.kind == TypeKind.Primitive && td.prim == PrimKind.String
+            case Sym.IsFloat => return td.kind == TypeKind.Primitive && (td.prim == PrimKind.F32 || td.prim == PrimKind.F64)
+            case Sym.IsInteger => return td.kind == TypeKind.Primitive && (
+                td.prim == PrimKind.I8 || td.prim == PrimKind.I16 || td.prim == PrimKind.I32 ||
+                td.prim == PrimKind.I64 || td.prim == PrimKind.I128 || td.prim == PrimKind.U8 ||
+                td.prim == PrimKind.U16 || td.prim == PrimKind.U32 || td.prim == PrimKind.U64 ||
+                td.prim == PrimKind.U128)
+            case Sym.IsPointer => return td.kind == TypeKind.Pointer
+            case Sym.IsArray => return td.kind == TypeKind.Array
+            case Sym.IsTuple => return td.kind == TypeKind.Tuple
+            case Sym.IsOptional => return td.kind == TypeKind.Optional
+            case Sym.IsUnion => return td.kind == TypeKind.Union
+            ... => return null
+        }
     }
 
     @private
@@ -1746,8 +1886,31 @@ func extractFuncAttrs(attrsOpt: AttributeList?): u16 {
         else if an.isSym(Sym.ModuleFini) { mask |= SIG_FUNC_ATTR_MODULE_FINI }
         else if an.isSym(Sym.Transient) { mask |= SIG_FUNC_ATTR_TRANSIENT }
         else if an.isSym(Sym.Pure) { mask |= SIG_FUNC_ATTR_PURE }
+        else if an.isSym(Sym.NoDiscard) { mask |= SIG_FUNC_ATTR_NODISCARD }
+        else if an.isSym(Sym.Explicit) { mask |= SIG_FUNC_ATTR_EXPLICIT }
+        else if an.isSym(Sym.Testonly) { mask |= SIG_FUNC_ATTR_TESTONLY }
     }
     return mask
+}
+
+func extractStringAttr(attrsOpt: AttributeList?, sym: Sym, names: Interner): Name {
+    if !attrsOpt { return 0 }
+    for (const a, _: (*attrsOpt).attributes()) {
+        if a.name() && (*a.name()).isSym(sym) {
+            if a.args() {
+                for (const arg, _: (*a.args()).args()) {
+                    if arg.value() && (*arg.value()).kind() == SyntaxKind.Literal {
+                        var lit = *(*arg.value()).to[Literal]()
+                        if lit.token() && (*lit.token()).kind() == SyntaxKind.StringLiteral {
+                            var uq = unquoteString((*lit.token()).text())
+                            return names.intern(uq.view())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0
 }
 
 pub class SignatureBuilder[E] {
@@ -1762,6 +1925,7 @@ pub class SignatureBuilder[E] {
     - _out: ModuleSignatures;
     - _byAst = HashMap[u32, DefId]();
     - _defines = HashMap[Name, bool]();
+    - _isBuiltins: bool = false;
 
     func `init`(
         file: FileId,
@@ -1772,7 +1936,8 @@ pub class SignatureBuilder[E] {
         types: TypeTable,
         scope: ModuleScope,
         env: E,
-        defines: HashMap[Name, bool] = HashMap[Name, bool]()
+        defines: HashMap[Name, bool] = HashMap[Name, bool](),
+        isBuiltins: bool = false
     ) {
         _file = file
         _tree = tree
@@ -1782,6 +1947,7 @@ pub class SignatureBuilder[E] {
         _types = types
         _scope = scope
         _defines = &&defines
+        _isBuiltins = isBuiltins
         _out = ModuleSignatures(file)
         _res = TypeResolver[E](file, names, types, scope, env, _out.diags, tree, spans)
         _res.setLocalSigs(_out)
@@ -1865,6 +2031,19 @@ pub class SignatureBuilder[E] {
         return _types.tAuto
     }
 
+    - func validateBuiltinAttr(attrsOpt: AttributeList?): void {
+        if !attrsOpt { return }
+        for (const a, _: (*attrsOpt).attributes()) {
+            if a.name() && (*a.name()).isSym(Sym.Builtin) {
+                if !_isBuiltins {
+                    _out.diags.error(a.span(), String("@builtin attribute is only allowed in the builtins module"))
+                } else if a.args() && !(*a.args()).args().empty() {
+                    _out.diags.error(a.span(), String("@builtin attribute does not accept arguments"))
+                }
+            }
+        }
+    }
+
     - func buildFunc(fn: FuncDecl, isMethod: bool, fields: &const Vector[FieldSig] = &Vector[FieldSig]()): DefId {
         var defId = defForAst(fn.rawIndex())
         if defId == NO_DEF { return NO_DEF }
@@ -1897,7 +2076,8 @@ pub class SignatureBuilder[E] {
                     isConst: p.isConst(),
                     isVariadic: p.isVariadic(),
                     isUnused: hasAttrSym(p.attrs(), Sym.Unused),
-                    isTransient: hasAttrSym(p.attrs(), Sym.Transient)
+                    isTransient: hasAttrSym(p.attrs(), Sym.Transient),
+                    isEscaping: hasAttrSym(p.attrs(), Sym.Escaping)
                 })
                 paramTypes.push(pTy)
             }
@@ -1940,6 +2120,9 @@ pub class SignatureBuilder[E] {
         if isFinalFn && !hasBodyFn && isMethod {
             _out.diags.error(fn.span(), f"abstract method '{_names.lookup(nm)}' cannot be marked '@final'")
         }
+        validateBuiltinAttr(fn.attrs())
+        var fnSec = extractStringAttr(fn.attrs(), Sym.Section, _names)
+        var fnLink = extractStringAttr(fn.attrs(), Sym.Linkage, _names)
         var depFn = extractDeprecatedAttr(fn.attrs(), _names)
         if isTaskFn {
             if fn.isExtern() || (!fn.bodyBlock() && !fn.bodyExpr()) {
@@ -1979,6 +2162,8 @@ pub class SignatureBuilder[E] {
             isDeprecated: depFn.0,
             deprecatedMsg: depFn.1,
             funcAttrs: fnAttrs,
+            section: fnSec,
+            linkage: fnLink,
             funcType: fTy
         })
         return defId
@@ -2128,6 +2313,36 @@ pub class SignatureBuilder[E] {
         }
         _res.popFrame()
 
+        validateBuiltinAttr(attrsOpt)
+        var isPocoTd = hasAttrSym(attrsOpt, Sym.Poco)
+        if isPocoTd {
+            if baseTy != NO_TYPE {
+                _out.diags.error(
+                    SyntaxNode.of(_tree, rawIdx).span(),
+                    f"@poco type '{_names.lookup(nm)}' cannot inherit from a base class"
+                )
+            }
+            for (const mDef, _: methods) {
+                var mFs = _out.getFunc(mDef)
+                if !mFs { continue }
+                if (*mFs).isVirtual {
+                    _out.diags.error(
+                        SyntaxNode.of(_tree, rawIdx).span(),
+                        f"@poco type '{_names.lookup(nm)}' cannot have virtual method '{_names.lookup((*mFs).name)}'"
+                    )
+                    break
+                }
+                var mn = (*mFs).name
+                if mn == symName(Sym.Deinit) || mn == symName(Sym.Destructor) ||
+                   mn == symName(Sym.OpDeinit) || mn == symName(Sym.OpDestructor) {
+                    _out.diags.error(
+                        SyntaxNode.of(_tree, rawIdx).span(),
+                        f"@poco type '{_names.lookup(nm)}' cannot define a custom destructor"
+                    )
+                    break
+                }
+            }
+        }
         var depTd = extractDeprecatedAttr(attrsOpt, _names)
         _out.addTypeDef(TypeDefSig{
             defId: defId,
@@ -2142,6 +2357,9 @@ pub class SignatureBuilder[E] {
             isPacked: hasAttrSym(attrsOpt, Sym.Packed),
             isNoCopy: hasAttrSym(attrsOpt, Sym.NoCopy),
             isFinal: hasAttrSym(attrsOpt, Sym.Final),
+            isNoDiscard: hasAttrSym(attrsOpt, Sym.NoDiscard),
+            isPoco: isPocoTd,
+            isTestOnly: hasAttrSym(attrsOpt, Sym.Testonly),
             isDeprecated: depTd.0,
             deprecatedMsg: depTd.1,
             isIterator: isIter,
@@ -2347,7 +2565,11 @@ pub class SignatureBuilder[E] {
                 var isThreadVar = hasAttrSym(v.attrs(), Sym.Thread)
                 var isUsedVar = hasAttrSym(v.attrs(), Sym.Used)
                 var isUnusedVar = hasAttrSym(v.attrs(), Sym.Unused)
+                var isTestOnlyVar = hasAttrSym(v.attrs(), Sym.Testonly)
                 var varAlign = extractAlignAttr(v.attrs(), _out.diags)
+                var varSec = extractStringAttr(v.attrs(), Sym.Section, _names)
+                var varLink = extractStringAttr(v.attrs(), Sym.Linkage, _names)
+                validateBuiltinAttr(v.attrs())
                 var depVar = extractDeprecatedAttr(v.attrs(), _names)
                 if vTy != NO_TYPE && _types.get(vTy).kind == TypeKind.Array && _types.get(vTy).count == 0 && v.init() {
                     if (*v.init()).kind() == SyntaxKind.ArrayExpr {
@@ -2377,9 +2599,12 @@ pub class SignatureBuilder[E] {
                                 isUsed: isUsedVar,
                                 isUnused: isUnusedVar,
                                 isPure: isPureVar,
+                                isTestOnly: isTestOnlyVar,
                                 isDeprecated: depVar.0,
                                 deprecatedMsg: depVar.1,
-                                align: varAlign
+                                align: varAlign,
+                                section: varSec,
+                                linkage: varLink
                             })
                         }
                     }
