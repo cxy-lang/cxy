@@ -7,6 +7,7 @@ module comptime
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
+import { LineIndex } from "../base/text.cxy"
 import { Name, Sym, Interner, symName, asSym, isSym } from "../base/interner.cxy"
 import { parseIntLiteral, parseIntLiteral128, parseCharLiteral, unquoteString, u128Max, i128MaxBits, i128MinBits } from "../base/strings.cxy"
 import { Diagnostics } from "../base/diagnostics.cxy"
@@ -17,7 +18,7 @@ import {
     PrefixExpr, ParenExpr, TernaryExpr, CastExpr, CallExpr, MacroCallExpr,
     MemberExpr, PathExpr, PathSegment, ArrayExpr, TupleExpr, DefinedExpr,
     TypeinfoExpr, SubstituteExpr, SymbolExpr, AssignExpr, FStringExpr, IndexExpr, RangeExpr,
-    StructDecl, ClassDecl, MemberList
+    PathType, StructDecl, ClassDecl, EnumDecl, FieldDecl, VarDecl, AttributeList, MemberList
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, DefTable, ItemSpans } from "./items.cxy"
@@ -44,8 +45,32 @@ pub enum ComptimeKind : u8 {
     Array,
     Ident,
     MemberMeta,
+    AttrMap,
+    AttrArgs,
     VarRef,
+    ParamPack,
     Error
+}
+
+pub class ComptimeAttr {
+    name: Name = 0;
+    strArgs: Vector[Name] = Vector[Name]();
+    namedArgs: Vector[(Name, Name, bool)] = Vector[(Name, Name, bool)]();
+
+    func `init`(
+        name: Name,
+        strArgs: Vector[Name],
+        namedArgs: Vector[(Name, Name, bool)] = Vector[(Name, Name, bool)]()
+    ) {
+        this.name = name
+        this.strArgs = &&strArgs
+        this.namedArgs = &&namedArgs
+    }
+}
+
+pub class ComptimeMacroHook {
+    func `init`() {}
+    virtual func resolveMacroArg(name: Name): ComptimeVal? => null
 }
 
 pub struct MemberMetaInfo {
@@ -65,8 +90,13 @@ pub class ComptimeVal {
     floatVal: f64 = 0.0;
     strVal: Name = 0;
     typeVal: TypeId = NO_TYPE;
+    varId: u32 = 0xFFFFFFFF.u32;
     elems = Vector[ComptimeVal]();
     meta: MemberMetaInfo = MemberMetaInfo{};
+    attrs = Vector[ComptimeAttr]();
+    attrArgs = Vector[Name]();
+    attrNamedArgs = Vector[(Name, Name, bool)]();
+    packVars = Vector[(u32, TypeId)]();
 
     func `init`(kind: ComptimeKind = ComptimeKind.Void) {
         this.kind = kind
@@ -131,6 +161,19 @@ pub class ComptimeVal {
         return &&v
     }
 
+    @static func makeVarRefId(vid: u32, ty: TypeId): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.VarRef)
+        v.varId = vid
+        v.typeVal = ty
+        return &&v
+    }
+
+    @static func makeParamPack(vars: Vector[(u32, TypeId)]): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.ParamPack)
+        v.packVars = &&vars
+        return &&v
+    }
+
     @static func makeType(t: TypeId): ComptimeVal {
         var v = ComptimeVal(ComptimeKind.Type)
         v.typeVal = t
@@ -149,20 +192,47 @@ pub class ComptimeVal {
         return &&v
     }
 
-    @static func makeMemberMeta(m: MemberMetaInfo): ComptimeVal {
+    @static func makeMemberMeta(m: MemberMetaInfo, attrs: Vector[ComptimeAttr] = Vector[ComptimeAttr]()): ComptimeVal {
         var v = ComptimeVal(ComptimeKind.MemberMeta)
         v.meta = m
+        v.attrs = &&attrs
+        return &&v
+    }
+
+    @static func makeAttrMap(attrs: &const Vector[ComptimeAttr]): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.AttrMap)
+        for (const a, _: attrs) {
+            var sa = Vector[Name]()
+            for (const s, _: a.strArgs) { sa.push(s) }
+            var na = Vector[(Name, Name, bool)]()
+            for (const n, _: a.namedArgs) { na.push((n.0, n.1, n.2)) }
+            v.attrs.push(ComptimeAttr(a.name, &&sa, &&na))
+        }
+        return &&v
+    }
+
+    @static func makeAttrArgs(
+        found: bool,
+        args: &const Vector[Name],
+        namedArgs: &const Vector[(Name, Name, bool)] = &Vector[(Name, Name, bool)]()
+    ): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.AttrArgs)
+        v.boolVal = found
+        for (const s, _: args) { v.attrArgs.push(s) }
+        for (const n, _: namedArgs) { v.attrNamedArgs.push((n.0, n.1, n.2)) }
         return &&v
     }
 
     const func isTruthy(): bool {
         switch (kind) {
-            case ComptimeKind.Bool => return boolVal
+            case ComptimeKind.Bool, ComptimeKind.AttrArgs => return boolVal
             case ComptimeKind.Int, ComptimeKind.Char => return intVal != 0
+            case ComptimeKind.Int128, ComptimeKind.UInt128 => return u128Val != 0
             case ComptimeKind.Float => return floatVal != 0.0
-            case ComptimeKind.Str => return strVal != 0
+            case ComptimeKind.Str, ComptimeKind.Ident => return strVal != 0
             case ComptimeKind.Type => return typeVal != NO_TYPE
             case ComptimeKind.Tuple, ComptimeKind.Array => return !elems.empty()
+            case ComptimeKind.MemberMeta, ComptimeKind.AttrMap, ComptimeKind.VarRef, ComptimeKind.ParamPack => return true
             ... => return false
         }
         return false
@@ -185,6 +255,12 @@ pub class ComptimeEnv {
 
     func popFrame(): void {
         if !_frames.empty() { _frames.pop() }
+    }
+
+    func swapFrames(next: Vector[HashMap[Name, ComptimeVal]]): Vector[HashMap[Name, ComptimeVal]] {
+        var prev = &&_frames
+        _frames = &&next
+        return &&prev
     }
 
     func setLocal(name: Name, val: ComptimeVal): void {
@@ -257,6 +333,12 @@ pub class ComptimeEvaluator[E] {
     - _diags: Diagnostics;
     - _exprTypes: HashMap[u32, TypeId];
     - _localTypes = HashMap[Name, TypeId]();
+    - _locFilePath: strview = "".s;
+    - _locFile: FileId = NO_FILE;
+    - _locOffset: u32 = 0;
+    - _hasLocOverride: bool = false;
+    - _curFuncDef: DefId = NO_DEF;
+    - _macroHook: ComptimeMacroHook = null;
 
     func `init`(
         file: FileId,
@@ -313,6 +395,83 @@ pub class ComptimeEvaluator[E] {
 
     func setComptimeType(name: Name, ty: TypeId): void {
         _typeRes.setComptimeType(name, ty)
+    }
+
+    func setCallLocation(filePath: strview, locFile: FileId, locOffset: u32, curFuncDef: DefId, hasOverride: bool = false): void {
+        _locFilePath = filePath
+        _locFile = locFile
+        _locOffset = locOffset
+        _curFuncDef = curFuncDef
+        _hasLocOverride = hasOverride
+    }
+
+    func setMacroHook(hook: ComptimeMacroHook): void {
+        _macroHook = hook
+    }
+
+    func resolveTypeNode(tn: TypeNode): TypeId {
+        _typeRes.setComptimeHooks(EvaluatorTypeHooks[E](@copy this))
+        var res = _typeRes.resolveTypeNode(tn)
+        _typeRes.setComptimeHooks(null)
+        return res
+    }
+
+    func resolveTypeNodeOrExpr(tn: TypeNode): TypeId {
+        if tn.kind() == SyntaxKind.PathType {
+            var pt = *tn.to[PathType]()
+            if !pt.path() {
+                var segs = pt.segments()
+                if segs.size() == 1 && segs.[0].name() && !segs.[0].genericArgs() {
+                    var nm0 = (*segs.[0].name()).interned(_names)
+                    var cv = _cenv.get(nm0)
+                    if cv {
+                        if (*cv).kind == ComptimeKind.Type && (*cv).typeVal != NO_TYPE {
+                            return (*cv).typeVal
+                        }
+                        if (*cv).kind == ComptimeKind.MemberMeta && (*cv).meta.typeId != NO_TYPE {
+                            return (*cv).meta.typeId
+                        }
+                    }
+                }
+            }
+        }
+        return resolveTypeNode(tn)
+    }
+
+    func sameType(a: TypeId, b: TypeId, depth: u32 = 0): bool {
+        if a == b { return true }
+        if depth > 16 || a == NO_TYPE || b == NO_TYPE { return false }
+        var da = _types.get(a)
+        var db = _types.get(b)
+        if da.kind != db.kind { return false }
+        switch (da.kind) {
+            case TypeKind.Primitive => return da.prim == db.prim
+            case TypeKind.Literal => return da.prim == db.prim && da.count == db.count && da.defId == db.defId
+            case TypeKind.Pointer, TypeKind.Reference, TypeKind.Optional,
+                 TypeKind.Result, TypeKind.Slice, TypeKind.Weak =>
+                return sameType(da.inner, db.inner, depth + 1)
+            case TypeKind.Array => return da.count == db.count && sameType(da.inner, db.inner, depth + 1)
+            case TypeKind.Nominal => {
+                if da.defId != db.defId || da.elems.size() != db.elems.size() { return false }
+                var i = 0.u64
+                while i < da.elems.size() {
+                    if !sameType(da.elems.[<i32>i], db.elems.[<i32>i], depth + 1) { return false }
+                    i += 1
+                }
+                return true
+            }
+            case TypeKind.Tuple, TypeKind.Union => {
+                if da.elems.size() != db.elems.size() { return false }
+                var i = 0.u64
+                while i < da.elems.size() {
+                    if !sameType(da.elems.[<i32>i], db.elems.[<i32>i], depth + 1) { return false }
+                    i += 1
+                }
+                return true
+            }
+            ... => return a == b
+        }
+        return false
     }
 
     func evalExpr(expr: Expr): ComptimeVal {
@@ -455,7 +614,10 @@ pub class ComptimeEvaluator[E] {
     @private
     func evalTypeinfo(ti: TypeinfoExpr): ComptimeVal {
         if ti.typeNode() {
-            return ComptimeVal.makeType(_typeRes.resolveTypeNode(*ti.typeNode()))
+            var rt = resolveTypeNodeOrExpr(*ti.typeNode())
+            if rt != NO_TYPE && rt != _types.tError {
+                return ComptimeVal.makeType(rt)
+            }
         }
         if ti.path() {
             var pe = *ti.path()
@@ -465,7 +627,12 @@ pub class ComptimeEvaluator[E] {
                 var nm0 = _names.intern(tok0.text())
                 // Check if `#V` refers to a comptime local holding a TypeId or value
                 var cv = _cenv.get(nm0)
-                if cv { return *cv }
+                if cv {
+                    if (*cv).kind == ComptimeKind.MemberMeta && (*cv).meta.typeId != NO_TYPE {
+                        return ComptimeVal.makeType((*cv).meta.typeId)
+                    }
+                    return *cv
+                }
             }
             var ty = _typeRes.tryResolveExprPathAsType(pe)
             if ty != NO_TYPE {
@@ -481,7 +648,6 @@ pub class ComptimeEvaluator[E] {
         return ComptimeVal.makeError()
     }
 
-    @private
     func unwrapLiteralType(v: ComptimeVal): ComptimeVal {
         if v.kind == ComptimeKind.Type && v.typeVal != NO_TYPE {
             var d = _types.get(v.typeVal)
@@ -492,7 +658,6 @@ pub class ComptimeEvaluator[E] {
         return v
     }
 
-    @private
     func literalTypeToComptimeVal(ty: TypeId): ComptimeVal {
         var d = _types.get(ty)
         if d.kind != TypeKind.Literal { return ComptimeVal.makeError() }
@@ -536,20 +701,20 @@ pub class ComptimeEvaluator[E] {
 
         // Short-circuit logical operators
         if op == SyntaxKind.LAnd {
-            var l = evalExpr(*b.lhs())
-            if l.kind == ComptimeKind.Error { return l }
-            if !l.isTruthy() { return ComptimeVal.makeBool(false) }
-            var r = evalExpr(*b.rhs())
-            if r.kind == ComptimeKind.Error { return r }
-            return ComptimeVal.makeBool(r.isTruthy())
+            var l = unwrapLiteralType(evalExpr(*b.lhs()))
+            if l.kind != ComptimeKind.Error && !l.isTruthy() { return ComptimeVal.makeBool(false) }
+            var r = unwrapLiteralType(evalExpr(*b.rhs()))
+            if r.kind != ComptimeKind.Error && !r.isTruthy() { return ComptimeVal.makeBool(false) }
+            if l.kind == ComptimeKind.Error || r.kind == ComptimeKind.Error { return ComptimeVal.makeError() }
+            return ComptimeVal.makeBool(l.isTruthy() && r.isTruthy())
         }
         if op == SyntaxKind.LOr {
-            var l = evalExpr(*b.lhs())
-            if l.kind == ComptimeKind.Error { return l }
-            if l.isTruthy() { return ComptimeVal.makeBool(true) }
-            var r = evalExpr(*b.rhs())
-            if r.kind == ComptimeKind.Error { return r }
-            return ComptimeVal.makeBool(r.isTruthy())
+            var l = unwrapLiteralType(evalExpr(*b.lhs()))
+            if l.kind != ComptimeKind.Error && l.isTruthy() { return ComptimeVal.makeBool(true) }
+            var r = unwrapLiteralType(evalExpr(*b.rhs()))
+            if r.kind != ComptimeKind.Error && r.isTruthy() { return ComptimeVal.makeBool(true) }
+            if l.kind == ComptimeKind.Error || r.kind == ComptimeKind.Error { return ComptimeVal.makeError() }
+            return ComptimeVal.makeBool(l.isTruthy() || r.isTruthy())
         }
 
         var l = evalExpr(*b.lhs())
@@ -571,8 +736,9 @@ pub class ComptimeEvaluator[E] {
             if (ld.kind == TypeKind.TypeVar || rd.kind == TypeKind.TypeVar) && l.typeVal != r.typeVal {
                 return ComptimeVal.makeError()
             }
-            if op == SyntaxKind.Equal { return ComptimeVal.makeBool(l.typeVal == r.typeVal) }
-            if op == SyntaxKind.NotEqual { return ComptimeVal.makeBool(l.typeVal != r.typeVal) }
+            var eq = sameType(l.typeVal, r.typeVal)
+            if op == SyntaxKind.Equal { return ComptimeVal.makeBool(eq) }
+            if op == SyntaxKind.NotEqual { return ComptimeVal.makeBool(!eq) }
             return ComptimeVal.makeError()
         }
         l = unwrapLiteralType(l)
@@ -662,17 +828,37 @@ pub class ComptimeEvaluator[E] {
         if curOpt {
             cur = *curOpt
         } else {
-            // Check generic var or nominal type prefix in scope (e.g. `User[42].`Value`)
+            // Check generic var, primitive type, `#const` global, or nominal type prefix in scope
             var gv = _typeRes.lookupGenericVar(nm0)
             if gv {
                 cur = ComptimeVal.makeType(*gv)
             } else {
-                var pref = _typeRes.tryResolveExprPathPrefixAsType(pe)
-                if pref.0 != NO_TYPE {
-                    cur = ComptimeVal.makeType(pref.0)
-                    startIdx = pref.1
+                var primOpt = _types.primFromName(tok0.text())
+                if primOpt {
+                    cur = ComptimeVal.makeType(*primOpt)
                 } else {
-                    return ComptimeVal.makeError()
+                    var scOpt = _scope.get(nm0)
+                    if scOpt && (*scOpt).kind == BindingKind.Def && (*scOpt).defKind == DefKind.Var {
+                        var vFile = _env.defFile((*scOpt).defId)
+                        var vTreeOpt: SyntaxTree? = _env.getTree(vFile) catch null
+                        var vSpansOpt: ItemSpans? = _env.getItemSpans(vFile) catch null
+                        var vSp = vSpansOpt ? (*vSpansOpt).getDef((*scOpt).defId) : null
+                        if vTreeOpt && vSp {
+                            var vdOpt = VarDecl.cast(*vTreeOpt, (*vSp).astIndex)
+                            if vdOpt && (*vdOpt).isComptime() && (*vdOpt).init() {
+                                cur = evalExpr(*(*vdOpt).init())
+                            }
+                        }
+                    }
+                    if cur.kind == ComptimeKind.Error {
+                        var pref = _typeRes.tryResolveExprPathPrefixAsType(pe)
+                        if pref.0 != NO_TYPE {
+                            cur = ComptimeVal.makeType(pref.0)
+                            startIdx = pref.1
+                        } else {
+                            return ComptimeVal.makeError()
+                        }
+                    }
                 }
             }
         }
@@ -714,6 +900,29 @@ pub class ComptimeEvaluator[E] {
                 return @copy arr.elems.[<i32>iv.intVal]
             }
         }
+        if arr.kind == ComptimeKind.AttrMap && iv.kind == ComptimeKind.Str {
+            for (const a, _: arr.attrs) {
+                if a.name == iv.strVal {
+                    return ComptimeVal.makeAttrArgs(true, &a.strArgs, &a.namedArgs)
+                }
+            }
+            var emptyArgs = Vector[Name]()
+            return ComptimeVal.makeAttrArgs(false, &emptyArgs)
+        }
+        if arr.kind == ComptimeKind.AttrArgs && iv.kind == ComptimeKind.Int {
+            if iv.intVal >= 0 && <u64>iv.intVal < arr.attrArgs.size() {
+                return ComptimeVal.makeStr(arr.attrArgs.[<i32>iv.intVal])
+            }
+        }
+        if arr.kind == ComptimeKind.AttrArgs && iv.kind == ComptimeKind.Str {
+            for (const na, _: arr.attrNamedArgs) {
+                if na.0 == iv.strVal {
+                    if na.2 { return ComptimeVal.makeBool(_names.lookup(na.1) == "true".s) }
+                    return ComptimeVal.makeStr(na.1)
+                }
+            }
+            return ComptimeVal.makeBool(false)
+        }
         if arr.kind == ComptimeKind.Str && iv.kind == ComptimeKind.Int {
             var sv = _names.lookup(arr.strVal)
             if iv.intVal >= 0 && <u64>iv.intVal < sv.size() {
@@ -743,6 +952,118 @@ pub class ComptimeEvaluator[E] {
         return (*sigsOpt).getEnum(defId)
     }
 
+    func collectAstAttrs(alOpt: AttributeList?): Vector[ComptimeAttr] {
+        var out = Vector[ComptimeAttr]()
+        if !alOpt { return &&out }
+        for (const a, _: (*alOpt).attributes()) {
+            if !a.name() { continue }
+            var anm = (*a.name()).interned(_names)
+            var sArgs = Vector[Name]()
+            var nArgs = Vector[(Name, Name, bool)]()
+            if a.args() {
+                for (const arg, _: (*a.args()).args()) {
+                    var argE = arg.value()
+                    if arg.name() && argE {
+                        var knm = (*arg.name()).interned(_names)
+                        var av = evalExpr(*argE)
+                        if av.kind == ComptimeKind.Bool {
+                            nArgs.push((knm, _names.intern(av.boolVal ? "true".s : "false".s), true))
+                        } else if av.kind == ComptimeKind.Str {
+                            nArgs.push((knm, av.strVal, false))
+                        } else {
+                            nArgs.push((knm, _names.intern((*argE).text()), false))
+                        }
+                        continue
+                    }
+                    if !argE { continue }
+                    var av = evalExpr(*argE)
+                    if av.kind == ComptimeKind.Str { sArgs.push(av.strVal) }
+                }
+            }
+            out.push(ComptimeAttr(anm, &&sArgs, &&nArgs))
+        }
+        return &&out
+    }
+
+    func collectEnumOptionAttrs(enumDef: DefId, optName: Name): Vector[ComptimeAttr] {
+        var file = _env.defFile(enumDef)
+        if file == NO_FILE { return Vector[ComptimeAttr]() }
+        var treeOpt: SyntaxTree? = _env.getTree(file) catch null
+        var spansOpt: ItemSpans? = _env.getItemSpans(file) catch null
+        var spOpt = spansOpt ? (*spansOpt).getDef(enumDef) : null
+        if !treeOpt || !spansOpt || !spOpt { return Vector[ComptimeAttr]() }
+        var edOpt = EnumDecl.cast(*treeOpt, (*spOpt).astIndex)
+        if !edOpt || !(*edOpt).members() { return Vector[ComptimeAttr]() }
+        for (const o, _: (*(*edOpt).members()).options()) {
+            if o.name() && (*o.name()).interned(_names) == optName {
+                return collectAstAttrs(o.attrs())
+            }
+        }
+        return Vector[ComptimeAttr]()
+    }
+
+    func collectFieldAttrs(typeDef: DefId, fieldName: Name): Vector[ComptimeAttr] {
+        var file = _env.defFile(typeDef)
+        if file == NO_FILE { return Vector[ComptimeAttr]() }
+        var treeOpt: SyntaxTree? = _env.getTree(file) catch null
+        var spansOpt: ItemSpans? = _env.getItemSpans(file) catch null
+        var spOpt = spansOpt ? (*spansOpt).getDef(typeDef) : null
+        if !treeOpt || !spansOpt || !spOpt { return Vector[ComptimeAttr]() }
+        var node = SyntaxNode{_tree: *treeOpt, _index: (*spOpt).astIndex}
+        var mlOpt = node.kind() == SyntaxKind.StructDecl
+            ? (*node.to[StructDecl]()).members()
+            : (node.kind() == SyntaxKind.ClassDecl ? (*node.to[ClassDecl]()).members() : null)
+        if !mlOpt { return Vector[ComptimeAttr]() }
+        for (const m, _: (*mlOpt).members()) {
+            if m.kind() != SyntaxKind.FieldDecl { continue }
+            var fd = *m.to[FieldDecl]()
+            if fd.name() && (*fd.name()).interned(_names) == fieldName {
+                return collectAstAttrs(fd.attrs())
+            }
+        }
+        return Vector[ComptimeAttr]()
+    }
+
+    func collectTypeAnnotations(typeDef: DefId, typeArgs: &const Vector[TypeId]): Vector[ComptimeAttr] {
+        var out = Vector[ComptimeAttr]()
+        var file = _env.defFile(typeDef)
+        if file == NO_FILE { return &&out }
+        var treeOpt: SyntaxTree? = _env.getTree(file) catch null
+        var spansOpt: ItemSpans? = _env.getItemSpans(file) catch null
+        var spOpt = spansOpt ? (*spansOpt).getDef(typeDef) : null
+        if !treeOpt || !spansOpt || !spOpt { return &&out }
+        var node = SyntaxNode{_tree: *treeOpt, _index: (*spOpt).astIndex}
+        var mlOpt = node.kind() == SyntaxKind.StructDecl
+            ? (*node.to[StructDecl]()).members()
+            : (node.kind() == SyntaxKind.ClassDecl ? (*node.to[ClassDecl]()).members() : null)
+        if !mlOpt { return &&out }
+        var tdSigOpt = lookupTypeDefSig(typeDef)
+        var pushed = false
+        if tdSigOpt && !(*tdSigOpt).genericParams.empty() {
+            var effArgs = cloneTypeIds(typeArgs)
+            var gps = &(*tdSigOpt).genericParams
+            while effArgs.size() < gps.size() {
+                var defTy = gps.[<i32>effArgs.size()].defaultType
+                if defTy == NO_TYPE { break }
+                effArgs.push(_types.substitute(defTy, typeDef, &effArgs))
+            }
+            _typeRes.pushInstantiatedFrame(typeDef, _types.nominal(typeDef, cloneTypeIds(&effArgs)), gps, &effArgs)
+            pushed = true
+        }
+        for (const ann, _: (*mlOpt).annotations()) {
+            if !ann.name() { continue }
+            var anm = (*ann.name()).interned(_names)
+            var sArgs = Vector[Name]()
+            if ann.value() {
+                var av = unwrapLiteralType(evalExpr(*ann.value()))
+                if av.kind == ComptimeKind.Str { sArgs.push(av.strVal) }
+            }
+            out.push(ComptimeAttr(anm, &&sArgs))
+        }
+        if pushed { _typeRes.popFrame() }
+        return &&out
+    }
+
     @private
     func evalProperty(val: ComptimeVal, prop: Name): ComptimeVal {
         if val.kind == ComptimeKind.Type {
@@ -757,9 +1078,15 @@ pub class ComptimeEvaluator[E] {
                 }
                 case Sym.IsFunction => return ComptimeVal.makeBool(m.isFunction)
                 case Sym.IsField => return ComptimeVal.makeBool(m.isField)
+                case Sym.Attributes => return ComptimeVal.makeAttrMap(&val.attrs)
                 case Sym.Type, Sym.PropT, Sym.PropTinfo =>
                     return m.typeId != NO_TYPE ? ComptimeVal.makeType(m.typeId) : ComptimeVal.makeError()
-                ... => return ComptimeVal.makeError()
+                ... => {
+                    if m.typeId != NO_TYPE {
+                        return evalTypeProperty(m.typeId, prop)
+                    }
+                    return ComptimeVal.makeError()
+                }
             }
         }
         if val.kind == ComptimeKind.Str && isSym(prop, Sym.PropSize) {
@@ -870,7 +1197,12 @@ pub class ComptimeEvaluator[E] {
     @private
     func evalTypeProperty(ty: TypeId, prop: Name): ComptimeVal {
         if ty == NO_TYPE || ty == _types.tError || ty == _types.tAuto { return ComptimeVal.makeError() }
-        var d = _types.get(ty)
+        var origD = _types.get(ty)
+        if isSym(prop, Sym.IsReference) {
+            return ComptimeVal.makeBool(origD.kind == TypeKind.Reference)
+        }
+        var baseTy = _types.stripRef(ty)
+        var d = _types.get(baseTy)
         // Properties on an uninstantiated generic TypeVar are indeterminate
         if d.kind == TypeKind.TypeVar {
             if isSym(prop, Sym.PropName) {
@@ -933,12 +1265,20 @@ pub class ComptimeEvaluator[E] {
             case Sym.IsFunc, Sym.IsFunction => return ComptimeVal.makeBool(d.kind == TypeKind.Func)
             case Sym.IsStruct =>
                 return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Struct)
+            case Sym.IsAnonymousStruct => {
+                var isAnon = !!info && _names.lookup((*info).name).startswith("__AnonStruct".s)
+                return ComptimeVal.makeBool(isAnon)
+            }
             case Sym.IsClass =>
-                return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Class)
+                return ComptimeVal.makeBool(!!info && ((*info).kind == DefKind.Class || (*info).kind == DefKind.Exception))
             case Sym.IsInterface =>
                 return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Interface)
             case Sym.IsEnum =>
                 return ComptimeVal.makeBool(!!info && (*info).kind == DefKind.Enum)
+            case Sym.Annotations, Sym.Attributes => {
+                var anns = d.kind == TypeKind.Nominal ? collectTypeAnnotations(d.defId, &d.elems) : Vector[ComptimeAttr]()
+                return ComptimeVal.makeAttrMap(&anns)
+            }
             case Sym.IsDestructible => {
                 return ComptimeVal.makeBool(isTypeDestructible(ty, 0))
             }
@@ -1010,10 +1350,11 @@ pub class ComptimeEvaluator[E] {
                         var td = *tdOpt
                         for (const f, _: td.fields) {
                             var fTy = _types.substitute(f.typeId, d.defId, &d.elems)
+                            var fAttrs = collectFieldAttrs(d.defId, f.name)
                             out.push(ComptimeVal.makeMemberMeta(MemberMetaInfo{
                                 name: f.name, defId: f.defId, kind: DefKind.Field,
                                 typeId: fTy, isFunction: false, isField: true
-                            }))
+                            }, &&fAttrs))
                         }
                         for (const mDef, _: td.methods) {
                             var mInfo = _defs.info(mDef)
@@ -1030,10 +1371,11 @@ pub class ComptimeEvaluator[E] {
                     var esOpt = lookupEnumSig(d.defId)
                     if esOpt {
                         for (const opt, _: (*esOpt).options) {
+                            var oAttrs = collectEnumOptionAttrs(d.defId, opt.name)
                             out.push(ComptimeVal.makeMemberMeta(MemberMetaInfo{
                                 name: opt.name, defId: opt.defId, kind: DefKind.EnumOption,
-                                typeId: ty, isFunction: false, isField: false
-                            }))
+                                typeId: baseTy, isFunction: false, isField: false
+                            }, &&oAttrs))
                         }
                     }
                     return ComptimeVal.makeArray(&&out)
@@ -1142,8 +1484,47 @@ pub class ComptimeEvaluator[E] {
         if mc.args() {
             for (const a, _: (*mc.args()).args()) { args.push(a) }
         }
+        if args.empty() && _macroHook != null {
+            var hooked = _macroHook.resolveMacroArg((*segs.[0].name()).interned(_names))
+            if hooked { return *hooked }
+        }
 
         switch (mSym) {
+            case Sym.Line => {
+                if args.empty() {
+                    var f = _hasLocOverride ? _locFile : _file
+                    var off = _hasLocOverride ? _locOffset : mc.span().start
+                    var trOpt: SyntaxTree? = _env.getTree(f) catch null
+                    var src = trOpt ? (*trOpt).text() : "".s
+                    var li = LineIndex(src)
+                    return ComptimeVal.makeInt(<i64>(li.lineCol(off).line + 1))
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.Column => {
+                if args.empty() {
+                    var f = _hasLocOverride ? _locFile : _file
+                    var off = _hasLocOverride ? _locOffset : mc.span().start
+                    var trOpt: SyntaxTree? = _env.getTree(f) catch null
+                    var src = trOpt ? (*trOpt).text() : "".s
+                    var li = LineIndex(src)
+                    return ComptimeVal.makeInt(<i64>(li.lineCol(off).col + 1))
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.File => {
+                if args.empty() && !_locFilePath.empty() {
+                    return ComptimeVal.makeStr(_names.intern(_locFilePath))
+                }
+                return ComptimeVal.makeError()
+            }
+            case Sym.Func => {
+                if args.empty() && _curFuncDef != NO_DEF {
+                    var fi = _defs.info(_curFuncDef)
+                    if fi { return ComptimeVal.makeStr((*fi).name) }
+                }
+                return ComptimeVal.makeError()
+            }
             case Sym.Sizeof => {
                 if !args.empty() {
                     var tv = evalExpr(@copy args.[0])
@@ -1155,12 +1536,23 @@ pub class ComptimeEvaluator[E] {
             }
             case Sym.Len => {
                 if !args.empty() {
-                    var av = evalExpr(@copy args.[0])
+                    var arg0 = @copy args.[0]
+                    var av = evalExpr(@copy arg0)
+                    if av.kind == ComptimeKind.ParamPack {
+                        return ComptimeVal.makeInt(<i64>av.packVars.size())
+                    }
                     if av.kind == ComptimeKind.Array || av.kind == ComptimeKind.Tuple {
                         return ComptimeVal.makeInt(<i64>av.elems.size())
                     }
                     if av.kind == ComptimeKind.Str {
                         return ComptimeVal.makeInt(<i64>_names.lookup(av.strVal).size())
+                    }
+                    var etOpt = _exprTypes.[arg0.rawIndex()]
+                    if etOpt {
+                        var ad = _types.get(_types.stripRef(*etOpt))
+                        if ad.kind == TypeKind.Array {
+                            return ComptimeVal.makeInt(<i64>ad.count)
+                        }
                     }
                 }
                 return ComptimeVal.makeError()
@@ -1230,87 +1622,87 @@ pub class ComptimeEvaluator[E] {
                 if args.size() >= 2 {
                     var tv = evalExpr(@copy args.[0])
                     var nv = evalExpr(@copy args.[1])
-                    if tv.kind == ComptimeKind.Type && nv.kind == ComptimeKind.Str {
-                        var d = _types.get(tv.typeVal)
+                    if tv.kind == ComptimeKind.Type && (nv.kind == ComptimeKind.Str || nv.kind == ComptimeKind.Ident) {
+                        var baseTy = _types.stripRef(tv.typeVal)
+                        var d = _types.get(baseTy)
                         if d.kind == TypeKind.TypeVar || tv.typeVal == _types.tAuto {
                             return ComptimeVal.makeError()
                         }
                         if d.kind == TypeKind.Nominal {
                             var rawName = _names.lookup(nv.strVal)
                             var demOpt = demangleOpName(rawName)
-                            var lookupStr = demOpt ? *demOpt : rawName
-                            var nm = _names.intern(lookupStr)
-                            var ownerFile = _env.defFile(d.defId)
-                            var mOpt: ScopeBinding? = _env.getMember(ownerFile, d.defId, nm) catch null
-                            if !mOpt && demOpt {
-                                nm = _names.intern(rawName)
-                                mOpt = _env.getMember(ownerFile, d.defId, nm) catch null
+                            var hasSig = args.size() >= 3
+                            var sigTy = NO_TYPE
+                            if hasSig {
+                                var sigEv = evalExpr(@copy args.[2])
+                                if sigEv.kind == ComptimeKind.Type { sigTy = sigEv.typeVal }
+                                else { hasSig = false }
                             }
-                            if !mOpt {
-                                var synthSig = synthesizedBuiltinSig(tv.typeVal, rawName)
-                                if synthSig == NO_TYPE { return ComptimeVal.makeBool(false) }
-                                if args.size() < 3 { return ComptimeVal.makeBool(true) }
-                                var sigEv0 = evalExpr(@copy args.[2])
-                                if sigEv0.kind != ComptimeKind.Type { return ComptimeVal.makeBool(true) }
-                                var want0 = _types.get(sigEv0.typeVal)
-                                var got0 = _types.get(synthSig)
-                                if want0.kind != TypeKind.Func || got0.kind != TypeKind.Func {
-                                    return ComptimeVal.makeBool(false)
+                            var sigD = hasSig ? _types.get(sigTy) : _types.get(_types.tVoid)
+                            var cur = d.defId
+                            var curArgs = cloneTypeIds(&d.elems)
+                            var depth = 0.u32
+                            while cur != NO_DEF && depth < 16 {
+                                depth += 1
+                                var ownerFile = _env.defFile(cur)
+                                var ownerSigs: ModuleSignatures? = ownerFile == _file ? _sigs : (_env.getSignatures(ownerFile) catch null)
+                                var tdOpt = ownerSigs ? (*ownerSigs).getTypeDef(cur) : null
+                                if !tdOpt { break }
+                                for (const mDef, _: (*tdOpt).methods) {
+                                    var mInfo = _defs.info(mDef)
+                                    if !mInfo { continue }
+                                    var mn = _names.lookup((*mInfo).name)
+                                    if mn != rawName && (!demOpt || mn != *demOpt) { continue }
+                                    if !hasSig { return ComptimeVal.makeBool(true) }
+                                    if sigD.kind != TypeKind.Func { continue }
+                                    var fsOpt = (*ownerSigs).getFunc(mDef)
+                                    if !fsOpt || (*fsOpt).params.size() != sigD.elems.size() { continue }
+                                    var retSub = curArgs.empty() ? (*fsOpt).retType : _types.substitute((*fsOpt).retType, cur, &curArgs)
+                                    if sigD.inner != NO_TYPE && sigD.inner != _types.tAuto &&
+                                       retSub != _types.tAuto && !sameType(_types.stripRef(retSub), _types.stripRef(sigD.inner)) {
+                                        continue
+                                    }
+                                    var matchAll = true
+                                    var pi = 0.u64
+                                    while pi < (*fsOpt).params.size() {
+                                        var pSub = curArgs.empty() ? (*fsOpt).params.[<i32>pi].typeId : _types.substitute((*fsOpt).params.[<i32>pi].typeId, cur, &curArgs)
+                                        var wP = sigD.elems.[<i32>pi]
+                                        if wP != NO_TYPE && wP != _types.tAuto && pSub != _types.tAuto &&
+                                           !sameType(_types.stripRef(pSub), _types.stripRef(wP)) {
+                                            matchAll = false
+                                            break
+                                        }
+                                        pi += 1
+                                    }
+                                    if matchAll { return ComptimeVal.makeBool(true) }
                                 }
-                                if want0.elems.size() != got0.elems.size() {
-                                    return ComptimeVal.makeBool(false)
-                                }
-                                if want0.inner != NO_TYPE && want0.inner != _types.tAuto &&
-                                   got0.inner != _types.tAuto && got0.inner != want0.inner {
-                                    return ComptimeVal.makeBool(false)
-                                }
-                                return ComptimeVal.makeBool(true)
-                            }
-                            if args.size() < 3 { return ComptimeVal.makeBool(true) }
-                            // 3-arg signature match: has_member!(#T, "name", #func(...) -> R) or field type
-                            var sigEv = evalExpr(@copy args.[2])
-                            if sigEv.kind != ComptimeKind.Type { return ComptimeVal.makeBool(true) }
-                            var wantD = _types.get(sigEv.typeVal)
-                            var ownerSigs: ModuleSignatures? = ownerFile == _file ? _sigs : (_env.getSignatures(ownerFile) catch null)
-                            if !ownerSigs { return ComptimeVal.makeBool(true) }
-                            var tdOpt = (*ownerSigs).getTypeDef(d.defId)
-                            if !tdOpt { return ComptimeVal.makeBool(true) }
-                            if wantD.kind != TypeKind.Func {
                                 for (const f, _: (*tdOpt).fields) {
-                                    if f.name == nm {
-                                        var fSub = _types.substitute(f.typeId, d.defId, &d.elems)
-                                        return ComptimeVal.makeBool(
-                                            _types.stripRef(fSub) == _types.stripRef(sigEv.typeVal)
-                                        )
+                                    if _names.lookup(f.name) != rawName { continue }
+                                    if !hasSig { return ComptimeVal.makeBool(true) }
+                                    if sigD.kind != TypeKind.Func {
+                                        var fSub = curArgs.empty() ? f.typeId : _types.substitute(f.typeId, cur, &curArgs)
+                                        if sameType(_types.stripRef(fSub), _types.stripRef(sigTy)) {
+                                            return ComptimeVal.makeBool(true)
+                                        }
                                     }
                                 }
-                                return ComptimeVal.makeBool(false)
+                                if (*tdOpt).baseType == NO_TYPE { break }
+                                var bSub = curArgs.empty() ? (*tdOpt).baseType : _types.substitute((*tdOpt).baseType, cur, &curArgs)
+                                var bd = _types.get(_types.stripRef(bSub))
+                                if bd.kind != TypeKind.Nominal { break }
+                                cur = bd.defId
+                                curArgs = cloneTypeIds(&bd.elems)
                             }
-                            for (const mDef, _: (*tdOpt).methods) {
-                                var mInfo = _defs.info(mDef)
-                                if !mInfo || (*mInfo).name != nm { continue }
-                                var fsOpt = (*ownerSigs).getFunc(mDef)
-                                if !fsOpt { continue }
-                                var fs = *fsOpt
-                                if fs.params.size() != wantD.elems.size() { continue }
-                                var retSub = _types.substitute(fs.retType, d.defId, &d.elems)
-                                if wantD.inner != NO_TYPE && wantD.inner != _types.tAuto &&
-                                   retSub != _types.tAuto && retSub != wantD.inner {
-                                    continue
+                            var synthSig = synthesizedBuiltinSig(baseTy, rawName)
+                            if synthSig != NO_TYPE {
+                                if !hasSig { return ComptimeVal.makeBool(true) }
+                                var got0 = _types.get(synthSig)
+                                if sigD.kind == TypeKind.Func && got0.kind == TypeKind.Func &&
+                                   sigD.elems.size() == got0.elems.size() &&
+                                   (sigD.inner == NO_TYPE || sigD.inner == _types.tAuto ||
+                                    got0.inner == _types.tAuto || sameType(_types.stripRef(got0.inner), _types.stripRef(sigD.inner))) {
+                                    return ComptimeVal.makeBool(true)
                                 }
-                                var matchAll = true
-                                var pi = 0.u64
-                                while pi < fs.params.size() {
-                                    var pSub = _types.substitute(fs.params.[<i32>pi].typeId, d.defId, &d.elems)
-                                    var wP = wantD.elems.[<i32>pi]
-                                    if wP != NO_TYPE && wP != _types.tAuto && pSub != _types.tAuto &&
-                                       _types.stripRef(pSub) != _types.stripRef(wP) {
-                                        matchAll = false
-                                        break
-                                    }
-                                    pi += 1
-                                }
-                                if matchAll { return ComptimeVal.makeBool(true) }
                             }
                             return ComptimeVal.makeBool(false)
                         }
@@ -1322,7 +1714,7 @@ pub class ComptimeEvaluator[E] {
             case Sym.MkIdent => {
                 if !args.empty() {
                     var sv = evalExpr(@copy args.[0])
-                    if sv.kind == ComptimeKind.Str {
+                    if sv.kind == ComptimeKind.Str || sv.kind == ComptimeKind.Ident {
                         return ComptimeVal.makeIdent(sv.strVal)
                     }
                 }
@@ -1360,8 +1752,8 @@ pub class ComptimeEvaluator[E] {
                 if args.size() >= 2 {
                     var tv = evalExpr(@copy args.[0])
                     var nv = evalExpr(@copy args.[1])
-                    if tv.kind == ComptimeKind.Type && nv.kind == ComptimeKind.Str {
-                        var d = _types.get(tv.typeVal)
+                    if tv.kind == ComptimeKind.Type && (nv.kind == ComptimeKind.Str || nv.kind == ComptimeKind.Ident) {
+                        var d = _types.get(_types.stripRef(tv.typeVal))
                         if d.kind == TypeKind.TypeVar || tv.typeVal == _types.tAuto {
                             return ComptimeVal.makeError()
                         }
@@ -1380,16 +1772,22 @@ pub class ComptimeEvaluator[E] {
                     var bv = evalExpr(@copy args.[0])
                     var tv = evalExpr(@copy args.[1])
                     if bv.kind == ComptimeKind.Type && tv.kind == ComptimeKind.Type {
-                        var bd = _types.get(bv.typeVal)
-                        var td = _types.get(tv.typeVal)
+                        var bd = _types.get(_types.stripRef(bv.typeVal))
+                        var td = _types.get(_types.stripRef(tv.typeVal))
                         if bd.kind == TypeKind.TypeVar || td.kind == TypeKind.TypeVar {
                             return ComptimeVal.makeError()
                         }
                         if td.kind == TypeKind.Nominal && bd.kind == TypeKind.Nominal {
-                            var sigOpt = lookupTypeDefSig(td.defId)
-                            if sigOpt && (*sigOpt).baseType != NO_TYPE {
-                                var baseD = _types.get((*sigOpt).baseType)
-                                return ComptimeVal.makeBool(baseD.kind == TypeKind.Nominal && baseD.defId == bd.defId)
+                            var curDef = td.defId
+                            var depth = 0.u32
+                            while curDef != NO_DEF && depth < 16 {
+                                if curDef == bd.defId { return ComptimeVal.makeBool(true) }
+                                var sigOpt = lookupTypeDefSig(curDef)
+                                if !sigOpt || (*sigOpt).baseType == NO_TYPE { break }
+                                var baseD = _types.get(_types.stripRef((*sigOpt).baseType))
+                                if baseD.kind != TypeKind.Nominal { break }
+                                curDef = baseD.defId
+                                depth += 1
                             }
                         }
                         return ComptimeVal.makeBool(false)
