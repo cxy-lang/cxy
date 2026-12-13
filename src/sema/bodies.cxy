@@ -1073,8 +1073,24 @@ pub class BodyChecker[E] {
             }
         }
 
-        // Strip reference on source for value reads
+        // Strip reference on source for value reads, except referable/owned types
+        // (classes, structs, tuples, unions, optionals, fixed arrays) which require `@copy`.
         if sd.kind == TypeKind.Reference && dd.kind != TypeKind.Reference {
+            if dd.kind == TypeKind.Optional || dd.kind == TypeKind.Result {
+                if isAssignable(dd.inner, src) { return true }
+            }
+            if dd.kind == TypeKind.Pointer && dd.inner == _types.tVoid {
+                var innerD = _types.get(sd.inner)
+                if innerD.kind == TypeKind.Nominal {
+                    var info = _defs.info(innerD.defId)
+                    if info && ((*info).kind == DefKind.Class || (*info).kind == DefKind.Interface || (*info).kind == DefKind.Exception) {
+                        return true
+                    }
+                }
+            }
+            if isReferableType(sd.inner) {
+                return false
+            }
             return isAssignable(dst, sd.inner)
         }
         // Mutable reference coerces to &const reference; &const reference cannot bind to &T
@@ -1358,9 +1374,31 @@ pub class BodyChecker[E] {
         return false
     }
 
+    - func isReferableType(ty: TypeId): bool {
+        if ty == NO_TYPE || ty == _types.tError || ty == _types.tAuto { return false }
+        var d = _types.get(ty)
+        switch (d.kind) {
+            case TypeKind.Nominal => {
+                var tdOpt = lookupTypeDefSig(d.defId)
+                if !tdOpt { return false }
+                var k = (*tdOpt).kind
+                return k == DefKind.Class || k == DefKind.Struct || k == DefKind.Exception
+            }
+            case TypeKind.Tuple, TypeKind.Union, TypeKind.Optional, TypeKind.Array => return true
+            ... => return false
+        }
+        return false
+    }
+
     - func reportTypeMismatch(span: TextRange, expected: TypeId, actual: TypeId, msg: string): void {
         var expStr = _types.format(expected, _names, _defs, true)
         var actStr = _types.format(actual, _names, _defs, true)
+        var ad = _types.get(actual)
+        var ed = _types.get(expected)
+        if ad.kind == TypeKind.Reference && ed.kind != TypeKind.Reference && isAssignable(expected, ad.inner) {
+            _out.diags.error(span, f"{msg}: expected '{expStr}', got '{actStr}' (a reference is not an owner, write `@copy x` to take an owner of the referenced value)")
+            return
+        }
         _out.diags.error(span, f"{msg}: expected '{expStr}', got '{actStr}'")
     }
 
@@ -2404,6 +2442,17 @@ pub class BodyChecker[E] {
             checkNotNoCopy(vd.span(), initExpr, initTy, annTy)
         }
         var finalTy = annTy != NO_TYPE ? annTy : concretizeLiteral(initTy)
+        if annTy == NO_TYPE && vd.init() {
+            var initE = *vd.init()
+            while initE.kind() == SyntaxKind.ParenExpr {
+                var pe = *initE.to[ParenExpr]()
+                if !pe.expr() { break }
+                initE = *pe.expr()
+            }
+            if initE.kind() != SyntaxKind.ArrayExpr && _types.get(finalTy).kind == TypeKind.Array {
+                finalTy = _types.sliceType(_types.get(finalTy).inner)
+            }
+        }
         if finalTy == NO_TYPE { finalTy = _types.tError }
         _out.setExprType(vd.rawIndex(), finalTy)
         if vd.names() {
@@ -2457,7 +2506,15 @@ pub class BodyChecker[E] {
             case SyntaxKind.CopyExpr => {
                 var c = *expr.to[CopyExpr]()
                 if c.operand() {
-                    var innerTy = _types.stripRef(checkExpr(*c.operand(), expected))
+                    var op = *c.operand()
+                    var rawTy = checkExpr(op, expected)
+                    if rawTy == _types.tError { return _types.tError }
+                    var isRef = _types.get(rawTy).kind == TypeKind.Reference
+                    if _speculativeDepth == 0 && !isRef && !isNoCopyLvalue(op) {
+                        _out.diags.error(op.span(), String("`@copy` expects a place (a variable, a field or an element) or a reference"))
+                        return _types.tError
+                    }
+                    var innerTy = _types.stripRef(rawTy)
                     if _speculativeDepth == 0 && isTypeNoCopy(innerTy, 0) {
                         var tyFmt = _types.format(innerTy, _names, _defs)
                         _out.diags.error(c.span(), f"`{tyFmt}` cannot be copied, it is `@nocopy` or holds a `@nocopy` value. Move it with `&&x` or borrow it with `&x`")
@@ -3720,10 +3777,10 @@ pub class BodyChecker[E] {
             _out.diags.error(a.span(), String("lhs of assignment expression is a constant"))
             return _types.tError
         }
-        if !isAssignable(target, rhsTy) {
-            reportTypeMismatch((*a.rhs()).span(), target, rhsTy, "assignment type mismatch")
+        if !isAssignable(lhsTy, rhsTy) {
+            reportTypeMismatch((*a.rhs()).span(), lhsTy, rhsTy, "assignment type mismatch")
         }
-        checkNotNoCopy(a.span(), *a.rhs(), rhsTy, target)
+        checkNotNoCopy(a.span(), *a.rhs(), rhsTy, lhsTy)
         return target
     }
 
@@ -4075,6 +4132,17 @@ pub class BodyChecker[E] {
             if bd.kind == TypeKind.Array || bd.kind == TypeKind.Slice {
                 return _types.sliceType(bd.inner)
             }
+            if bd.kind == TypeKind.Nominal {
+                var cands = findAllMembersInHierarchy(bd.defId, symName(Sym.RawOpSlice))
+                if !cands.empty() {
+                    var opDef = cands.[0].0
+                    _out.setResolution(idx.rawIndex(), opDef)
+                    var fsOpt = lookupFuncSig(opDef)
+                    if fsOpt {
+                        return _types.substitute((*fsOpt).retType, bd.defId, &bd.elems)
+                    }
+                }
+            }
             return baseTy
         }
         if bd.kind == TypeKind.Array || bd.kind == TypeKind.Slice || bd.kind == TypeKind.Pointer {
@@ -4382,6 +4450,9 @@ pub class BodyChecker[E] {
                 if !tdOpt { return false }
                 var td = *tdOpt
                 if td.isNoCopy { return true }
+                if (td.kind == DefKind.Class || td.kind == DefKind.Exception) && td.baseType != NO_TYPE {
+                    if isTypeNoCopy(td.baseType, depth + 1) { return true }
+                }
                 if td.kind == DefKind.Struct {
                     for (const f, _: td.fields) {
                         var ft = _types.substitute(f.typeId, d.defId, &d.elems)

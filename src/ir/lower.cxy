@@ -75,7 +75,8 @@ import {
 } from "./lower-iterator.cxy"
 import {
     lowerCallExpr as lowerCallExprImpl,
-    lowerCatchExpr as lowerCatchExprImpl
+    lowerCatchExpr as lowerCatchExprImpl,
+    lowerDefaultParamValue
 } from "./lower-call.cxy"
 import {
     lookupCurrentGenericParamType,
@@ -2817,8 +2818,11 @@ pub class IrLowerer : LowerCtx {
 
         // Implicit `[T, N]` array -> `[T]` slice
         if dd.kind == TypeKind.Slice && sd.kind == TypeKind.Array {
-            var arrIr = lowerType(srcBase)
             var sliceIr = lowerType(dstBase)
+            if sd.count == 0 {
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: sliceIr})
+            }
+            var arrIr = lowerType(srcBase)
             var sid = b.scopeId
             var veA = &b.fn.exprs.[<i32>val]
             var arrRef = val
@@ -2969,11 +2973,15 @@ pub class IrLowerer : LowerCtx {
             }
         }
 
-        if dd.kind == TypeKind.Func && sd.kind == TypeKind.Primitive && sd.prim == PrimKind.Null {
-            if dd.count != 0 {
-                return b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: lowerType(dstBase)})
+        if sd.kind == TypeKind.Primitive && sd.prim == PrimKind.Null {
+            var dstIrNull = lowerType(dstBase)
+            var dstIrNullD = _mod.types.get(dstIrNull)
+            if dstIrNullD.tag == IrTypeTag.Struct {
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: dstIrNull})
             }
-            return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: lowerType(dstBase)})
+            if dd.kind == TypeKind.Func && dd.count != 0 {
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: dstIrNull})
+            }
         }
 
         if !isRefSlot {
@@ -3244,15 +3252,60 @@ pub class IrLowerer : LowerCtx {
             case SyntaxKind.IndexExpr => {
                 var ix = *e.to[IndexExpr]()
                 if !ix.base() || !ix.index() { return NO_IR_ID }
+                var idxExpr = *ix.index()
+                var isSliceOp = false
+                var sliceLo: Expr? = null
+                var sliceHi: Expr? = null
+                if idxExpr.kind() == SyntaxKind.RangeExpr {
+                    isSliceOp = true
+                    var re = *idxExpr.to[RangeExpr]()
+                    sliceHi = re.end()
+                } else if idxExpr.kind() == SyntaxKind.BinaryExpr {
+                    var bin = *idxExpr.to[BinaryExpr]()
+                    if bin.op() && (*bin.op()).kind() == SyntaxKind.DotDot {
+                        isSliceOp = true
+                        sliceLo = bin.lhs()
+                        sliceHi = bin.rhs()
+                    }
+                }
                 var idxOpDef = _curBody.resolutionOf(ix.rawIndex())
                 if idxOpDef {
                     var recvExpr = *ix.base()
-                    var idxExpr = *ix.index()
                     var recvTy = exprType(recvExpr.rawIndex())
                     var recvStrip = _db.types.get(_db.types.stripRef(recvTy))
                     var opInfo0 = _db.defs.info(*idxOpDef)
                     var mIr = enqueueFunc(*idxOpDef, resolveOwnerTypeArgs(recvTy, opInfo0 ? (*opInfo0).parent : recvStrip.defId))
                     var recvVal = ensureMethodReceiver(lowerExpr(recvExpr), recvTy)
+                    if isSliceOp {
+                        var sArgs = Vector[IrExprId]()
+                        sArgs.push(recvVal)
+                        if opInfo0 {
+                            var sg = _db.signatures((*opInfo0).file) catch ModuleSignatures((*opInfo0).file)
+                            var fsOpt = sg.getFunc(*idxOpDef)
+                            if fsOpt {
+                                var fs = *fsOpt
+                                var pi = 0.u64
+                                while pi < fs.params.size() {
+                                    var pTy = fs.params.[<i32>pi].typeId
+                                    if recvStrip.defId != NO_DEF && !recvStrip.elems.empty() {
+                                        pTy = _db.types.substitute(pTy, recvStrip.defId, &recvStrip.elems)
+                                    }
+                                    var argE: Expr? = pi == 0 ? sliceLo : (pi == 1 ? sliceHi : null)
+                                    if argE {
+                                        var av = lowerExpr(*argE)
+                                        av = wrapForExpected(av, exprType((*argE).rawIndex()), pTy, _db.types.get(pTy).kind == TypeKind.Reference)
+                                        sArgs.push(av)
+                                    } else {
+                                        sArgs.push(lowerDefaultParamValue(this, *idxOpDef, pi, pTy))
+                                    }
+                                    pi += 1
+                                }
+                            }
+                        }
+                        var cA = b.fn.allocArgs(&sArgs)
+                        var fnRef = b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: mIr})
+                        return b.fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: irTy, lhs: fnRef, args: cA.0, argsLen: cA.1})
+                    }
                     var iVal = lowerExpr(idxExpr)
                     var opInfo = _db.defs.info(*idxOpDef)
                     if opInfo {
@@ -3271,7 +3324,6 @@ pub class IrLowerer : LowerCtx {
                     return b.fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: irTy, lhs: fnRef, args: cA.0, argsLen: cA.1})
                 }
                 var t = lowerExpr(*ix.base())
-                var idx = lowerExpr(*ix.index())
                 var targetTy = exprType((*ix.base()).rawIndex())
                 if !isValidCxyType(targetTy) { targetTy = _lastExprCxyType }
                 var targetStripTy = _db.types.stripRef(targetTy)
@@ -3280,6 +3332,62 @@ pub class IrLowerer : LowerCtx {
                     ? targetStrip.inner
                     : NO_TYPE
                 var elemIrTy = isValidCxyType(elemCxyTy) ? lowerType(elemCxyTy) : irTy
+                if isSliceOp && (targetStrip.kind == TypeKind.Array || targetStrip.kind == TypeKind.Slice) {
+                    var sliceCxyTy = _db.types.sliceType(targetStrip.inner)
+                    var sliceIr = lowerType(sliceCxyTy)
+                    var elemPtrIr = _mod.types.pointer(elemIrTy)
+                    var baseData = t
+                    var totalLen = NO_IR_ID
+                    if targetStrip.kind == TypeKind.Array {
+                        if _db.types.get(targetTy).kind == TypeKind.Reference {
+                            baseData = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lowerType(targetStripTy), lhs: t})
+                        }
+                        totalLen = b.fn.emitExpr(IrExpr{tag: IrExprTag.UIntConst, typeId: _mod.types.tU64, uintVal: targetStrip.count})
+                    } else {
+                        var slVal = t
+                        if b.fn.exprs.[<i32>t].tag != IrExprTag.VarRef {
+                            var sid = b.scopeId
+                            var sv = b.fn.freshTemp(sliceIr, sid)
+                            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: sv, scopeId: sid})
+                            b.fn.emitStmt(b.bb, IrStmt{
+                                tag: IrStmtTag.Assign,
+                                lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: sliceIr, varId: sv}),
+                                rhs: t
+                            })
+                            slVal = b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: sliceIr, varId: sv})
+                        }
+                        baseData = b.fn.emitExpr(IrExpr{
+                            tag: IrExprTag.Member,
+                            typeId: elemPtrIr,
+                            lhs: slVal,
+                            memberIdx: 0,
+                            memberName: symName(Sym.Data)
+                        })
+                        totalLen = b.fn.emitExpr(IrExpr{
+                            tag: IrExprTag.Member,
+                            typeId: _mod.types.tU64,
+                            lhs: slVal,
+                            memberIdx: 1,
+                            memberName: symName(Sym.Len)
+                        })
+                    }
+                    var loVal = sliceLo
+                        ? b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: _mod.types.tU64, lhs: lowerExpr(*sliceLo)})
+                        : NO_IR_ID
+                    var hiVal = sliceHi
+                        ? b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: _mod.types.tU64, lhs: lowerExpr(*sliceHi)})
+                        : totalLen
+                    var ptrExpr = loVal != NO_IR_ID
+                        ? b.binary(IrBinaryOp.Add, baseData, loVal, elemPtrIr)
+                        : baseData
+                    var lenExpr = loVal != NO_IR_ID
+                        ? b.binary(IrBinaryOp.Sub, hiVal, loVal, _mod.types.tU64)
+                        : hiVal
+                    _lastExprCxyType = sliceCxyTy
+                    var slA = b.fn.allocArgs2(ptrExpr, lenExpr)
+                    return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: sliceIr, args: slA.0, argsLen: slA.1})
+                }
+                var idx = lowerExpr(idxExpr)
                 if _db.types.get(targetTy).kind == TypeKind.Reference &&
                    (targetStrip.kind == TypeKind.Array || targetStrip.kind == TypeKind.Pointer) {
                     t = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lowerType(targetStripTy), lhs: t})
@@ -3487,7 +3595,7 @@ pub class IrLowerer : LowerCtx {
                     var nA = b.fn.allocArgs1(b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: _mod.types.tU32, intVal: 0}))
                     return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: irTy, args: nA.0, argsLen: nA.1})
                 }
-                if td.tag == IrTypeTag.Struct && td.category == IrTypeCategory.Closure {
+                if td.tag == IrTypeTag.Struct {
                     return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: irTy})
                 }
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: irTy})
