@@ -912,3 +912,162 @@ func main(): i32 {
     var ncView = ncSrc.view()
     ok!(!!ncView.find("__attribute__((naked))".s))
 }
+
+test "P6.9 Weak[T]/@weak, Ptr[T]/alloc[T], full vtables & optional virtual calls, and union match" {
+    var db = CompilerDb()
+    var src = String("""
+var destroyed = 0
+
+interface Describable {
+    func tag(): i32
+}
+
+class Node {
+    id: i32
+    func `init`(id: i32) { this.id = id }
+    func `deinit`() { destroyed++ }
+}
+
+class Parent {
+    child: Child = null
+    func `init`() {}
+    func `deinit`() { destroyed++ }
+}
+
+class Child {
+    parent: @weak Parent
+    func `init`(p: &Parent) { this.parent = Weak[Parent](p) }
+    func `deinit`() { destroyed++ }
+}
+
+struct Tree {
+    left: Ptr[This] = null
+    right: Ptr[This] = null
+    val: i32 = 0
+    func `init`(v: i32) { this.val = v }
+    func `init`(l: Ptr[This], r: Ptr[This], v: i32) {
+        this.left = &&l
+        this.right = &&r
+        this.val = v
+    }
+    func `deinit`() { destroyed++ }
+}
+
+class Base {
+    func `init`() {}
+    virtual func tag(): i32
+    virtual func ping(out: &i32): void { out += 1 }
+    virtual func score(): i32 => 10
+}
+
+class Mid : Base : Describable {
+    func `init`() { super() }
+    @override virtual func tag(): i32 => 100
+    @override func ping(out: &i32): void { out += 10 }
+    @override func score(): i32 => 20
+}
+
+class Leaf : Mid {
+    func `init`() { super() }
+    @override func tag(): i32 => 200
+    // score() was closed by Mid (non-virtual), so Base.score() dispatches to Mid (20)
+    // while direct Leaf.score() calls Leaf (30)
+    func score(): i32 => 30
+}
+
+func viaBaseRef(b: &Base, out: &i32): i32 {
+    b.ping(&out)
+    return b.tag() + b.score()
+}
+
+func viaOptRef(b: &Base?, out: &i32): i32 {
+    b?.ping(&out)
+    var s = b?.score()
+    return s ?? -1
+}
+
+func viaOptForce(b: &Base?, out: &i32): i32 {
+    b&.ping(&out)
+    return b&.tag()
+}
+
+func evalUnionPtr(p: ^(i32 | string | bool)): i32 {
+    match p {
+        case i32 as n => return n * 2
+        case string as s => return 50
+        case bool as b => return b ? 1 : 0
+    }
+    return -1
+}
+
+func main(): i32 {
+    // 1. Weak[T] / @weak T lifecycle and cycle breaking
+    destroyed = 0
+    var w: @weak Node = Weak[Node]()
+    if true {
+        var n = Node(7)
+        w = Weak[Node](n)
+        var up = w.upgrade()
+        println("weak1=", !!up, ",", (*up).id)
+    }
+    println("weak2=", destroyed, ",", !w.upgrade())
+
+    destroyed = 0
+    if true {
+        var p = Parent()
+        p.child = Child(p)
+        println("cycle1=", !!p.child.parent.upgrade())
+    }
+    println("cycle2=", destroyed)
+
+    // 2. Ptr[T] & alloc[T] with recursive struct
+    destroyed = 0
+    if true {
+        var t = alloc[Tree](alloc[Tree](1), alloc[Tree](2), 3)
+        println("ptr1=", t&.val, ",", (*t).left&.val, ",", t&.right&.val)
+    }
+    println("ptr2=", destroyed)
+
+    // 3. Full vtable dispatch + closed override + optional virtual calls (?., &.)
+    var acc: i32 = 0
+    var leaf = Leaf()
+    var rBase = viaBaseRef(leaf, &acc)
+    var rLeafDirect = leaf.score()
+    var rOptSome = viaOptRef(&leaf, &acc)
+    var rOptNone = viaOptRef(null, &acc)
+    var rOptForce = viaOptForce(&leaf, &acc)
+    println("vt=", rBase, ",", rLeafDirect, ",", rOptSome, ",", rOptNone, ",", rOptForce, ",", acc)
+
+    // 4. Union match through pointer
+    var u1: i32 | string | bool = 21
+    var u2: i32 | string | bool = "hi"
+    var u3: i32 | string | bool = true
+    println("match=", evalUnionPtr(ptrof u1), ",", evalUnionPtr(ptrof u2), ",", evalUnionPtr(ptrof u3))
+    return 0
+}
+""")
+    var fid = db.setFileText("/p6/p69_all.cxy".s, &&src)
+    var diags = db.checkFile(fid) catch { ok!(false); return }
+    ok!(!diags.hasErrors())
+    var mod = lowerProgram(db, fid) catch { ok!(false); return }
+    var emitter = CEmitter(mod)
+    var cSrc = emitter.emit()
+    var cView = cSrc.view()
+    // Ensure Optional[void] from `b?.ping(&out)` never emits invalid `void val;`
+    ok!(!cView.find("void val;".s))
+
+    var cPath = "/tmp/cxy_p69_prog.c".s
+    var binPath = "/tmp/cxy_p69_prog".s
+    var cOpts = CCompileOptions{cDefines: Vector[String](), cHeaderDirs: Vector[String]()}
+    for (const d, _: mod.cDefines) { cOpts.cDefines.push(String(d)) }
+    for (const inc, _: mod.cIncludeDirs) { cOpts.cHeaderDirs.push(String(inc)) }
+    compileCToBinary(cView, cPath, binPath, &mod.linkLibs, &mod.nativeSources, "cc".s, &cOpts) catch { ok!(false); return }
+    var argv: [string, 2] = ["/tmp/cxy_p69_prog", null]
+    var proc = execvp("/tmp/cxy_p69_prog", slice!(argv, 2)) catch { ok!(false); return }
+    var out = proc.stdout().readAsync() catch String("")
+    var code = proc.wait() catch -1.i32
+    unistd.unlink("/tmp/cxy_p69_prog.c" !: ^const char)
+    unistd.unlink("/tmp/cxy_p69_prog" !: ^const char)
+    ok!(code == 0)
+    ok!(out == "weak1=true,7\nweak2=1,true\ncycle1=true\ncycle2=2\nptr1=3,1,2\nptr2=3\nvt=220,30,20,-1,200,30\nmatch=42,50,1\n")
+}

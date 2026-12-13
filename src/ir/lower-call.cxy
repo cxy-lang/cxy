@@ -19,8 +19,8 @@ import { TypeId, NO_TYPE, PrimKind, TypeKind, TypeData, cloneTypeIds } from "../
 import { ModuleSignatures, decodeGenericArgLiteral } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
-import { IrExprId, IrVarId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr, BlockLabel } from "./ir.cxy"
-import { CtKind, ScopeFrame, ClosureCaptureInfo, LowerCtx } from "./lower-ctx.cxy"
+import { IrExprId, IrVarId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr, IrStmtTag, IrStmt, BlockLabel } from "./ir.cxy"
+import { CtKind, CtVal, ScopeFrame, ClosureCaptureInfo, LowerCtx } from "./lower-ctx.cxy"
 import { evalCtExpr, findCtVar } from "./lower-comptime.cxy"
 
 struct CallRetInfo {
@@ -290,7 +290,16 @@ func appendLoweredCallArg(
             val = ctx.wrapForExpectedHook(val, aTy, varElemTy, isVarRef)
             outVarTypes.push(varElemTy)
         } else {
-            outVarTypes.push(normalizeVariadicArgType(ctx, aTy))
+            var normTy = normalizeVariadicArgType(ctx, aTy)
+            var ve = &ctx.b.fn.exprs.[<i32>val]
+            if ve.tag == IrExprTag.VarRef && <u64>ve.varId < ctx.b.fn.vars.size() {
+                var v = &ctx.b.fn.vars.[<i32>ve.varId]
+                if v.isTemp && ctx._mod.types.isDestructible(v.typeId) {
+                    val = ctx.b.move(val, v.typeId)
+                }
+            }
+            val = ctx.wrapForExpectedHook(val, aTy, normTy, false)
+            outVarTypes.push(normTy)
         }
     }
     outArgs.push(val)
@@ -487,15 +496,29 @@ func tryEmitVirtualCall(
     if !vtStructOpt || !slotsOpt { return null }
 
     var mNm = (*rInfo).name
+    var mFsOpt = ctx.lookupFuncSig(methodDef)
+    var mParamCnt = mFsOpt ? <u32>(*mFsOpt).params.size() : 0.u32
     var foundIdx = -1.i32
     var si = 0.u64
     while si < (*slotsOpt).size() {
-        if (*slotsOpt).[<i32>si].name == mNm { foundIdx = <i32>si; break }
+        var cand = &(*slotsOpt).[<i32>si]
+        if cand.name == mNm && (!mFsOpt || cand.paramCount == mParamCnt) {
+            foundIdx = <i32>si
+            break
+        }
         si += 1
     }
     if foundIdx < 0 { return null }
 
     var sl = &(*slotsOpt).[<i32>foundIdx]
+    // If a derived class closed this slot and a subclass declared a brand-new non-override method
+    // with the same name, calling it on the subclass calls the new method directly, not the closed slot.
+    if sl.isClosed && methodDef != sl.implDef {
+        var rbd = ctx._db.types.get(recvBase)
+        if rbd.kind == TypeKind.Nominal && (*rInfo).parent == rbd.defId {
+            return null
+        }
+    }
     var vtPtrIr = ctx._mod.types.pointer(*vtStructOpt)
     var vptr = ctx.b.member(ctx.b.cast(recvVal, recvIr), symName(Sym.Vptr), vtPtrIr, 0)
     var fnPtr = ctx.b.member(vptr, sl.name, sl.fnPtrIr, <u32>foundIdx)
@@ -539,9 +562,53 @@ func emitMethodCall(
 
 // ---- Fallback method resolution & overload matching
 
+func resolveSpreadPack(ctx: &LowerCtx, sp: SpreadExpr): CtVal? {
+    if !sp.inner() { return null }
+    var innNode = *sp.inner()
+    if !Expr.canCast(innNode.kind()) { return null }
+    var inn = *Expr.castNode(&innNode)
+    if inn.kind() == SyntaxKind.PrefixExpr {
+        var px = *inn.to[PrefixExpr]()
+        if px.op() && px.operand() {
+            var ok = (*px.op()).kind()
+            if ok == SyntaxKind.LAnd || ok == SyntaxKind.BAnd {
+                inn = *px.operand()
+            }
+        }
+    }
+    if inn.kind() != SyntaxKind.PathExpr { return null }
+    var segs = (*inn.to[PathExpr]()).segments()
+    if segs.size() != 1 || !segs.[0].name() { return null }
+    var cvOpt = findCtVar(ctx, ctx._db.names.intern((*segs.[0].name()).text()))
+    if !cvOpt || (*cvOpt).kind != CtKind.ParamPack { return null }
+    return cvOpt
+}
+
+func effectiveCallArgCount(ctx: &LowerCtx, ce: CallExpr): i32 {
+    if !ce.args() { return 0 }
+    var cnt = 0.i32
+    for (const a, _: (*ce.args()).args()) {
+        if a.kind() == SyntaxKind.SpreadExpr {
+            var pk = resolveSpreadPack(ctx, *a.to[SpreadExpr]())
+            if pk { cnt += <i32>(*pk).packVars.size() }
+            else { cnt += 1 }
+        } else {
+            cnt += 1
+        }
+    }
+    return cnt
+}
+
 func firstArgCxyType(ctx: &LowerCtx, ce: CallExpr): TypeId {
     if ce.args() {
         for (const a0, _: (*ce.args()).args()) {
+            if a0.kind() == SyntaxKind.SpreadExpr {
+                var pk = resolveSpreadPack(ctx, *a0.to[SpreadExpr]())
+                if pk && !(*pk).packVars.empty() {
+                    return (*pk).packVars.[0].1
+                }
+                return NO_TYPE
+            }
             var ty = ctx.exprType(a0.rawIndex())
             if !ctx.isValidCxyType(ty) && a0.kind() == SyntaxKind.SubstituteExpr {
                 var cv = evalCtExpr(ctx, a0)
@@ -564,7 +631,8 @@ func matchMethodByArg0(
     methodName: Name,
     arg0Ty: TypeId,
     substWithCur: bool,
-    fallbackFirst: bool
+    fallbackFirst: bool,
+    argCount: i32 = -1
 ): DefId {
     var a0Base = ctx._db.types.stripRef(arg0Ty)
     var a0Nm = ctx.typeBaseName(a0Base)
@@ -584,14 +652,48 @@ func matchMethodByArg0(
             if mInfo && (*mInfo).name == methodName { cands.push(md) }
         }
         if !cands.empty() {
-            if cands.size() > 1 && arg0Ty != NO_TYPE {
-                for (const cand, _: cands) {
-                    var cfs = cSg.getFunc(cand)
-                    if cfs && !(*cfs).params.empty() {
-                        var p0Raw = (*cfs).params.[0].typeId
-                        var p0 = ctx._db.types.stripRef(substWithCur ? ctx.substType(p0Raw) : p0Raw)
-                        if p0 == a0Base || (a0Nm != 0 && ctx.typeBaseName(p0) == a0Nm) {
-                            return cand
+            if cands.size() > 1 {
+                if argCount >= 0 {
+                    // Prefer overloads whose arity matches argCount (with arg0 match if multiple)
+                    var arityCands = Vector[DefId]()
+                    for (const cand, _: cands) {
+                        var cfs = cSg.getFunc(cand)
+                        if !cfs { continue }
+                        var minP = 0.i32
+                        var maxP = <i32>(*cfs).params.size()
+                        var isVar = false
+                        for (const ps, _: (*cfs).params) {
+                            if ps.isVariadic { isVar = true }
+                            else if !ps.hasDefault { minP += 1 }
+                        }
+                        if argCount >= minP && (isVar || argCount <= maxP) {
+                            arityCands.push(cand)
+                        }
+                    }
+                    if arityCands.size() == 1 { return arityCands.[0] }
+                    if arityCands.size() > 1 && arg0Ty != NO_TYPE {
+                        for (const cand, _: arityCands) {
+                            var cfs = cSg.getFunc(cand)
+                            if cfs && !(*cfs).params.empty() {
+                                var p0Raw = (*cfs).params.[0].typeId
+                                var p0 = ctx._db.types.stripRef(substWithCur ? ctx.substType(p0Raw) : p0Raw)
+                                if p0 == a0Base || (a0Nm != 0 && ctx.typeBaseName(p0) == a0Nm) {
+                                    return cand
+                                }
+                            }
+                        }
+                        return arityCands.[0]
+                    }
+                }
+                if arg0Ty != NO_TYPE {
+                    for (const cand, _: cands) {
+                        var cfs = cSg.getFunc(cand)
+                        if cfs && !(*cfs).params.empty() {
+                            var p0Raw = (*cfs).params.[0].typeId
+                            var p0 = ctx._db.types.stripRef(substWithCur ? ctx.substType(p0Raw) : p0Raw)
+                            if p0 == a0Base || (a0Nm != 0 && ctx.typeBaseName(p0) == a0Nm) {
+                                return cand
+                            }
                         }
                     }
                 }
@@ -603,7 +705,7 @@ func matchMethodByArg0(
     return NO_DEF
 }
 
-func lookupGenericTypeParam(ctx: &LowerCtx, gNm: Name): TypeId {
+pub func lookupGenericTypeParam(ctx: &LowerCtx, gNm: Name): TypeId {
     if ctx._curFuncDef != NO_DEF && !ctx._curFuncTypeArgs.empty() {
         var fgOpt = ctx._curSigs.getFunc(ctx._curFuncDef)
         if fgOpt {
@@ -683,7 +785,9 @@ func resolveFallbackMethodCallee(
         return (NO_DEF, ty, irTy)
     }
 
-    var mDef = matchMethodByArg0(ctx, rd.defId, ctx._db.names.intern(dynMethodName), firstArgCxyType(ctx, ce), false, true)
+    var effCnt = effectiveCallArgCount(ctx, ce)
+    var a0Ty = firstArgCxyType(ctx, ce)
+    var mDef = matchMethodByArg0(ctx, rd.defId, ctx._db.names.intern(dynMethodName), a0Ty, false, true, effCnt)
     if mDef != NO_DEF && callee.kind() == SyntaxKind.PathExpr {
         var peChk = *callee.to[PathExpr]()
         if peChk.segments().size() == 1 && !dynMethodName.startswith("op__".s) {
@@ -695,7 +799,7 @@ func resolveFallbackMethodCallee(
     }
     if mDef == NO_DEF {
         var unm = demangleOpName(dynMethodName)
-        if unm { mDef = ctx.findMethodOnDef(rd.defId, ctx._db.names.intern(*unm)) }
+        if unm { mDef = matchMethodByArg0(ctx, rd.defId, ctx._db.names.intern(*unm), a0Ty, false, true, effCnt) }
     }
     if mDef == NO_DEF {
         return (NO_DEF, ty, irTy)
@@ -965,12 +1069,130 @@ func tryLowerMemberMethodCall(
     if !rInfo || (*rInfo).kind != DefKind.Func || !me.base() { return null }
     var fsOpt = ctx.lookupFuncSig(calleeDef)
     if fsOpt && !(*fsOpt).isMethod { return null }
-    var ret = computeCallRetInfo(ctx, ty, irTy, fsOpt ? (*fsOpt).isThrows : false)
 
-    var recvTy = ctx.exprType((*me.base()).rawIndex())
+    var opKind = me.op() ? (*me.op()).kind() : SyntaxKind.Dot
+    var baseExpr = *me.base()
+    var recvTy = ctx.exprType(baseExpr.rawIndex())
     var fnTArgs = resolveCallFnTypeArgs(ctx, ce)
+
+    // Null-safe optional call: `opt?.method(args...)` -> `R?` (dispatches through vtable when virtual)
+    if opKind == SyntaxKind.OptionalDot {
+        var bStrip = ctx._db.types.get(ctx._db.types.stripRef(recvTy))
+        if bStrip.kind == TypeKind.Optional {
+            var optVal = ctx.lowerExprHook(baseExpr, false)
+            if !ctx.isValidCxyType(recvTy) && ctx.isValidCxyType(ctx._lastExprCxyType) {
+                recvTy = ctx._lastExprCxyType
+                bStrip = ctx._db.types.get(ctx._db.types.stripRef(recvTy))
+            }
+            var innerRecvTy = bStrip.inner
+            var optIr = ctx.lowerTypeHook(recvTy)
+            var optRefIr = optIr
+            var optInitVal = optVal
+            var oe = &ctx.b.fn.exprs.[<i32>optVal]
+            if ctx._mod.types.get(optIr).tag != IrTypeTag.Pointer &&
+               (oe.tag == IrExprTag.VarRef || oe.tag == IrExprTag.GlobalRef ||
+                oe.tag == IrExprTag.Member || oe.tag == IrExprTag.Index || oe.tag == IrExprTag.Deref) {
+                optRefIr = ctx._mod.types.pointer(optIr)
+                optInitVal = ctx.b.addrOf(optVal, optRefIr)
+            }
+            var optVar = ctx.b.initTemp(optRefIr, optInitVal)
+            if optRefIr != optIr { ctx.b.fn.vars.[<i32>optVar].isRefParam = true }
+
+            var td = ctx._db.types.get(ty)
+            var resOptTy = td.kind == TypeKind.Optional ? ty : ctx._db.types.optional(ty)
+            var callOkTy = td.kind == TypeKind.Optional ? td.inner : ty
+            var callOkIr = ctx.lowerTypeHook(callOkTy)
+            var resOptIr = ctx.lowerTypeHook(resOptTy)
+            var ret = computeCallRetInfo(ctx, callOkTy, callOkIr, fsOpt ? (*fsOpt).isThrows : false)
+
+            var sid = ctx.b.scopeId
+            var outVar = ctx.b.fn.freshTemp(resOptIr, sid)
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: outVar, scopeId: sid})
+            var thenBB = ctx.b.fn.addBlock(BlockLabel.OptNn)
+            var elseBB = ctx.b.fn.addBlock(BlockLabel.OptNil)
+            var mergeBB = ctx.b.fn.addBlock(BlockLabel.OptEnd)
+
+            var tagExpr = ctx.b.member(ctx.b.varRef(optVar, optRefIr), symName(Sym.Tag), ctx._mod.types.tU32, 0)
+            var cond = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: ctx._mod.types.tBool, bop: IrBinaryOp.Neq, lhs: tagExpr, rhs: ctx.b.intConst(0, ctx._mod.types.tU32)})
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: cond, target: thenBB, falseTarget: elseBB})
+
+            ctx.b.bb = thenBB
+            var innerIr = ctx.lowerTypeHook(innerRecvTy)
+            var innerVal = ctx.b.member(ctx.b.varRef(optVar, optRefIr), symName(Sym.Val), innerIr, 1)
+            var ownerArgs = ctx.resolveOwnerTypeArgs(innerRecvTy, (*rInfo).parent)
+            var recvVal = ctx.ensureMethodReceiverHook(innerVal, innerRecvTy)
+            var callRes = emitMethodCall(ctx, ce, calleeDef, (*rInfo).parent, recvVal, innerRecvTy, &ownerArgs, &fnTArgs, &ret, true)
+            if callOkIr == ctx._mod.types.tVoid {
+                if callRes != NO_IR_ID { ctx.b.eval(callRes) }
+                var sA = ctx.b.fn.allocArgs2(
+                    ctx.b.intConst(1, ctx._mod.types.tU32),
+                    ctx.b.intConst(0, ctx._mod.types.tU8)
+                )
+                var someVoid = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: resOptIr, args: sA.0, argsLen: sA.1})
+                ctx.b.assign(ctx.b.varRef(outVar, resOptIr), someVoid)
+            } else {
+                var wrapped = ctx.wrapForExpectedHook(callRes, callOkTy, resOptTy, false)
+                ctx.b.assign(ctx.b.varRef(outVar, resOptIr), wrapped)
+            }
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
+
+            ctx.b.bb = elseBB
+            var nA = ctx.b.fn.allocArgs1(ctx.b.intConst(0, ctx._mod.types.tU32))
+            var nilVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: resOptIr, args: nA.0, argsLen: nA.1})
+            ctx.b.assign(ctx.b.varRef(outVar, resOptIr), nilVal)
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
+
+            ctx.b.bb = mergeBB
+            ctx._lastExprCxyType = resOptTy
+            var outRef = ctx.b.varRef(outVar, resOptIr)
+            if ctx._mod.types.isDestructible(resOptIr) || ctx._mod.types.needsCopy(resOptIr) {
+                return ctx.b.move(outRef, resOptIr)
+            }
+            return outRef
+        }
+    }
+
+    var ret = computeCallRetInfo(ctx, ty, irTy, fsOpt ? (*fsOpt).isThrows : false)
+    var baseVal = ctx.lowerExprHook(baseExpr, false)
+    if !ctx.isValidCxyType(recvTy) && ctx.isValidCxyType(ctx._lastExprCxyType) {
+        recvTy = ctx._lastExprCxyType
+    }
+
+    // Redirect/unwrap `&.` method call: `opt&.ping()` or `ptr&.method()`
+    if opKind == SyntaxKind.BAndDot {
+        var bStrip = ctx._db.types.get(ctx._db.types.stripRef(recvTy))
+        if bStrip.kind == TypeKind.Optional {
+            recvTy = bStrip.inner
+            baseVal = ctx.b.member(baseVal, symName(Sym.Val), ctx.lowerTypeHook(recvTy), 1)
+            bStrip = ctx._db.types.get(ctx._db.types.stripRef(recvTy))
+        }
+        if bStrip.kind == TypeKind.Nominal {
+            var redirDef = ctx.findMethodOnDef(bStrip.defId, symName(Sym.RawOpDerefMember))
+            if redirDef != NO_DEF {
+                var rFs = ctx.lookupFuncSig(redirDef)
+                var rOwnerArgs = ctx.resolveOwnerTypeArgs(recvTy, bStrip.defId)
+                var rawRet = rFs ? (*rFs).retType : ctx._db.types.pointer(ctx._db.types.tVoid)
+                if rawRet == ctx._db.types.tAuto || rawRet == NO_TYPE {
+                    var rdInf = ctx._db.defs.info(redirDef)
+                    if rdInf {
+                        var br = ctx._db.body(redirDef) catch BodyResult(redirDef, (*rdInf).file)
+                        if br.inferredRet != NO_TYPE && br.inferredRet != ctx._db.types.tAuto {
+                            rawRet = br.inferredRet
+                        }
+                    }
+                }
+                var retCxy = ctx._db.types.substitute(rawRet, bStrip.defId, &rOwnerArgs)
+                var retIr = ctx.lowerTypeHook(retCxy)
+                var mIr = ctx.enqueueFuncHook(redirDef, &&rOwnerArgs, "".s)
+                var rRecv = ctx.ensureMethodReceiverHook(baseVal, recvTy)
+                baseVal = ctx.b.call1(mIr, rRecv, retIr)
+                recvTy = retCxy
+            }
+        }
+    }
+
     var ownerArgs = ctx.resolveOwnerTypeArgs(recvTy, (*rInfo).parent)
-    var recvVal = ctx.ensureMethodReceiverHook(ctx.lowerExprHook(*me.base(), false), recvTy)
+    var recvVal = ctx.ensureMethodReceiverHook(baseVal, recvTy)
     return emitMethodCall(ctx, ce, calleeDef, (*rInfo).parent, recvVal, recvTy, &ownerArgs, &fnTArgs, &ret, true)
 }
 

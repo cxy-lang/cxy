@@ -575,8 +575,238 @@ pub class BodyChecker[E] {
         if tdOpt && (*tdOpt).isIterator {
             validateIteratorTypeDef((*spOpt).fullSpan, typeDefId, (*tdOpt).selfType)
         }
+        if tdOpt {
+            validateTypeInheritanceAndInterfaces((*spOpt).fullSpan, typeDefId, &(*tdOpt))
+        }
         _out.computeHash()
         return _out
+    }
+
+    // Validate base class, implemented interfaces, and closed virtual overrides.
+    - func validateTypeInheritanceAndInterfaces(
+        declSpan: TextRange,
+        typeDefId: DefId,
+        td: &const TypeDefSig
+    ): void {
+        if td.kind != DefKind.Class && td.kind != DefKind.Struct { return }
+
+        // 1. Validate class base type
+        if td.kind == DefKind.Class && td.baseType != NO_TYPE &&
+           td.baseType != _types.tError && td.baseType != _types.tAuto {
+            var bd = _types.get(td.baseType)
+            if bd.kind == TypeKind.Nominal {
+                var bInfo = _defs.info(bd.defId)
+                if bInfo && (*bInfo).kind == DefKind.Interface {
+                    var bFmt = _types.format(td.baseType, _names, _defs)
+                    _out.diags.error(declSpan, f"cannot inherit from interface '{bFmt}'; use ':: {bFmt}' to implement an interface")
+                } else if bInfo && (*bInfo).kind != DefKind.Class && (*bInfo).kind != DefKind.Exception {
+                    var bFmt = _types.format(td.baseType, _names, _defs)
+                    _out.diags.error(declSpan, f"cannot inherit from non-class type '{bFmt}'")
+                }
+            }
+        }
+
+        // 2. Validate implemented interfaces & check all required interface methods
+        var seenIfaces = Vector[TypeId]()
+        for (const ifaceTy, _: td.interfaces) {
+            if ifaceTy == NO_TYPE || ifaceTy == _types.tError || ifaceTy == _types.tAuto { continue }
+            var id = _types.get(ifaceTy)
+            var iInfo = id.kind == TypeKind.Nominal ? _defs.info(id.defId) : null
+            if !iInfo || (*iInfo).kind != DefKind.Interface {
+                var iFmt = _types.format(ifaceTy, _names, _defs)
+                _out.diags.error(declSpan, f"only interfaces can be implemented by structs or classes, type '{iFmt}' is not an interface")
+                continue
+            }
+            var isDup = false
+            for (const prev, _: seenIfaces) {
+                if prev == ifaceTy { isDup = true; break }
+            }
+            if isDup {
+                var iFmt = _types.format(ifaceTy, _names, _defs)
+                _out.diags.error(declSpan, f"duplicate interface type '{iFmt}'")
+                continue
+            }
+            seenIfaces.push(ifaceTy)
+
+            var ifaceSigOpt = lookupTypeDefSig(id.defId)
+            if !ifaceSigOpt { continue }
+            for (const imDef, _: (*ifaceSigOpt).methods) {
+                var imSigOpt = lookupFuncSig(imDef)
+                if !imSigOpt { continue }
+                var imSig = *imSigOpt
+                var cands = findAllMembersInHierarchy(typeDefId, imSig.name)
+                var matchedImpl = false
+                for (const cand, _: cands) {
+                    if cand.1 != DefKind.Func { continue }
+                    var cfsOpt = lookupFuncSig(cand.0)
+                    if !cfsOpt { continue }
+                    var cfs = *cfsOpt
+                    if !cfs.isMethod { continue }
+                    if imSig.isConst && !cfs.isConst { continue }
+                    if cfs.params.size() != imSig.params.size() { continue }
+                    var paramsOk = true
+                    var pi = 0.u64
+                    while pi < imSig.params.size() {
+                        var ipTy = _types.substitute(imSig.params.[<i32>pi].typeId, id.defId, &id.elems)
+                        var cpTy = cfs.params.[<i32>pi].typeId
+                        if ipTy != cpTy && ipTy != _types.tAuto && cpTy != _types.tAuto &&
+                           ipTy != _types.tError && cpTy != _types.tError {
+                            paramsOk = false
+                            break
+                        }
+                        pi += 1
+                    }
+                    if !paramsOk { continue }
+                    var iRet = _types.substitute(imSig.retType, id.defId, &id.elems)
+                    var cRet = cfs.retType
+                    if iRet != cRet && iRet != _types.tAuto && cRet != _types.tAuto &&
+                       iRet != _types.tError && cRet != _types.tError {
+                        continue
+                    }
+                    if imSig.isThrows != cfs.isThrows { continue }
+                    matchedImpl = true
+                    break
+                }
+                if !matchedImpl {
+                    var tyNm = _names.lookup(td.name)
+                    var mNm = _names.lookup(imSig.name)
+                    _out.diags.error(declSpan, f"type '{tyNm}' missing interface method '{mNm}' implementation")
+                }
+            }
+        }
+
+        // 3. Check closed virtual overrides on derived classes (matching Stage 0 inheritance.c)
+        if td.kind == DefKind.Class && td.baseType != NO_TYPE {
+            checkClosedOverrides(typeDefId, td)
+        }
+    }
+
+    - func checkClosedOverrides(clsDef: DefId, td: &const TypeDefSig): void {
+        // Build ancestor chain from immediate base up to root
+        var ancestors = Vector[DefId]()
+        var curTy = td.baseType
+        var depth = 0.u32
+        while curTy != NO_TYPE && depth < 16 {
+            depth += 1
+            var cd = _types.get(curTy)
+            if cd.kind != TypeKind.Nominal { break }
+            ancestors.push(cd.defId)
+            var aTd = lookupTypeDefSig(cd.defId)
+            if !aTd { break }
+            curTy = (*aTd).baseType
+        }
+        if ancestors.size() < 2 { return }
+
+        for (const mDef, _: td.methods) {
+            var mFsOpt = lookupFuncSig(mDef)
+            if !mFsOpt || !(*mFsOpt).isMethod || (*mFsOpt).isVirtual { continue }
+            var mFs = *mFsOpt
+            var mNm = mFs.name
+            if mNm == symName(Sym.Init) || mNm == symName(Sym.OpInit) ||
+               mNm == symName(Sym.Deinit) || mNm == symName(Sym.OpDeinit) { continue }
+
+            // Find the highest ancestor that declared `virtual func mNm`, and whether an
+            // ancestor below it closed the slot by overriding without `virtual`.
+            var virtualBaseIdx = -1.i32
+            var ai = <i32>ancestors.size() - 1
+            while ai >= 0 {
+                var aTdOpt = lookupTypeDefSig(ancestors.[ai])
+                if aTdOpt {
+                    for (const amDef, _: (*aTdOpt).methods) {
+                        var amFs = lookupFuncSig(amDef)
+                        if amFs && (*amFs).isMethod && (*amFs).name == mNm && (*amFs).isVirtual {
+                            virtualBaseIdx = ai
+                            break
+                        }
+                    }
+                }
+                if virtualBaseIdx >= 0 { break }
+                ai -= 1
+            }
+            if virtualBaseIdx <= 0 { continue }
+
+            // Walk down from virtualBaseIdx - 1 toward immediate base (index 0)
+            var closerDef = NO_DEF
+            var ci = virtualBaseIdx - 1
+            while ci >= 0 {
+                var cTdOpt = lookupTypeDefSig(ancestors.[ci])
+                if cTdOpt {
+                    for (const cmDef, _: (*cTdOpt).methods) {
+                        var cmFs = lookupFuncSig(cmDef)
+                        if cmFs && (*cmFs).isMethod && (*cmFs).name == mNm {
+                            if !(*cmFs).isVirtual {
+                                closerDef = ancestors.[ci]
+                            }
+                            break
+                        }
+                    }
+                }
+                if closerDef != NO_DEF { break }
+                ci -= 1
+            }
+            if closerDef == NO_DEF { continue }
+
+            var mSpan = _spans.getDef(mDef) ? (*_spans.getDef(mDef)).fullSpan : TextRange{start: 0, end: 0}
+            var cInfo = _defs.info(closerDef)
+            var closerNm = cInfo ? _names.lookup((*cInfo).name) : "".s
+            var mNameStr = _names.lookup(mNm)
+            if mFs.isOverride {
+                _out.diags.error(
+                    mSpan,
+                    f"method '{mNameStr}' cannot override the one in '{closerNm}', it was overridden there without 'virtual'"
+                )
+            } else {
+                _out.diags.warning(
+                    mSpan,
+                    f"method '{mNameStr}' is not an override: '{closerNm}' overrides it without 'virtual', so it is closed"
+                )
+            }
+        }
+    }
+
+    - func findUnimplementedAbstractMethod(clsDef: DefId): Name {
+        var chain = Vector[DefId]()
+        var cur = clsDef
+        var depth = 0.u32
+        while cur != NO_DEF && depth < 16 {
+            depth += 1
+            chain.push(cur)
+            var tdOpt = lookupTypeDefSig(cur)
+            if !tdOpt || (*tdOpt).baseType == NO_TYPE { break }
+            var bd = _types.get((*tdOpt).baseType)
+            if bd.kind != TypeKind.Nominal { break }
+            cur = bd.defId
+        }
+        var ci = chain.size()
+        while ci > 0 {
+            ci -= 1
+            var declDef = chain.[<i32>ci]
+            var tdOpt = lookupTypeDefSig(declDef)
+            if !tdOpt { continue }
+            for (const mDef, _: (*tdOpt).methods) {
+                var fsOpt = lookupFuncSig(mDef)
+                if !fsOpt || !(*fsOpt).isMethod || !(*fsOpt).isVirtual || (*fsOpt).hasBody { continue }
+                var mNm = (*fsOpt).name
+                // Check if any class from declDef - 1 down to clsDef (index 0) provides a body
+                var implemented = false
+                var si = ci
+                while si > 0 {
+                    si -= 1
+                    var sTdOpt = lookupTypeDefSig(chain.[<i32>si])
+                    if !sTdOpt { continue }
+                    for (const smDef, _: (*sTdOpt).methods) {
+                        var smFs = lookupFuncSig(smDef)
+                        if smFs && (*smFs).isMethod && (*smFs).name == mNm && (*smFs).hasBody {
+                            implemented = true
+                            break
+                        }
+                    }
+                    if implemented { break }
+                }
+                if !implemented { return mNm }
+            }
+        }
+        return 0
     }
 
     - func checkExceptionWhat(whatDefId: DefId, ex: ExceptionDecl): BodyResult {
@@ -1739,14 +1969,87 @@ pub class BodyChecker[E] {
             case SyntaxKind.MatchStmt => {
                 var ms = *st.to[MatchStmt]()
                 var isCondConst = false
+                var scrutTy = NO_TYPE
+                var scrutSpan = ms.span()
                 if ms.cond() {
                     var mc = *ms.cond()
-                    checkExpr(mc, NO_TYPE)
+                    scrutSpan = mc.span()
+                    scrutTy = unwrapResultIfThrowing(resolveNarrowed(checkExpr(mc, NO_TYPE)))
                     isCondConst = isExprConst(mc)
                 }
+                var unwrapped = scrutTy
+                if unwrapped != NO_TYPE && unwrapped != _types.tError && unwrapped != _types.tAuto {
+                    var ud = _types.get(unwrapped)
+                    if ud.kind == TypeKind.Reference || ud.kind == TypeKind.Pointer {
+                        unwrapped = resolveNarrowed(ud.inner)
+                    }
+                }
+                var isUnionScrut = false
+                var unionElems = Vector[TypeId]()
+                if unwrapped != NO_TYPE && unwrapped != _types.tError && unwrapped != _types.tAuto {
+                    var ud = _types.get(unwrapped)
+                    if ud.kind == TypeKind.Union {
+                        isUnionScrut = true
+                        unionElems = cloneTypeIds(&ud.elems)
+                    } else if ud.kind != TypeKind.TypeVar {
+                        var tyFmt = _types.format(unwrapped, _names, _defs)
+                        _out.diags.error(
+                            scrutSpan,
+                            f"expression of type '{tyFmt}' cannot be used on a match statement, expecting a union typed expression"
+                        )
+                    }
+                }
+
+                var hasDefault = false
+                var covered = Vector[bool]()
+                var ui = 0.u64
+                while ui < unionElems.size() { covered.push(false); ui += 1 }
+                var seenCaseTypes = Vector[TypeId]()
+
                 for (const c, _: ms.cases()) {
                     pushLocals()
-                    var caseTy = c.typeNode() ? _typeRes.resolveTypeNode(*c.typeNode()) : _types.tAuto
+                    var caseTy = _types.tAuto
+                    if c.isDefault() {
+                        if hasDefault {
+                            _out.diags.error(c.span(), String("duplicate default case in match statement"))
+                        }
+                        hasDefault = true
+                    } else if c.typeNode() {
+                        var tn = *c.typeNode()
+                        caseTy = _typeRes.resolveTypeNode(tn)
+                        if isUnionScrut && caseTy != _types.tError && caseTy != _types.tAuto {
+                            var matchIdx = -1.i32
+                            var ei = 0.u64
+                            while ei < unionElems.size() {
+                                if unionElems.[<i32>ei] == caseTy {
+                                    matchIdx = <i32>ei
+                                    break
+                                }
+                                ei += 1
+                            }
+                            if matchIdx < 0 {
+                                var cFmt = _types.format(caseTy, _names, _defs)
+                                var uFmt = _types.format(unwrapped, _names, _defs)
+                                _out.diags.error(tn.span(), f"type '{cFmt}' is not a union member of '{uFmt}'")
+                            } else if covered.[matchIdx] {
+                                var cFmt = _types.format(caseTy, _names, _defs)
+                                _out.diags.error(c.span(), f"duplicate case type '{cFmt}' in match statement")
+                            } else {
+                                covered.[matchIdx] = true
+                            }
+                        } else if caseTy != _types.tError && caseTy != _types.tAuto {
+                            var dupSeen = false
+                            for (const prev, _: seenCaseTypes) {
+                                if prev == caseTy { dupSeen = true; break }
+                            }
+                            if dupSeen {
+                                var cFmt = _types.format(caseTy, _names, _defs)
+                                _out.diags.error(c.span(), f"duplicate case type '{cFmt}' in match statement")
+                            } else {
+                                seenCaseTypes.push(caseTy)
+                            }
+                        }
+                    }
                     _out.setExprType(c.rawIndex(), caseTy)
                     if c.binding() {
                         var bTok = *c.binding()
@@ -1754,6 +2057,40 @@ pub class BodyChecker[E] {
                     }
                     if c.body() { checkStmt(*c.body()) }
                     popLocals()
+                }
+
+                // Exhaustiveness check when matching a concrete union without a default (`...`) arm
+                if isUnionScrut && !hasDefault {
+                    // Skip if the match contains comptime `#if`/`#for` arms
+                    var hasComptimeArm = false
+                    var mCh = _tree.firstChild(ms.rawIndex())
+                    while mCh != NO_ELEMENT {
+                        var mk = _tree.kind(mCh)
+                        if mk == SyntaxKind.ComptimeIf || mk == SyntaxKind.ComptimeFor {
+                            hasComptimeArm = true
+                            break
+                        }
+                        mCh = _tree.nextSibling(mCh)
+                    }
+                    if !hasComptimeArm {
+                        var missing = String()
+                        var mi = 0.u64
+                        while mi < unionElems.size() {
+                            if !covered.[<i32>mi] {
+                                if !missing.empty() { missing << ", " }
+                                var mFmt = _types.format(unionElems.[<i32>mi], _names, _defs)
+                                missing << mFmt
+                            }
+                            mi += 1
+                        }
+                        if !missing.empty() {
+                            var uFmt = _types.format(unwrapped, _names, _defs)
+                            _out.diags.warning(
+                                ms.span(),
+                                f"non-exhaustive match on union '{uFmt}': missing case(s) for {missing}"
+                            )
+                        }
+                    }
                 }
             }
             case SyntaxKind.FuncDecl => {
@@ -2732,6 +3069,28 @@ pub class BodyChecker[E] {
             var d = _types.get(inner)
             if d.kind == TypeKind.Pointer || d.kind == TypeKind.Optional {
                 return d.inner
+            }
+            if d.kind == TypeKind.Nominal {
+                var cands = findAllMembersInHierarchy(d.defId, symName(Sym.RawOpDeref))
+                if cands.empty() {
+                    cands = findAllMembersInHierarchy(d.defId, symName(Sym.OpDeref))
+                }
+                if !cands.empty() {
+                    var opConst = isExprConst(operand)
+                    var emptyArgs = Vector[TypeId]()
+                    var matched = matchOverload(&cands, &d.elems, &emptyArgs, opConst)
+                    if matched {
+                        var fs = (*matched).1
+                        var retTy = _types.substitute(fs.retType, d.defId, &d.elems)
+                        _out.setResolution(p.rawIndex(), (*matched).0)
+                        return retTy
+                    }
+                    var fsOpt = lookupFuncSig(cands.[0].0)
+                    if fsOpt {
+                        _out.setResolution(p.rawIndex(), cands.[0].0)
+                        return _types.substitute((*fsOpt).retType, d.defId, &d.elems)
+                    }
+                }
             }
             if operand.kind() == SyntaxKind.PathExpr && isThisExpr(*operand.to[PathExpr]()) {
                 return inner
@@ -4360,8 +4719,9 @@ pub class BodyChecker[E] {
             var segs = pe.segments()
             var curTy = baseTy
             var curDef = NO_DEF
-            // Handle `&.` redirect operator (`op__redirect`) on Optional or Nominal wrapper types
-            if me.op() && (*me.op()).kind() == SyntaxKind.BAndDot {
+            // Handle `&.` redirect (`op__redirect`) and `?.` optional chaining on Optional or Nominal wrapper types
+            var isOptDot = me.op() && (*me.op()).kind() == SyntaxKind.OptionalDot
+            if me.op() && ((*me.op()).kind() == SyntaxKind.BAndDot || isOptDot) {
                 var stripped = _types.stripRef(unwrapResultIfThrowing(resolveNarrowed(curTy)))
                 var sd = _types.get(stripped)
                 if sd.kind == TypeKind.Optional {
@@ -4369,7 +4729,7 @@ pub class BodyChecker[E] {
                     stripped = _types.stripRef(curTy)
                     sd = _types.get(stripped)
                 }
-                if sd.kind == TypeKind.Nominal {
+                if !isOptDot && sd.kind == TypeKind.Nominal {
                     var redirOpt = findMemberInHierarchy(sd.defId, symName(Sym.RawOpDerefMember))
                     if redirOpt {
                         var fsOpt = lookupFuncSig((*redirOpt).0)
@@ -4389,6 +4749,12 @@ pub class BodyChecker[E] {
                 curDef = res.1
             }
             _out.setResolution(me.rawIndex(), curDef)
+            if isOptDot && curTy != _types.tError && curTy != _types.tAuto {
+                var rk = _types.get(curTy).kind
+                if rk != TypeKind.Func && rk != TypeKind.Optional {
+                    return _types.optional(curTy)
+                }
+            }
             return curTy
         }
         return _types.tError
@@ -4536,6 +4902,26 @@ pub class BodyChecker[E] {
                     }
                     return calleeTy
                 }
+                if info && (*info).kind == DefKind.Class {
+                    var isSuperCtor = false
+                    if effCallee.kind() == SyntaxKind.PathExpr {
+                        var pSegs = (*effCallee.to[PathExpr]()).segments()
+                        if !pSegs.empty() && pSegs.[0].name() && (*pSegs.[0].name()).kind() == SyntaxKind.KwSuper {
+                            isSuperCtor = true
+                        }
+                    }
+                    if !isSuperCtor {
+                        var absMethod = findUnimplementedAbstractMethod(cd.defId)
+                        if absMethod != 0 {
+                            var tyFmt = _types.format(calleeTy, _names, _defs)
+                            _out.diags.error(
+                                ce.span(),
+                                f"cannot instantiate abstract class '{tyFmt}': virtual method '{_names.lookup(absMethod)}' is not implemented"
+                            )
+                            return _types.tError
+                        }
+                    }
+                }
                 var initName = symName(Sym.Init)
                 var cands = findAllMembersInHierarchy(cd.defId, initName)
                 if cands.empty() {
@@ -4591,6 +4977,9 @@ pub class BodyChecker[E] {
         }
 
         // Determine whether a method call's receiver is const (e.g. `const x; x.f()`, `&const T`, `this` in `const func`)
+        var isOptCall = callee.kind() == SyntaxKind.MemberExpr &&
+                        (*callee.to[MemberExpr]()).op() &&
+                        (*(*callee.to[MemberExpr]()).op()).kind() == SyntaxKind.OptionalDot
         var isRecvConst = false
         if savedRecvTy != NO_TYPE && savedMemName != 0 {
             if callee.kind() == SyntaxKind.MemberExpr {
@@ -4623,6 +5012,9 @@ pub class BodyChecker[E] {
                         var fs = (*matched).1
                         checkMatchedNoCopy(&fs, rd.defId, &rd.elems, &argNodes, &argTypes)
                         var retTy = _types.substitute(fs.retType, rd.defId, &rd.elems)
+                        if isOptCall && retTy != _types.tError && _types.get(retTy).kind != TypeKind.Optional {
+                            retTy = _types.optional(retTy)
+                        }
                         if fs.isThrows { return _types.result(retTy) }
                         return retTy
                     }
@@ -4752,12 +5144,19 @@ pub class BodyChecker[E] {
                 var emptyTypeArgs = Vector[TypeId]()
                 recordInstantiation(calleeDef, &fs, &ownerArgs, &emptyTypeArgs, &argTypes, ce.span())
             }
+            if isOptCall && retTy != _types.tError && _types.get(retTy).kind != TypeKind.Optional {
+                retTy = _types.optional(retTy)
+            }
             if cd.flag { return _types.result(retTy) }
             return retTy
         }
 
-        if cd.flag { return _types.result(cd.inner) }
-        return cd.inner
+        var fallbackRet = cd.inner
+        if isOptCall && fallbackRet != _types.tError && _types.get(fallbackRet).kind != TypeKind.Optional {
+            fallbackRet = _types.optional(fallbackRet)
+        }
+        if cd.flag { return _types.result(fallbackRet) }
+        return fallbackRet
     }
 
     - func isConcreteType(ty: TypeId): bool {
