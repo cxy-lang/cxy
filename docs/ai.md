@@ -1,0 +1,197 @@
+# `cxy ai`: the compiler as a tool for AI agents
+
+Status: design. Builds on the engine (§3 of [design.md](design.md)) and the IDE layer
+(`src/ide/analysis.cxy`).
+
+`cxy ai` is a command group that answers the questions coding agents ask about Cxy code in one
+short call, exactly, from the same engine that compiles it. Its first user is migent, whose coders
+work on Cxy projects; it must work just as well from any shell or agent harness.
+
+---
+
+## 1. Why
+
+Measured on migent's coders working on Cxy projects:
+
+- **Reading library source to find one signature.** An agent that needs `ls` or `strview.endswith`
+  reads `path.cxy` (about 4,000 tokens) or greps the stdlib, and every later model call pays for it
+  again. The stdlib is 55 files, about 38,500 lines, about 2,900 declarations.
+- **Builtins can't be read at all.** `String`, `strview` and friends live in `builtins.cxy`, which is
+  compiled into the binary and not installed, so agents guess (`endsWith`, `startsWith`).
+- **Hand-written indexes fall behind.** `STDLIB.md` covers about 107 declarations by hand.
+- **Compile-error rounds.** Errors are written for people at a terminal: long, colored, sometimes a
+  C compiler error from generated code that says nothing about the Cxy source. Each round costs a
+  full build log in context.
+- **The same traps, again and again** (§6): agents rediscover each one at the price of a round.
+
+The engine already knows all of this: declarations with members (`documentSymbols`), doc comments
+(`extractLeadingDocComment`), types (`hoverAt`), definitions and references, diagnostics with codes.
+`cxy ai` puts it behind commands shaped for agents.
+
+---
+
+## 2. Principles
+
+1. **One call answers.** Each command returns what an agent needs to act, not a pointer to read more.
+2. **Short and bounded.** Plain text, one line per item, a hard cap (`--max-lines`, default 60) with
+   "N more, narrow with …" at the end. Never colour, never a progress bar.
+3. **`--json` everywhere.** The same content for programs; field names stable within a version.
+4. **Exact.** Answers come from the engine, not from patterns; a command that cannot resolve says so
+   in one line instead of guessing.
+5. **No build needed.** Everything below `codegen` works on code that does not compile yet, thanks
+   to the error-tolerant parser.
+6. **Versioned outputs.** Formats carry `v`; a change that breaks a reader bumps it.
+
+---
+
+## 3. Commands
+
+| Command | Answers | Built from |
+|---|---|---|
+| `cxy ai scan <dir\|files…> [--builtins] [--source name]` | Every public declaration and member as records (§4), for an index. | `items`, `signatures`, `documentSymbols`, doc comments, import paths |
+| `cxy ai outline <file\|module>` | A module's public surface: the import line, then each declaration's signature and first doc line, members indented. A 1,000-line file in 60 lines. | same as scan, rendered |
+| `cxy ai members <Type> [--from file]` | Every member of a type, inherited ones marked, generics as written; an unknown name gets "did you mean" from the same list. | signatures, class bases |
+| `cxy ai at <file:line:col>` | What is under the cursor: kind, type, signature, doc, where it is defined. | `hoverAt`, `gotoDefinition` |
+| `cxy ai check <files…>` | Diagnostics for agents (§5). | `fileDiagnostics`, codes |
+| `cxy ai examples <symbol> [--in dirs] [--limit 3]` | Real call sites, 3 lines each, from the stdlib, its tests and given folders. A working call beats a signature. | `findReferences` |
+| `cxy ai refs <symbol> [--in dirs]` | Every use, one line each, for the impact of a change. | `findReferences` |
+| `cxy ai explain <code>` | What a diagnostic code means, the usual cause, a wrong and a right example. | a table beside the diagnostics |
+| `cxy ai guide [topic]` | The language rules agents get wrong (§6), short, versioned with the compiler. With no topic: the list. | `docs/ai-guide.md`, embedded |
+| `cxy ai serve` / `cxy ai mcp` | All of the above over stdio with a warm engine, as JSON-RPC or as an MCP server, so repeated calls skip parsing the stdlib again. | the query engine's memoization |
+
+Common flags: `--stdlib <dir>` (default: the installed stdlib, so answers match what projects
+compile against), `--packages <dir>`, `--json`, `--max-lines`.
+
+### What an agent sees (illustrative)
+
+```
+$ cxy ai members strview
+strview  (builtin, no import)
+  const func endswith(suffix: This): bool
+  const func startswith(suffix: This): bool
+  const func substr(start: u64, count: i64 = -1): strview
+  …
+$ cxy ai members strview --name endsWith
+no member endsWith on strview; did you mean endswith(suffix: This): bool
+```
+
+---
+
+## 4. Symbol records (format v1)
+
+The contract between scanners and indexes. It is language-neutral on purpose: migent's index reads
+these records from `cxy ai scan`, from a Rust or TypeScript producer (SCIP translated), from ctags or
+from a markdown splitter, and never needs to know which.
+
+JSON Lines on stdout. A `file` record, then that file's `symbol` records:
+
+```json
+{"t":"file","v":1,"language":"cxy","source":"stdlib","path":"stdlib/path.cxy","hash":"sha256:…"}
+{"t":"symbol","key":"cxy:stdlib/path.cxy#ls","kind":"Function","name":"ls","container":null,
+ "signature":"pub func ls(path: PathLike, …): …","doc":"…","import":"import { ls } from \"stdlib/path.cxy\"",
+ "visibility":"public","lines":[317,340]}
+{"t":"symbol","key":"cxy:builtin#strview.endswith","kind":"Method","name":"endswith","container":"strview",
+ "signature":"const func endswith(suffix: This): bool","doc":null,"import":null,"visibility":"public","lines":[670,676]}
+```
+
+| Field | Meaning |
+|---|---|
+| `t` | `file` or `symbol` |
+| `v` | format version, on `file` records |
+| `language`, `source` | the producer's language; the source name given with `--source` |
+| `path` | the path an import uses, or `builtin` |
+| `hash` | the file's content hash; an index skips unchanged files |
+| `key` | stable across scans: `<language>:<path>#<Container>.<name>`; overloads share it. Notes and enrichment hang off it. |
+| `kind` | an LSP SymbolKind name (`Module`, `Class`, `Struct`, `Interface`, `Enum`, `EnumMember`, `Function`, `Method`, `Field`, `Variable`, `Constant`, `TypeParameter`, …), plus `Macro` and `Section` (markdown) |
+| `name`, `container` | the declaration's name; the type it belongs to, or null |
+| `signature` | the declaration as written, up to its body, on one line |
+| `doc` | the comment block right above it (`//` or `///`), or null |
+| `import` | the line an agent writes to use it, or null when none is needed |
+| `visibility` | `public`; private declarations are not emitted |
+| `lines` | first and last line, 1-based |
+
+Optional fields may be null: a ctags producer has no `doc` or `import`, and lookups still work.
+
+---
+
+## 5. `cxy ai check`: diagnostics for agents
+
+```
+src/meeting.cxy:124:14 E0412 no member `endsWith` on `strview`; did you mean `endswith`
+    if name.endsWith(".md") {
+            ^^^^^^^^
+src/docs.cxy:88:9 E0207 `range` is a keyword and cannot be a name; rename it (e.g. `span`)
+2 errors. `cxy ai explain E0412` for more.
+```
+
+- One block per error: location, code, a message that names the fix when the compiler knows it,
+  the source line and a caret. No colour, no notes repeated across errors.
+- **Cascades are cut.** After the first error in a function body, later errors in that body are
+  dropped unless they are independent; the count says how many were dropped.
+- **Never a C error.** A failure in the generated C is a compiler bug; if one happens, `check` maps
+  it back to the Cxy line it came from and says "internal: generated C failed here", once.
+- Exit code 0 when clean, 1 with errors; `--json` gives the same as records.
+
+---
+
+## 6. Traps to turn into diagnostics
+
+Each of these cost an agent (or us) at least one compile round in migent's sessions. Each should
+become a clear diagnostic with a code, an `explain` entry and a `guide` line.
+
+| Trap | Today | Should say |
+|---|---|---|
+| A C keyword as a name (`var long = …`) | the generated C fails: `'long type-name' is invalid` | mangle C keywords in codegen, so it just works |
+| A Cxy keyword as a name (`range`, `unsafe`, `from`, `delete`, `new`) | a parse error far from the cause | "`range` is a keyword and cannot be a name" |
+| A wrong-case member (`endsWith`, `startsWith`) | "no member" | "did you mean `endswith`" (nearest names from `members`) |
+| A view of a temporary (`f(x.s())` where `x` is a returned `String`; looping over a returned vector) | compiles; reads freed memory | a warning: "view outlives the temporary it points into; bind it to a `var` first" |
+| Assigning over the string a view points into (`a = String(view)` where `view` views `a`) | compiles; the value becomes garbage | a warning on the assignment |
+| `catch { continue }` | "catch block must yield a default value" | add: "use `catch discard`, or `yield` a value" |
+| `x == null` on an optional | depends on the type | a hint: "test an optional with `if x` / `!x`" |
+| `*p` on a `&String` parameter | a type error | "a `&T` parameter is used without `*`" |
+| Assigning through a `&i64` parameter (`*first = …`) | a type error | the rule, and "return a struct instead" |
+| `f"""…"""` | a lexer error | "multi-line f-strings are not supported; build the string with `<<`" |
+
+`docs/ai-guide.md` holds these as short rules with a wrong and a right example each, embedded in
+the binary for `cxy ai guide`.
+
+---
+
+## 7. How migent uses it
+
+- **Index:** migent runs `cxy ai scan` over the stdlib (`--builtins`), the kits and the project,
+  stores the records with any other language's, and gives coders `lookup`, `members`, `show` and
+  `note` over that index. Notes (what an agent learned about a symbol) are keyed by `key`.
+- **Live tools:** coders also get `outline`, `at`, `examples` and `check` directly, through
+  `cxy ai serve` kept warm per task.
+- **Guide:** the coder's system prompt carries `cxy ai guide` instead of a hand-kept TRAINING.md.
+- Recurring notes in migent are the input for new rows in §6.
+
+---
+
+## 8. Phases
+
+| Phase | Builds | Done when |
+|---|---|---|
+| **A1 scan** | `cxy ai` command group, `scan` with §4 records, `--builtins`, `--stdlib` | every stdlib module's names match stage0's `--dump-ast=JSON`; `strview.endswith` is emitted; a full stdlib scan takes seconds |
+| **A2 outline, members** | both commands, near-miss suggestions | `members strview --name endsWith` suggests `endswith`; inherited members marked |
+| **A3 check** | §5: compact output, cut cascades, codes on every diagnostic | the §6 examples each produce one block; output matches a golden file |
+| **A4 traps** | the §6 diagnostics and warnings, C keyword mangling, `explain`, `guide` | each §6 row has a test that compiles the wrong example and checks the message |
+| **A5 at, examples, refs** | the three lookups | answers on the stdlib and a kit in golden tests |
+| **A6 serve / mcp** | stdio server, warm engine | a second `members` call on the same session skips reparsing the stdlib |
+
+A1 unblocks migent's index; A3 and A4 cut compile rounds; A6 matters once agents make many calls.
+
+---
+
+## 9. Open questions
+
+1. **Which binary ships `cxy ai`** while projects still build with stage0? Recommendation: cxy-cxy's
+   binary (`cxyc ai …`, see design.md §11 Q1) with `--stdlib` pointing at the installed stdlib.
+2. **Where the record format lives.** Recommendation: here (§4) as v1, since cxy is the first
+   producer; other producers copy it.
+3. **Cxy doc comments.** Most stdlib comments are `//`, only 28 are `///`. Should `///` become the
+   doc comment convention (and the stdlib move to it), or does any comment block directly above a
+   declaration count? Recommendation: any block directly above, until the stdlib adopts `///`.
+4. **Codes.** Diagnostics have a `code` field; how many are filled today decides how much of A3 is
+   new work.

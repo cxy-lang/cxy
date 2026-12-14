@@ -1,0 +1,680 @@
+module ai_scan
+
+// `cxy ai scan` — extracts public declarations and members as format v1
+// JSON Lines symbol records (`docs/ai.md` §4) directly from the compiler engine.
+
+import { Vector } from "stdlib/vector.cxy"
+import { readAll } from "stdlib/os.cxy"
+import { absolute as pathAbsolute } from "stdlib/path.cxy"
+import { TextRange, LineIndex } from "../base/text.cxy"
+import { sha256Hex } from "../base/sha256.cxy"
+import { SyntaxKind, isTrivia } from "../syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
+import {
+    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl,
+    VarDecl, MacroDecl, ExceptionDecl
+} from "../syntax/ast.cxy"
+import { FileId, NO_FILE, joinPath } from "../engine/vfs.cxy"
+import { Durability } from "../engine/query.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { DefKind, ItemEntry, ItemTree, ItemSpans, DefSpan } from "../sema/items.cxy"
+import { fileExists, dirExists, expandGlob, getCwdString } from "../package/glob.cxy"
+
+pub struct AiSymbolRecord {
+    key: String = String("")
+    kind: String = String("")
+    name: String = String("")
+    container: String = String("")
+    signature: String = String("")
+    doc: String = String("")
+    importLine: String = String("")
+    visibility: String = String("public")
+    startLine: u32 = 1
+    endLine: u32 = 1
+}
+
+pub struct AiFileRecord {
+    language: String = String("cxy")
+    source: String = String("")
+    path: String = String("")
+    hash: String = String("")
+    symbols = Vector[AiSymbolRecord]()
+}
+
+// ====================================================================== JSON helpers
+
+pub func emitJsonStr(os: &OutputStream, s: strview): void {
+    var hex = "0123456789abcdef".s
+    os << '"'
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        var b = <u8>c
+        if c == '"' { os << "\\\"" }
+        else if c == '\\' { os << "\\\\" }
+        else if c == '\n' { os << "\\n" }
+        else if c == '\r' { os << "\\r" }
+        else if c == '\t' { os << "\\t" }
+        else if b < 0x20.u8 {
+            os << "\\u00" << hex.[<u64>(b >> 4.u8)] << hex.[<u64>(b & 0xF.u8)]
+        } else {
+            os << c
+        }
+        i += 1
+    }
+    os << '"'
+}
+
+func emitJsonStrOrNull(os: &OutputStream, s: strview): void {
+    if s.empty() { os << "null" }
+    else { emitJsonStr(os, s) }
+}
+
+pub func writeFileRecordJsonl(os: &OutputStream, rec: &const AiFileRecord): void {
+    os << "{\"t\":\"file\",\"v\":1,\"language\":"
+    emitJsonStr(os, rec.language.view())
+    os << ",\"source\":"
+    emitJsonStr(os, rec.source.view())
+    os << ",\"path\":"
+    emitJsonStr(os, rec.path.view())
+    os << ",\"hash\":"
+    emitJsonStr(os, rec.hash.view())
+    os << "}\n"
+
+    for (const sym, _: rec.symbols) {
+        os << "{\"t\":\"symbol\",\"key\":"
+        emitJsonStr(os, sym.key.view())
+        os << ",\"kind\":"
+        emitJsonStr(os, sym.kind.view())
+        os << ",\"name\":"
+        emitJsonStr(os, sym.name.view())
+        os << ",\"container\":"
+        emitJsonStrOrNull(os, sym.container.view())
+        os << ",\"signature\":"
+        emitJsonStr(os, sym.signature.view())
+        os << ",\"doc\":"
+        emitJsonStrOrNull(os, sym.doc.view())
+        os << ",\"import\":"
+        emitJsonStrOrNull(os, sym.importLine.view())
+        os << ",\"visibility\":"
+        emitJsonStr(os, sym.visibility.view())
+        os << ",\"lines\":[" << sym.startLine << "," << sym.endLine << "]}\n"
+    }
+}
+
+// ====================================================================== Doc & signature extraction
+
+pub func extractDocComment(src: strview, defStartByte: u32): String {
+    if defStartByte == 0 || <u64>defStartByte > src.size() { return String("") }
+    // Walk to start of the line containing defStartByte
+    var lineStart = <u64>defStartByte
+    while lineStart > 0 && src.[lineStart - 1] != '\n' {
+        lineStart -= 1
+    }
+    var lines = Vector[strview]()
+    var pos = lineStart
+    while pos > 0 {
+        var prevEnd = pos - 1 // '\n'
+        var prevStart = prevEnd
+        while prevStart > 0 && src.[prevStart - 1] != '\n' {
+            prevStart -= 1
+        }
+        var raw = src.substr(prevStart, <i64>(prevEnd - prevStart))
+        var trimmed = raw.trim()
+        if trimmed.size() >= 2 && trimmed.[0] == '/' && trimmed.[1] == '/' {
+            var body = trimmed.size() >= 3 && trimmed.[2] == '/'
+                ? trimmed.substr(3)
+                : trimmed.substr(2)
+            if body.size() > 0 && body.[0] == ' ' {
+                body = body.substr(1)
+            }
+            lines.push(body)
+            pos = prevStart
+            continue
+        }
+        break
+    }
+    if lines.empty() { return String("") }
+    var out = String("")
+    var k = lines.size()
+    while k > 0 {
+        k -= 1
+        if !out.empty() { out << "\n" }
+        out << lines.[<i32>k]
+    }
+    return &&out
+}
+
+func collapseSingleLine(raw: strview): String {
+    var out = String("")
+    var inStr = false
+    var strQuote: char = '\0'
+    var escaped = false
+    var pendingSpace = false
+    var i = 0.u64
+    while i < raw.size() {
+        var c = raw.[i]
+        if inStr {
+            out << c
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == strQuote {
+                inStr = false
+            }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            if pendingSpace && !out.empty() { out << ' ' }
+            pendingSpace = false
+            inStr = true
+            strQuote = c
+            out << c
+            i += 1
+            continue
+        }
+        // Skip inline // comments inside multi-line signatures
+        if c == '/' && i + 1 < raw.size() && raw.[i + 1] == '/' {
+            while i < raw.size() && raw.[i] != '\n' { i += 1 }
+            pendingSpace = true
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            pendingSpace = true
+        } else {
+            if pendingSpace && !out.empty() { out << ' ' }
+            pendingSpace = false
+            out << c
+        }
+        i += 1
+    }
+    return &&out
+}
+
+func trimTrailingHeaderDelims(s: strview, stripFatArrow: bool, stripAssign: bool): String {
+    var cur = s.trim()
+    while !cur.empty() {
+        var last = cur.[cur.size() - 1]
+        if last == '{' || last == ';' || last == ',' {
+            cur = cur.substr(0, <i64>(cur.size() - 1)).trim()
+            continue
+        }
+        if stripFatArrow && cur.size() >= 2 &&
+           cur.[cur.size() - 2] == '=' && cur.[cur.size() - 1] == '>' {
+            cur = cur.substr(0, <i64>(cur.size() - 2)).trim()
+            continue
+        }
+        if stripAssign && last == '=' &&
+           (cur.size() < 2 || cur.[cur.size() - 2] != '=') {
+            cur = cur.substr(0, <i64>(cur.size() - 1)).trim()
+            continue
+        }
+        break
+    }
+    return String(cur)
+}
+
+func firstNonTriviaStart(tree: SyntaxTree, nodeIdx: u32, fallback: u32): u32 {
+    if nodeIdx == NO_ELEMENT { return fallback }
+    var c = tree.firstChild(nodeIdx)
+    while c != NO_ELEMENT {
+        var sp = tree.span(c)
+        if sp.start < sp.end {
+            if tree.isToken(c) {
+                if !isTrivia(tree.kind(c)) { return sp.start }
+            } else {
+                var inner = firstNonTriviaStart(tree, c, NO_ELEMENT)
+                if inner != NO_ELEMENT { return inner }
+            }
+        }
+        c = tree.nextSibling(c)
+    }
+    return fallback
+}
+
+func lastNonTriviaEnd(tree: SyntaxTree, nodeIdx: u32, fallback: u32): u32 {
+    if nodeIdx == NO_ELEMENT { return fallback }
+    var last = NO_ELEMENT
+    var c = tree.firstChild(nodeIdx)
+    while c != NO_ELEMENT {
+        var sp = tree.span(c)
+        if sp.start < sp.end {
+            if tree.isToken(c) {
+                if !isTrivia(tree.kind(c)) { last = sp.end }
+            } else {
+                var inner = lastNonTriviaEnd(tree, c, NO_ELEMENT)
+                if inner != NO_ELEMENT { last = inner }
+            }
+        }
+        c = tree.nextSibling(c)
+    }
+    return last != NO_ELEMENT ? last : fallback
+}
+
+pub func extractSignature(
+    tree: SyntaxTree,
+    src: strview,
+    entry: &const ItemEntry,
+    dsp: &const DefSpan,
+    declStart: u32,
+    declEnd: u32
+): String {
+    if declStart >= declEnd || <u64>declEnd > src.size() {
+        return String("")
+    }
+    var sigStart = declStart
+    var sigEnd = declEnd
+    var stripFatArrow = false
+    var stripAssign = false
+    var astIdx = dsp.astIndex
+
+    if astIdx != NO_ELEMENT {
+        switch (entry.kind) {
+            case DefKind.Func => {
+                var fnOpt = FuncDecl.cast(tree, astIdx)
+                if fnOpt {
+                    var blk = (*fnOpt).bodyBlock()
+                    if blk {
+                        sigEnd = (*blk).span().start
+                    } else {
+                        var ex = (*fnOpt).bodyExpr()
+                        if ex {
+                            sigEnd = (*ex).span().start
+                            stripFatArrow = true
+                        }
+                    }
+                }
+            }
+            case DefKind.Struct => {
+                var sOpt = StructDecl.cast(tree, astIdx)
+                if sOpt && (*sOpt).members() {
+                    sigEnd = (*(*sOpt).members()).span().start
+                }
+            }
+            case DefKind.Class => {
+                var cOpt = ClassDecl.cast(tree, astIdx)
+                if cOpt && (*cOpt).members() {
+                    sigEnd = (*(*cOpt).members()).span().start
+                }
+            }
+            case DefKind.Interface => {
+                var iOpt = InterfaceDecl.cast(tree, astIdx)
+                if iOpt && (*iOpt).members() {
+                    sigEnd = (*(*iOpt).members()).span().start
+                }
+            }
+            case DefKind.Enum => {
+                var eOpt = EnumDecl.cast(tree, astIdx)
+                if eOpt && (*eOpt).members() {
+                    sigEnd = (*(*eOpt).members()).span().start
+                }
+            }
+            case DefKind.Exception => {
+                var exOpt = ExceptionDecl.cast(tree, astIdx)
+                if exOpt {
+                    var blk = (*exOpt).bodyBlock()
+                    if blk {
+                        sigEnd = (*blk).span().start
+                    } else {
+                        var ex = (*exOpt).bodyExpr()
+                        if ex {
+                            sigEnd = (*ex).span().start
+                            stripFatArrow = true
+                        }
+                    }
+                }
+            }
+            case DefKind.Macro => {
+                var mOpt = MacroDecl.cast(tree, astIdx)
+                if mOpt && (*mOpt).body() {
+                    sigEnd = (*(*mOpt).body()).span().start
+                    stripAssign = true
+                }
+            }
+            case DefKind.Var => {
+                var vOpt = VarDecl.cast(tree, astIdx)
+                if vOpt && (*vOpt).init() {
+                    var initSp = (*(*vOpt).init()).span()
+                    if (*vOpt).typeNode() && (initSp.end - initSp.start > 64) {
+                        sigEnd = initSp.start
+                        stripAssign = true
+                    }
+                }
+            }
+            ... => {}
+        }
+    }
+
+    if sigEnd < sigStart { sigEnd = declEnd }
+    var raw = src.substr(<u64>sigStart, <i64>(sigEnd - sigStart))
+    var flat = collapseSingleLine(raw)
+    return trimTrailingHeaderDelims(flat.view(), stripFatArrow, stripAssign)
+}
+
+func symbolKindName(tree: SyntaxTree, entry: &const ItemEntry, dsp: &const DefSpan, hasContainer: bool): strview {
+    switch (entry.kind) {
+        case DefKind.Struct => return "Struct".s
+        case DefKind.Class => return "Class".s
+        case DefKind.Exception => return "Class".s
+        case DefKind.Interface => return "Interface".s
+        case DefKind.Enum => return "Enum".s
+        case DefKind.EnumOption => return "EnumMember".s
+        case DefKind.Field => return "Field".s
+        case DefKind.Func => return hasContainer ? "Method".s : "Function".s
+        case DefKind.TypeAlias => return "TypeParameter".s
+        case DefKind.Macro => return "Macro".s
+        case DefKind.Define => return "Constant".s
+        case DefKind.Var => {
+            if dsp.astIndex != NO_ELEMENT {
+                var vOpt = VarDecl.cast(tree, dsp.astIndex)
+                if vOpt && (*vOpt).isConst() { return "Constant".s }
+            }
+            return "Variable".s
+        }
+        ... => return "Variable".s
+    }
+    return "Variable".s
+}
+
+// ====================================================================== File scanning
+
+func collectItemRecords(
+    db: CompilerDb,
+    tree: SyntaxTree,
+    src: strview,
+    lineIdx: &const LineIndex,
+    it: ItemTree,
+    spans: ItemSpans,
+    itemIdx: u32,
+    importPath: strview,
+    isBuiltins: bool,
+    container: strview,
+    topContainer: strview,
+    out: &Vector[AiSymbolRecord]
+): void {
+    var entry = &it.items.[<i32>itemIdx]
+    if entry.kind == DefKind.Test || entry.name == 0 {
+        return
+    }
+    if !entry.isPub || entry.isPrivate {
+        return
+    }
+    var nm = db.names.lookup(entry.name)
+    if nm.empty() { return }
+
+    var dspOpt = spans.getDef(entry.defId)
+    var dsp = dspOpt ? *dspOpt : DefSpan{}
+    var declStart = firstNonTriviaStart(tree, dsp.astIndex, dsp.fullSpan.start)
+    var declEnd = lastNonTriviaEnd(tree, dsp.astIndex, dsp.fullSpan.end)
+
+    var startLine = 1.u32
+    var endLine = 1.u32
+    if declStart < declEnd && <u64>declEnd <= src.size() {
+        startLine = lineIdx.lineCol(declStart).line + 1
+        endLine = lineIdx.lineCol(declEnd - 1).line + 1
+    } else if <u64>declStart <= src.size() {
+        startLine = lineIdx.lineCol(declStart).line + 1
+        endLine = startLine
+    }
+
+    var hasContainer = !container.empty()
+    var key = hasContainer
+        ? f"cxy:{importPath}#{container}.{nm}"
+        : f"cxy:{importPath}#{nm}"
+    var kindStr = symbolKindName(tree, entry, &dsp, hasContainer)
+    var sig = extractSignature(tree, src, entry, &dsp, declStart, declEnd)
+    var doc = extractDocComment(src, declStart)
+    var impTarget = hasContainer ? topContainer : nm
+    var impLine = String("")
+    if !isBuiltins {
+        impLine << "import { " << impTarget << " } from \"" << importPath << "\""
+    }
+
+    out.push(AiSymbolRecord{
+        key: &&key,
+        kind: String(kindStr),
+        name: String(nm),
+        container: String(container),
+        signature: &&sig,
+        doc: &&doc,
+        importLine: &&impLine,
+        visibility: String("public"),
+        startLine: startLine,
+        endLine: endLine
+    })
+
+    // Recurse into members (methods, fields, enum variants, nested types)
+    if !entry.members.empty() {
+        var nextContainer = hasContainer ? f"{container}.{nm}" : String(nm)
+        var nextTop = hasContainer ? String(topContainer) : String(nm)
+        for (const mIdx, _: entry.members) {
+            collectItemRecords(
+                db, tree, src, lineIdx, it, spans, mIdx,
+                importPath, isBuiltins, nextContainer.view(), nextTop.view(), out
+            )
+        }
+    }
+}
+
+pub func scanFileInDb(
+    db: CompilerDb,
+    file: FileId,
+    importPath: strview,
+    sourceName: strview,
+    isBuiltins: bool
+): !AiFileRecord {
+    var tree = db.parse(file)
+    var it = db.items(file)
+    var spans = db.itemSpans(file)
+    var src = tree.text()
+    var lineIdx = LineIndex(src)
+    var digest = sha256Hex(src)
+
+    var rec = AiFileRecord{
+        language: String("cxy"),
+        source: String(sourceName),
+        path: String(importPath),
+        hash: f"sha256:{digest.view()}"
+    }
+
+    for (const topIdx, _: it.topItems) {
+        collectItemRecords(
+            db, tree, src, &lineIdx, it, spans, topIdx,
+            importPath, isBuiltins, "".s, "".s, &rec.symbols
+        )
+    }
+    return &&rec
+}
+
+// ====================================================================== Path normalization & file discovery
+
+func stripDirPrefix(absPath: strview, dirPrefix: strview): strview? {
+    if dirPrefix.empty() { return null }
+    var normDir = dirPrefix
+    while normDir.size() > 1 && normDir.[normDir.size() - 1] == '/' {
+        normDir = normDir.substr(0, <i64>(normDir.size() - 1))
+    }
+    if absPath.size() > normDir.size() &&
+       absPath.startswith(normDir) &&
+       absPath.[normDir.size()] == '/' {
+        return absPath.substr(normDir.size() + 1)
+    }
+    return null
+}
+
+func isTestOnlyFilename(path: strview): bool {
+    return path.endswith(".spec.cxy".s) ||
+           path.endswith(".test.cxy".s) ||
+           path.endswith("/spec.cxy".s) ||
+           path == "spec.cxy".s
+}
+
+pub func computeImportPathAndSource(
+    absFile: strview,
+    stdlibDir: strview,
+    packagesDir: strview,
+    cwdDir: strview,
+    sourceOverride: strview
+): (String, String) {
+    var stdRel = stripDirPrefix(absFile, stdlibDir)
+    if stdRel {
+        var src = sourceOverride.empty() ? String("stdlib") : String(sourceOverride)
+        return (String(*stdRel), &&src)
+    }
+    var pkgRel = stripDirPrefix(absFile, packagesDir)
+    if pkgRel {
+        var src = sourceOverride.empty() ? String("package") : String(sourceOverride)
+        return (String(*pkgRel), &&src)
+    }
+    var cwdRel = stripDirPrefix(absFile, cwdDir)
+    if cwdRel {
+        var src = sourceOverride.empty() ? String("project") : String(sourceOverride)
+        return (String(*cwdRel), &&src)
+    }
+    var src = sourceOverride.empty() ? String("project") : String(sourceOverride)
+    return (String(absFile), &&src)
+}
+
+pub func collectScanFiles(inputs: &const Vector[String], out: &Vector[String]): void {
+    for (const raw, _: inputs) {
+        var p = raw.view()
+        if dirExists(p) {
+            var found = Vector[String]()
+            expandGlob(p, "**/*.cxy".s, &found)
+            for (const rel, _: found) {
+                if isTestOnlyFilename(rel.view()) { continue }
+                var joined = joinPath(p, rel.view())
+                var abs = pathAbsolute(joined) catch String(joined.view())
+                out.push(&&abs)
+            }
+        } else if fileExists(p) {
+            var abs = pathAbsolute(String(p)) catch String(p)
+            out.push(&&abs)
+        }
+    }
+}
+
+pub func runAiScan(
+    inputs: &const Vector[String],
+    includeBuiltins: bool,
+    sourceOverride: strview,
+    stdlibDir: strview,
+    packagesDir: strview,
+    os: &OutputStream
+): !i32 {
+    var db = CompilerDb()
+    var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
+    var absPkgs = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
+    var cwdDir = getCwdString()
+
+    if includeBuiltins {
+        var bFile = db.ensureBuiltinsFile()
+        var bSrc = sourceOverride.empty() ? "builtin".s : sourceOverride
+        var bRec = scanFileInDb(db, bFile, "builtin".s, bSrc, true)
+        writeFileRecordJsonl(os, &bRec)
+    }
+
+    var files = Vector[String]()
+    collectScanFiles(inputs, &files)
+
+    for (const fPath, _: files) {
+        var readOk = true
+        var text = readAll(fPath.str()) catch {
+            stderr << "cxy ai scan: failed to read '" << fPath << "'\n"
+            readOk = false
+            yield String("")
+        }
+        if !readOk { continue }
+        var fid = db.vfs.setFileText(db.rt, fPath.view(), &&text, Durability.Low)
+        var pair = computeImportPathAndSource(
+            fPath.view(), absStdlib.view(), absPkgs.view(), cwdDir.view(), sourceOverride
+        )
+        var rec = scanFileInDb(db, fid, pair.0.view(), pair.1.view(), false)
+        writeFileRecordJsonl(os, &rec)
+    }
+
+    return 0
+}
+
+// ====================================================================== tests
+
+test "scanFileInDb extracts builtins strview.endswith and docs" {
+    var db = CompilerDb()
+    var bFile = db.ensureBuiltinsFile()
+    var rec = scanFileInDb(db, bFile, "builtin".s, "builtin".s, true)
+    ok!(rec.path.view() == "builtin".s)
+    ok!(rec.hash.view().startswith("sha256:".s))
+    ok!(rec.hash.size() == 71) // "sha256:" (7) + 64 hex chars
+
+    var foundStrview = false
+    var foundEndswith = false
+    var foundPrintln = false
+    for (const s, _: rec.symbols) {
+        if s.key.view() == "cxy:builtin#strview".s && s.kind.view() == "Struct".s {
+            foundStrview = true
+            ok!(s.container.empty())
+            ok!(s.importLine.empty())
+        }
+        if s.key.view() == "cxy:builtin#strview.endswith".s && s.kind.view() == "Method".s {
+            foundEndswith = true
+            ok!(s.container.view() == "strview".s)
+            ok!(s.signature.view().contains("endswith(".s))
+            ok!(s.startLine > 0 && s.endLine >= s.startLine)
+        }
+        if s.key.view() == "cxy:builtin#println".s && s.kind.view() == "Function".s {
+            foundPrintln = true
+        }
+    }
+    ok!(foundStrview)
+    ok!(foundEndswith)
+    ok!(foundPrintln)
+}
+
+test "scanFileInDb extracts doc comments, visibility, const/var, and JSONL format" {
+    var db = CompilerDb()
+    var src = """module demo
+
+// Public point type.
+// Has two coordinates.
+pub struct Point {
+    x: i32 = 0
+    - _secret: i32 = 1
+
+    /// Computes Manhattan distance.
+    const func norm(): i32 {
+        return x
+    }
+}
+
+func privateHelper(): void {}
+
+pub const MAX_SIZE = 100
+pub var counter: i32 = 0
+"""
+    var fid = db.vfs.setFileText(db.rt, "demo.cxy".s, String(src), Durability.Low)
+    var rec = scanFileInDb(db, fid, "stdlib/demo.cxy".s, "stdlib".s, false)
+    ok!(rec.symbols.size() == 5) // Point, x, norm, MAX_SIZE, counter (privateHelper & _secret excluded!)
+
+    ok!(rec.symbols.[0].key.view() == "cxy:stdlib/demo.cxy#Point".s)
+    ok!(rec.symbols.[0].doc.view() == "Public point type.\nHas two coordinates.".s)
+    ok!(rec.symbols.[0].importLine.view() == "import { Point } from \"stdlib/demo.cxy\"".s)
+
+    ok!(rec.symbols.[1].key.view() == "cxy:stdlib/demo.cxy#Point.x".s)
+    ok!(rec.symbols.[1].kind.view() == "Field".s)
+
+    ok!(rec.symbols.[2].key.view() == "cxy:stdlib/demo.cxy#Point.norm".s)
+    ok!(rec.symbols.[2].kind.view() == "Method".s)
+    ok!(rec.symbols.[2].doc.view() == "Computes Manhattan distance.".s)
+    ok!(rec.symbols.[2].signature.view() == "const func norm(): i32".s)
+
+    ok!(rec.symbols.[3].kind.view() == "Constant".s)
+    ok!(rec.symbols.[4].kind.view() == "Variable".s)
+
+    var jsonl = String()
+    writeFileRecordJsonl(&jsonl, &rec)
+    ok!(jsonl.view().contains("\"t\":\"file\",\"v\":1".s))
+    ok!(jsonl.view().contains("\"key\":\"cxy:stdlib/demo.cxy#Point.norm\"".s))
+    ok!(jsonl.view().contains("\"visibility\":\"public\"".s))
+}
