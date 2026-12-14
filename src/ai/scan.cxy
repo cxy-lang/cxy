@@ -18,6 +18,9 @@ import { FileId, NO_FILE, joinPath } from "../engine/vfs.cxy"
 import { Durability } from "../engine/query.cxy"
 import { CompilerDb } from "../engine/db.cxy"
 import { DefKind, ItemEntry, ItemTree, ItemSpans, DefSpan } from "../sema/items.cxy"
+import { TypeId, NO_TYPE } from "../sema/types.cxy"
+import { ModuleSignatures } from "../sema/signatures.cxy"
+import { BodyResult } from "../sema/bodies.cxy"
 import { fileExists, dirExists, expandGlob, getCwdString } from "../package/glob.cxy"
 
 pub struct AiSymbolRecord {
@@ -26,6 +29,7 @@ pub struct AiSymbolRecord {
     name: String = String("")
     container: String = String("")
     signature: String = String("")
+    returns: String = String("")
     doc: String = String("")
     importLine: String = String("")
     visibility: String = String("public")
@@ -92,6 +96,8 @@ pub func writeFileRecordJsonl(os: &OutputStream, rec: &const AiFileRecord): void
         emitJsonStrOrNull(os, sym.container.view())
         os << ",\"signature\":"
         emitJsonStr(os, sym.signature.view())
+        os << ",\"returns\":"
+        emitJsonStrOrNull(os, sym.returns.view())
         os << ",\"doc\":"
         emitJsonStrOrNull(os, sym.doc.view())
         os << ",\"import\":"
@@ -353,7 +359,114 @@ pub func extractSignature(
     return trimTrailingHeaderDelims(flat.view(), stripFatArrow, stripAssign)
 }
 
-func symbolKindName(tree: SyntaxTree, entry: &const ItemEntry, dsp: &const DefSpan, hasContainer: bool): strview {
+func isAsciiIdentStart(c: char): bool =>
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+
+func isAsciiIdentCont(c: char): bool =>
+    isAsciiIdentStart(c) || (c >= '0' && c <= '9')
+
+// Replace standalone `This` identifier tokens with `replacement` (respecting strings).
+pub func resolveThisKeyword(s: strview, replacement: strview): String {
+    if replacement.empty() || s.size() < 4 { return String(s) }
+    var out = String("")
+    var inStr = false
+    var strQuote: char = '\0'
+    var escaped = false
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if inStr {
+            out << c
+            if escaped { escaped = false }
+            else if c == '\\' { escaped = true }
+            else if c == strQuote { inStr = false }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            inStr = true
+            strQuote = c
+            out << c
+            i += 1
+            continue
+        }
+        if c == 'T' && i + 4 <= s.size() &&
+           s.[i + 1] == 'h' && s.[i + 2] == 'i' && s.[i + 3] == 's' {
+            var prevOk = (i == 0) || !isAsciiIdentCont(s.[i - 1])
+            var nextOk = (i + 4 == s.size()) || !isAsciiIdentCont(s.[i + 4])
+            if prevOk && nextOk {
+                out << replacement
+                i += 4
+                continue
+            }
+        }
+        out << c
+        i += 1
+    }
+    return &&out
+}
+
+func resolveCallableReturn(
+    db: CompilerDb,
+    tree: SyntaxTree,
+    entry: &const ItemEntry,
+    dsp: &const DefSpan,
+    sigs: ModuleSignatures,
+    nm: strview,
+    container: strview
+): (String, bool) {
+    if entry.kind != DefKind.Func { return (String(""), false) }
+    if nm == "init".s || nm == "deinit".s { return (String(""), false) }
+
+    var hasExplicitRet = false
+    var syntaxRet = String("")
+    if dsp.astIndex != NO_ELEMENT {
+        var fnOpt = FuncDecl.cast(tree, dsp.astIndex)
+        if fnOpt && (*fnOpt).retType() {
+            hasExplicitRet = true
+            var rtRaw = (*(*fnOpt).retType()).text().trim()
+            if !rtRaw.empty() && rtRaw.[0] == ':' {
+                rtRaw = rtRaw.substr(1).trim()
+            }
+            var flat = collapseSingleLine(rtRaw)
+            syntaxRet = resolveThisKeyword(flat.view(), container)
+        }
+    }
+
+    var resolved = String("")
+    if sigs != null {
+        var fsOpt = sigs.getFunc(entry.defId)
+        if fsOpt {
+            var fs = *fsOpt
+            var retTy = fs.retType
+            if retTy == NO_TYPE || retTy == db.types.tAuto {
+                var brOpt: BodyResult? = db.body(entry.defId) catch null
+                if brOpt && (*brOpt).inferredRet != NO_TYPE &&
+                   (*brOpt).inferredRet != db.types.tAuto &&
+                   (*brOpt).inferredRet != db.types.tError {
+                    retTy = (*brOpt).inferredRet
+                }
+            }
+            if retTy != NO_TYPE && retTy != db.types.tAuto && retTy != db.types.tError {
+                var fmt = db.types.format(retTy, db.names, db.defs)
+                if !fmt.empty() && fmt.view() != "<error>".s && fmt.view() != "auto".s {
+                    var withThrows = (fs.isThrows && !fmt.view().startswith("!".s))
+                        ? f"!{fmt.view()}"
+                        : String(fmt.view())
+                    resolved = resolveThisKeyword(withThrows.view(), container)
+                }
+            }
+        }
+    }
+
+    // Fallback to written syntax return type if sema/body couldn't resolve (e.g. missing C header)
+    if resolved.empty() && !syntaxRet.empty() {
+        resolved = &&syntaxRet
+    }
+    return (&&resolved, !hasExplicitRet && !resolved.empty())
+}
+
+func symbolKindName(tree: SyntaxTree, entry: &const ItemEntry, dsp: &const DefSpan, nm: strview, hasContainer: bool): strview {
     switch (entry.kind) {
         case DefKind.Struct => return "Struct".s
         case DefKind.Class => return "Class".s
@@ -362,8 +475,13 @@ func symbolKindName(tree: SyntaxTree, entry: &const ItemEntry, dsp: &const DefSp
         case DefKind.Enum => return "Enum".s
         case DefKind.EnumOption => return "EnumMember".s
         case DefKind.Field => return "Field".s
-        case DefKind.Func => return hasContainer ? "Method".s : "Function".s
-        case DefKind.TypeAlias => return "TypeParameter".s
+        case DefKind.Func => {
+            if !nm.empty() && !isAsciiIdentStart(nm.[0]) {
+                return "Operator".s
+            }
+            return hasContainer ? "Method".s : "Function".s
+        }
+        case DefKind.TypeAlias => return "TypeAlias".s
         case DefKind.Macro => return "Macro".s
         case DefKind.Define => return "Constant".s
         case DefKind.Var => {
@@ -387,11 +505,13 @@ func collectItemRecords(
     lineIdx: &const LineIndex,
     it: ItemTree,
     spans: ItemSpans,
+    sigs: ModuleSignatures,
     itemIdx: u32,
     importPath: strview,
     isBuiltins: bool,
     container: strview,
     topContainer: strview,
+    parentIsInternal: bool,
     out: &Vector[AiSymbolRecord]
 ): void {
     var entry = &it.items.[<i32>itemIdx]
@@ -403,6 +523,18 @@ func collectItemRecords(
     }
     var nm = db.names.lookup(entry.name)
     if nm.empty() { return }
+
+    var hasContainer = !container.empty()
+    var isDunder = nm.size() >= 2 && nm.[0] == '_' && nm.[1] == '_'
+
+    // Phase 6.13: `_`-prefixed names (single underscore, both members and top-level
+    // helpers like `_W_INT`/`_WSTATUS`) are private and must not be emitted.
+    if nm.[0] == '_' && !isDunder {
+        return
+    }
+
+    var isInternal = parentIsInternal || isDunder
+    var visStr = isInternal ? "internal".s : "public".s
 
     var dspOpt = spans.getDef(entry.defId)
     var dsp = dspOpt ? *dspOpt : DefSpan{}
@@ -419,12 +551,17 @@ func collectItemRecords(
         endLine = startLine
     }
 
-    var hasContainer = !container.empty()
     var key = hasContainer
         ? f"cxy:{importPath}#{container}.{nm}"
         : f"cxy:{importPath}#{nm}"
-    var kindStr = symbolKindName(tree, entry, &dsp, hasContainer)
-    var sig = extractSignature(tree, src, entry, &dsp, declStart, declEnd)
+    var kindStr = symbolKindName(tree, entry, &dsp, nm, hasContainer)
+    var rawSig = extractSignature(tree, src, entry, &dsp, declStart, declEnd)
+    var sig = hasContainer ? resolveThisKeyword(rawSig.view(), container) : &&rawSig
+    var retPair = resolveCallableReturn(db, tree, entry, &dsp, sigs, nm, container)
+    var retStr = &&retPair.0
+    if retPair.1 && !retStr.empty() {
+        sig << ": " << retStr.view()
+    }
     var doc = extractDocComment(src, declStart)
     var impTarget = hasContainer ? topContainer : nm
     var impLine = String("")
@@ -438,9 +575,10 @@ func collectItemRecords(
         name: String(nm),
         container: String(container),
         signature: &&sig,
+        returns: &&retStr,
         doc: &&doc,
         importLine: &&impLine,
-        visibility: String("public"),
+        visibility: String(visStr),
         startLine: startLine,
         endLine: endLine
     })
@@ -451,8 +589,8 @@ func collectItemRecords(
         var nextTop = hasContainer ? String(topContainer) : String(nm)
         for (const mIdx, _: entry.members) {
             collectItemRecords(
-                db, tree, src, lineIdx, it, spans, mIdx,
-                importPath, isBuiltins, nextContainer.view(), nextTop.view(), out
+                db, tree, src, lineIdx, it, spans, sigs, mIdx,
+                importPath, isBuiltins, nextContainer.view(), nextTop.view(), isInternal, out
             )
         }
     }
@@ -468,6 +606,7 @@ pub func scanFileInDb(
     var tree = db.parse(file)
     var it = db.items(file)
     var spans = db.itemSpans(file)
+    var sigs: ModuleSignatures = db.signatures(file) catch (null as ModuleSignatures)
     var src = tree.text()
     var lineIdx = LineIndex(src)
     var digest = sha256Hex(src)
@@ -481,8 +620,8 @@ pub func scanFileInDb(
 
     for (const topIdx, _: it.topItems) {
         collectItemRecords(
-            db, tree, src, &lineIdx, it, spans, topIdx,
-            importPath, isBuiltins, "".s, "".s, &rec.symbols
+            db, tree, src, &lineIdx, it, spans, sigs, topIdx,
+            importPath, isBuiltins, "".s, "".s, false, &rec.symbols
         )
     }
     return &&rec
@@ -567,6 +706,8 @@ pub func runAiScan(
     var db = CompilerDb()
     var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
     var absPkgs = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
+    if !absStdlib.empty() { db.setStdlibDir(absStdlib.view()) }
+    if !absPkgs.empty() { db.setPackagesDir(absPkgs.view()) }
     var cwdDir = getCwdString()
 
     if includeBuiltins {
@@ -610,8 +751,15 @@ test "scanFileInDb extracts builtins strview.endswith and docs" {
 
     var foundStrview = false
     var foundEndswith = false
+    var foundEqOp = false
+    var foundSptrAlias = false
+    var foundInternal = false
+    var leakedUnderscore = false
     var foundPrintln = false
     for (const s, _: rec.symbols) {
+        if s.container.view() == "strview".s && s.name.view() == "_size".s {
+            leakedUnderscore = true
+        }
         if s.key.view() == "cxy:builtin#strview".s && s.kind.view() == "Struct".s {
             foundStrview = true
             ok!(s.container.empty())
@@ -620,15 +768,33 @@ test "scanFileInDb extracts builtins strview.endswith and docs" {
         if s.key.view() == "cxy:builtin#strview.endswith".s && s.kind.view() == "Method".s {
             foundEndswith = true
             ok!(s.container.view() == "strview".s)
-            ok!(s.signature.view().contains("endswith(".s))
+            ok!(s.returns.view() == "bool".s)
+            ok!(s.signature.view().contains("strview".s))
+            ok!(!s.signature.view().contains("This".s))
+            ok!(s.signature.view().endswith(": bool".s))
             ok!(s.startLine > 0 && s.endLine >= s.startLine)
+        }
+        if s.key.view() == "cxy:builtin#strview.==".s && s.kind.view() == "Operator".s {
+            foundEqOp = true
+            ok!(s.returns.view() == "bool".s)
+        }
+        if s.key.view() == "cxy:builtin#sptr".s && s.kind.view() == "TypeAlias".s {
+            foundSptrAlias = true
+        }
+        if s.name.view().startswith("__".s) {
+            ok!(s.visibility.view() == "internal".s)
+            foundInternal = true
         }
         if s.key.view() == "cxy:builtin#println".s && s.kind.view() == "Function".s {
             foundPrintln = true
         }
     }
+    ok!(!leakedUnderscore)
     ok!(foundStrview)
     ok!(foundEndswith)
+    ok!(foundEqOp)
+    ok!(foundSptrAlias)
+    ok!(foundInternal)
     ok!(foundPrintln)
 }
 

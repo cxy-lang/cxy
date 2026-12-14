@@ -88,10 +88,10 @@ JSON Lines on stdout. A `file` record, then that file's `symbol` records:
 ```json
 {"t":"file","v":1,"language":"cxy","source":"stdlib","path":"stdlib/path.cxy","hash":"sha256:…"}
 {"t":"symbol","key":"cxy:stdlib/path.cxy#ls","kind":"Function","name":"ls","container":null,
- "signature":"pub func ls(path: PathLike, …): …","doc":"…","import":"import { ls } from \"stdlib/path.cxy\"",
+ "signature":"pub func ls(path: PathLike, …): !void","returns":"!void","doc":"…","import":"import { ls } from \"stdlib/path.cxy\"",
  "visibility":"public","lines":[317,340]}
 {"t":"symbol","key":"cxy:builtin#strview.endswith","kind":"Method","name":"endswith","container":"strview",
- "signature":"const func endswith(suffix: This): bool","doc":null,"import":null,"visibility":"public","lines":[670,676]}
+ "signature":"const func endswith(suffix: strview): bool","returns":"bool","doc":null,"import":null,"visibility":"public","lines":[672,676]}
 ```
 
 | Field | Meaning |
@@ -102,12 +102,13 @@ JSON Lines on stdout. A `file` record, then that file's `symbol` records:
 | `path` | the path an import uses, or `builtin` |
 | `hash` | the file's content hash; an index skips unchanged files |
 | `key` | stable across scans: `<language>:<path>#<Container>.<name>`; overloads share it. Notes and enrichment hang off it. |
-| `kind` | an LSP SymbolKind name (`Module`, `Class`, `Struct`, `Interface`, `Enum`, `EnumMember`, `Function`, `Method`, `Field`, `Variable`, `Constant`, `TypeParameter`, …), plus `Macro` and `Section` (markdown) |
+| `kind` | an LSP SymbolKind name (`Module`, `Class`, `Struct`, `Interface`, `Enum`, `EnumMember`, `Function`, `Method`, `Field`, `Variable`, `Constant`, `TypeParameter`, …), plus `TypeAlias`, `Operator`, `Macro` and `Section` (markdown) |
 | `name`, `container` | the declaration's name; the type it belongs to, or null |
-| `signature` | the declaration as written, up to its body, on one line |
+| `signature` | the declaration as written, up to its body, on one line (with `This` resolved and inferred return types appended) |
+| `returns` | resolved return type for functions/methods/operators (with `This` resolved), or null |
 | `doc` | the comment block right above it (`//` or `///`), or null |
 | `import` | the line an agent writes to use it, or null when none is needed |
-| `visibility` | `public`; private declarations are not emitted |
+| `visibility` | `public`, or `internal` for `__`-prefixed compiler internals; private (`-` and `_member`) declarations are not emitted |
 | `lines` | first and last line, 1-based |
 
 Optional fields may be null: a ctags producer has no `doc` or `import`, and lookups still work.

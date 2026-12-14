@@ -1,0 +1,939 @@
+module ai_inspect
+
+// `cxy ai outline` and `cxy ai members` (`docs/ai.md` §3, Phase A2):
+// - `outline <file|module>`: compact public surface of a file/module (bounded by --max-lines)
+// - `members <Type> [--from file] [--name member]`: own + inherited members with near-miss suggestions
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { readAll } from "stdlib/os.cxy"
+import { absolute as pathAbsolute } from "stdlib/path.cxy"
+import { LineIndex } from "../base/text.cxy"
+import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
+import { StructDecl, ClassDecl } from "../syntax/ast.cxy"
+import { FileId, NO_FILE, joinPath } from "../engine/vfs.cxy"
+import { Durability } from "../engine/query.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { DefKind, ItemEntry, ItemTree, ItemSpans, DefSpan } from "../sema/items.cxy"
+import { fileExists, dirExists, expandGlob, getCwdString } from "../package/glob.cxy"
+import {
+    AiFileRecord, AiSymbolRecord, emitJsonStr,
+    scanFileInDb, computeImportPathAndSource, extractSignature, extractDocComment
+} from "./scan.cxy"
+
+// ====================================================================== Shared helpers
+
+func toLowerAscii(c: char): char => (c >= 'A' && c <= 'Z') ? <char>(<u8>c + 32.u8) : c
+
+func containsCI(haystack: strview, needle: strview): bool {
+    if needle.empty() { return true }
+    if needle.size() > haystack.size() { return false }
+    var limit = haystack.size() - needle.size()
+    var i = 0.u64
+    while i <= limit {
+        var matched = true
+        var j = 0.u64
+        while j < needle.size() {
+            if toLowerAscii(haystack.[i + j]) != toLowerAscii(needle.[j]) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched { return true }
+        i += 1
+    }
+    return false
+}
+
+func equalsCI(a: strview, b: strview): bool {
+    if a.size() != b.size() { return false }
+    var i = 0.u64
+    while i < a.size() {
+        if toLowerAscii(a.[i]) != toLowerAscii(b.[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Case-insensitive Levenshtein edit distance for near-miss member/type suggestions.
+pub func levenshteinCI(a: strview, b: strview): u32 {
+    var n = a.size()
+    var m = b.size()
+    if n == 0 { return <u32>m }
+    if m == 0 { return <u32>n }
+    if n > 128 || m > 128 { return 999.u32 }
+
+    var prev = Vector[u32]()
+    var cur = Vector[u32]()
+    var j = 0.u64
+    while j <= m {
+        prev.push(<u32>j)
+        cur.push(0.u32)
+        j += 1
+    }
+
+    var i = 0.u64
+    while i < n {
+        cur.[0] = <u32>(i + 1)
+        var ca = toLowerAscii(a.[i])
+        j = 0
+        while j < m {
+            var cost = ca == toLowerAscii(b.[j]) ? 0.u32 : 1.u32
+            var del = prev.[<i32>(j + 1)] + 1.u32
+            var ins = cur.[<i32>j] + 1.u32
+            var sub = prev.[<i32>j] + cost
+            var best = del < ins ? del : ins
+            if sub < best { best = sub }
+            cur.[<i32>(j + 1)] = best
+            j += 1
+        }
+        j = 0
+        while j <= m {
+            prev.[<i32>j] = cur.[<i32>j]
+            j += 1
+        }
+        i += 1
+    }
+    return prev.[<i32>m]
+}
+
+func firstLineOf(s: strview): strview {
+    var i = 0.u64
+    while i < s.size() {
+        if s.[i] == '\n' || s.[i] == '\r' {
+            return s.substr(0, <i64>i).trim()
+        }
+        i += 1
+    }
+    return s.trim()
+}
+
+pub struct ResolvedTarget {
+    isBuiltins: bool = false
+    absPath: String = String("")
+    importPath: String = String("")
+    source: String = String("")
+}
+
+// Resolve `<file|module>` to an actual file path or embedded builtins.
+// Supports: "builtin"/"builtins", direct file paths, "stdlib/path.cxy",
+// "stdlib/path", shorthand "path" (in stdlib), and "@pkg/..." (in packagesDir).
+pub func resolveAiTarget(
+    spec: strview,
+    stdlibDir: strview,
+    packagesDir: strview
+): ResolvedTarget? {
+    if spec == "builtin".s || spec == "builtins".s || spec == "__builtins.cxy".s {
+        return ResolvedTarget{
+            isBuiltins: true,
+            absPath: String("__builtins.cxy"),
+            importPath: String("builtin"),
+            source: String("builtin")
+        }
+    }
+
+    var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
+    var absPkgs = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
+    var cwdDir = getCwdString()
+
+    // 1. Direct existing file path
+    if fileExists(spec) {
+        var abs = pathAbsolute(String(spec)) catch String(spec)
+        var pair = computeImportPathAndSource(abs.view(), absStdlib.view(), absPkgs.view(), cwdDir.view(), "".s)
+        return ResolvedTarget{
+            isBuiltins: false,
+            absPath: &&abs,
+            importPath: &&pair.0,
+            source: &&pair.1
+        }
+    }
+
+    // 2. Under stdlibDir: `<spec>`, `<spec>.cxy`, `stdlib/<spec>`, `stdlib/<spec>.cxy`
+    if !absStdlib.empty() {
+        var cands = Vector[String]()
+        cands.push(joinPath(absStdlib.view(), spec))
+        if !spec.endswith(".cxy".s) {
+            var withExt = f"{spec}.cxy"
+            cands.push(joinPath(absStdlib.view(), withExt.view()))
+        }
+        if !spec.startswith("stdlib/".s) {
+            var stdSub = joinPath(absStdlib.view(), "stdlib".s)
+            cands.push(joinPath(stdSub.view(), spec))
+            if !spec.endswith(".cxy".s) {
+                var withExt2 = f"{spec}.cxy"
+                cands.push(joinPath(stdSub.view(), withExt2.view()))
+            }
+        }
+        for (const c, _: cands) {
+            if fileExists(c.view()) {
+                var abs = pathAbsolute(String(c.view())) catch String(c.view())
+                var pair = computeImportPathAndSource(abs.view(), absStdlib.view(), absPkgs.view(), cwdDir.view(), "".s)
+                return ResolvedTarget{
+                    isBuiltins: false,
+                    absPath: &&abs,
+                    importPath: &&pair.0,
+                    source: &&pair.1
+                }
+            }
+        }
+    }
+
+    // 3. Under packagesDir (`@pkg/sub.cxy` or `pkg/sub.cxy`)
+    if !absPkgs.empty() {
+        var relSpec = (!spec.empty() && spec.[0] == '@') ? spec.substr(1) : spec
+        var p1 = joinPath(absPkgs.view(), relSpec)
+        if fileExists(p1.view()) {
+            var abs = pathAbsolute(String(p1.view())) catch String(p1.view())
+            var pair = computeImportPathAndSource(abs.view(), absStdlib.view(), absPkgs.view(), cwdDir.view(), "".s)
+            return ResolvedTarget{
+                isBuiltins: false,
+                absPath: &&abs,
+                importPath: &&pair.0,
+                source: &&pair.1
+            }
+        }
+        if !relSpec.endswith(".cxy".s) {
+            var withExt = f"{relSpec}.cxy"
+            var p2 = joinPath(absPkgs.view(), withExt.view())
+            if fileExists(p2.view()) {
+                var abs = pathAbsolute(String(p2.view())) catch String(p2.view())
+                var pair = computeImportPathAndSource(abs.view(), absStdlib.view(), absPkgs.view(), cwdDir.view(), "".s)
+                return ResolvedTarget{
+                    isBuiltins: false,
+                    absPath: &&abs,
+                    importPath: &&pair.0,
+                    source: &&pair.1
+                }
+            }
+        }
+    }
+
+    return null
+}
+
+func loadFileInDb(db: CompilerDb, absPath: strview): FileId {
+    var existing = db.vfs.findPath(absPath)
+    if existing { return *existing }
+    var okRead = true
+    var pathOwned = String(absPath)
+    var text = readAll(pathOwned.str()) catch {
+        okRead = false
+        yield String("")
+    }
+    if !okRead { return NO_FILE }
+    return db.vfs.setFileText(db.rt, absPath, &&text, Durability.Low)
+}
+
+// ====================================================================== `cxy ai outline`
+
+pub func runAiOutline(
+    targetSpec: strview,
+    filter: strview,
+    maxLines: i64,
+    asJson: bool,
+    stdlibDir: strview,
+    packagesDir: strview,
+    os: &OutputStream
+): !i32 {
+    var tgtOpt = resolveAiTarget(targetSpec, stdlibDir, packagesDir)
+    if !tgtOpt {
+        stderr << "cxy ai outline: could not resolve '" << targetSpec << "'\n"
+        return 1
+    }
+    var tgt = &(*tgtOpt)
+
+    var db = CompilerDb()
+    if !stdlibDir.empty() { db.setStdlibDir(stdlibDir) }
+    if !packagesDir.empty() { db.setPackagesDir(packagesDir) }
+
+    var fid = tgt.isBuiltins ? db.ensureBuiltinsFile() : loadFileInDb(db, tgt.absPath.view())
+    if fid == NO_FILE {
+        stderr << "cxy ai outline: failed to read '" << tgt.absPath << "'\n"
+        return 1
+    }
+
+    var rec = scanFileInDb(db, fid, tgt.importPath.view(), tgt.source.view(), tgt.isBuiltins)
+
+    // Filter symbols (skip internal __* symbols, and apply optional --filter)
+    var matched = Vector[i32]()
+    if filter.empty() {
+        var i = 0.i32
+        while <u64>i < rec.symbols.size() {
+            if rec.symbols.[i].visibility.view() == "public".s {
+                matched.push(i)
+            }
+            i += 1
+        }
+    } else {
+        var matchingContainers = HashMap[String, bool]()
+        var i = 0.i32
+        while <u64>i < rec.symbols.size() {
+            var s = &rec.symbols.[i]
+            if s.visibility.view() != "public".s { i += 1; continue }
+            if containsCI(s.name.view(), filter) || containsCI(s.container.view(), filter) {
+                if !s.container.empty() {
+                    matchingContainers.[String(s.container.view())] = true
+                }
+            }
+            i += 1
+        }
+        i = 0
+        while <u64>i < rec.symbols.size() {
+            var s = &rec.symbols.[i]
+            if s.visibility.view() != "public".s { i += 1; continue }
+            var keep = containsCI(s.name.view(), filter) || containsCI(s.container.view(), filter)
+            if !keep && s.container.empty() && matchingContainers.contains(s.name) {
+                keep = true
+            }
+            if keep { matched.push(i) }
+            i += 1
+        }
+    }
+
+    var cap = maxLines > 0 ? <u64>maxLines : 60.u64
+    var totalSyms = matched.size()
+
+    if asJson {
+        os << "{\"v\":1,\"path\":"
+        emitJsonStr(os, rec.path.view())
+        os << ",\"source\":"
+        emitJsonStr(os, rec.source.view())
+        os << ",\"hash\":"
+        emitJsonStr(os, rec.hash.view())
+        os << ",\"total\":" << totalSyms
+        os << ",\"symbols\":[\n"
+        var idx = 0.u64
+        for (const si, _: matched) {
+            var s = &rec.symbols.[si]
+            if idx > 0 { os << ",\n" }
+            os << "  {\"key\":"; emitJsonStr(os, s.key.view())
+            os << ",\"kind\":"; emitJsonStr(os, s.kind.view())
+            os << ",\"name\":"; emitJsonStr(os, s.name.view())
+            os << ",\"container\":"
+            if s.container.empty() { os << "null" } else { emitJsonStr(os, s.container.view()) }
+            os << ",\"signature\":"; emitJsonStr(os, s.signature.view())
+            os << ",\"returns\":"
+            if s.returns.empty() { os << "null" } else { emitJsonStr(os, s.returns.view()) }
+            os << ",\"doc\":"
+            if s.doc.empty() { os << "null" } else { emitJsonStr(os, s.doc.view()) }
+            os << ",\"import\":"
+            if s.importLine.empty() { os << "null" } else { emitJsonStr(os, s.importLine.view()) }
+            os << ",\"lines\":[" << s.startLine << "," << s.endLine << "]}"
+            idx += 1
+        }
+        os << "\n]}\n"
+        return 0
+    }
+
+    // Plain-text bounded output
+    var emittedLines = 0.u64
+    if tgt.isBuiltins {
+        os << "builtin  (no import needed)\n"
+    } else {
+        os << rec.path.view() << "  (import { ... } from \"" << rec.path.view() << "\")\n"
+    }
+    emittedLines += 1
+
+    var shown = 0.u64
+    for (const si, _: matched) {
+        if emittedLines >= cap { break }
+        var s = &rec.symbols.[si]
+        if !s.container.empty() {
+            os << "  "
+        }
+        os << s.signature.view()
+        if !s.doc.empty() {
+            var fl = firstLineOf(s.doc.view())
+            if !fl.empty() {
+                os << "  // " << fl
+            }
+        }
+        os << "\n"
+        emittedLines += 1
+        shown += 1
+    }
+
+    if shown < totalSyms {
+        var remaining = totalSyms - shown
+        os << "... " << remaining << " more, narrow with --filter <name> or increase --max-lines\n"
+    }
+    return 0
+}
+
+// ====================================================================== `cxy ai members`
+
+pub struct AiMemberInfo {
+    name: String = String("")
+    kind: String = String("")
+    signature: String = String("")
+    returns: String = String("")
+    doc: String = String("")
+    inheritedFrom: String = String("")
+    startLine: u32 = 1
+    endLine: u32 = 1
+}
+
+pub struct AiTypeMembersResult {
+    found: bool = false
+    typeName: String = String("")
+    typeSignature: String = String("")
+    importPath: String = String("")
+    importLine: String = String("")
+    isBuiltins: bool = false
+    bases = Vector[String]()
+    members = Vector[AiMemberInfo]()
+}
+
+// Strip generic args (`HashMap[T, void]` -> `HashMap`) and module qualifiers (`os.Stat` -> `Stat`).
+func extractBaseTypeName(raw: strview): String {
+    var trimmed = raw.trim()
+    // Cut at '[' for generic arguments
+    var end = trimmed.size()
+    var i = 0.u64
+    while i < trimmed.size() {
+        if trimmed.[i] == '[' || trimmed.[i] == '<' || trimmed.[i] == ' ' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    var head = trimmed.substr(0, <i64>end).trim()
+    // Take segment after last '.' if qualified
+    var lastDot = -1.i64
+    i = 0
+    while i < head.size() {
+        if head.[i] == '.' { lastDot = <i64>i }
+        i += 1
+    }
+    if lastDot >= 0 && <u64>(lastDot + 1) < head.size() {
+        return String(head.substr(<u64>(lastDot + 1)))
+    }
+    return String(head)
+}
+
+func extractTypeBaseNames(tree: SyntaxTree, entry: &const ItemEntry, dsp: &const DefSpan, out: &Vector[String]): void {
+    if dsp.astIndex == NO_ELEMENT { return }
+    if entry.kind == DefKind.Class {
+        var cOpt = ClassDecl.cast(tree, dsp.astIndex)
+        if cOpt && (*cOpt).inheritance() {
+            var inh = *(*cOpt).inheritance()
+            if inh.base() {
+                var bn = extractBaseTypeName((*inh.base()).text())
+                if !bn.empty() { out.push(&&bn) }
+            }
+            var ifaces = inh.interfaces()
+            var k = 0.u64
+            while k < ifaces.size() {
+                var bn = extractBaseTypeName(ifaces.[<i32>k].text())
+                if !bn.empty() { out.push(&&bn) }
+                k += 1
+            }
+        }
+    } else if entry.kind == DefKind.Struct {
+        var sOpt = StructDecl.cast(tree, dsp.astIndex)
+        if sOpt && (*sOpt).inheritance() {
+            var inh = *(*sOpt).inheritance()
+            if inh.base() {
+                var bn = extractBaseTypeName((*inh.base()).text())
+                if !bn.empty() { out.push(&&bn) }
+            }
+            var ifaces = inh.interfaces()
+            var k = 0.u64
+            while k < ifaces.size() {
+                var bn = extractBaseTypeName(ifaces.[<i32>k].text())
+                if !bn.empty() { out.push(&&bn) }
+                k += 1
+            }
+        }
+    }
+}
+
+func isTypeDefKind(k: DefKind): bool =>
+    k == DefKind.Struct || k == DefKind.Class ||
+    k == DefKind.Interface || k == DefKind.Enum ||
+    k == DefKind.Exception
+
+func findTypeInFile(db: CompilerDb, file: FileId, typeName: strview): !u32? {
+    var it = db.items(file)
+    for (const topIdx, _: it.topItems) {
+        var e = &it.items.[<i32>topIdx]
+        if !isTypeDefKind(e.kind) || e.name == 0 { continue }
+        if !e.isPub || e.isPrivate { continue }
+        if db.names.lookup(e.name) == typeName {
+            return topIdx
+        }
+    }
+    return null
+}
+
+func resolveTypeFile(
+    db: CompilerDb,
+    typeName: strview,
+    fromFile: FileId,
+    stdlibDir: strview,
+    packagesDir: strview
+): !(FileId, u32, bool)? {
+    // 1. Check `fromFile` first if given
+    if fromFile != NO_FILE {
+        var idx = findTypeInFile(db, fromFile, typeName)
+        if idx {
+            var isB = fromFile == db.builtinsFile()
+            return (fromFile, *idx, isB)
+        }
+        // Check imports of `fromFile`
+        var it = db.items(fromFile)
+        for (const imp, _: it.imports) {
+            if imp.spec == 0 { continue }
+            var specStr = db.names.lookup(imp.spec)
+            if specStr.endswith(".h".s) { continue }
+            var tgtOpt = resolveAiTarget(specStr, stdlibDir, packagesDir)
+            if !tgtOpt {
+                // Relative import next to `fromFile`
+                var fromPath = db.vfs.pathOf(fromFile)
+                var lastSlash = -1.i64
+                var k = 0.u64
+                while k < fromPath.size() {
+                    if fromPath.[k] == '/' { lastSlash = <i64>k }
+                    k += 1
+                }
+                if lastSlash >= 0 {
+                    var dir = fromPath.substr(0, lastSlash)
+                    var rel = joinPath(dir, specStr)
+                    if fileExists(rel.view()) {
+                        var impFid = loadFileInDb(db, rel.view())
+                        if impFid != NO_FILE {
+                            var subIdx = findTypeInFile(db, impFid, typeName)
+                            if subIdx { return (impFid, *subIdx, false) }
+                        }
+                    }
+                }
+                continue
+            }
+            var tgt = &(*tgtOpt)
+            var impFid = tgt.isBuiltins ? db.ensureBuiltinsFile() : loadFileInDb(db, tgt.absPath.view())
+            if impFid != NO_FILE {
+                var subIdx = findTypeInFile(db, impFid, typeName)
+                if subIdx { return (impFid, *subIdx, tgt.isBuiltins) }
+            }
+        }
+    }
+
+    // 2. Check embedded builtins
+    var bFile = db.ensureBuiltinsFile()
+    var bIdx = findTypeInFile(db, bFile, typeName)
+    if bIdx {
+        return (bFile, *bIdx, true)
+    }
+
+    // 3. Search stdlib directory
+    if !stdlibDir.empty() {
+        var stdSub = joinPath(stdlibDir, "stdlib".s)
+        var searchRoot = dirExists(stdSub.view()) ? stdSub.view() : stdlibDir
+        var found = Vector[String]()
+        expandGlob(searchRoot, "**/*.cxy".s, &found)
+        for (const rel, _: found) {
+            var rv = rel.view()
+            if rv.endswith(".spec.cxy".s) || rv.endswith(".test.cxy".s) || rv.endswith("/spec.cxy".s) {
+                continue
+            }
+            var full = joinPath(searchRoot, rv)
+            var fid = loadFileInDb(db, full.view())
+            if fid == NO_FILE { continue }
+            var idx = findTypeInFile(db, fid, typeName)
+            if idx {
+                return (fid, *idx, false)
+            }
+        }
+    }
+
+    return null
+}
+
+func appendMembersForType(
+    db: CompilerDb,
+    file: FileId,
+    itemIdx: u32,
+    isBuiltins: bool,
+    inheritedLabel: strview,
+    stdlibDir: strview,
+    packagesDir: strview,
+    visitedTypes: &HashMap[String, bool],
+    seenOwnSigs: &HashMap[String, bool],
+    basesOut: &Vector[String],
+    out: &Vector[AiMemberInfo]
+): !void {
+    var it = db.items(file)
+    var entry = &it.items.[<i32>itemIdx]
+    var typeNm = db.names.lookup(entry.name)
+    var visitKey = String(typeNm)
+    if visitedTypes.contains(visitKey) { return }
+    visitedTypes.[String(typeNm)] = true
+
+    var tree = db.parse(file)
+    var spans = db.itemSpans(file)
+    var src = tree.text()
+    var rec = scanFileInDb(db, file, isBuiltins ? "builtin".s : db.vfs.pathOf(file), "".s, isBuiltins)
+
+    for (const s, _: rec.symbols) {
+        if s.container.view() != typeNm { continue }
+        if s.visibility.view() != "public".s { continue }
+        // Constructors and destructors are not inherited from base classes
+        if !inheritedLabel.empty() && (s.name.view() == "init".s || s.name.view() == "deinit".s) {
+            continue
+        }
+        var dedupKey = f"{s.name.view()}|{s.signature.view()}"
+        if !inheritedLabel.empty() && seenOwnSigs.contains(dedupKey) {
+            continue
+        }
+        if inheritedLabel.empty() {
+            seenOwnSigs.[String(dedupKey.view())] = true
+        }
+        out.push(AiMemberInfo{
+            name: String(s.name.view()),
+            kind: String(s.kind.view()),
+            signature: String(s.signature.view()),
+            returns: String(s.returns.view()),
+            doc: String(s.doc.view()),
+            inheritedFrom: String(inheritedLabel),
+            startLine: s.startLine,
+            endLine: s.endLine
+        })
+    }
+
+    // Walk base classes / interfaces
+    var dspOpt = spans.getDef(entry.defId)
+    var dsp = dspOpt ? *dspOpt : DefSpan{}
+    var directBases = Vector[String]()
+    extractTypeBaseNames(tree, entry, &dsp, &directBases)
+    for (const baseNm, _: directBases) {
+        if inheritedLabel.empty() {
+            basesOut.push(String(baseNm.view()))
+        }
+        var baseLoc = resolveTypeFile(db, baseNm.view(), file, stdlibDir, packagesDir)
+        if baseLoc {
+            appendMembersForType(
+                db, (*baseLoc).0, (*baseLoc).1, (*baseLoc).2,
+                baseNm.view(), stdlibDir, packagesDir,
+                visitedTypes, seenOwnSigs, basesOut, out
+            )
+        }
+    }
+}
+
+pub func queryTypeMembers(
+    db: CompilerDb,
+    typeName: strview,
+    fromSpec: strview,
+    stdlibDir: strview,
+    packagesDir: strview
+): !AiTypeMembersResult {
+    var res = AiTypeMembersResult{typeName: String(typeName)}
+    var fromFile = NO_FILE
+    if !fromSpec.empty() {
+        var tgtOpt = resolveAiTarget(fromSpec, stdlibDir, packagesDir)
+        if tgtOpt {
+            fromFile = (*tgtOpt).isBuiltins
+                ? db.ensureBuiltinsFile()
+                : loadFileInDb(db, (*tgtOpt).absPath.view())
+        }
+    }
+
+    var locOpt = resolveTypeFile(db, typeName, fromFile, stdlibDir, packagesDir)
+    if !locOpt {
+        return &&res
+    }
+    var file = (*locOpt).0
+    var itemIdx = (*locOpt).1
+    var isBuiltins = (*locOpt).2
+
+    var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
+    var absPkgs = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
+    var cwdDir = getCwdString()
+
+    var importPath = String("builtin")
+    if !isBuiltins {
+        var fp = db.vfs.pathOf(file)
+        var pair = computeImportPathAndSource(fp, absStdlib.view(), absPkgs.view(), cwdDir.view(), "".s)
+        importPath = &&pair.0
+    }
+
+    var tree = db.parse(file)
+    var it = db.items(file)
+    var spans = db.itemSpans(file)
+    var entry = &it.items.[<i32>itemIdx]
+    var dspOpt = spans.getDef(entry.defId)
+    var dsp = dspOpt ? *dspOpt : DefSpan{}
+    var typeSig = extractSignature(tree, tree.text(), entry, &dsp, dsp.fullSpan.start, dsp.fullSpan.end)
+
+    res.found = true
+    res.typeSignature = &&typeSig
+    res.importPath = String(importPath.view())
+    res.isBuiltins = isBuiltins
+    if !isBuiltins {
+        res.importLine << "import { " << typeName << " } from \"" << importPath.view() << "\""
+    }
+
+    var visited = HashMap[String, bool]()
+    var seenOwn = HashMap[String, bool]()
+    appendMembersForType(
+        db, file, itemIdx, isBuiltins, "".s, stdlibDir, packagesDir,
+        &visited, &seenOwn, &res.bases, &res.members
+    )
+    return &&res
+}
+
+struct RankedMember {
+    index: i32 = 0
+    score: u32 = 999
+}
+
+pub func rankNearMissMembers(members: &const Vector[AiMemberInfo], query: strview): Vector[i32] {
+    var ranked = Vector[RankedMember]()
+    var seenNames = HashMap[String, bool]()
+    var maxDist = query.size() <= 4 ? 2.u32 : 3.u32
+    var hasExactCI = false
+
+    var i = 0.i32
+    while <u64>i < members.size() {
+        var m = &members.[i]
+        if seenNames.contains(m.name) { i += 1; continue }
+        var score = 999.u32
+        if equalsCI(m.name.view(), query) {
+            score = 0
+            hasExactCI = true
+        } else {
+            var d = levenshteinCI(m.name.view(), query)
+            if d <= maxDist {
+                score = d * 2
+            } else if query.size() >= 3 && (containsCI(m.name.view(), query) || containsCI(query, m.name.view())) {
+                score = maxDist * 2 + 1
+            }
+        }
+        if score < 999 {
+            seenNames.[String(m.name.view())] = true
+            ranked.push(RankedMember{index: i, score: score})
+        }
+        i += 1
+    }
+
+    // Simple insertion sort by ascending score
+    var a = 1.u64
+    while a < ranked.size() {
+        var cur = @copy ranked.[<i32>a]
+        var b = <i64>a - 1
+        while b >= 0 && ranked.[<i32>b].score > cur.score {
+            ranked.[<i32>(b + 1)] = @copy ranked.[<i32>b]
+            b -= 1
+        }
+        ranked.[<i32>(b + 1)] = &&cur
+        a += 1
+    }
+
+    var out = Vector[i32]()
+    var k = 0.u64
+    while k < ranked.size() && k < 3 {
+        if hasExactCI && ranked.[<i32>k].score > 0 { break }
+        out.push(ranked.[<i32>k].index)
+        k += 1
+    }
+    return &&out
+}
+
+func emitMemberJson(os: &OutputStream, m: &const AiMemberInfo): void {
+    os << "{\"name\":"; emitJsonStr(os, m.name.view())
+    os << ",\"kind\":"; emitJsonStr(os, m.kind.view())
+    os << ",\"signature\":"; emitJsonStr(os, m.signature.view())
+    os << ",\"returns\":"
+    if m.returns.empty() { os << "null" } else { emitJsonStr(os, m.returns.view()) }
+    os << ",\"doc\":"
+    if m.doc.empty() { os << "null" } else { emitJsonStr(os, m.doc.view()) }
+    os << ",\"inherited_from\":"
+    if m.inheritedFrom.empty() { os << "null" } else { emitJsonStr(os, m.inheritedFrom.view()) }
+    os << ",\"lines\":[" << m.startLine << "," << m.endLine << "]}"
+}
+
+pub func runAiMembers(
+    typeName: strview,
+    fromSpec: strview,
+    memberName: strview,
+    maxLines: i64,
+    asJson: bool,
+    stdlibDir: strview,
+    packagesDir: strview,
+    os: &OutputStream
+): !i32 {
+    var db = CompilerDb()
+    if !stdlibDir.empty() { db.setStdlibDir(stdlibDir) }
+    if !packagesDir.empty() { db.setPackagesDir(packagesDir) }
+
+    var res = queryTypeMembers(db, typeName, fromSpec, stdlibDir, packagesDir)
+    if !res.found {
+        if asJson {
+            os << "{\"v\":1,\"found\":false,\"type\":"; emitJsonStr(os, typeName)
+            os << ",\"error\":\"type not found\"}\n"
+        } else {
+            stderr << "no type '" << typeName << "' found"
+            if !fromSpec.empty() { stderr << " in '" << fromSpec << "'" }
+            stderr << "\n"
+        }
+        return 1
+    }
+
+    // Specific member query (`--name <member>`)
+    if !memberName.empty() {
+        var exact = Vector[i32]()
+        var i = 0.i32
+        while <u64>i < res.members.size() {
+            if res.members.[i].name.view() == memberName {
+                exact.push(i)
+            }
+            i += 1
+        }
+        if !exact.empty() {
+            if asJson {
+                os << "{\"v\":1,\"found\":true,\"type\":"; emitJsonStr(os, res.typeName.view())
+                os << ",\"path\":"; emitJsonStr(os, res.importPath.view())
+                os << ",\"matches\":["
+                var k = 0.u64
+                for (const mi, _: exact) {
+                    if k > 0 { os << "," }
+                    emitMemberJson(os, &res.members.[mi])
+                    k += 1
+                }
+                os << "]}\n"
+            } else {
+                for (const mi, _: exact) {
+                    var m = &res.members.[mi]
+                    os << m.signature.view()
+                    if !m.inheritedFrom.empty() { os << "  [from " << m.inheritedFrom.view() << "]" }
+                    if !m.doc.empty() {
+                        var fl = firstLineOf(m.doc.view())
+                        if !fl.empty() { os << "  // " << fl }
+                    }
+                    os << "\n"
+                }
+            }
+            return 0
+        }
+
+        // Near-miss "did you mean"
+        var suggs = rankNearMissMembers(&res.members, memberName)
+        if asJson {
+            os << "{\"v\":1,\"found\":false,\"type\":"; emitJsonStr(os, res.typeName.view())
+            os << ",\"query\":"; emitJsonStr(os, memberName)
+            os << ",\"suggestions\":["
+            var k = 0.u64
+            for (const si, _: suggs) {
+                if k > 0 { os << "," }
+                emitMemberJson(os, &res.members.[si])
+                k += 1
+            }
+            os << "]}\n"
+        } else {
+            os << "no member " << memberName << " on " << res.typeName.view()
+            if !suggs.empty() {
+                os << "; did you mean "
+                var k = 0.u64
+                for (const si, _: suggs) {
+                    if k > 0 { os << ", " }
+                    os << res.members.[si].signature.view()
+                    k += 1
+                }
+            }
+            os << "\n"
+        }
+        return 1
+    }
+
+    // Full member listing
+    if asJson {
+        os << "{\"v\":1,\"found\":true,\"type\":"; emitJsonStr(os, res.typeName.view())
+        os << ",\"signature\":"; emitJsonStr(os, res.typeSignature.view())
+        os << ",\"path\":"; emitJsonStr(os, res.importPath.view())
+        os << ",\"import\":"
+        if res.importLine.empty() { os << "null" } else { emitJsonStr(os, res.importLine.view()) }
+        os << ",\"bases\":["
+        var bi = 0.u64
+        for (const b, _: res.bases) {
+            if bi > 0 { os << "," }
+            emitJsonStr(os, b.view())
+            bi += 1
+        }
+        os << "],\"total\":" << res.members.size() << ",\"members\":[\n"
+        var mi = 0.u64
+        for (const m, _: res.members) {
+            if mi > 0 { os << ",\n" }
+            os << "  "
+            emitMemberJson(os, &m)
+            mi += 1
+        }
+        os << "\n]}\n"
+        return 0
+    }
+
+    var cap = maxLines > 0 ? <u64>maxLines : 60.u64
+    var emitted = 0.u64
+    if res.isBuiltins {
+        os << res.typeName.view() << "  (builtin, no import)\n"
+    } else {
+        os << res.typeSignature.view() << "  (" << res.importLine.view() << ")\n"
+    }
+    emitted += 1
+
+    var shown = 0.u64
+    for (const m, _: res.members) {
+        if emitted >= cap { break }
+        os << "  " << m.signature.view()
+        if !m.inheritedFrom.empty() {
+            os << "  [from " << m.inheritedFrom.view() << "]"
+        }
+        if !m.doc.empty() {
+            var fl = firstLineOf(m.doc.view())
+            if !fl.empty() { os << "  // " << fl }
+        }
+        os << "\n"
+        emitted += 1
+        shown += 1
+    }
+    if shown < res.members.size() {
+        os << "... " << (res.members.size() - shown)
+           << " more, narrow with --name <member> or increase --max-lines\n"
+    }
+    return 0
+}
+
+// ====================================================================== tests
+
+test "levenshteinCI and members strview --name endsWith suggests endswith" {
+    ok!(levenshteinCI("endsWith".s, "endswith".s) == 0)
+    ok!(levenshteinCI("strt".s, "start".s) == 1)
+
+    var out = String()
+    var rc = runAiMembers("strview".s, "".s, "endsWith".s, 60, false, "".s, "".s, &out)
+    ok!(rc == 1)
+    ok!(out.view().contains("no member endsWith on strview; did you mean".s))
+    ok!(out.view().contains("endswith(".s))
+}
+
+test "members String includes inherited OutputStream methods marked [from OutputStream]" {
+    var out = String()
+    var rc = runAiMembers("String".s, "".s, "".s, 200, false, "".s, "".s, &out)
+    ok!(rc == 0)
+    ok!(out.view().contains("String  (builtin, no import)".s))
+    ok!(out.view().contains("endswith(".s))
+    ok!(out.view().contains("[from OutputStream]".s))
+}
+
+test "outline builtin respects --max-lines and --filter" {
+    var out1 = String()
+    var rc1 = runAiOutline("builtin".s, "".s, 10, false, "".s, "".s, &out1)
+    ok!(rc1 == 0)
+    ok!(out1.view().contains("builtin  (no import needed)".s))
+    ok!(out1.view().contains("more, narrow with --filter".s))
+
+    var out2 = String()
+    var rc2 = runAiOutline("builtin".s, "endswith".s, 60, false, "".s, "".s, &out2)
+    ok!(rc2 == 0)
+    ok!(out2.view().contains("endswith(".s))
+}
