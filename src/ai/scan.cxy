@@ -4,6 +4,7 @@ module ai_scan
 // JSON Lines symbol records (`docs/ai.md` §4) directly from the compiler engine.
 
 import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
 import { readAll } from "stdlib/os.cxy"
 import { absolute as pathAbsolute } from "stdlib/path.cxy"
 import { TextRange, LineIndex } from "../base/text.cxy"
@@ -12,12 +13,15 @@ import { SyntaxKind, isTrivia } from "../syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
 import {
     FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl,
-    VarDecl, MacroDecl, ExceptionDecl
+    VarDecl, MacroDecl, ExceptionDecl, ReturnStmt
 } from "../syntax/ast.cxy"
 import { FileId, NO_FILE, joinPath } from "../engine/vfs.cxy"
 import { Durability } from "../engine/query.cxy"
 import { CompilerDb } from "../engine/db.cxy"
-import { DefKind, ItemEntry, ItemTree, ItemSpans, DefSpan } from "../sema/items.cxy"
+import {
+    DefKind, DefTable, ItemEntry, ItemTree, ItemSpans, DefSpan,
+    extractItemsAllBranches
+} from "../sema/items.cxy"
 import { TypeId, NO_TYPE } from "../sema/types.cxy"
 import { ModuleSignatures } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
@@ -265,7 +269,8 @@ pub func extractSignature(
     entry: &const ItemEntry,
     dsp: &const DefSpan,
     declStart: u32,
-    declEnd: u32
+    declEnd: u32,
+    overrideName: strview = "".s
 ): String {
     if declStart >= declEnd || <u64>declEnd > src.size() {
         return String("")
@@ -354,6 +359,17 @@ pub func extractSignature(
     }
 
     if sigEnd < sigStart { sigEnd = declEnd }
+    if !overrideName.empty() &&
+       dsp.nameSpan.start >= sigStart &&
+       dsp.nameSpan.end <= sigEnd &&
+       dsp.nameSpan.start < dsp.nameSpan.end {
+        var replaced = String("")
+        replaced << src.substr(<u64>sigStart, <i64>(dsp.nameSpan.start - sigStart))
+        replaced << overrideName
+        replaced << src.substr(<u64>dsp.nameSpan.end, <i64>(sigEnd - dsp.nameSpan.end))
+        var flat = collapseSingleLine(replaced.view())
+        return trimTrailingHeaderDelims(flat.view(), stripFatArrow, stripAssign)
+    }
     var raw = src.substr(<u64>sigStart, <i64>(sigEnd - sigStart))
     var flat = collapseSingleLine(raw)
     return trimTrailingHeaderDelims(flat.view(), stripFatArrow, stripAssign)
@@ -404,6 +420,31 @@ pub func resolveThisKeyword(s: strview, replacement: strview): String {
         i += 1
     }
     return &&out
+}
+
+func scanReturnHints(tree: SyntaxTree, nodeIdx: u32): u8 {
+    var k = tree.kind(nodeIdx)
+    if k == SyntaxKind.FuncDecl || k == SyntaxKind.ClosureExpr { return 0 }
+    if k == SyntaxKind.ReturnStmt {
+        var rsOpt = ReturnStmt.cast(tree, nodeIdx)
+        if rsOpt && (*rsOpt).expr() {
+            var exTxt = (*(*rsOpt).expr()).text().trim()
+            if exTxt == "true".s || exTxt == "false".s {
+                return 1
+            }
+            return 2
+        }
+        return 0
+    }
+    var mask: u8 = 0
+    var c = tree.firstChild(nodeIdx)
+    while c != NO_ELEMENT {
+        if !tree.isToken(c) {
+            mask = mask | scanReturnHints(tree, c)
+        }
+        c = tree.nextSibling(c)
+    }
+    return mask
 }
 
 func resolveCallableReturn(
@@ -463,6 +504,18 @@ func resolveCallableReturn(
     if resolved.empty() && !syntaxRet.empty() {
         resolved = &&syntaxRet
     }
+    // Lightweight fallback for inactive `#if` branches where sema signatures were not computed
+    if resolved.empty() && !hasExplicitRet && dsp.astIndex != NO_ELEMENT {
+        var fnOpt = FuncDecl.cast(tree, dsp.astIndex)
+        if fnOpt && (*fnOpt).bodyBlock() {
+            var mask = scanReturnHints(tree, (*(*fnOpt).bodyBlock()).rawIndex())
+            if mask == 0 {
+                resolved = String("void")
+            } else if mask == 1 {
+                resolved = String("bool")
+            }
+        }
+    }
     return (&&resolved, !hasExplicitRet && !resolved.empty())
 }
 
@@ -518,10 +571,12 @@ func collectItemRecords(
     if entry.kind == DefKind.Test || entry.name == 0 {
         return
     }
-    if !entry.isPub || entry.isPrivate {
+    var isOverride = entry.isBuiltinOverride && entry.aliasName != 0
+    if (!entry.isPub && !isOverride) || entry.isPrivate {
         return
     }
-    var nm = db.names.lookup(entry.name)
+    var rawNm = db.names.lookup(entry.name)
+    var nm = isOverride ? db.names.lookup(entry.aliasName) : rawNm
     if nm.empty() { return }
 
     var hasContainer = !container.empty()
@@ -555,9 +610,10 @@ func collectItemRecords(
         ? f"cxy:{importPath}#{container}.{nm}"
         : f"cxy:{importPath}#{nm}"
     var kindStr = symbolKindName(tree, entry, &dsp, nm, hasContainer)
-    var rawSig = extractSignature(tree, src, entry, &dsp, declStart, declEnd)
+    var overrideSigName = (isOverride && rawNm != nm) ? nm : "".s
+    var rawSig = extractSignature(tree, src, entry, &dsp, declStart, declEnd, overrideSigName)
     var sig = hasContainer ? resolveThisKeyword(rawSig.view(), container) : &&rawSig
-    var retPair = resolveCallableReturn(db, tree, entry, &dsp, sigs, nm, container)
+    var retPair = resolveCallableReturn(db, tree, entry, &dsp, sigs, rawNm, container)
     var retStr = &&retPair.0
     if retPair.1 && !retStr.empty() {
         sig << ": " << retStr.view()
@@ -566,7 +622,11 @@ func collectItemRecords(
     var impTarget = hasContainer ? topContainer : nm
     var impLine = String("")
     if !isBuiltins {
-        impLine << "import { " << impTarget << " } from \"" << importPath << "\""
+        if isOverride && !hasContainer {
+            impLine << "import \"" << importPath << "\""
+        } else {
+            impLine << "import { " << impTarget << " } from \"" << importPath << "\""
+        }
     }
 
     out.push(AiSymbolRecord{
@@ -618,11 +678,45 @@ pub func scanFileInDb(
         hash: f"sha256:{digest.view()}"
     }
 
+    var seenTopNames = HashMap[String, bool]()
     for (const topIdx, _: it.topItems) {
+        var beforeCount = rec.symbols.size()
         collectItemRecords(
             db, tree, src, &lineIdx, it, spans, sigs, topIdx,
             importPath, isBuiltins, "".s, "".s, false, &rec.symbols
         )
+        if rec.symbols.size() > beforeCount {
+            var topSym = &rec.symbols.[<i32>beforeCount]
+            seenTopNames.[String(topSym.name.view())] = true
+        }
+    }
+
+    // Second pass: capture public declarations gated behind inactive `#if`
+    // feature flags (e.g. `Mutex` under `__CXY_THREADS_ENABLED__`, `ok!`/`TestFailed`
+    // under `__CXY_TEST__`) without duplicating platform-specific alternatives
+    // already emitted from the active branch.
+    var tempDefs = DefTable()
+    var allPair = extractItemsAllBranches(file, tree, db.names, tempDefs)
+    var allIt = allPair.0
+    var allSpans = allPair.1
+    var noSigs = null as ModuleSignatures
+    for (const topIdx, _: allIt.topItems) {
+        var entry = &allIt.items.[<i32>topIdx]
+        if entry.kind == DefKind.Test || entry.name == 0 { continue }
+        var isOverride = entry.isBuiltinOverride && entry.aliasName != 0
+        if (!entry.isPub && !isOverride) || entry.isPrivate { continue }
+        var nm = isOverride ? db.names.lookup(entry.aliasName) : db.names.lookup(entry.name)
+        if nm.empty() { continue }
+        var nmKey = String(nm)
+        if seenTopNames.contains(nmKey) { continue }
+        var beforeCount = rec.symbols.size()
+        collectItemRecords(
+            db, tree, src, &lineIdx, allIt, allSpans, noSigs, topIdx,
+            importPath, isBuiltins, "".s, "".s, false, &rec.symbols
+        )
+        if rec.symbols.size() > beforeCount {
+            seenTopNames.[String(nm)] = true
+        }
     }
     return &&rec
 }
@@ -843,4 +937,62 @@ pub var counter: i32 = 0
     ok!(jsonl.view().contains("\"t\":\"file\",\"v\":1".s))
     ok!(jsonl.view().contains("\"key\":\"cxy:stdlib/demo.cxy#Point.norm\"".s))
     ok!(jsonl.view().contains("\"visibility\":\"public\"".s))
+}
+
+test "scanFileInDb emits @__override_builtin functions and inactive #if declarations" {
+    var db = CompilerDb()
+    var src = """module coro_mini
+
+/// Suspends coroutine for ms milliseconds.
+@[inline, __override_builtin("sleepAsync")]
+func __sleep(ms: i64): void {}
+
+@[inline, __override_builtin("__internalHook")]
+func __hook(): void {}
+
+#if (defined NEVER_DEFINED_FEATURE_FLAG) {
+    /// Thread-safe mutex.
+    pub class GuardedMutex {
+        /// Acquires lock.
+        func lock() {}
+        /// Tries to acquire lock.
+        func tryLock() {
+            return true
+        }
+    }
+}
+"""
+    var fid = db.vfs.setFileText(db.rt, "coro_mini.cxy".s, String(src), Durability.Low)
+    var rec = scanFileInDb(db, fid, "stdlib/coro_mini.cxy".s, "stdlib".s, false)
+
+    var foundSleep = false
+    var foundInternalHook = false
+    var foundMutex = false
+    var foundTryLock = false
+    for (const s, _: rec.symbols) {
+        if s.key.view() == "cxy:stdlib/coro_mini.cxy#sleepAsync".s {
+            foundSleep = true
+            ok!(s.visibility.view() == "public".s)
+            ok!(s.signature.view().contains("func sleepAsync(ms: i64): void".s))
+            ok!(s.importLine.view() == "import \"stdlib/coro_mini.cxy\"".s)
+            ok!(s.doc.view() == "Suspends coroutine for ms milliseconds.".s)
+        }
+        if s.key.view() == "cxy:stdlib/coro_mini.cxy#__internalHook".s {
+            foundInternalHook = true
+            ok!(s.visibility.view() == "internal".s)
+        }
+        if s.key.view() == "cxy:stdlib/coro_mini.cxy#GuardedMutex".s {
+            foundMutex = true
+            ok!(s.kind.view() == "Class".s)
+            ok!(s.importLine.view() == "import { GuardedMutex } from \"stdlib/coro_mini.cxy\"".s)
+        }
+        if s.key.view() == "cxy:stdlib/coro_mini.cxy#GuardedMutex.tryLock".s {
+            foundTryLock = true
+            ok!(s.returns.view() == "bool".s)
+        }
+    }
+    ok!(foundSleep)
+    ok!(foundInternalHook)
+    ok!(foundMutex)
+    ok!(foundTryLock)
 }

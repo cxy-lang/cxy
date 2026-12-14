@@ -14,7 +14,10 @@ import { StructDecl, ClassDecl } from "../syntax/ast.cxy"
 import { FileId, NO_FILE, joinPath } from "../engine/vfs.cxy"
 import { Durability } from "../engine/query.cxy"
 import { CompilerDb } from "../engine/db.cxy"
-import { DefKind, ItemEntry, ItemTree, ItemSpans, DefSpan } from "../sema/items.cxy"
+import {
+    DefKind, DefTable, ItemEntry, ItemTree, ItemSpans, DefSpan,
+    extractItemsAllBranches
+} from "../sema/items.cxy"
 import { fileExists, dirExists, expandGlob, getCwdString } from "../package/glob.cxy"
 import {
     AiFileRecord, AiSymbolRecord, emitJsonStr,
@@ -454,17 +457,37 @@ func isTypeDefKind(k: DefKind): bool =>
     k == DefKind.Interface || k == DefKind.Enum ||
     k == DefKind.Exception
 
-func findTypeInFile(db: CompilerDb, file: FileId, typeName: strview): !u32? {
+func loadTypeItemInFile(db: CompilerDb, file: FileId, typeName: strview): !(ItemTree, ItemSpans, u32)? {
     var it = db.items(file)
     for (const topIdx, _: it.topItems) {
         var e = &it.items.[<i32>topIdx]
         if !isTypeDefKind(e.kind) || e.name == 0 { continue }
         if !e.isPub || e.isPrivate { continue }
         if db.names.lookup(e.name) == typeName {
-            return topIdx
+            var sp = db.itemSpans(file)
+            return (it, sp, topIdx)
+        }
+    }
+    // Fall back to inactive `#if` branches (e.g. `Mutex` under `__CXY_THREADS_ENABLED__`)
+    var tree = db.parse(file)
+    var tempDefs = DefTable()
+    var allPair = extractItemsAllBranches(file, tree, db.names, tempDefs)
+    var allIt = allPair.0
+    var allSpans = allPair.1
+    for (const topIdx, _: allIt.topItems) {
+        var e = &allIt.items.[<i32>topIdx]
+        if !isTypeDefKind(e.kind) || e.name == 0 { continue }
+        if !e.isPub || e.isPrivate { continue }
+        if db.names.lookup(e.name) == typeName {
+            return (allIt, allSpans, topIdx)
         }
     }
     return null
+}
+
+func findTypeInFile(db: CompilerDb, file: FileId, typeName: strview): !bool {
+    var found = loadTypeItemInFile(db, file, typeName)
+    return !!found
 }
 
 func resolveTypeFile(
@@ -473,13 +496,12 @@ func resolveTypeFile(
     fromFile: FileId,
     stdlibDir: strview,
     packagesDir: strview
-): !(FileId, u32, bool)? {
+): !(FileId, bool)? {
     // 1. Check `fromFile` first if given
     if fromFile != NO_FILE {
-        var idx = findTypeInFile(db, fromFile, typeName)
-        if idx {
+        if findTypeInFile(db, fromFile, typeName) {
             var isB = fromFile == db.builtinsFile()
-            return (fromFile, *idx, isB)
+            return (fromFile, isB)
         }
         // Check imports of `fromFile`
         var it = db.items(fromFile)
@@ -503,8 +525,7 @@ func resolveTypeFile(
                     if fileExists(rel.view()) {
                         var impFid = loadFileInDb(db, rel.view())
                         if impFid != NO_FILE {
-                            var subIdx = findTypeInFile(db, impFid, typeName)
-                            if subIdx { return (impFid, *subIdx, false) }
+                            if findTypeInFile(db, impFid, typeName) { return (impFid, false) }
                         }
                     }
                 }
@@ -513,17 +534,15 @@ func resolveTypeFile(
             var tgt = &(*tgtOpt)
             var impFid = tgt.isBuiltins ? db.ensureBuiltinsFile() : loadFileInDb(db, tgt.absPath.view())
             if impFid != NO_FILE {
-                var subIdx = findTypeInFile(db, impFid, typeName)
-                if subIdx { return (impFid, *subIdx, tgt.isBuiltins) }
+                if findTypeInFile(db, impFid, typeName) { return (impFid, tgt.isBuiltins) }
             }
         }
     }
 
     // 2. Check embedded builtins
     var bFile = db.ensureBuiltinsFile()
-    var bIdx = findTypeInFile(db, bFile, typeName)
-    if bIdx {
-        return (bFile, *bIdx, true)
+    if findTypeInFile(db, bFile, typeName) {
+        return (bFile, true)
     }
 
     // 3. Search stdlib directory
@@ -540,9 +559,8 @@ func resolveTypeFile(
             var full = joinPath(searchRoot, rv)
             var fid = loadFileInDb(db, full.view())
             if fid == NO_FILE { continue }
-            var idx = findTypeInFile(db, fid, typeName)
-            if idx {
-                return (fid, *idx, false)
+            if findTypeInFile(db, fid, typeName) {
+                return (fid, false)
             }
         }
     }
@@ -553,7 +571,7 @@ func resolveTypeFile(
 func appendMembersForType(
     db: CompilerDb,
     file: FileId,
-    itemIdx: u32,
+    typeName: strview,
     isBuiltins: bool,
     inheritedLabel: strview,
     stdlibDir: strview,
@@ -563,7 +581,11 @@ func appendMembersForType(
     basesOut: &Vector[String],
     out: &Vector[AiMemberInfo]
 ): !void {
-    var it = db.items(file)
+    var loadedOpt = loadTypeItemInFile(db, file, typeName)
+    if !loadedOpt { return }
+    var it = (*loadedOpt).0
+    var spans = (*loadedOpt).1
+    var itemIdx = (*loadedOpt).2
     var entry = &it.items.[<i32>itemIdx]
     var typeNm = db.names.lookup(entry.name)
     var visitKey = String(typeNm)
@@ -571,8 +593,6 @@ func appendMembersForType(
     visitedTypes.[String(typeNm)] = true
 
     var tree = db.parse(file)
-    var spans = db.itemSpans(file)
-    var src = tree.text()
     var rec = scanFileInDb(db, file, isBuiltins ? "builtin".s : db.vfs.pathOf(file), "".s, isBuiltins)
 
     for (const s, _: rec.symbols) {
@@ -613,7 +633,7 @@ func appendMembersForType(
         var baseLoc = resolveTypeFile(db, baseNm.view(), file, stdlibDir, packagesDir)
         if baseLoc {
             appendMembersForType(
-                db, (*baseLoc).0, (*baseLoc).1, (*baseLoc).2,
+                db, (*baseLoc).0, baseNm.view(), (*baseLoc).1,
                 baseNm.view(), stdlibDir, packagesDir,
                 visitedTypes, seenOwnSigs, basesOut, out
             )
@@ -644,8 +664,15 @@ pub func queryTypeMembers(
         return &&res
     }
     var file = (*locOpt).0
-    var itemIdx = (*locOpt).1
-    var isBuiltins = (*locOpt).2
+    var isBuiltins = (*locOpt).1
+
+    var loadedOpt = loadTypeItemInFile(db, file, typeName)
+    if !loadedOpt {
+        return &&res
+    }
+    var it = (*loadedOpt).0
+    var spans = (*loadedOpt).1
+    var itemIdx = (*loadedOpt).2
 
     var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
     var absPkgs = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
@@ -659,8 +686,6 @@ pub func queryTypeMembers(
     }
 
     var tree = db.parse(file)
-    var it = db.items(file)
-    var spans = db.itemSpans(file)
     var entry = &it.items.[<i32>itemIdx]
     var dspOpt = spans.getDef(entry.defId)
     var dsp = dspOpt ? *dspOpt : DefSpan{}
@@ -677,7 +702,7 @@ pub func queryTypeMembers(
     var visited = HashMap[String, bool]()
     var seenOwn = HashMap[String, bool]()
     appendMembersForType(
-        db, file, itemIdx, isBuiltins, "".s, stdlibDir, packagesDir,
+        db, file, typeName, isBuiltins, "".s, stdlibDir, packagesDir,
         &visited, &seenOwn, &res.bases, &res.members
     )
     return &&res
