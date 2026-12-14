@@ -1,0 +1,650 @@
+module pkg_manage
+
+// Local package management commands: `create`, `add`, `remove`, `update`, and `find-system`.
+
+import "unistd.h" as unistd
+import { Vector } from "stdlib/vector.cxy"
+import { execvp } from "stdlib/os.cxy"
+import { isDirEmpty as pathIsDirEmpty, absolute as pathAbsolute } from "stdlib/path.cxy"
+import { joinPath } from "../engine/vfs.cxy"
+import { BufferedFileWriter } from "../codegen/c.cxy"
+import {
+    fileExists, dirExists, pathExists, mkdirp, removeDirRecursive, getCwdString
+} from "./glob.cxy"
+import {
+    PackageError, PackageMetadata, PackageDependency,
+    loadCxyfileFromDir, writeCxyfile,
+    derivePackageNameFromRepo, expandRepoShorthand
+} from "./cxyfile.cxy"
+import {
+    SemanticVersion, parseSemver, formatSemver, compareSemver,
+    parseConstraint, satisfiesConstraint
+} from "./semver.cxy"
+import {
+    findSystemPackage, emitSystemPackageFlags,
+    emitSystemPackageJson, emitSystemPackageYaml
+} from "./system.cxy"
+
+struct SubprocResult {
+    rc: i32 = -1
+    out: String = String("")
+}
+
+func runSubproc(args: &const Vector[String]): SubprocResult {
+    var res = SubprocResult{}
+    if args.empty() { return &&res }
+    var raw = Vector[string]()
+    for (const a, _: args) { raw.push(a.str()) }
+    raw.push(null)
+    var proc = execvp(args.[0].str(), slice!(raw.data(), raw.size())) catch {
+        return &&res
+    }
+    res.out = proc.stdout().readAsync() catch String("")
+    res.rc = proc.wait() catch -1
+    return &&res
+}
+
+func writeTextFile(path: strview, text: strview): !void {
+    var owned = String(path)
+    var bw = BufferedFileWriter.open(owned.str())
+    bw << text
+    bw.flush()
+}
+
+func sanitizeModuleName(pkgName: strview): String {
+    var out = String()
+    var i = 0.u64
+    while i < pkgName.size() {
+        var c = pkgName.[i]
+        out << (c == '-' ? '_' : c)
+        i += 1
+    }
+    return &&out
+}
+
+func isGitRepo(dir: strview): bool {
+    var args = Vector[String]()
+    args.push(String("git"))
+    args.push(String("-C"))
+    args.push(String(dir))
+    args.push(String("rev-parse"))
+    args.push(String("--is-inside-work-tree"))
+    var r = runSubproc(&args)
+    return r.rc == 0
+}
+
+// ====================================================================== create
+
+pub func runPackageCreate(
+    pkgNameIn: strview,
+    author: strview,
+    description: strview,
+    licenseIn: strview,
+    versionIn: strview,
+    directoryIn: strview,
+    isBinary: bool,
+    quiet: bool
+): !i32 {
+    if pkgNameIn.empty() {
+        raise PackageError(String("package name is required (use --name <name> or positional argument)"))
+    }
+    var license = licenseIn.empty() ? "MIT".s : licenseIn
+    var version = versionIn.empty() ? "0.1.0".s : versionIn
+    var directory = directoryIn.empty() ? ".".s : directoryIn
+
+    if !quiet {
+        var kindStr = isBinary ? "binary".s : "library".s
+        println("Creating ", kindStr, " package '", pkgNameIn, "'...")
+    }
+
+    var origDir = getCwdString()
+    if directory != ".".s {
+        if !mkdirp(directory) {
+            raise PackageError(f"failed to create directory '{directory}'")
+        }
+        var dirOwned = String(directory)
+        if unistd.chdir(dirOwned.str() !: ^const char) != 0 {
+            raise PackageError(f"failed to change to directory '{directory}'")
+        }
+    }
+
+    var isEmpty = pathIsDirEmpty(String(".")) catch false
+    if !isEmpty {
+        unistd.chdir(origDir.str() !: ^const char)
+        raise PackageError(String("target directory is not empty, cannot create package here"))
+    }
+
+    if !mkdirp("src".s) {
+        unistd.chdir(origDir.str() !: ^const char)
+        raise PackageError(String("failed to create directory 'src'"))
+    }
+
+    var cxyYaml = String()
+    cxyYaml << "package:\n"
+    cxyYaml << "  name: " << pkgNameIn << "\n"
+    cxyYaml << "  version: " << version << "\n"
+    if !author.empty() { cxyYaml << "  author: " << author << "\n" }
+    if !description.empty() { cxyYaml << "  description: " << description << "\n" }
+    cxyYaml << "  license: " << license << "\n\n"
+    if isBinary {
+        cxyYaml << "builds:\n"
+        cxyYaml << "  app:\n"
+        cxyYaml << "    entry: main.cxy\n"
+        cxyYaml << "    output: " << pkgNameIn << "\n\n"
+    }
+    cxyYaml << "dependencies: []\n\n"
+    cxyYaml << "tests:\n"
+    cxyYaml << "  - file: \"src/**/*.cxy\"\n"
+    writeTextFile("Cxyfile.yaml".s, cxyYaml.view())
+
+    var helloSrc = """module hello
+
+pub func hello(name: string) {
+    return f"Hello, {name}!"
+}
+
+test "hello test" {
+    ok!(hello("World") == "Hello, World!")
+}
+"""
+    writeTextFile("src/hello.cxy".s, strview(helloSrc))
+
+    if isBinary {
+        var mainSrc = """import { hello } from "./src/hello.cxy"
+
+func main() {
+    println(hello("World"))
+}
+"""
+        writeTextFile("main.cxy".s, strview(mainSrc))
+    } else {
+        var modName = sanitizeModuleName(pkgNameIn)
+        var idxSrc = String("package ")
+        idxSrc << modName.view() << "\n\nexport { hello } from \"./src/hello.cxy\"\n"
+        writeTextFile("index.cxy".s, idxSrc.view())
+    }
+
+    var descText = description.empty()
+        ? (isBinary ? "A Cxy binary".s : "A Cxy library".s)
+        : description
+    var readme = String()
+    readme << "# " << pkgNameIn << "\n\n" << descText << "\n\n"
+    if isBinary {
+        readme << "## Building\n\n```bash\ncxy package build\n```\n\n"
+    } else {
+        readme << "## Usage\n\n```cxy\nimport { hello } from \"@" << pkgNameIn << "\"\n```\n\n"
+    }
+    readme << "## Testing\n\n```bash\ncxy package test\n```\n"
+    writeTextFile("README.md".s, readme.view())
+
+    if license == "MIT".s {
+        var mitText = """MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+        writeTextFile("LICENSE".s, strview(mitText))
+    }
+
+    var gitignore = """# Generated C files
+app.c
+
+# Build artifacts
+/build/
+*.o
+*.so
+*.dylib
+*.dll
+*.a
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+
+# Package manager
+Cxyfile.lock
+.cxy/
+.build/
+"""
+    writeTextFile(".gitignore".s, strview(gitignore))
+
+    if !isGitRepo(".".s) {
+        var gInit = Vector[String]()
+        gInit.push(String("git")); gInit.push(String("init")); gInit.push(String("-q"))
+        if runSubproc(&gInit).rc == 0 {
+            var gAdd = Vector[String]()
+            gAdd.push(String("git")); gAdd.push(String("add")); gAdd.push(String("."))
+            if runSubproc(&gAdd).rc == 0 {
+                var gCommit = Vector[String]()
+                gCommit.push(String("git")); gCommit.push(String("commit")); gCommit.push(String("-q"))
+                gCommit.push(String("-m")); gCommit.push(String("Initial commit"))
+                runSubproc(&gCommit)
+            }
+        }
+    }
+
+    unistd.chdir(origDir.str() !: ^const char)
+    if !quiet {
+        println("Created package '", pkgNameIn, "' successfully.")
+    }
+    return 0
+}
+
+// ====================================================================== add / remove
+
+func dependencyExists(meta: &const PackageMetadata, name: strview): bool {
+    for (const d, _: meta.dependencies) {
+        if d.name.view() == name { return true }
+    }
+    for (const d, _: meta.devDependencies) {
+        if d.name.view() == name { return true }
+    }
+    return false
+}
+
+pub func addDependencyEntry(
+    packageDir: strview,
+    repoOrName: strview,
+    explicitName: strview,
+    version: strview,
+    tag: strview,
+    branch: strview,
+    localPath: strview,
+    isDev: bool,
+    quiet: bool
+): !String {
+    var meta = loadCxyfileFromDir(packageDir)
+    var dep = PackageDependency{
+        version: String(version),
+        tag: String(tag),
+        branch: String(branch),
+        isDev: isDev
+    }
+
+    if !localPath.empty() {
+        dep.path = String(localPath)
+        if !explicitName.empty() {
+            dep.name = String(explicitName)
+        } else {
+            // Try reading Cxyfile.yaml inside the local path for its package name
+            var absLocal = localPath.[0] == '/'
+                ? String(localPath)
+                : joinPath(packageDir, localPath)
+            var subCxy = joinPath(absLocal.view(), "Cxyfile.yaml".s)
+            if fileExists(subCxy.view()) {
+                var subMeta = loadCxyfileFromDir(absLocal.view()) catch PackageMetadata{}
+                if !subMeta.name.empty() { dep.name = String(subMeta.name.view()) }
+            }
+            if dep.name.empty() {
+                dep.name = derivePackageNameFromRepo(localPath)
+            }
+        }
+    } else {
+        if repoOrName.empty() {
+            raise PackageError(String("specify a repository URL, package name, or --path <dir>"))
+        }
+        var expanded = expandRepoShorthand(repoOrName)
+        dep.repository = String(expanded.view())
+        dep.name = !explicitName.empty()
+            ? String(explicitName)
+            : derivePackageNameFromRepo(repoOrName)
+    }
+
+    if dep.name.empty() {
+        raise PackageError(String("could not determine package name; pass --name <name>"))
+    }
+    if dependencyExists(&meta, dep.name.view()) {
+        raise PackageError(f"dependency '{dep.name}' is already declared in Cxyfile.yaml")
+    }
+
+    var addedName = String(dep.name.view())
+    if isDev {
+        meta.devDependencies.push(&&dep)
+    } else {
+        meta.dependencies.push(&&dep)
+    }
+
+    var cxyPath = joinPath(packageDir, "Cxyfile.yaml".s)
+    writeCxyfile(cxyPath.view(), &meta)
+    if !quiet {
+        var section = isDev ? "dev-dependencies".s : "dependencies".s
+        println("Added '", addedName, "' to ", section, " in Cxyfile.yaml")
+    }
+    return &&addedName
+}
+
+pub func runPackageRemove(
+    packageDir: strview,
+    packagesDir: strview,
+    names: &const Vector[strview],
+    quiet: bool
+): !i32 {
+    if names.empty() {
+        raise PackageError(String("no package names specified. Usage: cxy package remove <name...>"))
+    }
+    var meta = loadCxyfileFromDir(packageDir)
+    var removed = Vector[String]()
+
+    for (const nm, _: names) {
+        var found = false
+        var newDeps = Vector[PackageDependency]()
+        for (const d, _: meta.dependencies) {
+            if d.name.view() == nm {
+                found = true
+                if !quiet { println("  Removed '", nm, "' from dependencies") }
+            } else {
+                newDeps.push(PackageDependency{
+                    name: String(d.name.view()),
+                    repository: String(d.repository.view()),
+                    version: String(d.version.view()),
+                    tag: String(d.tag.view()),
+                    branch: String(d.branch.view()),
+                    path: String(d.path.view()),
+                    isDev: d.isDev
+                })
+            }
+        }
+        meta.dependencies = &&newDeps
+
+        if !found {
+            var newDev = Vector[PackageDependency]()
+            for (const d, _: meta.devDependencies) {
+                if d.name.view() == nm {
+                    found = true
+                    if !quiet { println("  Removed '", nm, "' from dev-dependencies") }
+                } else {
+                    newDev.push(PackageDependency{
+                        name: String(d.name.view()),
+                        repository: String(d.repository.view()),
+                        version: String(d.version.view()),
+                        tag: String(d.tag.view()),
+                        branch: String(d.branch.view()),
+                        path: String(d.path.view()),
+                        isDev: d.isDev
+                    })
+                }
+            }
+            meta.devDependencies = &&newDev
+        }
+
+        if found {
+            removed.push(String(nm))
+        } else {
+            stderr << "warning: package '" << nm << "' not found in Cxyfile.yaml\n"
+        }
+    }
+
+    if removed.empty() {
+        raise PackageError(String("no packages were removed"))
+    }
+
+    var cxyPath = joinPath(packageDir, "Cxyfile.yaml".s)
+    writeCxyfile(cxyPath.view(), &meta)
+
+    for (const r, _: removed) {
+        var pkgPath = joinPath(packagesDir, r.view())
+        if pathExists(pkgPath.view()) {
+            removeDirRecursive(pkgPath.view())
+            if !quiet { println("  Removed ", pkgPath) }
+        }
+    }
+    return 0
+}
+
+// ====================================================================== update
+
+struct GitTagEntry {
+    tag: String = String("")
+    version = SemanticVersion{}
+}
+
+func fetchRemoteSemverTags(repo: strview, out: &Vector[GitTagEntry]): bool {
+    var args = Vector[String]()
+    args.push(String("git"))
+    args.push(String("ls-remote"))
+    args.push(String("--tags"))
+    args.push(String("--refs"))
+    args.push(String(repo))
+    var res = runSubproc(&args)
+    if res.rc != 0 { return false }
+
+    var v = res.out.view()
+    var start = 0.u64
+    var i = 0.u64
+    while i <= v.size() {
+        if i == v.size() || v.[i] == '\n' {
+            var line = v.substr(start, <i64>(i - start)).trim()
+            if !line.empty() {
+                // Format: `<sha>\trefs/tags/<tagName>`
+                var tab = -1.i64
+                var k = 0.u64
+                while k < line.size() {
+                    if line.[k] == '\t' || line.[k] == ' ' { tab = <i64>k; break }
+                    k += 1
+                }
+                if tab >= 0 {
+                    var refPart = line.substr(<u64>(tab + 1)).trim()
+                    var prefix = "refs/tags/".s
+                    if refPart.startswith(prefix) {
+                        var tagName = refPart.substr(prefix.size())
+                        var sv = parseSemver(tagName)
+                        if sv {
+                            out.push(GitTagEntry{tag: String(tagName), version: &&(*sv)})
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return true
+}
+
+func pickBestTag(tags: &const Vector[GitTagEntry], constraintRaw: strview, latest: bool): i32 {
+    if tags.empty() { return -1 }
+    var useConstraint = !latest && !constraintRaw.empty()
+    var constraintOpt = useConstraint ? parseConstraint(constraintRaw) : null
+
+    var bestIdx = -1.i32
+    var i = 0.i32
+    while <u64>i < tags.size() {
+        if useConstraint && constraintOpt {
+            if !satisfiesConstraint(&tags.[i].version, &(*constraintOpt)) {
+                i += 1
+                continue
+            }
+        }
+        if bestIdx < 0 || compareSemver(&tags.[i].version, &tags.[bestIdx].version) > 0 {
+            bestIdx = i
+        }
+        i += 1
+    }
+    return bestIdx
+}
+
+func matchesFilterList(name: strview, filter: &const Vector[strview]): bool {
+    if filter.empty() { return true }
+    for (const f, _: filter) {
+        if f == name { return true }
+    }
+    return false
+}
+
+pub func runPackageUpdate(
+    packageDir: strview,
+    packagesDir: strview,
+    filterNames: &const Vector[strview],
+    latest: bool,
+    dryRun: bool,
+    includeDev: bool,
+    quiet: bool
+): !i32 {
+    var meta = loadCxyfileFromDir(packageDir)
+    var targets = Vector[PackageDependency]()
+    for (const d, _: meta.dependencies) {
+        if matchesFilterList(d.name.view(), filterNames) {
+            targets.push(PackageDependency{
+                name: String(d.name.view()),
+                repository: String(d.repository.view()),
+                version: String(d.version.view()),
+                tag: String(d.tag.view()),
+                branch: String(d.branch.view()),
+                path: String(d.path.view()),
+                isDev: false
+            })
+        }
+    }
+    if includeDev {
+        for (const d, _: meta.devDependencies) {
+            if matchesFilterList(d.name.view(), filterNames) {
+                targets.push(PackageDependency{
+                    name: String(d.name.view()),
+                    repository: String(d.repository.view()),
+                    version: String(d.version.view()),
+                    tag: String(d.tag.view()),
+                    branch: String(d.branch.view()),
+                    path: String(d.path.view()),
+                    isDev: true
+                })
+            }
+        }
+    }
+
+    if targets.empty() {
+        if !quiet { println("No matching dependencies to update.") }
+        return 0
+    }
+
+    if !dryRun { mkdirp(packagesDir) }
+    var updatedCount = 0.u64
+
+    for (const dep, _: targets) {
+        if !dep.path.empty() {
+            if !quiet { println("  Skipping local dependency '", dep.name, "'") }
+            continue
+        }
+        if dep.repository.empty() {
+            stderr << "warning: dependency '" << dep.name << "' has no repository\n"
+            continue
+        }
+
+        var tags = Vector[GitTagEntry]()
+        var hasTags = fetchRemoteSemverTags(dep.repository.view(), &tags)
+        var bestIdx = hasTags ? pickBestTag(&tags, dep.version.view(), latest) : -1.i32
+        var dest = joinPath(packagesDir, dep.name.view())
+
+        if bestIdx >= 0 {
+            var chosen = &tags.[bestIdx]
+            var verStr = formatSemver(&chosen.version)
+            if dryRun {
+                println("  [dry-run] Would update '", dep.name, "' to ", chosen.tag, " (", verStr, ")")
+                updatedCount += 1
+                continue
+            }
+            if pathExists(dest.view()) { removeDirRecursive(dest.view()) }
+            var cloneArgs = Vector[String]()
+            cloneArgs.push(String("git")); cloneArgs.push(String("clone"))
+            cloneArgs.push(String("--depth")); cloneArgs.push(String("1"))
+            cloneArgs.push(String("--branch")); cloneArgs.push(String(chosen.tag.view()))
+            cloneArgs.push(String(dep.repository.view())); cloneArgs.push(String(dest.view()))
+            var cr = runSubproc(&cloneArgs)
+            if cr.rc != 0 {
+                raise PackageError(f"failed to update '{dep.name}' to tag '{chosen.tag}'")
+            }
+            if !quiet { println("  Updated '", dep.name, "' -> ", chosen.tag, " (", verStr, ")") }
+            updatedCount += 1
+        } else if dirExists(dest.view()) {
+            if dryRun {
+                println("  [dry-run] Would pull latest changes for '", dep.name, "'")
+                updatedCount += 1
+                continue
+            }
+            var pullArgs = Vector[String]()
+            pullArgs.push(String("git")); pullArgs.push(String("-C"))
+            pullArgs.push(String(dest.view())); pullArgs.push(String("pull")); pullArgs.push(String("--ff-only"))
+            var pr = runSubproc(&pullArgs)
+            if pr.rc != 0 {
+                raise PackageError(f"git pull failed for '{dep.name}'")
+            }
+            if !quiet { println("  Updated '", dep.name, "' (git pull)") }
+            updatedCount += 1
+        } else {
+            if dryRun {
+                println("  [dry-run] Would clone '", dep.name, "' from ", dep.repository)
+                updatedCount += 1
+                continue
+            }
+            var cloneArgs = Vector[String]()
+            cloneArgs.push(String("git")); cloneArgs.push(String("clone"))
+            cloneArgs.push(String("--depth")); cloneArgs.push(String("1"))
+            if !dep.branch.empty() {
+                cloneArgs.push(String("--branch")); cloneArgs.push(String(dep.branch.view()))
+            }
+            cloneArgs.push(String(dep.repository.view())); cloneArgs.push(String(dest.view()))
+            if runSubproc(&cloneArgs).rc != 0 {
+                raise PackageError(f"git clone failed for '{dep.name}'")
+            }
+            if !quiet { println("  Installed '", dep.name, "' from ", dep.repository) }
+            updatedCount += 1
+        }
+    }
+
+    if !quiet {
+        if dryRun {
+            println("Dry run complete: ", updatedCount, " package(s) would be updated.")
+        } else {
+            println("Updated ", updatedCount, " package(s).")
+        }
+    }
+    return 0
+}
+
+// ====================================================================== find-system
+
+pub func runPackageFindSystem(
+    pkgName: strview,
+    formatIn: strview,
+    searchRoots: &const Vector[String],
+    includeDir: bool,
+    libDir: bool,
+    lib: bool,
+    version: bool,
+    cflags: bool,
+    ldflags: bool
+): !i32 {
+    if pkgName.empty() {
+        raise PackageError(String("package name is required. Usage: cxy package find-system <package>"))
+    }
+    var fmt = formatIn.empty() ? "flags".s : formatIn
+    var res = findSystemPackage(pkgName, searchRoots)
+
+    if fmt == "flags".s {
+        if res.found {
+            emitSystemPackageFlags(&stdout, &res, includeDir, libDir, lib, version, cflags, ldflags)
+        }
+    } else if fmt == "json".s {
+        emitSystemPackageJson(&stdout, &res)
+    } else if fmt == "yaml".s {
+        emitSystemPackageYaml(&stdout, &res)
+    } else {
+        raise PackageError(f"invalid format '{fmt}' (expected flags, json, or yaml)")
+    }
+    return res.found ? 0 : 1
+}

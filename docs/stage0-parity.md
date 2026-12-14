@@ -108,7 +108,7 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 |---|---|:---:|:---:|---|
 | 8.1 | `--dump-ast=SEXP` | [x] | [x] | Matches stage 0 (`--last-stage=Parse`) |
 | 8.2 | `--dump-ast=CXY` (source pretty-printer) | [x] | [x] | `src/syntax/pretty.cxy` (`CxyPrinter`, `prettyPrintCxy`); wired via `--dump-ast=CXY` (`-o` and `--clean-ast`); `--dump-ast=JSON` and `--dump-ast=YAML` deferred for this version |
-| 8.3 | `cxy package` subcommand (`build`, `test`, `run`, `install`, `scripts`, `Cxyfile.yaml`) | [x] | [ ] | Lets `cxy-cxy` build & test itself without stage 0 |
+| 8.3 | `cxy package` subcommand (full Stage 0 parity: `create`, `add`, `remove`, `update`, `install`, `build`, `test`, `run`, `publish`, `yank`, `list`, `info`, `clean`, `find-system`, `login`, `completion`) | [x] | [x] | Detached command group + `bash`/`zsh`/`fish` shell completion in `stdlib/args.cxy`; `src/package/{glob,cxyfile,env,semver,system,manage,registry}.cxy` + `src/driver/commands/package.cxy`: YAML `Cxyfile.yaml` loader/writer, recursive `**` globbing, mtime script caching, `{{VAR}}` env templates, script DAG + `@dep:script`, semver constraint resolution, 3-tier system library discovery, `/api/v1` HTTP registry client, and `fork()`-isolated `test`; `cxy-cxy` builds and tests itself without Stage 0 |
 | 8.4 | Automated CI fixpoint check (`stage1 -> stage2 -> stage3`, 0-byte diff) | [ ] | [ ] | `design.md` §10 |
 | 8.5 | Bootstrap seed (`seed/*.c`, buildable with `cc seed/*.c -o cxy`) | [ ] | [ ] | `design.md` §8 — final step before retiring stage 0 |
 

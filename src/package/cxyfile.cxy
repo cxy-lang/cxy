@@ -1,0 +1,810 @@
+module pkg_cxyfile
+
+// Cxyfile.yaml data model, discovery, YAML loading (via `stdlib/yaml.cxy`),
+// build target lookup, script dependency DAG resolution, and `.install.yaml` flags.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { readAll } from "stdlib/os.cxy"
+import { dirname as pathDirname } from "stdlib/path.cxy"
+import { Value } from "stdlib/value.cxy"
+import { parse as parseYaml } from "stdlib/yaml.cxy"
+import { joinPath } from "../engine/vfs.cxy"
+import { BufferedFileWriter } from "../codegen/c.cxy"
+import { fileExists, hasGlobMeta, getCwdString } from "./glob.cxy"
+
+pub exception PackageError(msg: String) => msg == null ? "" : msg.str()
+
+pub struct PackageDependency {
+    name: String = String("")
+    repository: String = String("")
+    version: String = String("")
+    tag: String = String("")
+    branch: String = String("")
+    path: String = String("")
+    isDev: bool = false
+}
+
+pub struct PackageTest {
+    file: String = String("")
+    args = Vector[String]()
+    isPattern: bool = false
+}
+
+pub struct PackageBuildConfig {
+    entry: String = String("")
+    output: String = String("")
+    cLibs = Vector[String]()
+    cLibDirs = Vector[String]()
+    cHeaderDirs = Vector[String]()
+    cDefines = Vector[String]()
+    cFlags = Vector[String]()
+    defines = Vector[String]()
+    flags = Vector[String]()
+    pluginsDir: String = String("")
+    stdlib: String = String("")
+}
+
+pub struct PackageBuild {
+    name: String = String("")
+    isDefault: bool = false
+    config = PackageBuildConfig{}
+}
+
+pub struct EnvVar {
+    name: String = String("")
+    value: String = String("")
+}
+
+pub struct PackageScript {
+    name: String = String("")
+    command: String = String("")
+    dependencies = Vector[String]()
+    inputs = Vector[String]()
+    outputs = Vector[String]()
+    isExported: bool = false
+}
+
+pub struct PackageInstallScript {
+    name: String = String("")
+    script: String = String("")
+    run: String = String("")
+    required: bool = true
+    isPlugin: bool = false
+    pluginEntry: String = String("")
+    pluginInputs = Vector[String]()
+    pluginArgs = Vector[String]()
+}
+
+pub struct PackageMetadata {
+    name: String = String("")
+    version: String = String("")
+    description: String = String("")
+    author: String = String("")
+    license: String = String("")
+    repository: String = String("")
+    homepage: String = String("")
+
+    dependencies = Vector[PackageDependency]()
+    devDependencies = Vector[PackageDependency]()
+    tests = Vector[PackageTest]()
+    scriptEnv = Vector[EnvVar]()
+    scripts = Vector[PackageScript]()
+    install = Vector[PackageInstallScript]()
+    installDev = Vector[PackageInstallScript]()
+
+    build = PackageBuildConfig{}
+    builds = Vector[PackageBuild]()
+    hasMultipleBuilds: bool = false
+}
+
+func valToString(v: &const Value): String {
+    var s = v.getString()
+    if s { return String(s&.view()) }
+    var iv = v.getInt()
+    if iv {
+        var out = String()
+        out << *iv
+        return &&out
+    }
+    var fv = v.getFloat()
+    if fv {
+        var out = String()
+        out << *fv
+        return &&out
+    }
+    var bv = v.getBool()
+    if bv {
+        return *bv ? String("true") : String("false")
+    }
+    return String("")
+}
+
+func valToBool(v: &const Value, def: bool = false): bool {
+    var bv = v.getBool()
+    if bv { return *bv }
+    var sv = v.getString()
+    if sv {
+        var t = sv&.view()
+        if t == "true".s || t == "yes".s || t == "1".s { return true }
+        if t == "false".s || t == "no".s || t == "0".s { return false }
+    }
+    return def
+}
+
+func fieldStr(obj: &const Value, key: strview): String {
+    var opt = obj.get(String(key))
+    if !opt { return String("") }
+    return valToString(&(*opt))
+}
+
+func fieldBool(obj: &const Value, key: strview, def: bool = false): bool {
+    var opt = obj.get(String(key))
+    if !opt { return def }
+    return valToBool(&(*opt), def)
+}
+
+func readStringList(v: &const Value, out: &Vector[String]): void {
+    var arr = v.getArray()
+    if arr != null {
+        for (const elem, _: arr) {
+            var s = valToString(&elem)
+            if !s.empty() { out.push(&&s) }
+        }
+        return
+    }
+    var single = valToString(v)
+    if !single.empty() {
+        out.push(&&single)
+    }
+}
+
+func fieldStringList(obj: &const Value, key: strview, out: &Vector[String]): void {
+    var opt = obj.get(String(key))
+    if opt {
+        readStringList(&(*opt), out)
+    }
+}
+
+func parseBuildConfig(obj: &const Value): PackageBuildConfig {
+    var cfg = PackageBuildConfig{}
+    cfg.entry = fieldStr(obj, "entry".s)
+    cfg.output = fieldStr(obj, "output".s)
+    cfg.pluginsDir = fieldStr(obj, "plugins-dir".s)
+    cfg.stdlib = fieldStr(obj, "stdlib".s)
+    fieldStringList(obj, "c-libs".s, &cfg.cLibs)
+    fieldStringList(obj, "c-lib-dirs".s, &cfg.cLibDirs)
+    fieldStringList(obj, "c-header-dirs".s, &cfg.cHeaderDirs)
+    fieldStringList(obj, "c-defines".s, &cfg.cDefines)
+    fieldStringList(obj, "c-flags".s, &cfg.cFlags)
+    fieldStringList(obj, "defines".s, &cfg.defines)
+    fieldStringList(obj, "flags".s, &cfg.flags)
+    return &&cfg
+}
+
+func parseDepsList(val: &const Value, isDev: bool, out: &Vector[PackageDependency]): void {
+    var arr = val.getArray()
+    if arr == null { return }
+    for (const item, _: arr) {
+        if !item.isObject() { continue }
+        var dep = PackageDependency{
+            name: fieldStr(&item, "name".s),
+            repository: fieldStr(&item, "repository".s),
+            version: fieldStr(&item, "version".s),
+            tag: fieldStr(&item, "tag".s),
+            branch: fieldStr(&item, "branch".s),
+            path: fieldStr(&item, "path".s),
+            isDev: isDev
+        }
+        if !dep.name.empty() {
+            out.push(&&dep)
+        }
+    }
+}
+
+func parseTestsList(val: &const Value, out: &Vector[PackageTest]): void {
+    var arr = val.getArray()
+    if arr == null { return }
+    for (const item, _: arr) {
+        var t = PackageTest{}
+        if item.isObject() {
+            t.file = fieldStr(&item, "file".s)
+            fieldStringList(&item, "args".s, &t.args)
+        } else {
+            t.file = valToString(&item)
+        }
+        if !t.file.empty() {
+            t.isPattern = hasGlobMeta(t.file.view())
+            out.push(&&t)
+        }
+    }
+}
+
+func parseScriptsMap(
+    val: &const Value,
+    scriptsOut: &Vector[PackageScript],
+    envOut: &Vector[EnvVar]
+): void {
+    var map = val.getObject()
+    if map == null { return }
+    for (const k, v: map) {
+        if k.view() == "env".s {
+            var emap = v.getObject()
+            if emap != null {
+                for (const ek, ev: emap) {
+                    envOut.push(EnvVar{name: String(ek.view()), value: valToString(&ev)})
+                }
+            }
+            continue
+        }
+        var sc = PackageScript{name: String(k.view())}
+        if v.isObject() {
+            sc.command = fieldStr(&v, "command".s)
+            fieldStringList(&v, "depends".s, &sc.dependencies)
+            fieldStringList(&v, "dependencies".s, &sc.dependencies)
+            fieldStringList(&v, "deps".s, &sc.dependencies)
+            fieldStringList(&v, "inputs".s, &sc.inputs)
+            fieldStringList(&v, "outputs".s, &sc.outputs)
+            sc.isExported = fieldBool(&v, "export".s, false) || fieldBool(&v, "exported".s, false)
+        } else {
+            sc.command = valToString(&v)
+        }
+        scriptsOut.push(&&sc)
+    }
+}
+
+func parseInstallList(val: &const Value, out: &Vector[PackageInstallScript]): void {
+    var arr = val.getArray()
+    if arr == null { return }
+    for (const item, _: arr) {
+        if !item.isObject() { continue }
+        var isc = PackageInstallScript{
+            name: fieldStr(&item, "name".s),
+            script: fieldStr(&item, "script".s),
+            run: fieldStr(&item, "run".s),
+            required: fieldBool(&item, "required".s, true)
+        }
+        var pluginOpt = item.get(String("plugin"))
+        if pluginOpt {
+            isc.isPlugin = true
+            if pluginOpt&.isObject() {
+                isc.pluginEntry = fieldStr(&(*pluginOpt), "entry".s)
+                fieldStringList(&(*pluginOpt), "inputs".s, &isc.pluginInputs)
+                fieldStringList(&(*pluginOpt), "args".s, &isc.pluginArgs)
+            } else {
+                isc.pluginEntry = valToString(&(*pluginOpt))
+            }
+        }
+        out.push(&&isc)
+    }
+}
+
+pub func parseCxyfile(content: strview): !PackageMetadata {
+    var root = parseYaml(content)
+    if !root.isObject() {
+        raise PackageError(String("Cxyfile.yaml root must be a YAML mapping"))
+    }
+    var meta = PackageMetadata{}
+
+    var pkgOpt = root.get(String("package"))
+    if pkgOpt && pkgOpt&.isObject() {
+        meta.name = fieldStr(&(*pkgOpt), "name".s)
+        meta.version = fieldStr(&(*pkgOpt), "version".s)
+        meta.description = fieldStr(&(*pkgOpt), "description".s)
+        meta.author = fieldStr(&(*pkgOpt), "author".s)
+        meta.license = fieldStr(&(*pkgOpt), "license".s)
+        meta.repository = fieldStr(&(*pkgOpt), "repository".s)
+        meta.homepage = fieldStr(&(*pkgOpt), "homepage".s)
+    }
+
+    var depsOpt = root.get(String("dependencies"))
+    if depsOpt { parseDepsList(&(*depsOpt), false, &meta.dependencies) }
+
+    var devDepsOpt = root.get(String("dev-dependencies"))
+    if devDepsOpt { parseDepsList(&(*devDepsOpt), true, &meta.devDependencies) }
+
+    var testsOpt = root.get(String("tests"))
+    if testsOpt { parseTestsList(&(*testsOpt), &meta.tests) }
+
+    var scriptsOpt = root.get(String("scripts"))
+    if scriptsOpt { parseScriptsMap(&(*scriptsOpt), &meta.scripts, &meta.scriptEnv) }
+
+    var installOpt = root.get(String("install"))
+    if installOpt { parseInstallList(&(*installOpt), &meta.install) }
+
+    var installDevOpt = root.get(String("install-dev"))
+    if installDevOpt { parseInstallList(&(*installDevOpt), &meta.installDev) }
+
+    var buildOpt = root.get(String("build"))
+    if buildOpt && buildOpt&.isObject() {
+        meta.build = parseBuildConfig(&(*buildOpt))
+    }
+
+    var buildsOpt = root.get(String("builds"))
+    if buildsOpt && buildsOpt&.isObject() {
+        var bmap = buildsOpt&.getObject()
+        if bmap != null {
+            meta.hasMultipleBuilds = true
+            for (const bk, bv: bmap) {
+                // Skip YAML template builds starting with '_'
+                if bk.empty() || bk.view().[0] == '_' { continue }
+                if !bv.isObject() { continue }
+                var pb = PackageBuild{
+                    name: String(bk.view()),
+                    isDefault: fieldBool(&bv, "default".s, false),
+                    config: parseBuildConfig(&bv)
+                }
+                meta.builds.push(&&pb)
+            }
+        }
+    }
+
+    return &&meta
+}
+
+// Walk up from `startDir` (or cwd if empty) to locate `Cxyfile.yaml`.
+// Returns the directory containing `Cxyfile.yaml`, or `null` if not found.
+pub func findCxyfileDir(startDir: strview = "".s): String? {
+    var cur = startDir.empty() ? getCwdString() : String(startDir)
+    while !cur.empty() {
+        var candidate = joinPath(cur.view(), "Cxyfile.yaml".s)
+        if fileExists(candidate.view()) {
+            return &&cur
+        }
+        var parentStr = String()
+        var dn = pathDirname(cur)
+        match (dn) {
+            case String as sv => parentStr << sv.view()
+            case strview as vv => parentStr << vv
+            case string as cv => parentStr << cv
+            ... => {}
+        }
+        if parentStr.empty() || parentStr.view() == cur.view() {
+            break
+        }
+        cur = &&parentStr
+    }
+    return null
+}
+
+pub func loadCxyfileFromDir(packageDir: strview): !PackageMetadata {
+    var path = joinPath(packageDir, "Cxyfile.yaml".s)
+    var content = readAll(path.str())
+    return parseCxyfile(content.view())
+}
+
+pub func findBuildIndex(meta: &const PackageMetadata, targetName: strview): i32 {
+    var i = 0.i32
+    while <u64>i < meta.builds.size() {
+        if meta.builds.[i].name.view() == targetName {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub func defaultBuildIndex(meta: &const PackageMetadata): i32 {
+    if meta.builds.empty() { return -1 }
+    var i = 0.i32
+    while <u64>i < meta.builds.size() {
+        if meta.builds.[i].isDefault { return i }
+        i += 1
+    }
+    // Prefer "app" or "default" if no explicit default flag was set
+    var appIdx = findBuildIndex(meta, "app".s)
+    if appIdx >= 0 { return appIdx }
+    var defIdx = findBuildIndex(meta, "default".s)
+    if defIdx >= 0 { return defIdx }
+    return 0
+}
+
+pub func findScriptIndex(meta: &const PackageMetadata, name: strview): i32 {
+    var i = 0.i32
+    while <u64>i < meta.scripts.size() {
+        if meta.scripts.[i].name.view() == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+func dfsScriptOrder(
+    meta: &const PackageMetadata,
+    scriptName: strview,
+    state: &HashMap[String, i32],
+    order: &Vector[String]
+): !void {
+    var key = String(scriptName)
+    var cur = state.[key]
+    if cur {
+        if *cur == 1 {
+            raise PackageError(f"circular script dependency involving '{scriptName}'")
+        }
+        if *cur == 2 { return }
+    }
+    var idx = findScriptIndex(meta, scriptName)
+    if idx < 0 {
+        raise PackageError(f"script '{scriptName}' not found in Cxyfile.yaml")
+    }
+    state.[String(scriptName)] = 1
+    var sc = &meta.scripts.[idx]
+    for (const dep, _: sc.dependencies) {
+        dfsScriptOrder(meta, dep.view(), state, order)
+    }
+    state.[String(scriptName)] = 2
+    order.push(String(scriptName))
+}
+
+// Resolve topological execution order for `scriptName` (dependencies first).
+pub func resolveScriptOrder(meta: &const PackageMetadata, scriptName: strview): !Vector[String] {
+    var state = HashMap[String, i32]()
+    var order = Vector[String]()
+    dfsScriptOrder(meta, scriptName, &state, &order)
+    return &&order
+}
+
+// Read cached compiler flags from `<buildDir>/.install.dev.yaml` or `.install.yaml`.
+pub func readInstallFlags(buildDir: strview, includeDev: bool, outFlags: &Vector[String]): void {
+    var path = includeDev
+        ? joinPath(buildDir, ".install.dev.yaml".s)
+        : joinPath(buildDir, ".install.yaml".s)
+    if !fileExists(path.view()) && includeDev {
+        path = joinPath(buildDir, ".install.yaml".s)
+    }
+    if !fileExists(path.view()) { return }
+    var content = readAll(path.str()) catch { return }
+    var root = parseYaml(content.view()) catch { return }
+    if !root.isObject() { return }
+    var flagsOpt = root.get(String("flags"))
+    if flagsOpt {
+        readStringList(&(*flagsOpt), outFlags)
+    }
+}
+
+// ====================================================================== repo helpers & YAML writer
+
+pub func isBarePackageName(arg: strview): bool {
+    if arg.empty() { return false }
+    if arg.[0] == '/' || arg.[0] == '.' { return false }
+    if arg.startswith("github:".s) || arg.startswith("gitlab:".s) ||
+       arg.startswith("bitbucket:".s) || arg.startswith("git@".s) {
+        return false
+    }
+    var i = 0.u64
+    while i < arg.size() {
+        var c = arg.[i]
+        if c == '/' || c == ':' { return false }
+        var okChar = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !okChar { return false }
+        i += 1
+    }
+    return true
+}
+
+pub func expandRepoShorthand(repo: strview): String {
+    if repo.startswith("github:".s) {
+        var rest = repo.substr(7)
+        return rest.endswith(".git".s)
+            ? f"https://github.com/{rest}"
+            : f"https://github.com/{rest}.git"
+    }
+    if repo.startswith("gitlab:".s) {
+        var rest = repo.substr(7)
+        return rest.endswith(".git".s)
+            ? f"https://gitlab.com/{rest}"
+            : f"https://gitlab.com/{rest}.git"
+    }
+    if repo.startswith("bitbucket:".s) {
+        var rest = repo.substr(10)
+        return rest.endswith(".git".s)
+            ? f"https://bitbucket.org/{rest}"
+            : f"https://bitbucket.org/{rest}.git"
+    }
+    return String(repo)
+}
+
+pub func derivePackageNameFromRepo(repo: strview): String {
+    if repo.empty() { return String("") }
+    var s = repo
+    if s.startswith("github:".s) || s.startswith("gitlab:".s) || s.startswith("bitbucket:".s) {
+        var i = 0.u64
+        while i < s.size() {
+            if s.[i] == ':' { s = s.substr(i + 1); break }
+            i += 1
+        }
+    } else if s.startswith("git@".s) {
+        var i = 0.u64
+        while i < s.size() {
+            if s.[i] == ':' { s = s.substr(i + 1); break }
+            i += 1
+        }
+    }
+    while !s.empty() && s.[s.size() - 1] == '/' {
+        s = s.substr(0, <i64>(s.size() - 1))
+    }
+    var lastSlash = -1.i64
+    var i = 0.u64
+    while i < s.size() {
+        if s.[i] == '/' { lastSlash = <i64>i }
+        i += 1
+    }
+    if lastSlash >= 0 {
+        s = s.substr(<u64>(lastSlash + 1))
+    }
+    if s.size() > 4 && s.endswith(".git".s) {
+        s = s.substr(0, <i64>(s.size() - 4))
+    }
+    return String(s)
+}
+
+func yamlNeedsQuoting(s: strview): bool {
+    if s.empty() { return true }
+    if s == "true".s || s == "false".s || s == "null".s || s == "~".s ||
+       s == "yes".s || s == "no".s {
+        return true
+    }
+    if s.[0] == ' ' || s.[s.size() - 1] == ' ' || s.[0] == '-' || s.[0] == '?' {
+        return true
+    }
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c == ':' || c == '#' || c == '{' || c == '}' || c == '[' || c == ']' ||
+           c == ',' || c == '&' || c == '*' || c == '!' || c == '|' || c == '>' ||
+           c == '\'' || c == '"' || c == '%' || c == '@' || c == '`' || c == '\n' {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func emitYamlScalar(os: &OutputStream, s: strview): void {
+    if !yamlNeedsQuoting(s) {
+        os << s
+        return
+    }
+    os << '"'
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c == '"' { os << "\\\"" }
+        else if c == '\\' { os << "\\\\" }
+        else if c == '\n' { os << "\\n" }
+        else if c == '\t' { os << "\\t" }
+        else { os << c }
+        i += 1
+    }
+    os << '"'
+}
+
+func emitYamlStringList(os: &OutputStream, indent: strview, key: strview, list: &const Vector[String]): void {
+    if list.empty() { return }
+    os << indent << key << ":\n"
+    for (const item, _: list) {
+        os << indent << "  - "
+        emitYamlScalar(os, item.view())
+        os << "\n"
+    }
+}
+
+func emitBuildConfigYaml(os: &OutputStream, indent: strview, cfg: &const PackageBuildConfig): void {
+    if !cfg.entry.empty() { os << indent << "entry: "; emitYamlScalar(os, cfg.entry.view()); os << "\n" }
+    if !cfg.output.empty() { os << indent << "output: "; emitYamlScalar(os, cfg.output.view()); os << "\n" }
+    if !cfg.pluginsDir.empty() { os << indent << "plugins-dir: "; emitYamlScalar(os, cfg.pluginsDir.view()); os << "\n" }
+    if !cfg.stdlib.empty() { os << indent << "stdlib: "; emitYamlScalar(os, cfg.stdlib.view()); os << "\n" }
+    emitYamlStringList(os, indent, "c-libs".s, &cfg.cLibs)
+    emitYamlStringList(os, indent, "c-lib-dirs".s, &cfg.cLibDirs)
+    emitYamlStringList(os, indent, "c-header-dirs".s, &cfg.cHeaderDirs)
+    emitYamlStringList(os, indent, "c-defines".s, &cfg.cDefines)
+    emitYamlStringList(os, indent, "c-flags".s, &cfg.cFlags)
+    emitYamlStringList(os, indent, "defines".s, &cfg.defines)
+    emitYamlStringList(os, indent, "flags".s, &cfg.flags)
+}
+
+func emitDepsYaml(os: &OutputStream, key: strview, deps: &const Vector[PackageDependency]): void {
+    if deps.empty() {
+        if key == "dependencies".s {
+            os << "dependencies: []\n"
+        }
+        return
+    }
+    os << key << ":\n"
+    for (const d, _: deps) {
+        os << "  - name: "
+        emitYamlScalar(os, d.name.view())
+        os << "\n"
+        if !d.repository.empty() { os << "    repository: "; emitYamlScalar(os, d.repository.view()); os << "\n" }
+        if !d.version.empty() { os << "    version: "; emitYamlScalar(os, d.version.view()); os << "\n" }
+        if !d.tag.empty() { os << "    tag: "; emitYamlScalar(os, d.tag.view()); os << "\n" }
+        if !d.branch.empty() { os << "    branch: "; emitYamlScalar(os, d.branch.view()); os << "\n" }
+        if !d.path.empty() { os << "    path: "; emitYamlScalar(os, d.path.view()); os << "\n" }
+    }
+}
+
+func emitInstallYamlList(os: &OutputStream, key: strview, list: &const Vector[PackageInstallScript]): void {
+    if list.empty() { return }
+    os << "\n" << key << ":\n"
+    for (const isc, _: list) {
+        os << "  - name: "
+        emitYamlScalar(os, isc.name.view())
+        os << "\n"
+        if isc.isPlugin {
+            os << "    plugin: "
+            emitYamlScalar(os, isc.pluginEntry.view())
+            os << "\n"
+        } else if !isc.run.empty() {
+            os << "    run: "
+            emitYamlScalar(os, isc.run.view())
+            os << "\n"
+        } else if !isc.script.empty() {
+            os << "    script: "
+            emitYamlScalar(os, isc.script.view())
+            os << "\n"
+        }
+        if !isc.required {
+            os << "    required: false\n"
+        }
+    }
+}
+
+pub func formatCxyfile(meta: &const PackageMetadata): String {
+    var os = String()
+    os << "package:\n"
+    if !meta.name.empty() { os << "  name: "; emitYamlScalar(&os, meta.name.view()); os << "\n" }
+    if !meta.version.empty() { os << "  version: "; emitYamlScalar(&os, meta.version.view()); os << "\n" }
+    if !meta.author.empty() { os << "  author: "; emitYamlScalar(&os, meta.author.view()); os << "\n" }
+    if !meta.description.empty() { os << "  description: "; emitYamlScalar(&os, meta.description.view()); os << "\n" }
+    if !meta.license.empty() { os << "  license: "; emitYamlScalar(&os, meta.license.view()); os << "\n" }
+    if !meta.repository.empty() { os << "  repository: "; emitYamlScalar(&os, meta.repository.view()); os << "\n" }
+    if !meta.homepage.empty() { os << "  homepage: "; emitYamlScalar(&os, meta.homepage.view()); os << "\n" }
+
+    if meta.hasMultipleBuilds && !meta.builds.empty() {
+        os << "\nbuilds:\n"
+        for (const b, _: meta.builds) {
+            os << "  " << b.name.view() << ":\n"
+            if b.isDefault { os << "    default: true\n" }
+            emitBuildConfigYaml(&os, "    ".s, &b.config)
+        }
+    } else if !meta.build.entry.empty() || !meta.build.output.empty() ||
+              !meta.build.cLibs.empty() || !meta.build.flags.empty() {
+        os << "\nbuild:\n"
+        emitBuildConfigYaml(&os, "  ".s, &meta.build)
+    }
+
+    os << "\n"
+    emitDepsYaml(&os, "dependencies".s, &meta.dependencies)
+    if !meta.devDependencies.empty() {
+        os << "\n"
+        emitDepsYaml(&os, "dev-dependencies".s, &meta.devDependencies)
+    }
+
+    emitInstallYamlList(&os, "install".s, &meta.install)
+    emitInstallYamlList(&os, "install-dev".s, &meta.installDev)
+
+    if !meta.scripts.empty() || !meta.scriptEnv.empty() {
+        os << "\nscripts:\n"
+        if !meta.scriptEnv.empty() {
+            os << "  env:\n"
+            for (const ev, _: meta.scriptEnv) {
+                os << "    " << ev.name.view() << ": "
+                emitYamlScalar(&os, ev.value.view())
+                os << "\n"
+            }
+        }
+        for (const sc, _: meta.scripts) {
+            var isSimple = sc.dependencies.empty() && sc.inputs.empty() &&
+                           sc.outputs.empty() && !sc.isExported
+            if isSimple {
+                os << "  " << sc.name.view() << ": "
+                emitYamlScalar(&os, sc.command.view())
+                os << "\n"
+            } else {
+                os << "  " << sc.name.view() << ":\n"
+                if !sc.dependencies.empty() {
+                    emitYamlStringList(&os, "    ".s, "depends".s, &sc.dependencies)
+                }
+                emitYamlStringList(&os, "    ".s, "inputs".s, &sc.inputs)
+                emitYamlStringList(&os, "    ".s, "outputs".s, &sc.outputs)
+                if sc.isExported { os << "    export: true\n" }
+                os << "    command: "
+                emitYamlScalar(&os, sc.command.view())
+                os << "\n"
+            }
+        }
+    }
+
+    if !meta.tests.empty() {
+        os << "\ntests:\n"
+        for (const t, _: meta.tests) {
+            os << "  - file: "
+            emitYamlScalar(&os, t.file.view())
+            os << "\n"
+            if !t.args.empty() {
+                emitYamlStringList(&os, "    ".s, "args".s, &t.args)
+            }
+        }
+    }
+    return &&os
+}
+
+pub func writeCxyfile(path: strview, meta: &const PackageMetadata): !void {
+    var content = formatCxyfile(meta)
+    var owned = String(path)
+    var bw = BufferedFileWriter.open(owned.str())
+    bw << content.view()
+    bw.flush()
+}
+
+// ====================================================================== tests
+
+test "parseCxyfile loads this repository's Cxyfile.yaml" {
+    var content = readAll("Cxyfile.yaml")
+    var meta = parseCxyfile(content.view())
+    ok!(meta.name.view() == "cxy-cxy".s)
+    ok!(meta.version.view() == "0.1.0".s)
+    ok!(meta.hasMultipleBuilds)
+    var appIdx = findBuildIndex(&meta, "app".s)
+    ok!(appIdx >= 0)
+    ok!(meta.builds.[appIdx].config.entry.view() == "main.cxy".s)
+    ok!(meta.builds.[appIdx].config.output.view() == "cxy".s)
+    ok!(meta.tests.size() == 1)
+    ok!(meta.tests.[0].isPattern)
+    ok!(meta.tests.[0].file.view() == "src/**/*.cxy".s)
+
+    var order = resolveScriptOrder(&meta, "diff-test".s)
+    ok!(order.size() >= 4)
+    ok!(order.[<i32>(order.size() - 1)].view() == "diff-test".s)
+}
+
+test "resolveScriptOrder detects cycles and missing scripts" {
+    var yaml = """
+package:
+  name: cyclic
+  version: 0.1.0
+scripts:
+  a:
+    deps: [b]
+    command: echo a
+  b:
+    deps: [a]
+    command: echo b
+"""
+    var meta = parseCxyfile(strview(yaml))
+    var hitCycle = false
+    var _ = resolveScriptOrder(&meta, "a".s) catch {
+        hitCycle = true
+        yield Vector[String]()
+    }
+    ok!(hitCycle)
+
+    var hitMissing = false
+    var _2 = resolveScriptOrder(&meta, "nope".s) catch {
+        hitMissing = true
+        yield Vector[String]()
+    }
+    ok!(hitMissing)
+}
+
+test "formatCxyfile round-trips Cxyfile.yaml and repo helpers" {
+    ok!(isBarePackageName("cxy-json".s))
+    ok!(!isBarePackageName("github:user/repo".s))
+    ok!(!isBarePackageName("./local".s))
+    var d1 = derivePackageNameFromRepo("https://github.com/user/my-pkg.git".s)
+    ok!(d1.view() == "my-pkg".s)
+    var d2 = derivePackageNameFromRepo("github:user/json-parser".s)
+    ok!(d2.view() == "json-parser".s)
+    var d3 = expandRepoShorthand("github:user/repo".s)
+    ok!(d3.view() == "https://github.com/user/repo.git".s)
+
+    var content = readAll("Cxyfile.yaml")
+    var m1 = parseCxyfile(content.view())
+    var serialized = formatCxyfile(&m1)
+    var m2 = parseCxyfile(serialized.view())
+    ok!(m2.name.view() == m1.name.view())
+    ok!(m2.builds.size() == m1.builds.size())
+    ok!(m2.scripts.size() == m1.scripts.size())
+    ok!(m2.tests.size() == m1.tests.size())
+}

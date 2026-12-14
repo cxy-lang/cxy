@@ -1,0 +1,1764 @@
+module driver_cmd_package
+
+// `cxy package` subcommand group:
+// `create`, `add`, `remove`, `update`, `install`, `build`, `test`, `run`,
+// `publish`, `yank`, `list`, `info`, `clean`, `find-system`, `login`.
+
+import "unistd.h" as unistd
+import "stdio.h" as cstdio
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Command, Flag, PositionalArg } from "stdlib/args.cxy"
+import { Process, execute, execvp, getenv, setenv, readAll, readPrompt } from "stdlib/os.cxy"
+import { dirname as pathDirname, absolute as pathAbsolute } from "stdlib/path.cxy"
+import { joinPath } from "../../engine/vfs.cxy"
+import { BufferedFileWriter } from "../../codegen/c.cxy"
+import { parseEnumOr } from "../../base/enum.cxy"
+import { DriverOptions, OptLevel, resolveStdlibDir } from "../options.cxy"
+import { buildCmd } from "./build.cxy"
+import { testCmd } from "./test.cxy"
+import {
+    fileExists, dirExists, pathExists, mkdirp, removeDirRecursive,
+    expandGlob, isScriptCached, getCwdString
+} from "../../package/glob.cxy"
+import {
+    PackageError, PackageMetadata, PackageBuild, PackageBuildConfig,
+    PackageDependency, PackageScript, PackageInstallScript, EnvVar,
+    findCxyfileDir, loadCxyfileFromDir, parseCxyfile,
+    findBuildIndex, defaultBuildIndex, findScriptIndex,
+    resolveScriptOrder, readInstallFlags, isBarePackageName
+} from "../../package/cxyfile.cxy"
+import {
+    buildBuiltinEnvVars, substituteTemplate, resolveScriptEnv,
+    applyScriptEnv, clearScriptEnv
+} from "../../package/env.cxy"
+import {
+    runPackageCreate, addDependencyEntry, runPackageRemove,
+    runPackageUpdate, runPackageFindSystem
+} from "../../package/manage.cxy"
+import {
+    RegistryClient, runPackageLogin, runPackageYank, runPackagePublish,
+    runPackageListRemote, runPackageInfoRemote
+} from "../../package/registry.cxy"
+
+// Extra arguments after `--` (or after script name in `cxy package run`)
+pub var PACKAGE_PASSTHROUGH_ARGS = Vector[String]()
+
+// Directory of the currently executing `cxy` binary, prepended to PATH in scripts
+// so `cxy package ...` invocations inside scripts use this self-hosted binary.
+pub var SELF_BINARY_DIR = String("")
+
+struct CmdOutput {
+    rc: i32 = -1
+    out: String = String("")
+}
+
+func shellSingleQuote(s: strview): String {
+    var out = String("'")
+    var i = 0.u64
+    while i < s.size() {
+        if s.[i] == '\'' {
+            out << "'\\''"
+        } else {
+            out << s.[i]
+        }
+        i += 1
+    }
+    out << '\''
+    return &&out
+}
+
+func runShellWithArgs(cmd: strview, extraArgs: &const Vector[String]): !i32 {
+    var emptyEnv: [(string, string)] = []
+    if extraArgs.empty() {
+        var owned = String(cmd)
+        return execute(owned.str(), emptyEnv)
+    }
+    var wrapped = String("sh -c ")
+    var qcmd = shellSingleQuote(cmd)
+    wrapped << qcmd.view() << " sh"
+    for (const a, _: extraArgs) {
+        var qa = shellSingleQuote(a.view())
+        wrapped << " " << qa.view()
+    }
+    return execute(wrapped.str(), emptyEnv)
+}
+
+func captureExec(argvStrs: &const Vector[String]): CmdOutput {
+    var res = CmdOutput{}
+    if argvStrs.empty() { return &&res }
+    var raw = Vector[string]()
+    for (const s, _: argvStrs) { raw.push(s.str()) }
+    raw.push(null)
+    var proc = execvp(argvStrs.[0].str(), slice!(raw.data(), raw.size())) catch {
+        return &&res
+    }
+    res.out = proc.stdout().readAsync() catch String("")
+    res.rc = proc.wait() catch -1
+    return &&res
+}
+
+func captureShell(cmd: strview): CmdOutput {
+    var argv = Vector[String]()
+    argv.push(String("sh"))
+    argv.push(String("-c"))
+    argv.push(String(cmd))
+    return captureExec(&argv)
+}
+
+func pushSelfBinPath(): String {
+    var oldPath = String(getenv("PATH", "") catch "".s)
+    if !SELF_BINARY_DIR.empty() {
+        var nextPath = oldPath.empty()
+            ? String(SELF_BINARY_DIR.view())
+            : f"{SELF_BINARY_DIR.view()}:{oldPath.view()}"
+        setenv("PATH", nextPath.str(), true) catch discard
+    }
+    return &&oldPath
+}
+
+func popSelfBinPath(oldPath: &const String): void {
+    if !SELF_BINARY_DIR.empty() {
+        setenv("PATH", oldPath.str(), true) catch discard
+    }
+}
+
+func resolveDirUnder(baseDir: strview, relOrAbs: strview): String {
+    if !relOrAbs.empty() && relOrAbs.[0] == '/' {
+        return String(relOrAbs)
+    }
+    if baseDir.empty() || baseDir == ".".s {
+        return String(relOrAbs)
+    }
+    return joinPath(baseDir, relOrAbs)
+}
+
+func resolvePackageDir(cxyfileFlag: strview): !String {
+    if !cxyfileFlag.empty() {
+        if dirExists(cxyfileFlag) {
+            var abs = pathAbsolute(String(cxyfileFlag)) catch String(cxyfileFlag)
+            var check = joinPath(abs.view(), "Cxyfile.yaml".s)
+            if fileExists(check.view()) { return &&abs }
+            raise PackageError(f"no Cxyfile.yaml found in '{cxyfileFlag}'")
+        }
+        if fileExists(cxyfileFlag) {
+            var abs = pathAbsolute(String(cxyfileFlag)) catch String(cxyfileFlag)
+            var dn = pathDirname(abs)
+            var dirStr = String()
+            match (dn) {
+                case String as sv => dirStr << sv.view()
+                case strview as vv => dirStr << vv
+                case string as cv => dirStr << cv
+                ... => {}
+            }
+            return &&dirStr
+        }
+        raise PackageError(f"Cxyfile not found: '{cxyfileFlag}'")
+    }
+    var found = findCxyfileDir()
+    if !found {
+        raise PackageError(String("no Cxyfile.yaml found in current directory or parent directories"))
+    }
+    return &&(*found)
+}
+
+func findDefaultEntry(packageDir: strview): String? {
+    var cands = ["app.cxy".s, "lib.cxy".s, "src/main.cxy".s, "src/lib.cxy".s]
+    for (const c, _: cands) {
+        var full = joinPath(packageDir, c)
+        if fileExists(full.view()) {
+            return String(c)
+        }
+    }
+    return null
+}
+
+func applyFlagToken(tok: strview, opts: &DriverOptions): void {
+    if tok.empty() { return }
+    if tok == "-g".s || tok == "--debug".s {
+        opts.debug = true
+    } else if tok == "--without-mm".s {
+        opts.withoutMm = true
+    } else if tok == "--without-builtins".s {
+        opts.withoutBuiltins = true
+    } else if tok == "--memory-trace".s {
+        opts.memoryTrace = true
+        opts.debug = true
+    } else if tok == "--no-pie".s {
+        opts.noPie = true
+    } else if tok == "--warnings-all".s {
+        opts.warningsAll = true
+    } else if tok == "--no-warnings".s {
+        opts.warnings = String("None")
+    } else if tok == "--no-color".s {
+        opts.noColor = true
+    } else if tok == "--no-progress".s {
+        opts.noProgress = true
+    } else if tok.startswith("-D".s) && tok.size() > 2 {
+        var val = tok.substr(2)
+        opts.defines.push(String(val))
+        opts.cDefines.push(String(val))
+    } else if tok.startswith("-I".s) && tok.size() > 2 {
+        opts.cHeaderDirs.push(String(tok.substr(2)))
+    } else if tok.startswith("-L".s) && tok.size() > 2 {
+        opts.cLibDirs.push(String(tok.substr(2)))
+    } else if tok.startswith("-l".s) && tok.size() > 2 {
+        opts.cLibs.push(String(tok.substr(2)))
+    } else if tok.startswith("-O".s) && tok.size() > 2 {
+        opts.optLevel = parseEnumOr[OptLevel](tok.substr(2), opts.optLevel)
+    } else if tok.startswith("--c-lib=".s) {
+        opts.cLibs.push(String(tok.substr(8)))
+    } else if tok.startswith("--c-lib-dir=".s) {
+        opts.cLibDirs.push(String(tok.substr(12)))
+    } else if tok.startswith("--c-header-dir=".s) {
+        opts.cHeaderDirs.push(String(tok.substr(15)))
+    } else if tok.startswith("--c-define=".s) {
+        opts.cDefines.push(String(tok.substr(11)))
+    } else if tok.startswith("--c-flag=".s) {
+        opts.cflags.push(String(tok.substr(9)))
+    } else if tok.startswith("--cflags=".s) {
+        opts.cflags.push(String(tok.substr(9)))
+    } else if tok.startswith("--define=".s) {
+        opts.defines.push(String(tok.substr(9)))
+    } else if tok.startswith("--stdlib=".s) {
+        opts.stdlibDir = String(tok.substr(9))
+    } else if tok.startswith("--plugins-dir=".s) {
+        opts.pluginsDir = String(tok.substr(14))
+    } else if tok.startswith("--deps-dir=".s) {
+        opts.depsDir = String(tok.substr(11))
+    }
+}
+
+func applyFlagList(flags: &const Vector[String], opts: &DriverOptions): void {
+    var i = 0.i32
+    while <u64>i < flags.size() {
+        var f = flags.[i].view()
+        if (f == "--c-lib".s || f == "--c-lib-dir".s || f == "--c-header-dir".s ||
+            f == "--c-define".s || f == "--c-flag".s || f == "--cflags".s ||
+            f == "--define".s || f == "-D".s || f == "-O".s ||
+            f == "--stdlib".s || f == "--plugins-dir".s || f == "--deps-dir".s) &&
+           <u64>(i + 1) < flags.size() {
+            var next = flags.[i + 1].view()
+            if f == "--c-lib".s { opts.cLibs.push(String(next)) }
+            else if f == "--c-lib-dir".s { opts.cLibDirs.push(String(next)) }
+            else if f == "--c-header-dir".s { opts.cHeaderDirs.push(String(next)) }
+            else if f == "--c-define".s { opts.cDefines.push(String(next)) }
+            else if f == "--c-flag".s || f == "--cflags".s { opts.cflags.push(String(next)) }
+            else if f == "--define".s || f == "-D".s { opts.defines.push(String(next)) }
+            else if f == "-O".s { opts.optLevel = parseEnumOr[OptLevel](next, opts.optLevel) }
+            else if f == "--stdlib".s { opts.stdlibDir = String(next) }
+            else if f == "--plugins-dir".s { opts.pluginsDir = String(next) }
+            else if f == "--deps-dir".s { opts.depsDir = String(next) }
+            i += 2
+            continue
+        }
+        applyFlagToken(f, opts)
+        i += 1
+    }
+}
+
+func cloneDriverOptions(src: &const DriverOptions): DriverOptions {
+    var dst = DriverOptions{
+        stdlibDir: String(src.stdlibDir.view()),
+        depsDir: String(src.depsDir.view()),
+        pluginsDir: String(src.pluginsDir.view()),
+        maxErrors: src.maxErrors,
+        warnings: String(src.warnings.view()),
+        warningsAll: src.warningsAll,
+        warningAsError: String(src.warningAsError.view()),
+        noColor: src.noColor,
+        noProgress: src.noProgress,
+        withoutBuiltins: src.withoutBuiltins,
+        withoutMm: src.withoutMm,
+        noPie: src.noPie,
+        debug: src.debug,
+        memoryTrace: src.memoryTrace,
+        testMode: src.testMode,
+        optLevel: src.optLevel,
+        dumpStats: src.dumpStats
+    }
+    for (const d, _: src.defines) { dst.defines.push(String(d.view())) }
+    for (const c, _: src.cflags) { dst.cflags.push(String(c.view())) }
+    for (const cd, _: src.cDefines) { dst.cDefines.push(String(cd.view())) }
+    for (const hd, _: src.cHeaderDirs) { dst.cHeaderDirs.push(String(hd.view())) }
+    for (const ld, _: src.cLibDirs) { dst.cLibDirs.push(String(ld.view())) }
+    for (const l, _: src.cLibs) { dst.cLibs.push(String(l.view())) }
+    return &&dst
+}
+
+func applyBuildConfigToOpts(
+    cfg: &const PackageBuildConfig,
+    installFlags: &const Vector[String],
+    buildDir: strview,
+    release: bool,
+    opts: &DriverOptions
+): void {
+    if release { opts.optLevel = OptLevel.O3 }
+    for (const l, _: cfg.cLibs) { opts.cLibs.push(String(l.view())) }
+    for (const ld, _: cfg.cLibDirs) { opts.cLibDirs.push(String(ld.view())) }
+    for (const hd, _: cfg.cHeaderDirs) { opts.cHeaderDirs.push(String(hd.view())) }
+    for (const cd, _: cfg.cDefines) { opts.cDefines.push(String(cd.view())) }
+    for (const cf, _: cfg.cFlags) { opts.cflags.push(String(cf.view())) }
+    for (const d, _: cfg.defines) { opts.defines.push(String(d.view())) }
+    if !cfg.pluginsDir.empty() {
+        opts.pluginsDir = String(cfg.pluginsDir.view())
+    } else if !buildDir.empty() {
+        opts.pluginsDir = joinPath(buildDir, "plugins".s)
+    }
+    if !cfg.stdlib.empty() && opts.stdlibDir.empty() {
+        opts.stdlibDir = String(cfg.stdlib.view())
+    }
+    applyFlagList(&cfg.flags, opts)
+    applyFlagList(installFlags, opts)
+    applyFlagList(&PACKAGE_PASSTHROUGH_ARGS, opts)
+}
+
+func listBuilds(meta: &const PackageMetadata): void {
+    if !meta.hasMultipleBuilds || meta.builds.empty() {
+        println("No named builds defined. Using single build configuration.")
+        return
+    }
+    println("Available build targets:")
+    for (const b, _: meta.builds) {
+        var marker = b.isDefault ? " (default)".s : "".s
+        println("  - ", b.name, marker)
+        if !b.config.entry.empty() { println("      entry: ", b.config.entry) }
+        if !b.config.output.empty() { println("      output: ", b.config.output) }
+    }
+}
+
+func packageBuildCmd(
+    targetName: strview,
+    buildAll: bool,
+    showList: bool,
+    clean: bool,
+    release: bool,
+    buildDirFlag: strview,
+    cxyfileFlag: strview,
+    verbose: bool,
+    baseOpts: &const DriverOptions
+): !i32 {
+    var packageDir = resolvePackageDir(cxyfileFlag)
+    var meta = loadCxyfileFromDir(packageDir.view())
+
+    if showList {
+        listBuilds(&meta)
+        return 0
+    }
+
+    var buildDir = buildDirFlag.empty()
+        ? joinPath(packageDir.view(), ".cxy/build".s)
+        : resolveDirUnder(packageDir.view(), buildDirFlag)
+
+    if clean && dirExists(buildDir.view()) {
+        println("Cleaning directory: ", buildDir)
+        removeDirRecursive(buildDir.view())
+    }
+    if !mkdirp(buildDir.view()) {
+        raise PackageError(f"failed to create build directory: '{buildDir}'")
+    }
+
+    var installFlags = Vector[String]()
+    readInstallFlags(buildDir.view(), false, &installFlags)
+
+    // Collect build targets to compile
+    var targets = Vector[PackageBuild]()
+    if meta.hasMultipleBuilds {
+        if buildAll {
+            for (const b, _: meta.builds) {
+                var copyCfg = PackageBuildConfig{
+                    entry: String(b.config.entry.view()),
+                    output: String(b.config.output.view()),
+                    pluginsDir: String(b.config.pluginsDir.view()),
+                    stdlib: String(b.config.stdlib.view())
+                }
+                for (const x, _: b.config.cLibs) { copyCfg.cLibs.push(String(x.view())) }
+                for (const x, _: b.config.cLibDirs) { copyCfg.cLibDirs.push(String(x.view())) }
+                for (const x, _: b.config.cHeaderDirs) { copyCfg.cHeaderDirs.push(String(x.view())) }
+                for (const x, _: b.config.cDefines) { copyCfg.cDefines.push(String(x.view())) }
+                for (const x, _: b.config.cFlags) { copyCfg.cFlags.push(String(x.view())) }
+                for (const x, _: b.config.defines) { copyCfg.defines.push(String(x.view())) }
+                for (const x, _: b.config.flags) { copyCfg.flags.push(String(x.view())) }
+                targets.push(PackageBuild{name: String(b.name.view()), isDefault: b.isDefault, config: &&copyCfg})
+            }
+        } else {
+            var idx = targetName.empty()
+                ? defaultBuildIndex(&meta)
+                : findBuildIndex(&meta, targetName)
+            if idx < 0 {
+                if !targetName.empty() {
+                    raise PackageError(f"build target '{targetName}' not found. Use --list to see available targets.")
+                }
+                raise PackageError(String("no default build target found. Specify a target or use --all"))
+            }
+            var b = &meta.builds.[idx]
+            var copyCfg = PackageBuildConfig{
+                entry: String(b.config.entry.view()),
+                output: String(b.config.output.view()),
+                pluginsDir: String(b.config.pluginsDir.view()),
+                stdlib: String(b.config.stdlib.view())
+            }
+            for (const x, _: b.config.cLibs) { copyCfg.cLibs.push(String(x.view())) }
+            for (const x, _: b.config.cLibDirs) { copyCfg.cLibDirs.push(String(x.view())) }
+            for (const x, _: b.config.cHeaderDirs) { copyCfg.cHeaderDirs.push(String(x.view())) }
+            for (const x, _: b.config.cDefines) { copyCfg.cDefines.push(String(x.view())) }
+            for (const x, _: b.config.cFlags) { copyCfg.cFlags.push(String(x.view())) }
+            for (const x, _: b.config.defines) { copyCfg.defines.push(String(x.view())) }
+            for (const x, _: b.config.flags) { copyCfg.flags.push(String(x.view())) }
+            targets.push(PackageBuild{name: String(b.name.view()), isDefault: b.isDefault, config: &&copyCfg})
+        }
+    } else {
+        var copyCfg = PackageBuildConfig{
+            entry: String(meta.build.entry.view()),
+            output: String(meta.build.output.view()),
+            pluginsDir: String(meta.build.pluginsDir.view()),
+            stdlib: String(meta.build.stdlib.view())
+        }
+        for (const x, _: meta.build.cLibs) { copyCfg.cLibs.push(String(x.view())) }
+        for (const x, _: meta.build.cLibDirs) { copyCfg.cLibDirs.push(String(x.view())) }
+        for (const x, _: meta.build.cHeaderDirs) { copyCfg.cHeaderDirs.push(String(x.view())) }
+        for (const x, _: meta.build.cDefines) { copyCfg.cDefines.push(String(x.view())) }
+        for (const x, _: meta.build.cFlags) { copyCfg.cFlags.push(String(x.view())) }
+        for (const x, _: meta.build.defines) { copyCfg.defines.push(String(x.view())) }
+        for (const x, _: meta.build.flags) { copyCfg.flags.push(String(x.view())) }
+        targets.push(PackageBuild{name: String("default"), isDefault: true, config: &&copyCfg})
+    }
+
+    var origDir = getCwdString()
+    if unistd.chdir(packageDir.str() !: ^const char) != 0 {
+        raise PackageError(f"failed to change directory to '{packageDir}'")
+    }
+
+    println("Building package '", meta.name, "'...")
+    var allOk = true
+    for (const target, _: targets) {
+        var entry = String(target.config.entry.view())
+        if entry.empty() {
+            var defEntry = findDefaultEntry(packageDir.view())
+            if !defEntry {
+                stderr << "error: no entry point specified for build '" << target.name << "'\n"
+                allOk = false
+                continue
+            }
+            entry = &&(*defEntry)
+        }
+        if !fileExists(entry.view()) {
+            stderr << "error: entry point does not exist for build '" << target.name << "': " << entry << "\n"
+            allOk = false
+            continue
+        }
+        var outName = target.config.output.empty()
+            ? (meta.name.empty() ? String("app") : String(meta.name.view()))
+            : String(target.config.output.view())
+
+        var opts = cloneDriverOptions(baseOpts)
+        applyBuildConfigToOpts(&target.config, &installFlags, buildDir.view(), release, &opts)
+
+        println("  Building target '", target.name, "' (", entry, " -> ", outName, ")")
+        var rc = buildCmd(entry.view(), outName.view(), buildDir.view(), &opts, !verbose) catch {
+            stderr << "error: build failed for target '" << target.name << "': " << ex!.what() << "\n"
+            yield 1
+        }
+        if rc != 0 {
+            stderr << "error: build failed for target '" << target.name << "'\n"
+            allOk = false
+        } else {
+            println("  Built target '", target.name, "'")
+        }
+    }
+
+    unistd.chdir(origDir.str() !: ^const char)
+    return allOk ? 0 : 1
+}
+
+// ====================================================================== package test
+
+func containsSubstr(haystack: strview, needle: strview): bool {
+    if needle.empty() { return true }
+    if needle.size() > haystack.size() { return false }
+    var i = 0.u64
+    var limit = haystack.size() - needle.size()
+    while i <= limit {
+        if haystack.substr(i, <i64>needle.size()) == needle {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func loadFailedTests(failedPath: strview, out: &Vector[String]): void {
+    if !fileExists(failedPath) { return }
+    var content = readAll(String(failedPath).str()) catch { return }
+    var v = content.view()
+    var start = 0.u64
+    var i = 0.u64
+    while i <= v.size() {
+        if i == v.size() || v.[i] == '\n' {
+            var line = v.substr(start, <i64>(i - start)).trim()
+            if !line.empty() {
+                out.push(String(line))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+func saveFailedTests(failedPath: strview, failed: &const Vector[String]): void {
+    var owned = String(failedPath)
+    if failed.empty() {
+        if fileExists(failedPath) {
+            unistd.unlink(owned.str() !: ^const char)
+        }
+        return
+    }
+    var bw = BufferedFileWriter.open(owned.str()) catch { return }
+    for (const f, _: failed) {
+        bw << f.view() << "\n"
+    }
+    bw.flush()
+}
+
+func packageTestCmd(
+    specificFiles: &const Vector[strview],
+    buildDirFlag: strview,
+    filterStr: strview,
+    rerunFailed: bool,
+    keepBin: bool,
+    cxyfileFlag: strview,
+    verbose: bool,
+    baseOpts: &const DriverOptions
+): !i32 {
+    var packageDir = resolvePackageDir(cxyfileFlag)
+    var meta = loadCxyfileFromDir(packageDir.view())
+
+    var buildDir = buildDirFlag.empty()
+        ? joinPath(packageDir.view(), ".cxy/build".s)
+        : resolveDirUnder(packageDir.view(), buildDirFlag)
+    mkdirp(buildDir.view())
+
+    var failedPath = joinPath(buildDir.view(), ".failed-tests".s)
+    var installFlags = Vector[String]()
+    readInstallFlags(buildDir.view(), true, &installFlags)
+
+    var discovered = Vector[String]()
+    if rerunFailed {
+        loadFailedTests(failedPath.view(), &discovered)
+        if discovered.empty() {
+            println("No previously failed tests to re-run.")
+            return 0
+        }
+    } else if !specificFiles.empty() {
+        for (const f, _: specificFiles) {
+            expandGlob(packageDir.view(), @copy f, &discovered)
+        }
+    } else {
+        for (const t, _: meta.tests) {
+            expandGlob(packageDir.view(), t.file.view(), &discovered)
+        }
+    }
+
+    // Apply --filter substring if provided
+    var testFiles = Vector[String]()
+    for (const f, _: discovered) {
+        if containsSubstr(f.view(), filterStr) {
+            testFiles.push(String(f.view()))
+        }
+    }
+
+    println("Running tests for package '", meta.name, "'...")
+    if testFiles.empty() {
+        println("No test files matched.")
+        return 0
+    }
+    println("Found ", testFiles.size(), " test file(s)")
+
+    var origDir = getCwdString()
+    if unistd.chdir(packageDir.str() !: ^const char) != 0 {
+        raise PackageError(f"failed to change directory to '{packageDir}'")
+    }
+
+    var passed = 0.u64
+    var failed = 0.u64
+    var failedFiles = Vector[String]()
+
+    for (const tf, _: testFiles) {
+        var opts = cloneDriverOptions(baseOpts)
+        applyFlagList(&installFlags, &opts)
+        applyFlagList(&PACKAGE_PASSTHROUGH_ARGS, &opts)
+        if !verbose { opts.noProgress = true }
+        // Find matching test config args if any
+        for (const t, _: meta.tests) {
+            if !t.isPattern && t.file.view() == tf.view() {
+                applyFlagList(&t.args, &opts)
+                break
+            }
+        }
+        println("Running test ", tf)
+        cstdio.fflush(null)
+        var pid = unistd.fork()
+        var rc = 1.i32
+        if pid == 0 {
+            var childRc = testCmd(tf.view(), buildDir.view(), keepBin, &opts) catch {
+                stderr << "  error: " << ex!.what() << "\n"
+                yield 1
+            }
+            cstdio.fflush(null)
+            unistd._exit(childRc)
+        } else if pid > 0 {
+            var proc = Process(pid)
+            rc = proc.wait() catch 1
+        } else {
+            stderr << "  error: fork() failed for test " << tf << "\n"
+            rc = 1
+        }
+        if rc == 0 {
+            passed += 1
+        } else {
+            failed += 1
+            failedFiles.push(String(tf.view()))
+        }
+    }
+
+    saveFailedTests(failedPath.view(), &failedFiles)
+    unistd.chdir(origDir.str() !: ^const char)
+
+    println("\nTest Summary:")
+    println("  Total:  ", passed + failed)
+    println("  Passed: ", passed)
+    if failed > 0 {
+        println("  Failed: ", failed)
+    }
+    return failed == 0 ? 0 : 1
+}
+
+// ====================================================================== package run
+
+func listScripts(meta: &const PackageMetadata, verbose: bool): void {
+    if meta.scripts.empty() {
+        println("No scripts defined in Cxyfile.yaml")
+        return
+    }
+    println("Available scripts:")
+    for (const sc, _: meta.scripts) {
+        if verbose {
+            println("  - ", sc.name)
+            println("      command: ", sc.command)
+            if !sc.dependencies.empty() {
+                stdout << "      depends: ["
+                var i = 0.u64
+                for (const d, _: sc.dependencies) {
+                    if i > 0 { stdout << ", " }
+                    stdout << d.view()
+                    i += 1
+                }
+                println("]")
+            }
+            if !sc.inputs.empty() {
+                stdout << "      inputs: ["
+                var i = 0.u64
+                for (const x, _: sc.inputs) {
+                    if i > 0 { stdout << ", " }
+                    stdout << x.view()
+                    i += 1
+                }
+                println("]")
+            }
+            if !sc.outputs.empty() {
+                stdout << "      outputs: ["
+                var i = 0.u64
+                for (const x, _: sc.outputs) {
+                    if i > 0 { stdout << ", " }
+                    stdout << x.view()
+                    i += 1
+                }
+                println("]")
+            }
+        } else {
+            println("  - ", sc.name)
+        }
+    }
+}
+
+func packageRunCmd(
+    scriptName: strview,
+    extraArgs: &const Vector[String],
+    showList: bool,
+    noCache: bool,
+    buildDirFlag: strview,
+    cxyfileFlag: strview,
+    verbose: bool,
+    baseOpts: &const DriverOptions
+): !i32 {
+    var projectDir = resolvePackageDir(cxyfileFlag)
+    var rootMeta = loadCxyfileFromDir(projectDir.view())
+
+    if showList || scriptName.empty() {
+        listScripts(&rootMeta, verbose)
+        return 0
+    }
+
+    var packagesDir = resolveDirUnder(projectDir.view(), baseOpts.depsDir.view())
+    var projectBuildDir = buildDirFlag.empty()
+        ? joinPath(projectDir.view(), ".cxy/build".s)
+        : resolveDirUnder(projectDir.view(), buildDirFlag)
+    mkdirp(projectBuildDir.view())
+
+    // Support `@dep:script` exported dependency script invocation
+    var targetDir = String(projectDir.view())
+    var targetBuildDir = String(projectBuildDir.view())
+    var targetScriptName = String(scriptName)
+    var targetMeta = &rootMeta
+    var depMetaHolder = PackageMetadata{}
+
+    if scriptName.[0] == '@' {
+        var colon = -1.i64
+        var i = 1.u64
+        while i < scriptName.size() {
+            if scriptName.[i] == ':' { colon = <i64>i; break }
+            i += 1
+        }
+        if colon < 0 {
+            raise PackageError(f"invalid dependency script syntax '{scriptName}' (expected @dep:script)")
+        }
+        var depName = scriptName.substr(1, colon - 1)
+        var depScript = scriptName.substr(<u64>(colon + 1))
+        var depDir = joinPath(packagesDir.view(), depName)
+        if !dirExists(depDir.view()) {
+            raise PackageError(f"dependency '{depName}' is not installed in '{packagesDir}'")
+        }
+        depMetaHolder = loadCxyfileFromDir(depDir.view())
+        var sidx = findScriptIndex(&depMetaHolder, depScript)
+        if sidx < 0 || !depMetaHolder.scripts.[sidx].isExported {
+            raise PackageError(f"exported script '{depScript}' not found in dependency '@{depName}'")
+        }
+        targetDir = &&depDir
+        var depSub = f"deps/{depName}"
+        targetBuildDir = joinPath(projectBuildDir.view(), depSub.view())
+        mkdirp(targetBuildDir.view())
+        targetScriptName = String(depScript)
+        targetMeta = &depMetaHolder
+    }
+
+    var order = resolveScriptOrder(targetMeta, targetScriptName.view())
+    var builtins = buildBuiltinEnvVars(
+        targetMeta, targetDir.view(), projectDir.view(),
+        packagesDir.view(), targetBuildDir.view(), projectBuildDir.view(), verbose
+    )
+    resolveScriptEnv(&targetMeta.scriptEnv, &builtins)
+
+    var oldPath = pushSelfBinPath()
+    applyScriptEnv(&targetMeta.scriptEnv, &builtins)
+
+    var origDir = getCwdString()
+    if unistd.chdir(projectDir.str() !: ^const char) != 0 {
+        clearScriptEnv(&targetMeta.scriptEnv, &builtins)
+        popSelfBinPath(&oldPath)
+        raise PackageError(f"failed to change directory to '{projectDir}'")
+    }
+
+    var allOk = true
+    var idx = 0.u64
+    while idx < order.size() {
+        var curName = order.[<i32>idx].view()
+        var sidx = findScriptIndex(targetMeta, curName)
+        if sidx < 0 {
+            stderr << "error: script '" << curName << "' not found\n"
+            allOk = false
+            break
+        }
+        var sc = &targetMeta.scripts.[sidx]
+
+        // Substitute templates in inputs and outputs
+        var subInputs = Vector[String]()
+        for (const inp, _: sc.inputs) {
+            subInputs.push(substituteTemplate(inp.view(), &targetMeta.scriptEnv, &builtins))
+        }
+        var subOutputs = Vector[String]()
+        for (const outp, _: sc.outputs) {
+            subOutputs.push(substituteTemplate(outp.view(), &targetMeta.scriptEnv, &builtins))
+        }
+
+        if !noCache && isScriptCached(projectDir.view(), &subInputs, &subOutputs) {
+            println("Skipping script '", curName, "' (cached)")
+            idx += 1
+            continue
+        }
+
+        // Compute SCRIPT_INPUTS and SCRIPT_OUTPUTS for this script
+        var expandedInputs = Vector[String]()
+        for (const inp, _: subInputs) {
+            expandGlob(projectDir.view(), inp.view(), &expandedInputs)
+        }
+        var inputsFlat = String()
+        var j = 0.u64
+        for (const f, _: expandedInputs) {
+            if j > 0 { inputsFlat << " " }
+            inputsFlat << f.view()
+            j += 1
+        }
+        var outputsFlat = String()
+        j = 0
+        for (const o, _: subOutputs) {
+            if j > 0 { outputsFlat << " " }
+            outputsFlat << o.view()
+            j += 1
+        }
+
+        var localBuiltins = Vector[EnvVar]()
+        for (const b, _: builtins) {
+            localBuiltins.push(EnvVar{name: String(b.name.view()), value: String(b.value.view())})
+        }
+        if !inputsFlat.empty() {
+            localBuiltins.push(EnvVar{name: String("SCRIPT_INPUTS"), value: String(inputsFlat.view())})
+            setenv("SCRIPT_INPUTS", inputsFlat.str(), true) catch discard
+        }
+        if !outputsFlat.empty() {
+            localBuiltins.push(EnvVar{name: String("SCRIPT_OUTPUTS"), value: String(outputsFlat.view())})
+            setenv("SCRIPT_OUTPUTS", outputsFlat.str(), true) catch discard
+        }
+
+        var expandedCmd = substituteTemplate(sc.command.view(), &targetMeta.scriptEnv, &localBuiltins)
+        println("Running script '", curName, "'...")
+        if verbose { println("  $ ", expandedCmd) }
+
+        var isLast = idx + 1 == order.size()
+        var emptyArgs = Vector[String]()
+        var rc = runShellWithArgs(expandedCmd.view(), isLast ? extraArgs : &emptyArgs) catch {
+            stderr << "error: script '" << curName << "' failed to launch: " << ex!.what() << "\n"
+            yield 1
+        }
+        if rc != 0 {
+            stderr << "error: script '" << curName << "' exited with status " << rc << "\n"
+            allOk = false
+            break
+        }
+        idx += 1
+    }
+
+    unistd.chdir(origDir.str() !: ^const char)
+    clearScriptEnv(&targetMeta.scriptEnv, &builtins)
+    popSelfBinPath(&oldPath)
+
+    return allOk ? 0 : 1
+}
+
+// ====================================================================== package install
+
+struct LockedPackage {
+    name: String = String("")
+    source: String = String("")
+    version: String = String("")
+    tag: String = String("")
+    commit: String = String("")
+}
+
+func installOneDep(
+    dep: &const PackageDependency,
+    parentDir: strview,
+    packagesDir: strview,
+    clean: bool,
+    offline: bool,
+    verbose: bool,
+    visited: &HashMap[String, bool],
+    locked: &Vector[LockedPackage]
+): !void {
+    if visited.contains(dep.name) { return }
+    visited.[String(dep.name.view())] = true
+
+    var dest = joinPath(packagesDir, dep.name.view())
+    if clean && pathExists(dest.view()) {
+        removeDirRecursive(dest.view())
+    }
+
+    var lock = LockedPackage{
+        name: String(dep.name.view()),
+        version: String(dep.version.view()),
+        tag: String(dep.tag.view())
+    }
+
+    if !dep.path.empty() {
+        var srcPath = resolveDirUnder(parentDir, dep.path.view())
+        var absSrc = pathAbsolute(srcPath) catch String(srcPath.view())
+        if !dirExists(absSrc.view()) {
+            raise PackageError(f"local dependency '{dep.name}' path does not exist: '{absSrc}'")
+        }
+        lock.source = String(absSrc.view())
+        if !pathExists(dest.view()) {
+            if unistd.symlink(absSrc.str() !: ^const char, dest.str() !: ^const char) != 0 {
+                raise PackageError(f"failed to symlink '{dep.name}' -> '{absSrc}'")
+            }
+        }
+        println("  Linked '", dep.name, "' -> ", absSrc)
+    } else if !dep.repository.empty() {
+        lock.source = String(dep.repository.view())
+        if dirExists(dest.view()) {
+            if verbose { println("  Using cached '", dep.name, "' at ", dest) }
+        } else if offline {
+            raise PackageError(f"dependency '{dep.name}' not cached and --offline is set")
+        } else {
+            var cmd = Vector[String]()
+            cmd.push(String("git"))
+            cmd.push(String("clone"))
+            cmd.push(String("--depth"))
+            cmd.push(String("1"))
+            if !dep.tag.empty() {
+                cmd.push(String("--branch"))
+                cmd.push(String(dep.tag.view()))
+            } else if !dep.branch.empty() {
+                cmd.push(String("--branch"))
+                cmd.push(String(dep.branch.view()))
+            }
+            cmd.push(String(dep.repository.view()))
+            cmd.push(String(dest.view()))
+            println("  Cloning '", dep.name, "' from ", dep.repository, "...")
+            var res = captureExec(&cmd)
+            if res.rc != 0 {
+                raise PackageError(f"git clone failed for '{dep.name}' (rc={res.rc})")
+            }
+        }
+        // Record HEAD commit hash if git repo
+        var revCmd = Vector[String]()
+        revCmd.push(String("git"))
+        revCmd.push(String("-C"))
+        revCmd.push(String(dest.view()))
+        revCmd.push(String("rev-parse"))
+        revCmd.push(String("HEAD"))
+        var rev = captureExec(&revCmd)
+        if rev.rc == 0 {
+            lock.commit = String(rev.out.view().trim())
+        }
+    } else {
+        raise PackageError(f"dependency '{dep.name}' has neither 'path' nor 'repository'")
+    }
+
+    locked.push(&&lock)
+
+    // Recursively install transitive dependencies if Cxyfile.yaml exists
+    var depCxyfile = joinPath(dest.view(), "Cxyfile.yaml".s)
+    if fileExists(depCxyfile.view()) {
+        var depMeta = loadCxyfileFromDir(dest.view())
+        for (const sub, _: depMeta.dependencies) {
+            installOneDep(&sub, dest.view(), packagesDir, clean, offline, verbose, visited, locked)
+        }
+    }
+}
+
+func writeLockfile(lockPath: strview, locked: &const Vector[LockedPackage]): void {
+    var owned = String(lockPath)
+    var bw = BufferedFileWriter.open(owned.str()) catch { return }
+    bw << "version: 1\n"
+    if locked.empty() {
+        bw << "packages: []\n"
+    } else {
+        bw << "packages:\n"
+        for (const lp, _: locked) {
+            bw << "  - name: " << lp.name.view() << "\n"
+            if !lp.source.empty() { bw << "    source: " << lp.source.view() << "\n" }
+            if !lp.version.empty() { bw << "    version: " << lp.version.view() << "\n" }
+            if !lp.tag.empty() { bw << "    tag: " << lp.tag.view() << "\n" }
+            if !lp.commit.empty() { bw << "    commit: " << lp.commit.view() << "\n" }
+        }
+    }
+    bw.flush()
+}
+
+func runInstallScriptsList(
+    scripts: &const Vector[PackageInstallScript],
+    meta: &const PackageMetadata,
+    packageDir: strview,
+    builtins: &const Vector[EnvVar],
+    verbose: bool,
+    collectedFlags: &Vector[String]
+): !void {
+    for (const isc, _: scripts) {
+        if isc.isPlugin {
+            if verbose { println("  Skipping C plugin install entry '", isc.name, "'") }
+            continue
+        }
+        var cmdStr = String()
+        if !isc.run.empty() {
+            var sidx = findScriptIndex(meta, isc.run.view())
+            if sidx < 0 {
+                if isc.required {
+                    raise PackageError(f"install script references unknown script '{isc.run}'")
+                }
+                continue
+            }
+            cmdStr = substituteTemplate(meta.scripts.[sidx].command.view(), &meta.scriptEnv, builtins)
+        } else if !isc.script.empty() {
+            cmdStr = substituteTemplate(isc.script.view(), &meta.scriptEnv, builtins)
+        } else {
+            continue
+        }
+        println("  Running install script '", isc.name, "'...")
+        var res = captureShell(cmdStr.view())
+        if res.rc != 0 {
+            if isc.required {
+                raise PackageError(f"required install script '{isc.name}' failed (rc={res.rc})")
+            }
+            stderr << "warning: optional install script '" << isc.name << "' failed\n"
+            continue
+        }
+        // Extract compiler flag lines (lines starting with '-')
+        var v = res.out.view()
+        var start = 0.u64
+        var i = 0.u64
+        while i <= v.size() {
+            if i == v.size() || v.[i] == '\n' {
+                var line = v.substr(start, <i64>(i - start)).trim()
+                if !line.empty() && line.[0] == '-' {
+                    collectedFlags.push(String(line))
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+    }
+}
+
+func writeInstallYaml(path: strview, flags: &const Vector[String]): void {
+    var owned = String(path)
+    var bw = BufferedFileWriter.open(owned.str()) catch { return }
+    if flags.empty() {
+        bw << "flags: []\n"
+    } else {
+        bw << "flags:\n"
+        for (const f, _: flags) {
+            bw << "  - \"" << f.view() << "\"\n"
+        }
+    }
+    bw.flush()
+}
+
+func packageInstallCmd(
+    includeDev: bool,
+    clean: bool,
+    offline: bool,
+    frozenLockfile: bool,
+    buildDirFlag: strview,
+    packagesDirFlag: strview,
+    cxyfileFlag: strview,
+    verbose: bool
+): !i32 {
+    var packageDir = resolvePackageDir(cxyfileFlag)
+    var meta = loadCxyfileFromDir(packageDir.view())
+
+    var packagesDir = packagesDirFlag.empty()
+        ? joinPath(packageDir.view(), ".cxy/packages".s)
+        : resolveDirUnder(packageDir.view(), packagesDirFlag)
+    var buildDir = buildDirFlag.empty()
+        ? joinPath(packageDir.view(), ".cxy/build".s)
+        : resolveDirUnder(packageDir.view(), buildDirFlag)
+    mkdirp(packagesDir.view())
+    mkdirp(buildDir.view())
+
+    var lockPath = joinPath(packageDir.view(), "Cxyfile.lock".s)
+    if frozenLockfile && !fileExists(lockPath.view()) {
+        raise PackageError(f"--frozen-lockfile set but lockfile not found: '{lockPath}'")
+    }
+
+    println("Installing dependencies for package '", meta.name, "'...")
+    var visited = HashMap[String, bool]()
+    var locked = Vector[LockedPackage]()
+
+    for (const dep, _: meta.dependencies) {
+        installOneDep(&dep, packageDir.view(), packagesDir.view(), clean, offline, verbose, &visited, &locked)
+    }
+    if includeDev {
+        for (const dep, _: meta.devDependencies) {
+            installOneDep(&dep, packageDir.view(), packagesDir.view(), clean, offline, verbose, &visited, &locked)
+        }
+    }
+
+    if !frozenLockfile && !locked.empty() {
+        writeLockfile(lockPath.view(), &locked)
+    }
+
+    // Execute install / install-dev scripts if present
+    if !meta.install.empty() || (includeDev && !meta.installDev.empty()) {
+        var builtins = buildBuiltinEnvVars(
+            &meta, packageDir.view(), packageDir.view(),
+            packagesDir.view(), buildDir.view(), buildDir.view(), verbose
+        )
+        resolveScriptEnv(&meta.scriptEnv, &builtins)
+        var oldPath = pushSelfBinPath()
+        applyScriptEnv(&meta.scriptEnv, &builtins)
+        var origDir = getCwdString()
+        unistd.chdir(packageDir.str() !: ^const char)
+
+        var flags = Vector[String]()
+        runInstallScriptsList(&meta.install, &meta, packageDir.view(), &builtins, verbose, &flags)
+        var installYaml = joinPath(buildDir.view(), ".install.yaml".s)
+        writeInstallYaml(installYaml.view(), &flags)
+        if includeDev {
+            runInstallScriptsList(&meta.installDev, &meta, packageDir.view(), &builtins, verbose, &flags)
+            var installDevYaml = joinPath(buildDir.view(), ".install.dev.yaml".s)
+            writeInstallYaml(installDevYaml.view(), &flags)
+        }
+
+        unistd.chdir(origDir.str() !: ^const char)
+        clearScriptEnv(&meta.scriptEnv, &builtins)
+        popSelfBinPath(&oldPath)
+    }
+
+    if locked.empty() {
+        println("No dependencies to install.")
+    } else {
+        println("Installed ", locked.size(), " dependency(ies).")
+    }
+    return 0
+}
+
+// ====================================================================== package clean / info / list
+
+func confirmClean(prompt: strview, force: bool): bool {
+    if force { return true }
+    var resp = readPrompt(prompt, true) catch { return false }
+    var v = resp.view().trim()
+    return !v.empty() && (v.[0] == 'y' || v.[0] == 'Y')
+}
+
+func packageCleanCmd(
+    cleanBuildIn: bool,
+    cleanCacheIn: bool,
+    cleanAll: bool,
+    force: bool,
+    buildDirFlag: strview,
+    cxyfileFlag: strview
+): !i32 {
+    var cleanBuild = cleanBuildIn || cleanAll || (!cleanBuildIn && !cleanCacheIn)
+    var cleanCache = cleanCacheIn || cleanAll
+
+    var packageDir = resolvePackageDir(cxyfileFlag)
+    var meta = loadCxyfileFromDir(packageDir.view())
+    println("Cleaning package '", meta.name, "'...")
+
+    var cleaned = 0.u64
+    if cleanBuild {
+        var buildDir = buildDirFlag.empty()
+            ? joinPath(packageDir.view(), ".cxy/build".s)
+            : resolveDirUnder(packageDir.view(), buildDirFlag)
+        if dirExists(buildDir.view()) {
+            println("  Build directory: ", buildDir)
+            if confirmClean("Remove build directory? (y/N): ".s, force) {
+                if !removeDirRecursive(buildDir.view()) {
+                    stderr << "error: failed to remove " << buildDir << "\n"
+                    return 1
+                }
+                println("  Removed build directory")
+                cleaned += 1
+            }
+        } else {
+            println("  Build directory does not exist: ", buildDir)
+        }
+    }
+    if cleanCache {
+        var pkgsDir = joinPath(packageDir.view(), ".cxy/packages".s)
+        if dirExists(pkgsDir.view()) {
+            println("  Package cache: ", pkgsDir)
+            if confirmClean("Remove package cache? (y/N): ".s, force) {
+                if !removeDirRecursive(pkgsDir.view()) {
+                    stderr << "error: failed to remove " << pkgsDir << "\n"
+                    return 1
+                }
+                println("  Removed package cache")
+                cleaned += 1
+            }
+        } else {
+            println("  Package cache does not exist: ", pkgsDir)
+        }
+    }
+    if cleaned == 0 {
+        println("Nothing to clean.")
+    }
+    return 0
+}
+
+func packageInfoCmd(cxyfileFlag: strview): !i32 {
+    var packageDir = resolvePackageDir(cxyfileFlag)
+    var meta = loadCxyfileFromDir(packageDir.view())
+    println("Package: ", meta.name, " (", meta.version, ")")
+    if !meta.description.empty() { println("  Description: ", meta.description) }
+    if !meta.author.empty() { println("  Author:      ", meta.author) }
+    if !meta.license.empty() { println("  License:     ", meta.license) }
+    if !meta.repository.empty() { println("  Repository:  ", meta.repository) }
+    println("  Root:        ", packageDir)
+    println("  Builds:      ", meta.hasMultipleBuilds ? meta.builds.size() : 1)
+    println("  Scripts:     ", meta.scripts.size())
+    println("  Tests:       ", meta.tests.size(), " pattern(s)")
+    println("  Deps:        ", meta.dependencies.size(), " (+", meta.devDependencies.size(), " dev)")
+    return 0
+}
+
+func packageListCmd(packagesDirFlag: strview, cxyfileFlag: strview): !i32 {
+    var packageDir = resolvePackageDir(cxyfileFlag)
+    var meta = loadCxyfileFromDir(packageDir.view())
+    var packagesDir = packagesDirFlag.empty()
+        ? joinPath(packageDir.view(), ".cxy/packages".s)
+        : resolveDirUnder(packageDir.view(), packagesDirFlag)
+
+    if meta.dependencies.empty() && meta.devDependencies.empty() {
+        println("No dependencies declared in Cxyfile.yaml")
+        return 0
+    }
+    println("Dependencies for '", meta.name, "':")
+    for (const d, _: meta.dependencies) {
+        var depPath = joinPath(packagesDir.view(), d.name.view())
+        var installed = dirExists(depPath.view())
+        var status = installed ? "installed".s : "missing".s
+        println("  - ", d.name, " [", status, "]")
+    }
+    for (const d, _: meta.devDependencies) {
+        var depPath = joinPath(packagesDir.view(), d.name.view())
+        var installed = dirExists(depPath.view())
+        var status = installed ? "installed".s : "missing".s
+        println("  - ", d.name, " (dev) [", status, "]")
+    }
+    return 0
+}
+
+// ====================================================================== CLI registration
+
+func makePackageDriverOptions(
+    packagesDir: strview,
+    debug: bool,
+    quiet: bool
+): DriverOptions {
+    var opts = DriverOptions{
+        stdlibDir: resolveStdlibDir("".s),
+        depsDir: packagesDir.empty() ? String(".cxy/packages") : String(packagesDir),
+        debug: debug,
+        noProgress: quiet
+    }
+    return &&opts
+}
+
+pub func registerPackageCommand(root: &Command): void {
+    var pkg = Command("package", "Manage Cxy packages (create, add, remove, update, install, build, test, run, publish, yank, list, info, clean, find-system, login)")
+    // Detached command group: does not inherit compiler global flags from `root`
+    // (only `--help`), and defines its own package-wide persistent flags below.
+    root.addDetachedCommand(@copy pkg) catch discard
+
+    var pCxyfile = Flag("cxyfile", "Path to Cxyfile.yaml (default: searches current and parent directories)", "".s)
+    pkg.addPersistentFlag(&&pCxyfile) catch discard
+    var pPkgsDir = Flag("packages-dir", "Directory for installed packages", ".cxy/packages".s)
+    pkg.addPersistentFlag(&&pPkgsDir) catch discard
+    var pQuiet = Flag("quiet", 'q', "Suppress non-error output", false)
+    pkg.addPersistentFlag(&&pQuiet) catch discard
+    var pVerbose = Flag("verbose", 'v', "Enable verbose output", false)
+    pkg.addPersistentFlag(&&pVerbose) catch discard
+
+    // ---- cxy package build [target]
+    var bCmd = Command("build", "Build package target(s) defined in Cxyfile.yaml")
+    var bDebug = Flag("debug", 'g', "Build with debug information", false)
+    bCmd.addFlag(&&bDebug) catch discard
+    var bRel = Flag("release", "Build in release mode (-O 3)", false)
+    bCmd.addFlag(&&bRel) catch discard
+    var bAll = Flag("all", "Build all named targets", false)
+    bCmd.addFlag(&&bAll) catch discard
+    var bList = Flag("list", "List available build targets", false)
+    bCmd.addFlag(&&bList) catch discard
+    var bClean = Flag("clean", "Clean build directory before building", false)
+    bCmd.addFlag(&&bClean) catch discard
+    var bDir = Flag("build-dir", "Build output directory", "".s)
+    bCmd.addFlag(&&bDir) catch discard
+    bCmd.addArg(PositionalArg("target", "Optional build target name", false)) catch discard
+    bCmd.setAction((c: &Command): i32 => {
+        var opts = makePackageDriverOptions(
+            c.flagValues.getString("packages-dir".s),
+            c.flagValues.getBool("debug".s),
+            c.flagValues.getBool("quiet".s)
+        )
+        var target = c.args.empty() ? "".s : @copy c.args.[0]
+        return packageBuildCmd(
+            target,
+            c.flagValues.getBool("all".s),
+            c.flagValues.getBool("list".s),
+            c.flagValues.getBool("clean".s),
+            c.flagValues.getBool("release".s),
+            c.flagValues.getString("build-dir".s),
+            c.flagValues.getString("cxyfile".s),
+            c.flagValues.getBool("verbose".s),
+            &opts
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&bCmd) catch discard
+
+    // ---- cxy package test [files...]
+    var tCmd = Command("test", "Discover and run package tests from Cxyfile.yaml")
+    var tDir = Flag("build-dir", "Build output directory", "".s)
+    tCmd.addFlag(&&tDir) catch discard
+    var tFilter = Flag("filter", "Only run tests whose path contains this substring", "".s)
+    tCmd.addFlag(&&tFilter) catch discard
+    var tRerun = Flag("rerun-failed", "Re-run only tests that failed on the previous run", false)
+    tCmd.addFlag(&&tRerun) catch discard
+    var tKeep = Flag("keep", "Keep compiled test binaries", false)
+    tCmd.addFlag(&&tKeep) catch discard
+    tCmd.addArg(PositionalArg("files", "Optional test file(s) or glob patterns", false, true)) catch discard
+    tCmd.setAction((c: &Command): i32 => {
+        var opts = makePackageDriverOptions(
+            c.flagValues.getString("packages-dir".s),
+            false,
+            c.flagValues.getBool("quiet".s)
+        )
+        return packageTestCmd(
+            &c.args,
+            c.flagValues.getString("build-dir".s),
+            c.flagValues.getString("filter".s),
+            c.flagValues.getBool("rerun-failed".s),
+            c.flagValues.getBool("keep".s),
+            c.flagValues.getString("cxyfile".s),
+            c.flagValues.getBool("verbose".s),
+            &opts
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&tCmd) catch discard
+
+    // ---- cxy package run [script] [args...]
+    var rCmd = Command("run", "Run a script defined in Cxyfile.yaml (with dependency resolution and caching)")
+    var rList = Flag("list", "List available scripts", false)
+    rCmd.addFlag(&&rList) catch discard
+    var rNoCache = Flag("no-cache", "Disable input/output mtime caching", false)
+    rCmd.addFlag(&&rNoCache) catch discard
+    var rDir = Flag("build-dir", "Build output directory", "".s)
+    rCmd.addFlag(&&rDir) catch discard
+    rCmd.addArg(PositionalArg("script", "Script name (or @dep:script)", false)) catch discard
+    rCmd.addArg(PositionalArg("args", "Arguments forwarded to the script", false, true)) catch discard
+    rCmd.setAction((c: &Command): i32 => {
+        var opts = makePackageDriverOptions(
+            c.flagValues.getString("packages-dir".s),
+            false,
+            c.flagValues.getBool("quiet".s)
+        )
+        var scriptName = c.args.empty() ? "".s : @copy c.args.[0]
+        var extra = Vector[String]()
+        var ai = 1.u64
+        while ai < c.args.size() {
+            extra.push(String(@copy c.args.[<i32>ai]))
+            ai += 1
+        }
+        for (const p, _: PACKAGE_PASSTHROUGH_ARGS) {
+            extra.push(String(p.view()))
+        }
+        return packageRunCmd(
+            scriptName,
+            &extra,
+            c.flagValues.getBool("list".s),
+            c.flagValues.getBool("no-cache".s),
+            c.flagValues.getString("build-dir".s),
+            c.flagValues.getString("cxyfile".s),
+            c.flagValues.getBool("verbose".s),
+            &opts
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&rCmd) catch discard
+
+    // ---- cxy package install
+    var iCmd = Command("install", "Install package dependencies and run install scripts")
+    var iDev = Flag("dev", "Include dev-dependencies and install-dev scripts", false)
+    iCmd.addFlag(&&iDev) catch discard
+    var iClean = Flag("clean", "Re-install dependencies from scratch", false)
+    iCmd.addFlag(&&iClean) catch discard
+    var iOffline = Flag("offline", "Use only locally cached dependencies", false)
+    iCmd.addFlag(&&iOffline) catch discard
+    var iFrozen = Flag("frozen-lockfile", "Fail if Cxyfile.lock is missing", false)
+    iCmd.addFlag(&&iFrozen) catch discard
+    var iBuildDir = Flag("build-dir", "Build output directory", "".s)
+    iCmd.addFlag(&&iBuildDir) catch discard
+    iCmd.setAction((c: &Command): i32 => {
+        return packageInstallCmd(
+            c.flagValues.getBool("dev".s),
+            c.flagValues.getBool("clean".s),
+            c.flagValues.getBool("offline".s),
+            c.flagValues.getBool("frozen-lockfile".s),
+            c.flagValues.getString("build-dir".s),
+            c.flagValues.getString("packages-dir".s),
+            c.flagValues.getString("cxyfile".s),
+            c.flagValues.getBool("verbose".s)
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&iCmd) catch discard
+
+    // ---- cxy package clean
+    var cCmd = Command("clean", "Remove build artifacts and/or cached packages")
+    var cBuild = Flag("build", "Clean build directory", false)
+    cCmd.addFlag(&&cBuild) catch discard
+    var cCache = Flag("cache", "Clean installed packages directory", false)
+    cCmd.addFlag(&&cCache) catch discard
+    var cAll = Flag("all", "Clean both build directory and package cache", false)
+    cCmd.addFlag(&&cAll) catch discard
+    var cForce = Flag("force", 'f', "Do not prompt for confirmation", false)
+    cCmd.addFlag(&&cForce) catch discard
+    var cDir = Flag("build-dir", "Build output directory", "".s)
+    cCmd.addFlag(&&cDir) catch discard
+    cCmd.setAction((c: &Command): i32 => {
+        return packageCleanCmd(
+            c.flagValues.getBool("build".s),
+            c.flagValues.getBool("cache".s),
+            c.flagValues.getBool("all".s),
+            c.flagValues.getBool("force".s),
+            c.flagValues.getString("build-dir".s),
+            c.flagValues.getString("cxyfile".s)
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&cCmd) catch discard
+
+    // ---- cxy package info [package]
+    var infoCmd = Command("info", "Show information about a package (registry or current Cxyfile.yaml)")
+    var infoReg = Flag("registry", "Path to registry credentials file", "".s)
+    infoCmd.addFlag(&&infoReg) catch discard
+    var infoJson = Flag("json", "Output information as JSON", false)
+    infoCmd.addFlag(&&infoJson) catch discard
+    infoCmd.addArg(PositionalArg("package", "Optional package name to inspect in the registry", false)) catch discard
+    infoCmd.setAction((c: &Command): i32 => {
+        var cxyfileFlag = c.flagValues.getString("cxyfile".s)
+        if !c.args.empty() {
+            var pkgsDirFlag = c.flagValues.getString("packages-dir".s)
+            var baseDir = resolvePackageDir(cxyfileFlag) catch getCwdString()
+            var pkgsDir = pkgsDirFlag.empty()
+                ? joinPath(baseDir.view(), ".cxy/packages".s)
+                : resolveDirUnder(baseDir.view(), pkgsDirFlag)
+            return runPackageInfoRemote(
+                @copy c.args.[0],
+                pkgsDir.view(),
+                c.flagValues.getBool("json".s),
+                c.flagValues.getString("registry".s)
+            ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+        }
+        return packageInfoCmd(cxyfileFlag) catch {
+            stderr << "error: " << ex!.what() << "\n"
+            yield 1
+        }
+    })
+    pkg.addCommand(&&infoCmd) catch discard
+
+    // ---- cxy package list [query]
+    var listCmd = Command("list", "Search or list packages in the registry (or --local for workspace dependencies)")
+    var lLimit = Flag("limit", "Maximum number of packages to display", 20.i64)
+    listCmd.addFlag(&&lLimit) catch discard
+    var lOffset = Flag("offset", "Pagination offset", 0.i64)
+    listCmd.addFlag(&&lOffset) catch discard
+    var lSort = Flag("sort", "Sort order (relevance|downloads|updated|name)", "relevance".s)
+    listCmd.addFlag(&&lSort) catch discard
+    var lReg = Flag("registry", "Path to registry credentials file", "".s)
+    listCmd.addFlag(&&lReg) catch discard
+    var lJson = Flag("json", "Output results as JSON", false)
+    listCmd.addFlag(&&lJson) catch discard
+    var lLocal = Flag("local", "List local workspace dependencies from Cxyfile.yaml", false)
+    listCmd.addFlag(&&lLocal) catch discard
+    listCmd.addArg(PositionalArg("query", "Optional search query", false)) catch discard
+    listCmd.setAction((c: &Command): i32 => {
+        if c.flagValues.getBool("local".s) {
+            return packageListCmd(
+                c.flagValues.getString("packages-dir".s),
+                c.flagValues.getString("cxyfile".s)
+            ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+        }
+        var query = c.args.empty() ? "".s : @copy c.args.[0]
+        return runPackageListRemote(
+            query,
+            c.flagValues.getInt("limit".s),
+            c.flagValues.getInt("offset".s),
+            c.flagValues.getString("sort".s),
+            c.flagValues.getBool("json".s),
+            c.flagValues.getString("registry".s),
+            c.flagValues.getBool("quiet".s)
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&listCmd) catch discard
+
+    // ---- cxy package create
+    var createCmd = Command("create", "Create a new Cxy package with scaffolding")
+    var crName = Flag("name", 'n', "Package name", "".s)
+    createCmd.addFlag(&&crName) catch discard
+    var crAuthor = Flag("author", 'a', "Package author", "".s)
+    createCmd.addFlag(&&crAuthor) catch discard
+    var crDesc = Flag("description", "Package description", "".s)
+    createCmd.addFlag(&&crDesc) catch discard
+    var crLicense = Flag("license", 'l', "License identifier", "MIT".s)
+    createCmd.addFlag(&&crLicense) catch discard
+    var crVer = Flag("version", "Initial semantic version", "0.1.0".s)
+    createCmd.addFlag(&&crVer) catch discard
+    var crDir = Flag("dir", 'd', "Target directory (default '.')", ".".s)
+    createCmd.addFlag(&&crDir) catch discard
+    var crBin = Flag("bin", "Create a binary executable package instead of a library", false)
+    createCmd.addFlag(&&crBin) catch discard
+    createCmd.addArg(PositionalArg("name", "Optional package name", false)) catch discard
+    createCmd.setAction((c: &Command): i32 => {
+        var nameArg = c.flagValues.getString("name".s)
+        if nameArg.empty() && !c.args.empty() { nameArg = @copy c.args.[0] }
+        return runPackageCreate(
+            nameArg,
+            c.flagValues.getString("author".s),
+            c.flagValues.getString("description".s),
+            c.flagValues.getString("license".s),
+            c.flagValues.getString("version".s),
+            c.flagValues.getString("dir".s),
+            c.flagValues.getBool("bin".s),
+            c.flagValues.getBool("quiet".s)
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&createCmd) catch discard
+
+    // ---- cxy package add [repository]
+    var addCmd = Command("add", "Add a dependency to Cxyfile.yaml and install it")
+    var aName = Flag("name", 'n', "Override package name", "".s)
+    addCmd.addFlag(&&aName) catch discard
+    var aVer = Flag("version", "Version constraint (e.g. ^1.0.0)", "".s)
+    addCmd.addFlag(&&aVer) catch discard
+    var aTag = Flag("tag", 't', "Explicit git tag", "".s)
+    addCmd.addFlag(&&aTag) catch discard
+    var aBranch = Flag("branch", 'b', "Explicit git branch", "".s)
+    addCmd.addFlag(&&aBranch) catch discard
+    var aPath = Flag("path", 'p', "Local filesystem path dependency", "".s)
+    addCmd.addFlag(&&aPath) catch discard
+    var aDev = Flag("dev", "Add to dev-dependencies", false)
+    addCmd.addFlag(&&aDev) catch discard
+    var aNoInst = Flag("no-install", "Update Cxyfile.yaml without running install", false)
+    addCmd.addFlag(&&aNoInst) catch discard
+    var aReg = Flag("registry", "Path to registry credentials file", "".s)
+    addCmd.addFlag(&&aReg) catch discard
+    addCmd.addArg(PositionalArg("repository", "Git repository URL, shorthand, or package name", false)) catch discard
+    addCmd.setAction((c: &Command): i32 => {
+        var cxyfileFlag = c.flagValues.getString("cxyfile".s)
+        var pkgsDirFlag = c.flagValues.getString("packages-dir".s)
+        var quiet = c.flagValues.getBool("quiet".s)
+        var verbose = c.flagValues.getBool("verbose".s)
+        var isDev = c.flagValues.getBool("dev".s)
+        var localPath = c.flagValues.getString("path".s)
+        var explicitName = c.flagValues.getString("name".s)
+        var versionArg = c.flagValues.getString("version".s)
+        var tagArg = c.flagValues.getString("tag".s)
+        var branchArg = c.flagValues.getString("branch".s)
+        var registryFile = c.flagValues.getString("registry".s)
+        var repoArg = c.args.empty() ? "".s : @copy c.args.[0]
+
+        var pkgDir = resolvePackageDir(cxyfileFlag) catch {
+            stderr << "error: " << ex!.what() << "\n"
+            return 1
+        }
+
+        var effectiveRepo = String(repoArg)
+        var effectiveName = String(explicitName)
+        var effectiveTag = String(tagArg)
+        var resolvedFromRegistry = false
+        var resolvedVersion = String("")
+
+        // Resolve bare package names against the Cxy registry
+        if localPath.empty() && !repoArg.empty() && isBarePackageName(repoArg) {
+            var client = RegistryClient(registryFile)
+            var detailsOpt = client.getPackage(repoArg) catch {
+                stderr << "error: " << ex!.what() << "\n"
+                return 1
+            }
+            if !detailsOpt {
+                stderr << "error: package '" << repoArg << "' not found in registry '" << client.baseUrl << "'\n"
+                return 1
+            }
+            if (*detailsOpt).pkg.repository.empty() {
+                stderr << "error: registry package '" << repoArg << "' has no repository URL\n"
+                return 1
+            }
+            effectiveRepo = String((*detailsOpt).pkg.repository.view())
+            if effectiveName.empty() {
+                effectiveName = String(repoArg)
+            }
+            if effectiveTag.empty() && branchArg.empty() {
+                var rv = client.resolveVersion(repoArg, versionArg) catch {
+                    stderr << "error: " << ex!.what() << "\n"
+                    return 1
+                }
+                if !rv.tag.empty() { effectiveTag = String(rv.tag.view()) }
+                resolvedVersion = String(rv.version.view())
+            }
+            resolvedFromRegistry = true
+        }
+
+        var _ = addDependencyEntry(
+            pkgDir.view(),
+            effectiveRepo.view(),
+            effectiveName.view(),
+            versionArg,
+            effectiveTag.view(),
+            branchArg,
+            localPath,
+            isDev,
+            quiet
+        ) catch { stderr << "error: " << ex!.what() << "\n"; return 1 }
+
+        var rc = 0.i32
+        if !c.flagValues.getBool("no-install".s) {
+            rc = packageInstallCmd(
+                isDev, false, false, false, "".s, pkgsDirFlag, cxyfileFlag, verbose
+            ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+        }
+        if rc == 0 && resolvedFromRegistry && !resolvedVersion.empty() {
+            var client = RegistryClient(registryFile)
+            client.recordDownload(repoArg, resolvedVersion.view())
+        }
+        return rc
+    })
+    pkg.addCommand(&&addCmd) catch discard
+
+    // ---- cxy package remove <packages...>
+    var remCmd = Command("remove", "Remove one or more dependencies from Cxyfile.yaml")
+    remCmd.addArg(PositionalArg("packages", "Dependency name(s) to remove", true, true)) catch discard
+    remCmd.setAction((c: &Command): i32 => {
+        var cxyfileFlag = c.flagValues.getString("cxyfile".s)
+        var pkgsDirFlag = c.flagValues.getString("packages-dir".s)
+        var pkgDir = resolvePackageDir(cxyfileFlag) catch {
+            stderr << "error: " << ex!.what() << "\n"
+            return 1
+        }
+        var pkgsDir = pkgsDirFlag.empty()
+            ? joinPath(pkgDir.view(), ".cxy/packages".s)
+            : resolveDirUnder(pkgDir.view(), pkgsDirFlag)
+        return runPackageRemove(
+            pkgDir.view(), pkgsDir.view(), &c.args, c.flagValues.getBool("quiet".s)
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&remCmd) catch discard
+
+    // ---- cxy package update [packages...]
+    var updCmd = Command("update", "Update installed dependencies to newer versions")
+    var uLatest = Flag("latest", "Ignore version constraints and update to latest version", false)
+    updCmd.addFlag(&&uLatest) catch discard
+    var uDry = Flag("dry-run", "Show available updates without modifying files", false)
+    updCmd.addFlag(&&uDry) catch discard
+    var uDev = Flag("dev", "Include dev-dependencies", false)
+    updCmd.addFlag(&&uDev) catch discard
+    updCmd.addArg(PositionalArg("packages", "Optional dependency name(s) to update", false, true)) catch discard
+    updCmd.setAction((c: &Command): i32 => {
+        var cxyfileFlag = c.flagValues.getString("cxyfile".s)
+        var pkgsDirFlag = c.flagValues.getString("packages-dir".s)
+        var pkgDir = resolvePackageDir(cxyfileFlag) catch {
+            stderr << "error: " << ex!.what() << "\n"
+            return 1
+        }
+        var pkgsDir = pkgsDirFlag.empty()
+            ? joinPath(pkgDir.view(), ".cxy/packages".s)
+            : resolveDirUnder(pkgDir.view(), pkgsDirFlag)
+        return runPackageUpdate(
+            pkgDir.view(),
+            pkgsDir.view(),
+            &c.args,
+            c.flagValues.getBool("latest".s),
+            c.flagValues.getBool("dry-run".s),
+            c.flagValues.getBool("dev".s),
+            c.flagValues.getBool("quiet".s)
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&updCmd) catch discard
+
+    // ---- cxy package find-system <package>
+    var fsCmd = Command("find-system", "Find system C libraries and output compiler/linker flags")
+    var fsFmt = Flag("format", 'f', "Output format (flags|json|yaml)", "flags".s)
+    fsCmd.addFlag(&&fsFmt) catch discard
+    var fsRoot = Flag("search-root", "Additional root directory to search", "".s)
+    fsRoot.defaultValue = Vector[strview]()
+    fsRoot.multiple = true
+    fsCmd.addFlag(&&fsRoot) catch discard
+    var fsInc = Flag("include-dir", "Output only include directory flags", false)
+    fsCmd.addFlag(&&fsInc) catch discard
+    var fsLibDir = Flag("lib-dir", "Output only library directory flags", false)
+    fsCmd.addFlag(&&fsLibDir) catch discard
+    var fsLib = Flag("lib", "Output only library name flags", false)
+    fsCmd.addFlag(&&fsLib) catch discard
+    var fsVer = Flag("version", "Output package version", false)
+    fsCmd.addFlag(&&fsVer) catch discard
+    var fsCflags = Flag("cflags", "Output only extra cflags", false)
+    fsCmd.addFlag(&&fsCflags) catch discard
+    var fsLdflags = Flag("ldflags", "Output only extra ldflags", false)
+    fsCmd.addFlag(&&fsLdflags) catch discard
+    fsCmd.addArg(PositionalArg("package", "System package name (e.g. openssl, sqlite, zlib)", true)) catch discard
+    fsCmd.setAction((c: &Command): i32 => {
+        var roots = Vector[String]()
+        var rawRoots = c.flagValues.getList("search-root".s)
+        if rawRoots != null {
+            for (const r, _: rawRoots) {
+                if !r.empty() { roots.push(String(r)) }
+            }
+        }
+        return runPackageFindSystem(
+            @copy c.args.[0],
+            c.flagValues.getString("format".s),
+            &roots,
+            c.flagValues.getBool("include-dir".s),
+            c.flagValues.getBool("lib-dir".s),
+            c.flagValues.getBool("lib".s),
+            c.flagValues.getBool("version".s),
+            c.flagValues.getBool("cflags".s),
+            c.flagValues.getBool("ldflags".s)
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&fsCmd) catch discard
+
+    // ---- cxy package login [url]
+    var loginCmd = Command("login", "Authenticate with a Cxy package registry")
+    var lgReg = Flag("registry", "Path to credentials file (default: ~/.cxy-registry.json)", "".s)
+    loginCmd.addFlag(&&lgReg) catch discard
+    loginCmd.addArg(PositionalArg("url", "Registry URL (default: https://registry.cxy-lang.org)", false)) catch discard
+    loginCmd.setAction((c: &Command): i32 => {
+        var urlArg = c.args.empty() ? "".s : @copy c.args.[0]
+        return runPackageLogin(
+            urlArg,
+            c.flagValues.getString("registry".s),
+            c.flagValues.getBool("quiet".s)
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&loginCmd) catch discard
+
+    // ---- cxy package publish
+    var pubCmd = Command("publish", "Publish package by creating a Git tag and registering with the registry")
+    var pbBump = Flag("bump", "Bump version before publishing (major|minor|patch)", "".s)
+    pubCmd.addFlag(&&pbBump) catch discard
+    var pbTag = Flag("tag", "Override git tag name (default: v<version>)", "".s)
+    pubCmd.addFlag(&&pbTag) catch discard
+    var pbMsg = Flag("message", 'm', "Git tag annotation message", "".s)
+    pubCmd.addFlag(&&pbMsg) catch discard
+    var pbDry = Flag("dry-run", "Show what would be published without modifying git or registry", false)
+    pubCmd.addFlag(&&pbDry) catch discard
+    var pbReg = Flag("registry", "Path to registry credentials file", "".s)
+    pubCmd.addFlag(&&pbReg) catch discard
+    pubCmd.setAction((c: &Command): i32 => {
+        var cxyfileFlag = c.flagValues.getString("cxyfile".s)
+        var pkgDir = resolvePackageDir(cxyfileFlag) catch {
+            stderr << "error: " << ex!.what() << "\n"
+            return 1
+        }
+        return runPackagePublish(
+            pkgDir.view(),
+            c.flagValues.getString("bump".s),
+            c.flagValues.getString("tag".s),
+            c.flagValues.getString("message".s),
+            c.flagValues.getBool("dry-run".s),
+            c.flagValues.getString("registry".s),
+            c.flagValues.getBool("quiet".s)
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&pubCmd) catch discard
+
+    // ---- cxy package yank <name> <version>
+    var yankCmd = Command("yank", "Yank (or un-yank) a specific version of a published package")
+    var ykUndo = Flag("undo", "Un-yank a previously yanked version", false)
+    yankCmd.addFlag(&&ykUndo) catch discard
+    var ykReg = Flag("registry", "Path to registry credentials file", "".s)
+    yankCmd.addFlag(&&ykReg) catch discard
+    yankCmd.addArg(PositionalArg("name", "Package name", true)) catch discard
+    yankCmd.addArg(PositionalArg("version", "Semantic version to yank or un-yank", true)) catch discard
+    yankCmd.setAction((c: &Command): i32 => {
+        return runPackageYank(
+            @copy c.args.[0],
+            @copy c.args.[1],
+            c.flagValues.getBool("undo".s),
+            c.flagValues.getString("registry".s),
+            c.flagValues.getBool("quiet".s)
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+    })
+    pkg.addCommand(&&yankCmd) catch discard
+
+    // ---- cxy package completion <shell>
+    pkg.addCompletionCommand(true) catch discard
+}

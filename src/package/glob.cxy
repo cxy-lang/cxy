@@ -1,0 +1,332 @@
+module pkg_glob
+
+// Filesystem, recursive glob expansion (`*`, `?`, `**`), and mtime-based
+// input/output caching helpers for `cxy package`.
+
+import "unistd.h" as unistd
+import { Vector } from "stdlib/vector.cxy"
+import { Stat, stat as osStat, lstat as osLstat } from "stdlib/os.cxy"
+import { exists as pathExistsRaw, isfile as pathIsFile, isdir as pathIsDir,
+         mkdirs as pathMkdirs, remove as pathRemove, ls as pathLs,
+         cwd as pathCwd, Path, PathLike } from "stdlib/path.cxy"
+import { joinPath } from "../engine/vfs.cxy"
+
+pub func getCwdString(): String {
+    var p = pathCwd()
+    return String(p.s())
+}
+
+pub func pathExists(p: strview): bool {
+    if p.empty() { return false }
+    var s = String(p)
+    return pathExistsRaw(s)
+}
+
+pub func fileExists(p: strview): bool {
+    if p.empty() { return false }
+    var s = String(p)
+    return pathIsFile(s)
+}
+
+pub func dirExists(p: strview): bool {
+    if p.empty() { return false }
+    var s = String(p)
+    return pathIsDir(s)
+}
+
+pub func fileMtimeSec(p: strview): i64 {
+    if p.empty() { return -1 }
+    var s = String(p)
+    var st = Stat{}
+    if osStat(s.str(), ptrof st) != 0 {
+        return -1
+    }
+    #if (defined MACOS) {
+        return <i64>st.st_mtimespec.tv_sec
+    } else {
+        return <i64>st.st_mtim.tv_sec
+    }
+}
+
+pub func mkdirp(p: strview): bool {
+    if p.empty() { return false }
+    if dirExists(p) { return true }
+    var s = String(p)
+    pathMkdirs(s) catch { return false }
+    return true
+}
+
+pub func removeDirRecursive(p: strview): bool {
+    if p.empty() { return true }
+    var s = String(p)
+    var st = Stat{}
+    if osLstat(s.str(), ptrof st) != 0 {
+        return true
+    }
+    if (<u32>st.st_mode & 0o170000.u32) == 0o120000.u32 {
+        return unistd.unlink(s.str() !: ^const char) == 0
+    }
+    pathRemove(s, true) catch { return false }
+    return true
+}
+
+// Wildcard match supporting `*` (any sequence of chars) and `?` (any single char).
+pub func matchGlobPattern(pattern: strview, text: strview): bool {
+    var pi = 0.i64
+    var ti = 0.i64
+    var plen = <i64>pattern.size()
+    var tlen = <i64>text.size()
+    var starP = -1.i64
+    var starT = 0.i64
+
+    while ti < tlen {
+        if pi < plen && (pattern.[pi] == '?' || pattern.[pi] == text.[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < plen && pattern.[pi] == '*' {
+            starP = pi
+            starT = ti
+            pi += 1
+        } else if starP >= 0 {
+            pi = starP + 1
+            starT += 1
+            ti = starT
+        } else {
+            return false
+        }
+    }
+    while pi < plen && pattern.[pi] == '*' {
+        pi += 1
+    }
+    return pi == plen
+}
+
+pub func hasGlobMeta(s: strview): bool {
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c == '*' || c == '?' { return true }
+        i += 1
+    }
+    return false
+}
+
+func findDoubleStar(s: strview): i64 {
+    if s.size() < 2 { return -1 }
+    var i = 0.u64
+    while i + 1 < s.size() {
+        if s.[i] == '*' && s.[i + 1] == '*' {
+            return <i64>i
+        }
+        i += 1
+    }
+    return -1
+}
+
+func lastSlashIndex(s: strview): i64 {
+    var i = <i64>s.size() - 1
+    while i >= 0 {
+        if s.[<u64>i] == '/' { return i }
+        i -= 1
+    }
+    return -1
+}
+
+func stripBasePrefix(fullPath: strview, baseDir: strview): String {
+    if !baseDir.empty() && fullPath.size() > baseDir.size() + 1 &&
+       fullPath.startswith(baseDir) && fullPath.[baseDir.size()] == '/' {
+        return String(fullPath.substr(baseDir.size() + 1))
+    }
+    return String(fullPath)
+}
+
+func containsString(vec: &const Vector[String], target: strview): bool {
+    for (const s, _: vec) {
+        if s.view() == target { return true }
+    }
+    return false
+}
+
+func sortStrings(vec: &Vector[String]): void {
+    var n = <i64>vec.size()
+    var i = 1.i64
+    while i < n {
+        var j = i
+        while j > 0 && vec.[<i32>(j - 1)].view() > vec.[<i32>j].view() {
+            var tmp = String(vec.[<i32>(j - 1)].view())
+            vec.[<i32>(j - 1)] = String(vec.[<i32>j].view())
+            vec.[<i32>j] = &&tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+func resolveFromBase(baseDir: strview, relOrAbs: strview): String {
+    if !relOrAbs.empty() && relOrAbs.[0] == '/' {
+        return String(relOrAbs)
+    }
+    if baseDir.empty() || baseDir == ".".s {
+        return String(relOrAbs)
+    }
+    return joinPath(baseDir, relOrAbs)
+}
+
+// Expand `pattern` relative to `baseDir` (supporting `*`, `?`, `**`),
+// appending sorted, deduplicated paths (relative to `baseDir` when inside it).
+pub func expandGlob(baseDir: strview, pattern: strview, out: &Vector[String]): void {
+    if pattern.empty() { return }
+    var matched = Vector[String]()
+    var ds = findDoubleStar(pattern)
+
+    if ds >= 0 {
+        var dirPart = "".s
+        if ds > 0 {
+            var end = ds
+            if pattern.[<u64>(end - 1)] == '/' { end -= 1 }
+            dirPart = pattern.substr(0, end)
+        }
+        var filePart = "*".s
+        var after = <u64>ds + 2
+        if after < pattern.size() && pattern.[after] == '/' { after += 1 }
+        if after < pattern.size() {
+            filePart = pattern.substr(after)
+        }
+
+        var searchDir = dirPart.empty()
+            ? (baseDir.empty() ? String(".") : String(baseDir))
+            : resolveFromBase(baseDir, dirPart)
+
+        if dirExists(searchDir.view()) {
+            var searchPath = Path(searchDir.view())
+            var baseCopy = String(baseDir)
+            var patCopy = String(filePart)
+            pathLs(searchPath, (entry: PathLike): bool => {
+                var eStr = String()
+                match (entry) {
+                    case String as sv => eStr << sv.view()
+                    case Path as pv => eStr << pv.str()
+                    case strview as vv => eStr << vv
+                    case string as cv => eStr << cv
+                }
+                if fileExists(eStr.view()) {
+                    var sl = lastSlashIndex(eStr.view())
+                    var fname = sl >= 0 ? eStr.view().substr(<u64>(sl + 1)) : eStr.view()
+                    if matchGlobPattern(patCopy.view(), fname) {
+                        var rel = stripBasePrefix(eStr.view(), baseCopy.view())
+                        if !containsString(&matched, rel.view()) {
+                            matched.push(&&rel)
+                        }
+                    }
+                }
+                return true
+            }, true) catch discard
+        }
+    } else if hasGlobMeta(pattern) {
+        var sl = lastSlashIndex(pattern)
+        var dirPart = sl >= 0 ? pattern.substr(0, sl) : "".s
+        var filePart = sl >= 0 ? pattern.substr(<u64>(sl + 1)) : pattern
+        var searchDir = dirPart.empty()
+            ? (baseDir.empty() ? String(".") : String(baseDir))
+            : resolveFromBase(baseDir, dirPart)
+
+        if dirExists(searchDir.view()) {
+            var searchPath = Path(searchDir.view())
+            var baseCopy = String(baseDir)
+            var patCopy = String(filePart)
+            pathLs(searchPath, (entry: PathLike): bool => {
+                var eStr = String()
+                match (entry) {
+                    case String as sv => eStr << sv.view()
+                    case Path as pv => eStr << pv.str()
+                    case strview as vv => eStr << vv
+                    case string as cv => eStr << cv
+                }
+                if fileExists(eStr.view()) {
+                    var esl = lastSlashIndex(eStr.view())
+                    var fname = esl >= 0 ? eStr.view().substr(<u64>(esl + 1)) : eStr.view()
+                    if matchGlobPattern(patCopy.view(), fname) {
+                        var rel = stripBasePrefix(eStr.view(), baseCopy.view())
+                        if !containsString(&matched, rel.view()) {
+                            matched.push(&&rel)
+                        }
+                    }
+                }
+                return true
+            }, false) catch discard
+        }
+    } else {
+        var full = resolveFromBase(baseDir, pattern)
+        if fileExists(full.view()) {
+            matched.push(String(pattern))
+        }
+    }
+
+    sortStrings(&matched)
+    for (const m, _: matched) {
+        if !containsString(out, m.view()) {
+            out.push(String(m.view()))
+        }
+    }
+}
+
+// Returns true iff `inputs` and `outputs` are non-empty, every output exists,
+// at least one input matches, and min(output mtime) >= max(input mtime).
+pub func isScriptCached(
+    packageDir: strview,
+    inputs: &const Vector[String],
+    outputs: &const Vector[String]
+): bool {
+    if inputs.empty() || outputs.empty() { return false }
+
+    var minOut = -1.i64
+    for (const outItem, _: outputs) {
+        var full = resolveFromBase(packageDir, outItem.view())
+        var mt = fileMtimeSec(full.view())
+        if mt < 0 { return false }
+        if minOut < 0 || mt < minOut { minOut = mt }
+    }
+    if minOut < 0 { return false }
+
+    var expanded = Vector[String]()
+    for (const inp, _: inputs) {
+        expandGlob(packageDir, inp.view(), &expanded)
+    }
+    if expanded.empty() { return false }
+
+    var maxIn = -1.i64
+    for (const f, _: expanded) {
+        var full = resolveFromBase(packageDir, f.view())
+        var mt = fileMtimeSec(full.view())
+        if mt > maxIn { maxIn = mt }
+    }
+    return minOut >= maxIn
+}
+
+// ====================================================================== tests
+
+test "matchGlobPattern handles *, ?, and literal text" {
+    ok!(matchGlobPattern("*.cxy".s, "main.cxy".s))
+    ok!(matchGlobPattern("*.cxy".s, "a.spec.cxy".s))
+    ok!(!matchGlobPattern("*.cxy".s, "main.h".s))
+    ok!(matchGlobPattern("foo?bar".s, "fooxbar".s))
+    ok!(!matchGlobPattern("foo?bar".s, "foobar".s))
+    ok!(matchGlobPattern("*spec*.cxy".s, "lower.spec.cxy".s))
+    ok!(matchGlobPattern("exact.txt".s, "exact.txt".s))
+    ok!(!matchGlobPattern("exact.txt".s, "exact.tx".s))
+}
+
+test "expandGlob discovers recursive **/*.cxy files deterministically" {
+    var files = Vector[String]()
+    expandGlob(".".s, "src/base/**/*.cxy".s, &files)
+    ok!(files.size() >= 5)
+    // Verify sorted order and .cxy extension
+    var i = 0.i32
+    while <u64>i < files.size() {
+        ok!(files.[i].view().endswith(".cxy".s))
+        if i > 0 {
+            ok!(files.[i - 1].view() < files.[i].view())
+        }
+        i += 1
+    }
+}

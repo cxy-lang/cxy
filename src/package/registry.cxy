@@ -1,0 +1,1068 @@
+module pkg_registry
+
+// Cxy Package Registry HTTP client and commands (`login`, `publish`, `yank`,
+// remote `list`/`info`, and bare-name resolution for `add`).
+// Matches Stage 0's `/api/v1` REST API and `~/.cxy-registry.json` / `~/.cxy/credentials`.
+
+import "unistd.h" as unistd
+import "sys/stat.h" as cstat
+import { Vector } from "stdlib/vector.cxy"
+import { execvp, getenv, readAll, readPrompt } from "stdlib/os.cxy"
+import { homedir as pathHomedir, dirname as pathDirname } from "stdlib/path.cxy"
+import { Value } from "stdlib/value.cxy"
+import { parse as parseJson } from "stdlib/json.cxy"
+import { joinPath } from "../engine/vfs.cxy"
+import { BufferedFileWriter } from "../codegen/c.cxy"
+import { parseCxyInt } from "../base/strings.cxy"
+import { fileExists, dirExists, mkdirp } from "./glob.cxy"
+import {
+    PackageError, PackageMetadata, PackageDependency,
+    loadCxyfileFromDir, writeCxyfile
+} from "./cxyfile.cxy"
+import {
+    SemanticVersion, parseSemver, formatSemver, bumpSemver,
+    parseConstraint, satisfiesConstraint
+} from "./semver.cxy"
+
+pub const DEFAULT_REGISTRY_URL = "https://registry.cxy-lang.org".s
+
+pub struct RegistryVersion {
+    id: i64 = 0
+    version: String = String("")
+    tag: String = String("")
+    commit: String = String("")
+    checksum: String = String("")
+    publishedAt: String = String("")
+    downloads: i64 = 0
+    yanked: bool = false
+}
+
+pub struct RegistryPackage {
+    id: i64 = 0
+    name: String = String("")
+    description: String = String("")
+    author: String = String("")
+    license: String = String("")
+    repository: String = String("")
+    homepage: String = String("")
+    totalDownloads: i64 = 0
+    createdAt: String = String("")
+    updatedAt: String = String("")
+}
+
+pub struct RegistryPackageDetails {
+    pkg = RegistryPackage{}
+    latest = RegistryVersion{}
+    hasLatest: bool = false
+    versions = Vector[RegistryVersion]()
+}
+
+pub struct PackageSummary {
+    name: String = String("")
+    description: String = String("")
+    author: String = String("")
+    license: String = String("")
+    repository: String = String("")
+    latestVersion: String = String("")
+    totalDownloads: i64 = 0
+    updatedAt: String = String("")
+}
+
+pub struct RegistrySearchResult {
+    total: i64 = 0
+    packages = Vector[PackageSummary]()
+}
+
+pub struct RegistryLoginResponse {
+    id: i64 = 0
+    login: String = String("")
+    name: String = String("")
+    email: String = String("")
+    avatarUrl: String = String("")
+    isAdmin: bool = false
+}
+
+pub struct RegistryPublishDep {
+    name: String = String("")
+    repository: String = String("")
+    versionConstraint: String = String("")
+    isDev: bool = false
+}
+
+pub struct RegistryPublishRequest {
+    repository: String = String("")
+    tag: String = String("")
+    commit: String = String("")
+    checksum: String = String("")
+    name: String = String("")
+    version: String = String("")
+    description: String = String("")
+    author: String = String("")
+    license: String = String("")
+    homepage: String = String("")
+    readme: String = String("")
+    deps = Vector[RegistryPublishDep]()
+}
+
+struct HttpResponse {
+    status: i64 = 0
+    body: String = String("")
+    transportOk: bool = false
+}
+
+struct ProcOut {
+    rc: i32 = -1
+    out: String = String("")
+    err: String = String("")
+}
+
+func runProc(args: &const Vector[String]): ProcOut {
+    var res = ProcOut{}
+    if args.empty() { return &&res }
+    var raw = Vector[string]()
+    for (const a, _: args) { raw.push(a.str()) }
+    raw.push(null)
+    var proc = execvp(args.[0].str(), slice!(raw.data(), raw.size())) catch {
+        return &&res
+    }
+    res.out = proc.stdout().readAsync() catch String("")
+    res.err = proc.stderr().readAsync() catch String("")
+    res.rc = proc.wait() catch -1
+    return &&res
+}
+
+pub func expandHomePath(p: strview): String {
+    if p.size() >= 2 && p.[0] == '~' && p.[1] == '/' {
+        var hd = pathHomedir()
+        var home = String(hd.s())
+        return f"{home.view()}{p.substr(1)}"
+    }
+    return String(p)
+}
+
+func stripTrailingSlash(s: strview): String {
+    var end = s.size()
+    while end > 0 && s.[end - 1] == '/' { end -= 1 }
+    return String(s.substr(0, <i64>end))
+}
+
+func jsonStr(obj: &const Value, key: strview): String {
+    var opt = obj.get(String(key))
+    if !opt { return String("") }
+    var s = opt&.getString()
+    if s { return String(s&.view()) }
+    return String("")
+}
+
+func jsonInt(obj: &const Value, key: strview): i64 {
+    var opt = obj.get(String(key))
+    if !opt { return 0 }
+    var iv = opt&.getInt()
+    if iv { return *iv }
+    return 0
+}
+
+func jsonBool(obj: &const Value, key: strview): bool {
+    var opt = obj.get(String(key))
+    if !opt { return false }
+    var bv = opt&.getBool()
+    if bv { return *bv }
+    return false
+}
+
+func emitJsonEscaped(os: &OutputStream, s: strview): void {
+    os << '"'
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c == '"' { os << "\\\"" }
+        else if c == '\\' { os << "\\\\" }
+        else if c == '\n' { os << "\\n" }
+        else if c == '\r' { os << "\\r" }
+        else if c == '\t' { os << "\\t" }
+        else { os << c }
+        i += 1
+    }
+    os << '"'
+}
+
+func appendJsonStrField(body: &String, first: bool, k: strview, v: strview): bool {
+    if v.empty() { return first }
+    if !first { body << "," }
+    emitJsonEscaped(body, k)
+    body << ":"
+    emitJsonEscaped(body, v)
+    return false
+}
+
+pub func urlEncodeQuery(s: strview): String {
+    var hex = "0123456789ABCDEF".s
+    var out = String()
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        var isAlnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if isAlnum || c == '-' || c == '_' || c == '.' || c == '~' {
+            out << c
+        } else if c == ' ' {
+            out << '+'
+        } else {
+            var b = <u8>c
+            out << '%' << hex.[<u64>(b >> 4)] << hex.[<u64>(b & 0xF.u8)]
+        }
+        i += 1
+    }
+    return &&out
+}
+
+func parseVersionObj(obj: &const Value): RegistryVersion {
+    return RegistryVersion{
+        id: jsonInt(obj, "id".s),
+        version: jsonStr(obj, "version".s),
+        tag: jsonStr(obj, "tag".s),
+        commit: jsonStr(obj, "commit".s),
+        checksum: jsonStr(obj, "checksum".s),
+        publishedAt: jsonStr(obj, "published_at".s),
+        downloads: jsonInt(obj, "downloads".s),
+        yanked: jsonBool(obj, "yanked".s)
+    }
+}
+
+func parsePackageObj(obj: &const Value): RegistryPackage {
+    return RegistryPackage{
+        id: jsonInt(obj, "id".s),
+        name: jsonStr(obj, "name".s),
+        description: jsonStr(obj, "description".s),
+        author: jsonStr(obj, "author".s),
+        license: jsonStr(obj, "license".s),
+        repository: jsonStr(obj, "repository".s),
+        homepage: jsonStr(obj, "homepage".s),
+        totalDownloads: jsonInt(obj, "total_downloads".s),
+        createdAt: jsonStr(obj, "created_at".s),
+        updatedAt: jsonStr(obj, "updated_at".s)
+    }
+}
+
+func loadJsonCreds(path: strview, outUrl: &String, outKey: &String): bool {
+    var exp = expandHomePath(path)
+    if !fileExists(exp.view()) { return false }
+    var text = readAll(exp.str()) catch { return false }
+    var root = parseJson[Value](text.view()) catch { return false }
+    if !root.isObject() { return false }
+    var u = jsonStr(&root, "url".s)
+    var k = jsonStr(&root, "api_key".s)
+    if !u.empty() { outUrl.clear(); outUrl << u.view() }
+    if !k.empty() { outKey.clear(); outKey << k.view() }
+    return true
+}
+
+func loadKvCreds(path: strview, outUrl: &String, outKey: &String): bool {
+    var exp = expandHomePath(path)
+    if !fileExists(exp.view()) { return false }
+    var text = readAll(exp.str()) catch { return false }
+    var v = text.view()
+    var start = 0.u64
+    var i = 0.u64
+    while i <= v.size() {
+        if i == v.size() || v.[i] == '\n' {
+            var line = v.substr(start, <i64>(i - start)).trim()
+            if !line.empty() && line.[0] != '#' {
+                var eq = -1.i64
+                var j = 0.u64
+                while j < line.size() {
+                    if line.[j] == '=' { eq = <i64>j; break }
+                    j += 1
+                }
+                if eq > 0 {
+                    var k = line.substr(0, eq).trim()
+                    var val = line.substr(<u64>(eq + 1)).trim()
+                    if k == "api_key".s && !val.empty() { outKey.clear(); outKey << val }
+                    else if k == "registry_url".s && !val.empty() { outUrl.clear(); outUrl << val }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return true
+}
+
+pub func writeRegistryCredentials(filePath: strview, url: strview, apiKey: strview): !void {
+    var exp = expandHomePath(filePath)
+    var dn = pathDirname(exp)
+    var dirStr = String()
+    match (dn) {
+        case String as sv => dirStr << sv.view()
+        case strview as vv => dirStr << vv
+        case string as cv => dirStr << cv
+        ... => {}
+    }
+    if !dirStr.empty() && !dirExists(dirStr.view()) {
+        mkdirp(dirStr.view())
+    }
+    var out = String()
+    out << "{\n  \"url\": "
+    emitJsonEscaped(&out, url)
+    out << ",\n  \"api_key\": "
+    emitJsonEscaped(&out, apiKey)
+    out << "\n}\n"
+
+    var bw = BufferedFileWriter.open(exp.str())
+    bw << out.view()
+    bw.flush()
+    cstat.chmod(exp.str() !: ^const char, 0o600)
+}
+
+pub class RegistryClient {
+    baseUrl: String = String("")
+    apiKey: String = String("")
+
+    func `init`(registryFile: strview = "".s, urlOverride: strview = "".s, keyOverride: strview = "".s) {
+        var fileUrl = String("")
+        var fileKey = String("")
+        if !registryFile.empty() {
+            loadJsonCreds(registryFile, &fileUrl, &fileKey)
+        } else {
+            if !loadJsonCreds("~/.cxy-registry.json".s, &fileUrl, &fileKey) {
+                loadKvCreds("~/.cxy/credentials".s, &fileUrl, &fileKey)
+            }
+        }
+
+        var envUrl = getenv("CXY_REGISTRY_URL", "") catch "".s
+        var envKey = getenv("CXY_API_KEY", "") catch "".s
+
+        if !urlOverride.empty() {
+            baseUrl = stripTrailingSlash(urlOverride)
+        } else if !envUrl.empty() {
+            baseUrl = stripTrailingSlash(envUrl)
+        } else if !fileUrl.empty() {
+            baseUrl = stripTrailingSlash(fileUrl.view())
+        } else {
+            baseUrl = String(DEFAULT_REGISTRY_URL)
+        }
+
+        if !keyOverride.empty() {
+            apiKey = String(keyOverride)
+        } else if !envKey.empty() {
+            apiKey = String(envKey)
+        } else if !fileKey.empty() {
+            apiKey = &&fileKey
+        }
+    }
+
+    const func hasApiKey(): bool => !apiKey.empty()
+
+    - func httpRequest(method: strview, apiPath: strview, body: strview = "".s): HttpResponse {
+        var resp = HttpResponse{}
+        var fullUrl = f"{baseUrl.view()}/api/v1{apiPath}"
+
+        var args = Vector[String]()
+        args.push(String("curl"))
+        args.push(String("-sS"))
+        args.push(String("--connect-timeout")); args.push(String("10"))
+        args.push(String("--max-time")); args.push(String("30"))
+        args.push(String("-w")); args.push(String("\n%{http_code}"))
+        args.push(String("-X")); args.push(String(method))
+        args.push(String("-H")); args.push(String("Accept: application/json"))
+        args.push(String("-H")); args.push(String("User-Agent: cxy-package/0.1.0"))
+        if !apiKey.empty() {
+            args.push(String("-H"))
+            args.push(f"Authorization: Bearer {apiKey.view()}")
+        }
+
+        var tmpBodyPath = String("")
+        if !body.empty() {
+            var pid = unistd.getpid()
+            tmpBodyPath = f"/tmp/cxy_reg_body_{pid}.json"
+            var bw = BufferedFileWriter.open(tmpBodyPath.str()) catch {
+                return &&resp
+            }
+            bw << body
+            bw.flush()
+            args.push(String("-H")); args.push(String("Content-Type: application/json"))
+            args.push(String("--data-binary")); args.push(f"@{tmpBodyPath.view()}")
+        }
+        args.push(&&fullUrl)
+
+        var proc = runProc(&args)
+        if !tmpBodyPath.empty() {
+            unistd.unlink(tmpBodyPath.str() !: ^const char)
+        }
+        if proc.rc != 0 {
+            return &&resp
+        }
+
+        // Split last line as HTTP status code
+        var raw = proc.out.view()
+        var lastNl = -1.i64
+        var i = <i64>raw.size() - 1
+        while i >= 0 {
+            if raw.[<u64>i] == '\n' { lastNl = i; break }
+            i -= 1
+        }
+        if lastNl >= 0 {
+            resp.body = String(raw.substr(0, lastNl))
+            resp.status = parseCxyInt(raw.substr(<u64>(lastNl + 1)).trim())
+        } else {
+            resp.status = parseCxyInt(raw.trim())
+        }
+        resp.transportOk = true
+        return &&resp
+    }
+
+    - func formatApiError(resp: &const HttpResponse, context: strview): String {
+        if !resp.transportOk {
+            return f"network error contacting registry '{baseUrl.view()}' during {context}"
+        }
+        var root = parseJson[Value](resp.body.view()) catch Value()
+        if root.isObject() {
+            var errObj = root.get(String("error"))
+            if errObj && errObj&.isObject() {
+                var code = jsonStr(&(*errObj), "code".s)
+                var msg = jsonStr(&(*errObj), "message".s)
+                if !msg.empty() {
+                    return f"registry error ({context}): [{code.view()}] {msg.view()}"
+                }
+            }
+            var directMsg = jsonStr(&root, "message".s)
+            if !directMsg.empty() {
+                return f"registry error ({context}, HTTP {resp.status}): {directMsg.view()}"
+            }
+        }
+        return f"registry error ({context}): HTTP {resp.status}"
+    }
+
+    func login(): !RegistryLoginResponse {
+        if !hasApiKey() {
+            raise PackageError(String("no API key configured — provide a key to validate"))
+        }
+        var resp = httpRequest("GET".s, "/login".s)
+        if !resp.transportOk {
+            raise PackageError(formatApiError(&resp, "GET /login".s))
+        }
+        if resp.status == 401 {
+            raise PackageError(String("invalid API key — server rejected the credentials"))
+        }
+        if resp.status != 200 {
+            raise PackageError(formatApiError(&resp, "GET /login".s))
+        }
+        var root = parseJson[Value](resp.body.view()) catch {
+            raise PackageError(String("failed to parse login response JSON"))
+        }
+        return RegistryLoginResponse{
+            id: jsonInt(&root, "id".s),
+            login: jsonStr(&root, "login".s),
+            name: jsonStr(&root, "name".s),
+            email: jsonStr(&root, "email".s),
+            avatarUrl: jsonStr(&root, "avatar_url".s),
+            isAdmin: jsonBool(&root, "is_admin".s)
+        }
+    }
+
+    func getPackage(name: strview): !RegistryPackageDetails? {
+        var path = f"/packages/{name}"
+        var resp = httpRequest("GET".s, path.view())
+        if !resp.transportOk {
+            raise PackageError(formatApiError(&resp, path.view()))
+        }
+        if resp.status == 404 {
+            return null
+        }
+        if resp.status != 200 {
+            raise PackageError(formatApiError(&resp, path.view()))
+        }
+        var root = parseJson[Value](resp.body.view()) catch {
+            raise PackageError(String("failed to parse package details JSON"))
+        }
+        var out = RegistryPackageDetails{}
+        var pkgOpt = root.get(String("pkg"))
+        if pkgOpt && pkgOpt&.isObject() {
+            out.pkg = parsePackageObj(&(*pkgOpt))
+        }
+        var latOpt = root.get(String("latest"))
+        if latOpt && latOpt&.isObject() {
+            out.latest = parseVersionObj(&(*latOpt))
+            out.hasLatest = true
+        }
+        var versOpt = root.get(String("versions"))
+        if versOpt {
+            var arr = versOpt&.getArray()
+            if arr != null {
+                for (const item, _: arr) {
+                    if item.isObject() { out.versions.push(parseVersionObj(&item)) }
+                }
+            }
+        }
+        return &&out
+    }
+
+    func listVersions(name: strview): !Vector[RegistryVersion] {
+        var path = f"/packages/{name}/versions"
+        var resp = httpRequest("GET".s, path.view())
+        if !resp.transportOk {
+            raise PackageError(formatApiError(&resp, path.view()))
+        }
+        if resp.status == 404 {
+            raise PackageError(f"package '{name}' not found in registry")
+        }
+        if resp.status != 200 {
+            raise PackageError(formatApiError(&resp, path.view()))
+        }
+        var root = parseJson[Value](resp.body.view()) catch {
+            raise PackageError(String("failed to parse versions JSON"))
+        }
+        var out = Vector[RegistryVersion]()
+        var versOpt = root.get(String("versions"))
+        if versOpt {
+            var arr = versOpt&.getArray()
+            if arr != null {
+                for (const item, _: arr) {
+                    if item.isObject() { out.push(parseVersionObj(&item)) }
+                }
+            }
+        }
+        return &&out
+    }
+
+    func resolveVersion(name: strview, constraint: strview): !RegistryVersion {
+        var vers = listVersions(name)
+        if vers.empty() {
+            raise PackageError(f"package '{name}' has no published versions")
+        }
+        var useLatest = constraint.empty() || constraint == "*".s || constraint == "latest".s
+        if useLatest {
+            for (const rv, _: vers) {
+                if !rv.yanked {
+                    return RegistryVersion{
+                        id: rv.id,
+                        version: String(rv.version.view()),
+                        tag: String(rv.tag.view()),
+                        commit: String(rv.commit.view()),
+                        checksum: String(rv.checksum.view()),
+                        publishedAt: String(rv.publishedAt.view()),
+                        downloads: rv.downloads,
+                        yanked: rv.yanked
+                    }
+                }
+            }
+            raise PackageError(f"all versions of package '{name}' are yanked")
+        }
+        var vc = parseConstraint(constraint)
+        if !vc {
+            raise PackageError(f"invalid version constraint '{constraint}' for '{name}'")
+        }
+        for (const rv, _: vers) {
+            if rv.yanked || rv.version.empty() { continue }
+            var sv = parseSemver(rv.version.view())
+            if sv && satisfiesConstraint(&(*sv), &(*vc)) {
+                return RegistryVersion{
+                    id: rv.id,
+                    version: String(rv.version.view()),
+                    tag: String(rv.tag.view()),
+                    commit: String(rv.commit.view()),
+                    checksum: String(rv.checksum.view()),
+                    publishedAt: String(rv.publishedAt.view()),
+                    downloads: rv.downloads,
+                    yanked: rv.yanked
+                }
+            }
+        }
+        raise PackageError(f"no version of package '{name}' satisfies constraint '{constraint}'")
+    }
+
+    func recordDownload(name: strview, version: strview): bool {
+        var path = f"/packages/{name}/{version}/download"
+        var resp = httpRequest("POST".s, path.view())
+        return resp.transportOk && (resp.status == 200 || resp.status == 204)
+    }
+
+    func yank(name: strview, version: strview, undo: bool): !void {
+        if !hasApiKey() {
+            raise PackageError(String("yanking requires an API key. Set CXY_API_KEY or run 'cxy package login'."))
+        }
+        var action = undo ? "unyank".s : "yank".s
+        var path = f"/packages/{name}/{version}/{action}"
+        var resp = httpRequest("POST".s, path.view())
+        if !resp.transportOk || resp.status != 200 {
+            raise PackageError(formatApiError(&resp, path.view()))
+        }
+    }
+
+    func publish(req: &const RegistryPublishRequest): !String {
+        if !hasApiKey() {
+            raise PackageError(String("publishing requires an API key. Set CXY_API_KEY or run 'cxy package login'."))
+        }
+        var body = String("{")
+        var first = true
+        first = appendJsonStrField(&body, first, "repository".s, req.repository.view())
+        first = appendJsonStrField(&body, first, "tag".s, req.tag.view())
+        first = appendJsonStrField(&body, first, "commit".s, req.commit.view())
+        first = appendJsonStrField(&body, first, "checksum".s, req.checksum.view())
+        first = appendJsonStrField(&body, first, "readme".s, req.readme.view())
+
+        if !first { body << "," }
+        body << "\"metadata\":{"
+        var mFirst = true
+        mFirst = appendJsonStrField(&body, mFirst, "name".s, req.name.view())
+        mFirst = appendJsonStrField(&body, mFirst, "version".s, req.version.view())
+        mFirst = appendJsonStrField(&body, mFirst, "description".s, req.description.view())
+        mFirst = appendJsonStrField(&body, mFirst, "author".s, req.author.view())
+        mFirst = appendJsonStrField(&body, mFirst, "license".s, req.license.view())
+        mFirst = appendJsonStrField(&body, mFirst, "repository".s, req.repository.view())
+        mFirst = appendJsonStrField(&body, mFirst, "homepage".s, req.homepage.view())
+        body << "}"
+
+        if !req.deps.empty() {
+            body << ",\"dependencies\":["
+            var di = 0.u64
+            for (const d, _: req.deps) {
+                if di > 0 { body << "," }
+                body << "{\"name\":"
+                emitJsonEscaped(&body, d.name.view())
+                if !d.repository.empty() {
+                    body << ",\"repository\":"
+                    emitJsonEscaped(&body, d.repository.view())
+                }
+                if !d.versionConstraint.empty() {
+                    body << ",\"version_constraint\":"
+                    emitJsonEscaped(&body, d.versionConstraint.view())
+                }
+                body << ",\"is_dev\":" << (d.isDev ? "true" : "false") << "}"
+                di += 1
+            }
+            body << "]"
+        }
+        body << "}"
+
+        var resp = httpRequest("POST".s, "/packages".s, body.view())
+        if !resp.transportOk || (resp.status != 200 && resp.status != 201) {
+            raise PackageError(formatApiError(&resp, "POST /packages".s))
+        }
+        var root = parseJson[Value](resp.body.view()) catch Value()
+        if root.isObject() {
+            var u = jsonStr(&root, "url".s)
+            if !u.empty() { return &&u }
+        }
+        return f"{baseUrl.view()}/packages/{req.name.view()}"
+    }
+
+    func search(query: strview, limit: i64, offset: i64, sort: strview): !RegistrySearchResult {
+        var enc = urlEncodeQuery(query)
+        var lim = limit > 0 ? limit : 20
+        var off = offset >= 0 ? offset : 0
+        var srt = sort.empty() ? "relevance".s : sort
+        var path = f"/packages?q={enc.view()}&limit={lim}&offset={off}&sort={srt}"
+
+        var resp = httpRequest("GET".s, path.view())
+        if !resp.transportOk || resp.status != 200 {
+            raise PackageError(formatApiError(&resp, path.view()))
+        }
+        var root = parseJson[Value](resp.body.view()) catch {
+            raise PackageError(String("failed to parse search response JSON"))
+        }
+        var out = RegistrySearchResult{total: jsonInt(&root, "total".s)}
+        var pkgsOpt = root.get(String("packages"))
+        if pkgsOpt {
+            var arr = pkgsOpt&.getArray()
+            if arr != null {
+                for (const item, _: arr) {
+                    if !item.isObject() { continue }
+                    out.packages.push(PackageSummary{
+                        name: jsonStr(&item, "name".s),
+                        description: jsonStr(&item, "description".s),
+                        author: jsonStr(&item, "author".s),
+                        license: jsonStr(&item, "license".s),
+                        repository: jsonStr(&item, "repository".s),
+                        latestVersion: jsonStr(&item, "latest_version".s),
+                        totalDownloads: jsonInt(&item, "total_downloads".s),
+                        updatedAt: jsonStr(&item, "updated_at".s)
+                    })
+                }
+            }
+        }
+        return &&out
+    }
+}
+
+// ====================================================================== CLI runners
+
+pub func runPackageLogin(
+    urlArg: strview,
+    registryFileArg: strview,
+    quiet: bool
+): !i32 {
+    var envUrl = getenv("CXY_REGISTRY_URL", "") catch "".s
+    var url = !urlArg.empty()
+        ? stripTrailingSlash(urlArg)
+        : (!envUrl.empty() ? stripTrailingSlash(envUrl) : String(DEFAULT_REGISTRY_URL))
+    var targetFile = registryFileArg.empty() ? "~/.cxy-registry.json".s : registryFileArg
+    var expanded = expandHomePath(targetFile)
+
+    if !quiet {
+        println("Logging in to ", url)
+        println("Credentials will be saved to ", expanded, "\n")
+    }
+    var keyIn = readPrompt("Enter API key: ".s, false)
+    var key = String(keyIn.view().trim())
+    if key.empty() {
+        raise PackageError(String("API key cannot be empty"))
+    }
+
+    var client = RegistryClient("".s, url.view(), key.view())
+    var user = client.login()
+    writeRegistryCredentials(expanded.view(), url.view(), key.view())
+
+    if !quiet {
+        var display = !user.login.empty() ? user.login.view() : user.name.view()
+        println("Logged in as ", display, " (saved to ", expanded, ")")
+    }
+    return 0
+}
+
+pub func runPackageYank(
+    name: strview,
+    version: strview,
+    undo: bool,
+    registryFile: strview,
+    quiet: bool
+): !i32 {
+    if name.empty() { raise PackageError(String("package name is required")) }
+    if version.empty() { raise PackageError(String("version is required")) }
+    if !parseSemver(version) {
+        raise PackageError(f"invalid semantic version '{version}'")
+    }
+    var client = RegistryClient(registryFile)
+    if !quiet {
+        if undo { println("Un-yanking ", name, "@", version, "...") }
+        else { println("Yanking ", name, "@", version, "...") }
+    }
+    client.yank(name, version, undo)
+    if !quiet {
+        if undo { println("Un-yanked ", name, "@", version) }
+        else { println("Yanked ", name, "@", version) }
+    }
+    return 0
+}
+
+func gitInDir(dir: strview, a1: strview, a2: strview = "".s, a3: strview = "".s, a4: strview = "".s): ProcOut {
+    var args = Vector[String]()
+    args.push(String("git"))
+    args.push(String("-C"))
+    args.push(String(dir))
+    args.push(String(a1))
+    if !a2.empty() { args.push(String(a2)) }
+    if !a3.empty() { args.push(String(a3)) }
+    if !a4.empty() { args.push(String(a4)) }
+    return runProc(&args)
+}
+
+pub func runPackagePublish(
+    packageDir: strview,
+    bumpArg: strview,
+    tagArg: strview,
+    messageArg: strview,
+    dryRun: bool,
+    registryFile: strview,
+    quiet: bool
+): !i32 {
+    var meta = loadCxyfileFromDir(packageDir)
+    if meta.name.empty() {
+        raise PackageError(String("Cxyfile.yaml is missing package.name"))
+    }
+    if meta.version.empty() {
+        raise PackageError(String("Cxyfile.yaml is missing package.version"))
+    }
+
+    var curSv = parseSemver(meta.version.view())
+    if !curSv {
+        raise PackageError(f"invalid package version '{meta.version}' in Cxyfile.yaml")
+    }
+
+    // Optional version bump
+    var newVersion = String(meta.version.view())
+    var didBump = false
+    if !bumpArg.empty() {
+        var bumped = bumpSemver(&(*curSv), bumpArg)
+        if !bumped {
+            raise PackageError(f"invalid --bump value '{bumpArg}' (expected major, minor, or patch)")
+        }
+        newVersion = formatSemver(&(*bumped))
+        didBump = true
+    }
+
+    // Resolve repository URL (Cxyfile.yaml or git origin)
+    var repoUrl = String(meta.repository.view())
+    if repoUrl.empty() {
+        var rem = gitInDir(packageDir, "remote".s, "get-url".s, "origin".s)
+        if rem.rc == 0 {
+            repoUrl = String(rem.out.view().trim())
+        }
+    }
+    if repoUrl.empty() {
+        raise PackageError(String("no repository URL found in Cxyfile.yaml or git remote 'origin'"))
+    }
+
+    var tagName = tagArg.empty() ? f"v{newVersion.view()}" : String(tagArg)
+    var tagMsg = messageArg.empty() ? f"Release {meta.name.view()} {tagName.view()}" : String(messageArg)
+
+    // Check working tree cleanliness (unless dry-run)
+    var statusOut = gitInDir(packageDir, "status".s, "--porcelain".s)
+    if !dryRun && statusOut.rc == 0 && !statusOut.out.view().trim().empty() {
+        raise PackageError(String("git working tree has uncommitted changes; commit or stash before publishing"))
+    }
+
+    if dryRun {
+        println("[dry-run] Would publish '", meta.name, "' version ", newVersion)
+        println("  Repository: ", repoUrl)
+        println("  Tag:        ", tagName)
+        if didBump { println("  Bump:       ", meta.version, " -> ", newVersion) }
+        return 0
+    }
+
+    var client = RegistryClient(registryFile)
+    if !client.hasApiKey() {
+        raise PackageError(String("publishing requires an API key. Run 'cxy package login' or set CXY_API_KEY."))
+    }
+
+    if didBump {
+        meta.version = String(newVersion.view())
+        var cxyPath = joinPath(packageDir, "Cxyfile.yaml".s)
+        writeCxyfile(cxyPath.view(), &meta)
+        gitInDir(packageDir, "add".s, "Cxyfile.yaml".s)
+        var commitMsg = f"chore: bump version to {newVersion.view()}"
+        var cm = gitInDir(packageDir, "commit".s, "-m".s, commitMsg.view())
+        if cm.rc != 0 {
+            raise PackageError(String("failed to commit bumped Cxyfile.yaml"))
+        }
+    }
+
+    // Create annotated git tag if it doesn't already exist
+    var tagRef = f"refs/tags/{tagName.view()}"
+    var tagCheck = gitInDir(packageDir, "rev-parse".s, "-q".s, "--verify".s, tagRef.view())
+    if tagCheck.rc != 0 {
+        var tagArgs = Vector[String]()
+        tagArgs.push(String("git")); tagArgs.push(String("-C")); tagArgs.push(String(packageDir))
+        tagArgs.push(String("tag")); tagArgs.push(String("-a")); tagArgs.push(String(tagName.view()))
+        tagArgs.push(String("-m")); tagArgs.push(String(tagMsg.view()))
+        var tr = runProc(&tagArgs)
+        if tr.rc != 0 {
+            raise PackageError(f"failed to create git tag '{tagName}': {tr.err.view()}")
+        }
+    }
+
+    var rev = gitInDir(packageDir, "rev-parse".s, "HEAD".s)
+    if rev.rc != 0 {
+        raise PackageError(String("failed to determine git HEAD commit SHA"))
+    }
+    var commitSha = String(rev.out.view().trim())
+
+    if !quiet { println("Pushing git tag '", tagName, "' to origin...") }
+    var push = gitInDir(packageDir, "push".s, "origin".s, tagName.view())
+    if push.rc != 0 {
+        raise PackageError(f"failed to push tag '{tagName}' to origin: {push.err.view()}")
+    }
+
+    var readmePath = joinPath(packageDir, "README.md".s)
+    var readmeContent = fileExists(readmePath.view())
+        ? (readAll(readmePath.str()) catch String(""))
+        : String("")
+
+    var req = RegistryPublishRequest{
+        repository: String(repoUrl.view()),
+        tag: String(tagName.view()),
+        commit: String(commitSha.view()),
+        name: String(meta.name.view()),
+        version: String(newVersion.view()),
+        description: String(meta.description.view()),
+        author: String(meta.author.view()),
+        license: String(meta.license.view()),
+        homepage: String(meta.homepage.view()),
+        readme: &&readmeContent
+    }
+    for (const d, _: meta.dependencies) {
+        req.deps.push(RegistryPublishDep{
+            name: String(d.name.view()),
+            repository: String(d.repository.view()),
+            versionConstraint: String(d.version.view()),
+            isDev: false
+        })
+    }
+    for (const d, _: meta.devDependencies) {
+        req.deps.push(RegistryPublishDep{
+            name: String(d.name.view()),
+            repository: String(d.repository.view()),
+            versionConstraint: String(d.version.view()),
+            isDev: true
+        })
+    }
+
+    if !quiet { println("Publishing ", meta.name, "@", newVersion, " to ", client.baseUrl, "...") }
+    var pubUrl = client.publish(&req)
+    if !quiet {
+        println("Published ", meta.name, "@", newVersion, " -> ", pubUrl)
+    }
+    return 0
+}
+
+func emitPadded(s: strview, width: u64): void {
+    var text = s.empty() ? "-".s : s
+    if text.size() <= width {
+        stdout << text
+        var pad = width - text.size()
+        var i = 0.u64
+        while i < pad { stdout << ' '; i += 1 }
+    } else if width > 1 {
+        stdout << text.substr(0, <i64>(width - 1)) << "."
+    }
+}
+
+pub func runPackageListRemote(
+    query: strview,
+    limit: i64,
+    offset: i64,
+    sort: strview,
+    asJson: bool,
+    registryFile: strview,
+    quiet: bool
+): !i32 {
+    var client = RegistryClient(registryFile)
+    if !asJson && !quiet {
+        if !query.empty() { println("Searching registry for '", query, "'...") }
+        else { println("Listing packages from ", client.baseUrl, "...") }
+    }
+    var res = client.search(query, limit, offset, sort)
+
+    if asJson {
+        stdout << "{\n  \"total\": " << res.total << ",\n  \"packages\": [\n"
+        var i = 0.u64
+        for (const p, _: res.packages) {
+            if i > 0 { stdout << ",\n" }
+            stdout << "    {\"name\": "; emitJsonEscaped(&stdout, p.name.view())
+            stdout << ", \"latest_version\": "; emitJsonEscaped(&stdout, p.latestVersion.view())
+            stdout << ", \"author\": "; emitJsonEscaped(&stdout, p.author.view())
+            stdout << ", \"license\": "; emitJsonEscaped(&stdout, p.license.view())
+            stdout << ", \"description\": "; emitJsonEscaped(&stdout, p.description.view())
+            stdout << ", \"repository\": "; emitJsonEscaped(&stdout, p.repository.view())
+            stdout << ", \"total_downloads\": " << p.totalDownloads << "}"
+            i += 1
+        }
+        stdout << "\n  ]\n}\n"
+        return 0
+    }
+
+    if res.packages.empty() {
+        println("No packages found.")
+        return 0
+    }
+    println("")
+    stdout << " "; emitPadded("NAME".s, 28); stdout << " "
+    emitPadded("VERSION".s, 12); stdout << " "
+    emitPadded("AUTHOR".s, 20); stdout << " "
+    emitPadded("DL".s, 7); stdout << "  DESCRIPTION\n"
+    for (const p, _: res.packages) {
+        stdout << " "; emitPadded(p.name.view(), 28); stdout << " "
+        emitPadded(p.latestVersion.view(), 12); stdout << " "
+        emitPadded(p.author.view(), 20); stdout << " "
+        var dlStr = f"{p.totalDownloads}"
+        emitPadded(dlStr.view(), 7); stdout << "  "
+        emitPadded(p.description.view(), 50); stdout << "\n"
+    }
+    var offVal = offset >= 0 ? offset : 0
+    println("\n Showing ", offVal + 1, "-", offVal + <i64>res.packages.size(), " of ", res.total, " package(s)\n")
+    return 0
+}
+
+pub func runPackageInfoRemote(
+    pkgName: strview,
+    packagesDir: strview,
+    asJson: bool,
+    registryFile: strview
+): !i32 {
+    var localDir = joinPath(packagesDir, pkgName)
+    var localCxy = joinPath(localDir.view(), "Cxyfile.yaml".s)
+    var installed = fileExists(localCxy.view())
+    var localMeta = PackageMetadata{}
+    if installed {
+        localMeta = loadCxyfileFromDir(localDir.view()) catch PackageMetadata{}
+    }
+
+    var client = RegistryClient(registryFile)
+    var regOpt = client.getPackage(pkgName) catch null
+
+    if !regOpt && !installed {
+        raise PackageError(f"package '{pkgName}' not found in registry or locally in '{packagesDir}'")
+    }
+
+    var name = regOpt ? (*regOpt).pkg.name.view() : localMeta.name.view()
+    var desc = regOpt ? (*regOpt).pkg.description.view() : localMeta.description.view()
+    var author = regOpt ? (*regOpt).pkg.author.view() : localMeta.author.view()
+    var license = regOpt ? (*regOpt).pkg.license.view() : localMeta.license.view()
+    var repo = regOpt ? (*regOpt).pkg.repository.view() : localMeta.repository.view()
+    var latestVer = (regOpt && (*regOpt).hasLatest) ? (*regOpt).latest.version.view() : "".s
+
+    if asJson {
+        stdout << "{\n  \"name\": "; emitJsonEscaped(&stdout, name)
+        stdout << ",\n  \"description\": "; emitJsonEscaped(&stdout, desc)
+        stdout << ",\n  \"author\": "; emitJsonEscaped(&stdout, author)
+        stdout << ",\n  \"license\": "; emitJsonEscaped(&stdout, license)
+        stdout << ",\n  \"repository\": "; emitJsonEscaped(&stdout, repo)
+        if !latestVer.empty() {
+            stdout << ",\n  \"latest_version\": "; emitJsonEscaped(&stdout, latestVer)
+        }
+        if regOpt {
+            stdout << ",\n  \"total_downloads\": " << (*regOpt).pkg.totalDownloads
+        }
+        stdout << ",\n  \"installed\": " << (installed ? "true" : "false")
+        if installed {
+            stdout << ",\n  \"installed_version\": "; emitJsonEscaped(&stdout, localMeta.version.view())
+            stdout << ",\n  \"install_location\": "; emitJsonEscaped(&stdout, localDir.view())
+        }
+        stdout << "\n}\n"
+        return 0
+    }
+
+    stdout << "\n " << name
+    if !latestVer.empty() { stdout << "  v" << latestVer }
+    else if !localMeta.version.empty() { stdout << "  v" << localMeta.version }
+    println("\n ", desc.empty() ? "No description available.".s : desc, "\n")
+    if !author.empty() { println("  Author:      ", author) }
+    if !license.empty() { println("  License:     ", license) }
+    if !repo.empty() { println("  Repository:  ", repo) }
+    if regOpt { println("  Downloads:   ", (*regOpt).pkg.totalDownloads) }
+    if installed {
+        println("  Status:      Installed (v", localMeta.version, ")")
+        println("  Location:    ", localDir)
+    } else {
+        println("  Status:      Not installed")
+    }
+    if regOpt && !(*regOpt).versions.empty() {
+        println("\n  Versions (", (*regOpt).versions.size(), "):")
+        var count = 0.u64
+        for (const v, _: (*regOpt).versions) {
+            if count >= 10 { break }
+            stdout << "    " << v.version
+            if !v.tag.empty() { stdout << "  " << v.tag }
+            if v.yanked { stdout << "  [yanked]" }
+            println("")
+            count += 1
+        }
+    }
+    println("")
+    return 0
+}
+
+// ====================================================================== tests
+
+test "urlEncodeQuery and credentials JSON round-trip" {
+    var enc = urlEncodeQuery("json parser/v1".s)
+    ok!(enc.view() == "json+parser%2Fv1".s)
+
+    var tmp = "/tmp/cxy_reg_test_creds.json".s
+    writeRegistryCredentials(tmp, "https://registry.example.com/".s, "cxy_test_key_123".s)
+    var client = RegistryClient(tmp)
+    ok!(client.baseUrl.view() == "https://registry.example.com".s)
+    ok!(client.apiKey.view() == "cxy_test_key_123".s)
+    ok!(client.hasApiKey())
+    var tmpOwned = String(tmp)
+    unistd.unlink(tmpOwned.str() !: ^const char)
+}
