@@ -107,7 +107,7 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 | # | Feature | Stage 0 | cxy-cxy | Notes |
 |---|---|:---:|:---:|---|
 | 8.1 | `--dump-ast=SEXP` | [x] | [x] | Matches stage 0 (`--last-stage=Parse`) |
-| 8.2 | `--dump-ast=CXY` (source pretty-printer), `--dump-ast=JSON`, `--dump-ast=YAML` | [x] | [ ] | `CXY` currently falls back to `dumpTree`; `JSON`/`YAML` unimplemented |
+| 8.2 | `--dump-ast=CXY` (source pretty-printer) | [x] | [x] | `src/syntax/pretty.cxy` (`CxyPrinter`, `prettyPrintCxy`); wired via `--dump-ast=CXY` (`-o` and `--clean-ast`); `--dump-ast=JSON` and `--dump-ast=YAML` deferred for this version |
 | 8.3 | `cxy package` subcommand (`build`, `test`, `run`, `install`, `scripts`, `Cxyfile.yaml`) | [x] | [ ] | Lets `cxy-cxy` build & test itself without stage 0 |
 | 8.4 | Automated CI fixpoint check (`stage1 -> stage2 -> stage3`, 0-byte diff) | [ ] | [ ] | `design.md` §10 |
 | 8.5 | Bootstrap seed (`seed/*.c`, buildable with `cc seed/*.c -o cxy`) | [ ] | [ ] | `design.md` §8 — final step before retiring stage 0 |
