@@ -1,0 +1,368 @@
+module ir_reachability
+
+// Explicit reachability analysis pass (Phase 7.1, matching stage 0 `reachability.c`).
+// Marks every IrFunction and IrGlobalVar reachable from program/test/constructor roots
+// so dead functions, dead vtables, unused synthesized lifecycle hooks, dead globals,
+// and dead extern prototypes are pruned before type collection and C emission.
+
+import { Vector } from "stdlib/vector.cxy"
+import { Name, Sym, symName } from "../base/interner.cxy"
+import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
+import {
+    IrExprId, IrBlockId, IrFuncId, IrGlobalId, NO_IR_ID,
+    IrExprTag, IrExpr, IrStmtTag, IrStmt, BlockLabel, IrFunction, IrGlobalVar, IrModule,
+    IR_FUNC_ATTR_USED, IR_FUNC_ATTR_MODULE_INIT, IR_FUNC_ATTR_MODULE_FINI, IR_FUNC_ATTR_THREAD_FINI
+} from "./ir.cxy"
+
+class ReachabilityPass {
+    _mod: IrModule;
+    _funcWork = Vector[IrFuncId]();
+    _globWork = Vector[IrGlobalId]();
+    _extLinkName: Name = 0;
+    _weakLinkName: Name = 0;
+
+    func `init`(mod: IrModule) {
+        _mod = mod
+        _extLinkName = mod.names.intern("External".s)
+        _weakLinkName = mod.names.intern("Weak".s)
+    }
+
+    func run(): void {
+        var nFuncs = _mod.funcs.size()
+        var nGlobs = _mod.globals.size()
+        if nFuncs == 0 && nGlobs == 0 { return }
+
+        var fi = 0.u64
+        while fi < nFuncs {
+            _mod.funcs.[<i32>fi].isReachable = false
+            fi += 1
+        }
+        var gi = 0.u64
+        while gi < nGlobs {
+            _mod.globals.[<i32>gi].isReachable = false
+            gi += 1
+        }
+
+        collectRoots()
+
+        var fw = 0.u64
+        var gw = 0.u64
+        while fw < _funcWork.size() || gw < _globWork.size() {
+            while fw < _funcWork.size() {
+                var fid = _funcWork.[<i32>fw]
+                fw += 1
+                visitFunction(fid)
+            }
+            while gw < _globWork.size() {
+                var gid = _globWork.[<i32>gw]
+                gw += 1
+                visitGlobal(gid)
+            }
+        }
+    }
+
+    @private
+    func markFunc(fid: IrFuncId): void {
+        if fid == NO_IR_ID || <u64>fid >= _mod.funcs.size() { return }
+        var fn = _mod.funcs.[<i32>fid]
+        if fn.isReachable { return }
+        fn.isReachable = true
+        _funcWork.push(fid)
+    }
+
+    @private
+    func markGlobal(gid: IrGlobalId): void {
+        if gid == NO_IR_ID || <u64>gid >= _mod.globals.size() { return }
+        var g = &_mod.globals.[<i32>gid]
+        if g.isReachable { return }
+        g.isReachable = true
+        _globWork.push(gid)
+    }
+
+    @private
+    func isExportedLinkage(link: Name): bool => link != 0 && (link == _extLinkName || link == _weakLinkName)
+
+    @private
+    func collectRoots(): void {
+        var rootAttrMask: u16 = IR_FUNC_ATTR_USED | IR_FUNC_ATTR_MODULE_INIT |
+                                IR_FUNC_ATTR_MODULE_FINI | IR_FUNC_ATTR_THREAD_FINI
+
+        if _mod.entryFunc != NO_IR_ID {
+            markFunc(_mod.entryFunc)
+        }
+        if _mod.panicExFunc != NO_IR_ID {
+            markFunc(_mod.panicExFunc)
+        }
+        if _mod.isTestMode {
+            if _mod.runTestsFunc != NO_IR_ID {
+                markFunc(_mod.runTestsFunc)
+            }
+            for (const tf, _: _mod.testFuncs) { markFunc(tf) }
+            for (const te, _: _mod.testEntries) { markFunc(te.funcId) }
+        }
+
+        var isLibraryMode = !_mod.isTestMode && _mod.entryFunc == NO_IR_ID
+
+        var fi = 0.u64
+        while fi < _mod.funcs.size() {
+            var fn = _mod.funcs.[<i32>fi]
+            if !fn.isExtern {
+                if (fn.attrs & rootAttrMask) != 0 || isExportedLinkage(fn.linkage) || isLibraryMode {
+                    markFunc(<IrFuncId>fi)
+                }
+            }
+            fi += 1
+        }
+
+        var gi = 0.u64
+        while gi < _mod.globals.size() {
+            var g = &_mod.globals.[<i32>gi]
+            if !g.isExtern {
+                if g.isUsed || isExportedLinkage(g.linkage) || isLibraryMode {
+                    markGlobal(<IrGlobalId>gi)
+                }
+            }
+            gi += 1
+        }
+    }
+
+    @private
+    func markTypeLifecycle(tid: IrTypeId, isCopy: bool): void {
+        if tid == NO_IR_TYPE { return }
+        var d = _mod.types.get(tid)
+        if d.tag == IrTypeTag.Pointer {
+            if d.category == IrTypeCategory.Class && d.inner != NO_IR_TYPE && !isCopy {
+                var innerD = _mod.types.get(d.inner)
+                if innerD.dtorFunc != NO_IR_ID { markFunc(innerD.dtorFunc) }
+            }
+            return
+        }
+        if isCopy {
+            if d.copyFunc != NO_IR_ID { markFunc(d.copyFunc) }
+            if d.tag == IrTypeTag.Array && d.inner != NO_IR_TYPE {
+                markTypeLifecycle(d.inner, true)
+            }
+        } else {
+            if d.dtorFunc != NO_IR_ID { markFunc(d.dtorFunc) }
+        }
+    }
+
+    @private
+    func walkExpr(exprs: &const Vector[IrExpr], visited: &Vector[u8], eid: IrExprId): void {
+        if eid == NO_IR_ID || <u64>eid >= exprs.size() { return }
+        if visited.[<i32>eid] != 0.u8 { return }
+        visited.[<i32>eid] = 1.u8
+
+        var e = &exprs.[<i32>eid]
+        switch (e.tag) {
+            case IrExprTag.FuncRef => markFunc(e.funcId)
+            case IrExprTag.GlobalRef => markGlobal(e.globalId)
+            case IrExprTag.Malloc => {
+                markTypeLifecycle(e.elemType, false)
+                markTypeLifecycle(e.typeId, false)
+            }
+            case IrExprTag.Copy => {
+                markTypeLifecycle(e.typeId, true)
+            }
+            ... => {}
+        }
+
+        if e.lhs != NO_IR_ID { walkExpr(exprs, visited, e.lhs) }
+        if e.rhs != NO_IR_ID { walkExpr(exprs, visited, e.rhs) }
+        var ai = 0.u32
+        while ai < e.argsLen {
+            walkExpr(exprs, visited, e.args.[ai])
+            ai += 1
+        }
+    }
+
+    @private
+    func visitGlobal(gid: IrGlobalId): void {
+        var g = &_mod.globals.[<i32>gid]
+        if g.isExtern || g.initExpr == NO_IR_ID { return }
+        var visited = Vector[u8]()
+        var n = _mod.globalExprs.size()
+        var i = 0.u64
+        while i < n { visited.push(0.u8); i += 1 }
+        walkExpr(&_mod.globalExprs, &visited, g.initExpr)
+    }
+
+    @private
+    func visitFunction(fid: IrFuncId): void {
+        var fn = _mod.funcs.[<i32>fid]
+        if fn.isExtern || fn.blocks.empty() { return }
+
+        var nExprs = fn.exprs.size()
+        var exprVisited = Vector[u8]()
+        var ei = 0.u64
+        while ei < nExprs { exprVisited.push(0.u8); ei += 1 }
+
+        var nBlocks = fn.blocks.size()
+        var bbVisited = Vector[u8]()
+        var bi = 0.u64
+        while bi < nBlocks { bbVisited.push(0.u8); bi += 1 }
+
+        var bbQueue = Vector[IrBlockId]()
+        var startBB = <u64>fn.entryBlock < nBlocks ? fn.entryBlock : 0.u32
+        bbVisited.[<i32>startBB] = 1.u8
+        bbQueue.push(startBB)
+
+        var qi = 0.u64
+        while qi < bbQueue.size() {
+            var bid = bbQueue.[<i32>qi]
+            qi += 1
+            var bb = &fn.blocks.[<i32>bid]
+            for (const st, _: bb.stmts) {
+                switch (st.tag) {
+                    case IrStmtTag.Assign => {
+                        walkExpr(&fn.exprs, &exprVisited, st.lhs)
+                        walkExpr(&fn.exprs, &exprVisited, st.rhs)
+                    }
+                    case IrStmtTag.Eval => {
+                        walkExpr(&fn.exprs, &exprVisited, st.lhs)
+                    }
+                    case IrStmtTag.Drop => {
+                        if st.varId != NO_IR_ID && <u64>st.varId < fn.vars.size() {
+                            markTypeLifecycle(fn.vars.[<i32>st.varId].typeId, false)
+                        }
+                        if st.lhs != NO_IR_ID {
+                            walkExpr(&fn.exprs, &exprVisited, st.lhs)
+                            if <u64>st.lhs < fn.exprs.size() {
+                                markTypeLifecycle(fn.exprs.[<i32>st.lhs].typeId, false)
+                            }
+                        }
+                    }
+                    case IrStmtTag.Branch => {
+                        if <u64>st.target < nBlocks && bbVisited.[<i32>st.target] == 0.u8 {
+                            bbVisited.[<i32>st.target] = 1.u8
+                            bbQueue.push(st.target)
+                        }
+                    }
+                    case IrStmtTag.BranchIf => {
+                        walkExpr(&fn.exprs, &exprVisited, st.cond)
+                        if <u64>st.target < nBlocks && bbVisited.[<i32>st.target] == 0.u8 {
+                            bbVisited.[<i32>st.target] = 1.u8
+                            bbQueue.push(st.target)
+                        }
+                        if <u64>st.falseTarget < nBlocks && bbVisited.[<i32>st.falseTarget] == 0.u8 {
+                            bbVisited.[<i32>st.falseTarget] = 1.u8
+                            bbQueue.push(st.falseTarget)
+                        }
+                    }
+                    case IrStmtTag.Switch => {
+                        walkExpr(&fn.exprs, &exprVisited, st.cond)
+                        var ci = 0.u32
+                        while ci < st.casesLen {
+                            var t = st.cases.[ci].target
+                            if <u64>t < nBlocks && bbVisited.[<i32>t] == 0.u8 {
+                                bbVisited.[<i32>t] = 1.u8
+                                bbQueue.push(t)
+                            }
+                            ci += 1
+                        }
+                        if <u64>st.target < nBlocks && bbVisited.[<i32>st.target] == 0.u8 {
+                            bbVisited.[<i32>st.target] = 1.u8
+                            bbQueue.push(st.target)
+                        }
+                    }
+                    case IrStmtTag.Return => {
+                        walkExpr(&fn.exprs, &exprVisited, st.retVal)
+                    }
+                    case IrStmtTag.InlineAsm => {
+                        if st.asmData != null {
+                            var oi = 0.u32
+                            while oi < st.asmData.outputsLen {
+                                walkExpr(&fn.exprs, &exprVisited, st.asmData.outputs.[oi].expr)
+                                oi += 1
+                            }
+                            var ii = 0.u32
+                            while ii < st.asmData.inputsLen {
+                                walkExpr(&fn.exprs, &exprVisited, st.asmData.inputs.[ii].expr)
+                                ii += 1
+                            }
+                        }
+                    }
+                    ... => {}
+                }
+            }
+        }
+    }
+}
+
+pub func runReachability(mod: IrModule): void {
+    var pass = ReachabilityPass(mod)
+    pass.run()
+}
+
+// ====================================================================== tests
+
+test "runReachability prunes dead functions, dead globals, and unused hooks while keeping live roots" {
+    var mod = IrModule()
+
+    // Live helper called from main
+    var liveHelperId = mod.addFunction(mod.names.intern("live_helper".s), mod.types.tI32)
+    var lh = mod.getFunction(liveHelperId)
+    var lhBB = lh.addBlock(BlockLabel.Entry)
+    lh.entryBlock = lhBB
+    lh.emitStmt(lhBB, IrStmt{tag: IrStmtTag.Return, retVal: lh.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tI32, intVal: 7})})
+
+    // Dead function never referenced
+    var deadFnId = mod.addFunction(mod.names.intern("dead_fn".s), mod.types.tVoid)
+    var df = mod.getFunction(deadFnId)
+    var dfBB = df.addBlock(BlockLabel.Entry)
+    df.entryBlock = dfBB
+    df.emitStmt(dfBB, IrStmt{tag: IrStmtTag.Return})
+
+    // Dead extern only called from dead_fn
+    var deadExtId = mod.addFunction(mod.names.intern("dead_ext".s), mod.types.tVoid)
+    mod.getFunction(deadExtId).isExtern = true
+    var deadCall = df.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: mod.types.tVoid, lhs: df.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: deadExtId})})
+    df.emitStmt(dfBB, IrStmt{tag: IrStmtTag.Eval, lhs: deadCall})
+
+    // @used function stays reachable even without callers
+    var usedFnId = mod.addFunction(mod.names.intern("used_fn".s), mod.types.tVoid)
+    var uf = mod.getFunction(usedFnId)
+    uf.attrs |= IR_FUNC_ATTR_USED
+    var ufBB = uf.addBlock(BlockLabel.Entry)
+    uf.entryBlock = ufBB
+    uf.emitStmt(ufBB, IrStmt{tag: IrStmtTag.Return})
+
+    // Live global referenced by main, dead global never referenced
+    var liveGlobId = mod.addGlobal(IrGlobalVar{name: mod.names.intern("g_live".s), typeId: mod.types.tI32})
+    var deadGlobId = mod.addGlobal(IrGlobalVar{name: mod.names.intern("g_dead".s), typeId: mod.types.tI32})
+
+    // Class with dtor referenced only via Malloc in main
+    var dtorId = mod.addFunction(mod.names.intern("__dtor_Box".s), mod.types.tVoid)
+    var dtorFn = mod.getFunction(dtorId)
+    var dtorBB = dtorFn.addBlock(BlockLabel.Entry)
+    dtorFn.entryBlock = dtorBB
+    dtorFn.emitStmt(dtorBB, IrStmt{tag: IrStmtTag.Return})
+    var boxBody = mod.types.declareAggregate(IrTypeTag.Struct, IrTypeCategory.Class, mod.names.intern("Box".s))
+    mod.types.getMut(boxBody).dtorFunc = dtorId
+    var boxPtr = mod.types.pointer(boxBody, IrTypeCategory.Class)
+
+    // Entry main
+    var mainId = mod.addFunction(symName(Sym.Main), mod.types.tI32)
+    mod.entryFunc = mainId
+    var mf = mod.getFunction(mainId)
+    var mBB = mf.addBlock(BlockLabel.Entry)
+    mf.entryBlock = mBB
+    var cLive = mf.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: mod.types.tI32, lhs: mf.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: liveHelperId})})
+    mf.emitStmt(mBB, IrStmt{tag: IrStmtTag.Eval, lhs: cLive})
+    var gRef = mf.emitExpr(IrExpr{tag: IrExprTag.GlobalRef, typeId: mod.types.tI32, globalId: liveGlobId})
+    mf.emitStmt(mBB, IrStmt{tag: IrStmtTag.Eval, lhs: gRef})
+    var allocBox = mf.emitExpr(IrExpr{tag: IrExprTag.Malloc, typeId: boxPtr, elemType: boxBody})
+    mf.emitStmt(mBB, IrStmt{tag: IrStmtTag.Eval, lhs: allocBox})
+    mf.emitStmt(mBB, IrStmt{tag: IrStmtTag.Return, retVal: mf.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tI32, intVal: 0})})
+
+    runReachability(mod)
+
+    ok!(mod.funcs.[<i32>mainId].isReachable)
+    ok!(mod.funcs.[<i32>liveHelperId].isReachable)
+    ok!(mod.funcs.[<i32>usedFnId].isReachable)
+    ok!(mod.funcs.[<i32>dtorId].isReachable)
+    ok!(!mod.funcs.[<i32>deadFnId].isReachable)
+    ok!(!mod.funcs.[<i32>deadExtId].isReachable)
+    ok!(mod.globals.[<i32>liveGlobId].isReachable)
+    ok!(!mod.globals.[<i32>deadGlobId].isReachable)
+}
