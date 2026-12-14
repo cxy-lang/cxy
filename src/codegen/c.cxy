@@ -20,10 +20,10 @@ import {
     BlockLabel, blockLabelStr, formatIrVar, IrVar, IrFunction, IrGlobalVar, IrModule, binaryOpStr,
     IR_FUNC_ATTR_INLINE, IR_FUNC_ATTR_NOINLINE, IR_FUNC_ATTR_USED, IR_FUNC_ATTR_UNUSED,
     IR_FUNC_ATTR_NAKED, IR_FUNC_ATTR_NORETURN, IR_FUNC_ATTR_RETURNS_TWICE,
-    IR_FUNC_ATTR_MODULE_INIT, IR_FUNC_ATTR_MODULE_FINI, IR_FUNC_ATTR_THREAD_FINI
+    IR_FUNC_ATTR_MODULE_INIT, IR_FUNC_ATTR_MODULE_FINI, IR_FUNC_ATTR_THREAD_FINI, IR_FUNC_ATTR_CALLSITE
 } from "../ir/ir.cxy"
 import {
-    embeddedPrologueSource, embeddedMmSource, embeddedEpilogueSource
+    embeddedPrologueSource, embeddedMmSource, embeddedMmTraceSource, embeddedEpilogueSource
 } from "../runtime/embedded.cxy"
 
 func makePrologueExterns(): HashSet[strview] {
@@ -186,6 +186,25 @@ pub struct CCompileOptions {
     cLibs: Vector[String] = Vector[String]()
 }
 
+struct SiteKey {
+    file: Name = 0
+    line: u32 = 0
+    col: u32 = 0
+    fnName: Name = 0
+
+    const func `==`(other: &const This): bool =>
+        file == other.file && line == other.line && col == other.col && fnName == other.fnName
+
+    const func `hash`(): HashCode {
+        var h: u64 = 14695981039346656037.u64
+        h = (h ^ <u64>file) * 1099511628211.u64
+        h = (h ^ <u64>line) * 1099511628211.u64
+        h = (h ^ <u64>col) * 1099511628211.u64
+        h = (h ^ <u64>fnName) * 1099511628211.u64
+        return <HashCode>h
+    }
+}
+
 pub class CEmitter {
     _mod: IrModule;
     _types: IrTypeTable;
@@ -200,6 +219,19 @@ pub class CEmitter {
     _orderedTypes = Vector[IrTypeId]();
     _funcPtrIds = HashMap[IrTypeId, u32]();
     _funcPtrCounter: u32 = 0;
+
+    _callSiteFuncs = HashSet[IrFuncId]();
+    _typeInfoTypes = Vector[IrTypeId]();
+    _typeInfoSeen = HashSet[Name]();
+    _elemVisitorsSeen = HashSet[IrTypeId]();
+    _sites = Vector[SiteKey]();
+    _siteIds = HashMap[SiteKey, u32]();
+    _curFnId: IrFuncId = NO_IR_ID;
+    _curFnName: Name = 0;
+    _curFnHasSite: bool = false;
+    _curFnSrcFile: Name = 0;
+    _curFnSrcLine: u32 = 0;
+    _discardedCallExpr: IrExprId = NO_IR_ID;
 
     func `init`(
         mod: IrModule,
@@ -217,11 +249,20 @@ pub class CEmitter {
 
     func emit(os: &OutputStream): void {
         collectReachableTypes()
+        if _memoryTrace && !_withoutMm {
+            collectCallSiteFuncs()
+        }
         emitPreamble(os)
         emitTypes(os)
         emitGlobalAndFuncDecls(os)
+        if !_withoutMm {
+            emitTraceDecls(os)
+        }
         emitFunctions(os)
         emitEntryWrapper(os)
+        if _memoryTrace && !_withoutMm {
+            emitTraceTables(os)
+        }
         emitEpilogue(os)
     }
 
@@ -284,8 +325,10 @@ pub class CEmitter {
         }
         var proDisk: String? = null
         var mmDisk: String? = null
+        var mmTraceDisk: String? = null
         var proView = embeddedPrologueSource()
         var mmView = embeddedMmSource()
+        var mmTraceView = embeddedMmTraceSource()
         if !_runtimeDir.empty() {
             var proPath = joinPath(_runtimeDir.view(), "prologue.h".s)
             proDisk = readAll(proPath.str()) catch null
@@ -293,9 +336,19 @@ pub class CEmitter {
             var mmPath = joinPath(_runtimeDir.view(), "mm.h".s)
             mmDisk = readAll(mmPath.str()) catch null
             if mmDisk { mmView = (*mmDisk).view() }
+            if _memoryTrace {
+                var mmtPath = joinPath(_runtimeDir.view(), "mm_trace.h".s)
+                mmTraceDisk = readAll(mmtPath.str()) catch null
+                if mmTraceDisk { mmTraceView = (*mmTraceDisk).view() }
+            }
         }
         os << proView << "\n"
-        if !_withoutMm { os << mmView << "\n" }
+        if !_withoutMm {
+            os << mmView << "\n"
+            if _memoryTrace {
+                os << mmTraceView << "\n"
+            }
+        }
         os << "typedef struct __cxy_rtti_hdr { uint64_t __tid; const void *__base; } __cxy_rtti_hdr;\n"
         os << "static inline bool __cxy_isa(const void *vt, uint64_t tid) {\n"
         os << "    while (vt != nullptr) {\n"
@@ -664,12 +717,18 @@ pub class CEmitter {
         emitFuncAttrs(os, fn)
         emitCType(os, fn.retType)
         os << " " << cFuncName(fn) << "("
-        if fn.paramCount == 0 && !fn.isVariadic {
+        var hasSite = !fn.isExtern && _callSiteFuncs.contains(fn.id)
+        if !hasSite && fn.paramCount == 0 && !fn.isVariadic {
             os << "void"
         } else {
+            var argOut = 0.u32
+            if hasSite {
+                os << "const __Site *__site"
+                argOut += 1
+            }
             var pi = 0.u32
             while pi < fn.paramCount {
-                if pi > 0 { os << ", " }
+                if argOut > 0 { os << ", " }
                 var p = &fn.vars.[<i32>pi]
                 if !fn.isExtern && p.isUnused { os << "__attribute__((unused)) " }
                 emitCType(os, p.typeId)
@@ -677,10 +736,11 @@ pub class CEmitter {
                     os << " "
                     formatIrVar(os, &_names, p)
                 }
+                argOut += 1
                 pi += 1
             }
             if fn.isVariadic {
-                if fn.paramCount > 0 { os << ", " }
+                if argOut > 0 { os << ", " }
                 os << "..."
             }
         }
@@ -754,6 +814,396 @@ pub class CEmitter {
         }
     }
 
+    // ---- Pass 2.5: Memory-trace metadata (__TypeInfo, edge visitors, __Site)
+
+    @private
+    func collectCallSiteFuncs(): void {
+        var initName = symName(Sym.CxyInitGlobals)
+        var finiName = symName(Sym.CxyFiniGlobals)
+        var threadFiniName = symName(Sym.CxyFiniThreadGlobals)
+        for (const fn, _: _mod.funcs) {
+            if fn.isExtern || (fn.attrs & IR_FUNC_ATTR_CALLSITE) == 0 { continue }
+            if fn.id == _mod.entryFunc || fn.name == symName(Sym.Main) ||
+               fn.name == initName || fn.name == finiName || fn.name == threadFiniName {
+                continue
+            }
+            _callSiteFuncs.insert(fn.id)
+        }
+        if _callSiteFuncs.empty() { return }
+        for (const te, _: _mod.testEntries) {
+            _callSiteFuncs.remove(te.funcId)
+        }
+        for (const tid, _: _orderedTypes) {
+            var td = _types.get(tid)
+            if td.dtorFunc != NO_IR_ID { _callSiteFuncs.remove(td.dtorFunc) }
+            if td.copyFunc != NO_IR_ID { _callSiteFuncs.remove(td.copyFunc) }
+            if td.deinitFunc != NO_IR_ID { _callSiteFuncs.remove(td.deinitFunc) }
+        }
+        for (const ge, _: _mod.globalExprs) {
+            if ge.tag == IrExprTag.FuncRef {
+                _callSiteFuncs.remove(ge.funcId)
+            }
+        }
+        for (const fn, _: _mod.funcs) {
+            if fn.isExtern { continue }
+            var directLhs = HashSet[IrExprId]()
+            for (const e, _: fn.exprs) {
+                if e.tag == IrExprTag.Call && e.lhs != NO_IR_ID {
+                    directLhs.insert(e.lhs)
+                }
+            }
+            var ei = 0.u64
+            while ei < fn.exprs.size() {
+                var e = &fn.exprs.[<i32>ei]
+                if e.tag == IrExprTag.FuncRef && !directLhs.contains(<IrExprId>ei) {
+                    _callSiteFuncs.remove(e.funcId)
+                }
+                ei += 1
+            }
+        }
+    }
+
+    @private
+    func canUseTypeInfo(elemIr: IrTypeId): bool {
+        if elemIr == NO_IR_TYPE { return false }
+        var ed = _types.get(elemIr)
+        return ed.tag == IrTypeTag.Struct && ed.name != 0
+    }
+
+    @private
+    func isRawPointer(tid: IrTypeId): bool {
+        if tid == NO_IR_TYPE { return false }
+        var d = _types.get(tid)
+        if d.tag != IrTypeTag.Pointer || d.category != IrTypeCategory.None || d.inner == NO_IR_TYPE {
+            return false
+        }
+        var pd = _types.get(d.inner)
+        if pd.tag == IrTypeTag.Void || pd.tag == IrTypeTag.Func || pd.tag == IrTypeTag.Opaque {
+            return false
+        }
+        if pd.isExtern && (!pd.isComplete || pd.fields.empty()) {
+            return false
+        }
+        return true
+    }
+
+    @private
+    func containsOwners(tid: IrTypeId, depth: u32): bool {
+        if tid == NO_IR_TYPE || depth > 6 { return false }
+        var d = _types.get(tid)
+        if d.isExtern { return false }
+        if d.tag == IrTypeTag.UntaggedUnion { return false }
+        switch (d.category) {
+            case IrTypeCategory.Class => {
+                if d.tag == IrTypeTag.Pointer { return true }
+            }
+            case IrTypeCategory.Closure => return true
+            case IrTypeCategory.Optional => {
+                return d.fields.size() > 1 && containsOwners(d.fields.[1].typeId, depth + 1)
+            }
+            case IrTypeCategory.Struct, IrTypeCategory.Tuple => {}
+            ... => return isRawPointer(tid)
+        }
+        if d.tag != IrTypeTag.Struct { return false }
+        var vptrNm = symName(Sym.Vptr)
+        for (const f, _: d.fields) {
+            if f.name == vptrNm || f.name == 0 || f.bitWidth >= 0 || f.isAnonEmbed { continue }
+            if containsOwners(f.typeId, depth + 1) { return true }
+        }
+        return false
+    }
+
+    @private
+    func isSelfLinked(tid: IrTypeId): bool {
+        if tid == NO_IR_TYPE { return false }
+        var d = _types.get(tid)
+        if d.tag != IrTypeTag.Struct ||
+           (d.category != IrTypeCategory.Struct && d.category != IrTypeCategory.Class) {
+            return false
+        }
+        for (const f, _: d.fields) {
+            if isRawPointer(f.typeId) && _types.get(_types.get(f.typeId).inner).name == d.name && d.name != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    @private
+    func needsElementVisitor(elem: IrTypeId): bool => containsOwners(elem, 0) && !isSelfLinked(elem)
+
+    @private
+    func collectElementVisitors(os: &OutputStream, tid: IrTypeId, depth: u32): void {
+        if tid == NO_IR_TYPE || depth > 6 { return }
+        if isRawPointer(tid) {
+            var elem = _types.get(tid).inner
+            if needsElementVisitor(elem) && !_elemVisitorsSeen.contains(elem) {
+                _elemVisitorsSeen.insert(elem)
+                os << "static void __visitel_" << elem << "(void *v, void *buf, void *slot);\n"
+                collectElementVisitors(os, elem, 0)
+                os << "static void __visitel_" << elem << "(void *v, void *buf, void *slot) {\n    "
+                emitCType(os, elem)
+                os << " *e = ("
+                emitCType(os, elem)
+                os << " *)slot;\n    (void)v; (void)buf; (void)e;\n"
+                emitVisitValue(os, elem, "buf".s, "(*e)".s, 0)
+                os << "}\n"
+            }
+            return
+        }
+        var d = _types.get(tid)
+        if d.isExtern || d.tag != IrTypeTag.Struct { return }
+        switch (d.category) {
+            case IrTypeCategory.Optional => {
+                if d.fields.size() > 1 {
+                    collectElementVisitors(os, d.fields.[1].typeId, depth + 1)
+                }
+                return
+            }
+            case IrTypeCategory.Class, IrTypeCategory.Struct, IrTypeCategory.Tuple => {}
+            ... => return
+        }
+        var vptrNm = symName(Sym.Vptr)
+        for (const f, _: d.fields) {
+            if f.name == vptrNm || f.name == 0 || f.bitWidth >= 0 || f.isAnonEmbed { continue }
+            collectElementVisitors(os, f.typeId, depth + 1)
+        }
+    }
+
+    @private
+    func emitVisitValue(os: &OutputStream, tid: IrTypeId, ownerExpr: strview, expr: strview, depth: u32): void {
+        if tid == NO_IR_TYPE || depth > 6 { return }
+        if isRawPointer(tid) {
+            var elem = _types.get(tid).inner
+            if needsElementVisitor(elem) {
+                os << "    __visit_buffer(v, " << ownerExpr << ", (void *)" << expr << ", sizeof("
+                emitCType(os, elem)
+                os << "), __visitel_" << elem << ");\n"
+            } else {
+                os << "    __visit_buffer(v, " << ownerExpr << ", (void *)" << expr << ", 0, nullptr);\n"
+            }
+            return
+        }
+        var d = _types.get(tid)
+        if d.isExtern || d.tag == IrTypeTag.UntaggedUnion { return }
+        switch (d.category) {
+            case IrTypeCategory.Class => {
+                if d.tag == IrTypeTag.Pointer {
+                    os << "    __visit_edge(v, " << ownerExpr << ", (void *)" << expr << ");\n"
+                    return
+                }
+            }
+            case IrTypeCategory.Reference => {
+                if _types.isBorrowedClass(tid) {
+                    os << "    __visit_borrow(v, " << ownerExpr << ", (void *)" << expr << ");\n"
+                }
+                return
+            }
+            case IrTypeCategory.Closure => {
+                os << "    if (" << expr << ".dtor) __visit_edge(v, " << ownerExpr << ", (void *)" << expr << ".env);\n"
+                return
+            }
+            case IrTypeCategory.Optional => {
+                if d.fields.size() > 1 {
+                    os << "    if (" << expr << ".tag != 0) {\n"
+                    var subOpt = f"{expr}.val"
+                    emitVisitValue(os, d.fields.[1].typeId, ownerExpr, subOpt.view(), depth + 1)
+                    os << "    }\n"
+                }
+                return
+            }
+            case IrTypeCategory.Struct, IrTypeCategory.Tuple => {}
+            ... => return
+        }
+        if d.tag != IrTypeTag.Struct { return }
+        var vptrNm = symName(Sym.Vptr)
+        for (const f, _: d.fields) {
+            if f.name == vptrNm || f.name == 0 || f.bitWidth >= 0 || f.isAnonEmbed { continue }
+            var sub = f"{expr}.{_names.lookup(f.name)}"
+            emitVisitValue(os, f.typeId, ownerExpr, sub.view(), depth + 1)
+        }
+    }
+
+    @private
+    func emitVisitFunction(os: &OutputStream, elemIr: IrTypeId): void {
+        collectElementVisitors(os, elemIr, 0)
+        var st = _types.get(elemIr)
+        var stNm = _names.lookup(st.name)
+        os << "static void __visit_" << stNm << "(void *obj, void *v) {\n    "
+        emitCType(os, elemIr)
+        os << " *o = ("
+        emitCType(os, elemIr)
+        os << " *)obj;\n    (void)v; (void)o;\n"
+        var vptrNm = symName(Sym.Vptr)
+        for (const f, _: st.fields) {
+            if f.name == vptrNm || f.name == 0 || f.bitWidth >= 0 || f.isAnonEmbed { continue }
+            var sub = f"o->{_names.lookup(f.name)}"
+            emitVisitValue(os, f.typeId, "obj".s, sub.view(), 0)
+        }
+        os << "}\n"
+    }
+
+    @private
+    func ensureTypeInfo(os: &OutputStream, elemIr: IrTypeId): void {
+        var st = _types.get(elemIr)
+        if _typeInfoSeen.contains(st.name) { return }
+        _typeInfoSeen.insert(st.name)
+        var idx = <u32>_typeInfoTypes.size()
+        _typeInfoTypes.push(elemIr)
+        if _memoryTrace {
+            emitVisitFunction(os, elemIr)
+        }
+        var stNm = _names.lookup(st.name)
+        var dispNm = st.displayName != 0 ? _names.lookup(st.displayName) : stNm
+        os << "static const __TypeInfo __ti_" << stNm << " = { .name = "
+        emitEscapedStr(os, dispNm)
+        os << ", .size = sizeof("
+        emitCType(os, elemIr)
+        os << "), .align = _Alignof("
+        emitCType(os, elemIr)
+        os << "), .index = " << idx << "U, .dropFields = "
+        if st.dtorFunc != NO_IR_ID && <u64>st.dtorFunc < _mod.funcs.size() {
+            os << "(sptr_dctor)" << _names.lookup(_mod.funcs.[<i32>st.dtorFunc].name)
+        } else {
+            os << "nullptr"
+        }
+        if _memoryTrace {
+            os << ", .visit = __visit_" << stNm
+        }
+        os << " };\n"
+    }
+
+    @private
+    func ensureSite(os: &OutputStream, file: Name, line: u32, col: u32, fnName: Name): u32 {
+        var key = SiteKey{file: file, line: line, col: col, fnName: fnName}
+        var existing = _siteIds.[key]
+        if existing { return *existing }
+        var idx = <u32>_sites.size()
+        _sites.push(key)
+        _siteIds.insert(key, idx)
+        var fStr = file != 0 ? _names.lookup(file) : "".s
+        var fnStr = fnName != 0 ? _names.lookup(fnName) : "".s
+        os << "static const __Site __site_" << idx << " = { .file = "
+        emitEscapedStr(os, fStr)
+        os << ", .line = " << line << "U, .column = " << col << "U, .function = "
+        emitEscapedStr(os, fnStr)
+        os << ", .index = " << idx << "U };\n"
+        return idx
+    }
+
+    @private
+    func bufferAllocName(exprs: &const Vector[IrExpr], e: &const IrExpr): Name {
+        if e.lhs == NO_IR_ID { return 0 }
+        var le = &exprs.[<i32>e.lhs]
+        if le.tag != IrExprTag.FuncRef || <u64>le.funcId >= _mod.funcs.size() { return 0 }
+        var nm = _mod.funcs.[<i32>le.funcId].name
+        if nm == symName(Sym.AllocBuffer) || nm == symName(Sym.CallocBuffer) || nm == symName(Sym.ReallocBuffer) {
+            return nm
+        }
+        return 0
+    }
+
+    @private
+    func calleeHasCallSite(exprs: &const Vector[IrExpr], e: &const IrExpr): bool {
+        if !_memoryTrace || e.lhs == NO_IR_ID { return false }
+        var le = &exprs.[<i32>e.lhs]
+        return le.tag == IrExprTag.FuncRef && _callSiteFuncs.contains(le.funcId)
+    }
+
+    @private
+    func emitTraceDecls(os: &OutputStream): void {
+        for (const fn, _: _mod.funcs) {
+            if fn.isExtern { continue }
+            var fnHasSite = _callSiteFuncs.contains(fn.id)
+            for (const e, _: fn.exprs) {
+                if e.tag == IrExprTag.Malloc {
+                    if canUseTypeInfo(e.elemType) {
+                        ensureTypeInfo(os, e.elemType)
+                    }
+                    if _memoryTrace && !fnHasSite {
+                        var lf = e.locFile != 0 ? e.locFile : fn.srcFile
+                        var ll = e.locFile != 0 ? e.locLine : fn.srcLine
+                        ensureSite(os, lf, ll, e.locCol, fn.name)
+                    }
+                } else if _memoryTrace && !fnHasSite && e.tag == IrExprTag.Call {
+                    if bufferAllocName(&fn.exprs, &e) != 0 || calleeHasCallSite(&fn.exprs, &e) {
+                        var lf = e.locFile != 0 ? e.locFile : fn.srcFile
+                        var ll = e.locFile != 0 ? e.locLine : fn.srcLine
+                        ensureSite(os, lf, ll, e.locCol, fn.name)
+                    }
+                }
+            }
+        }
+    }
+
+    @private
+    func emitSiteArg(os: &OutputStream, e: &const IrExpr): void {
+        if _curFnHasSite {
+            os << "__site"
+            return
+        }
+        var lf = e.locFile != 0 ? e.locFile : _curFnSrcFile
+        var ll = e.locFile != 0 ? e.locLine : _curFnSrcLine
+        var key = SiteKey{file: lf, line: ll, col: e.locCol, fnName: _curFnName}
+        var idOpt = _siteIds.[key]
+        if idOpt {
+            os << "&__site_" << *idOpt
+        } else {
+            os << "nullptr"
+        }
+    }
+
+    @private
+    func emitTraceTables(os: &OutputStream): void {
+        var rootGlobals = Vector[IrGlobalId]()
+        var gi = 0.u64
+        while gi < _mod.globals.size() {
+            var g = &_mod.globals.[<i32>gi]
+            if !g.isExtern && !g.isThreadLocal && g.name != 0 &&
+               _types.get(g.typeId).tag != IrTypeTag.Array && containsOwners(g.typeId, 0) {
+                collectElementVisitors(os, g.typeId, 0)
+                var rIdx = <u32>rootGlobals.size()
+                os << "static void __visitroot_" << rIdx << "(void *v, void *root) {\n    "
+                emitCType(os, g.typeId)
+                os << " *g = ("
+                emitCType(os, g.typeId)
+                os << " *)root;\n    (void)v; (void)g;\n"
+                emitVisitValue(os, g.typeId, "root".s, "(*g)".s, 0)
+                os << "}\n"
+                rootGlobals.push(<IrGlobalId>gi)
+            }
+            gi += 1
+        }
+        os << "\nconst __RootInfo __cxy_roots[] = { "
+        var ri = 0.u64
+        while ri < rootGlobals.size() {
+            var g = &_mod.globals.[<i32>rootGlobals.[<i32>ri]]
+            var gNm = _names.lookup(g.name)
+            os << "{ "
+            emitEscapedStr(os, gNm)
+            os << ", (void *)&" << gNm << ", sizeof(" << gNm << "), __visitroot_" << ri << " }, "
+            ri += 1
+        }
+        os << "{ nullptr, nullptr, 0, nullptr } };\n"
+        os << "const uint32_t __cxy_root_count = " << rootGlobals.size() << "U;\n"
+
+        os << "const __Site *const __cxy_sites[] = { "
+        var si = 0.u64
+        while si < _sites.size() {
+            os << "&__site_" << si << ", "
+            si += 1
+        }
+        os << "nullptr };\n"
+        os << "const uint32_t __cxy_site_count = " << _sites.size() << "U;\n"
+
+        os << "const __TypeInfo *const __cxy_types[] = { "
+        for (const tid, _: _typeInfoTypes) {
+            os << "&__ti_" << _names.lookup(_types.get(tid).name) << ", "
+        }
+        os << "nullptr };\n"
+        os << "const uint32_t __cxy_type_count = " << _typeInfoTypes.size() << "U;\n"
+    }
+
     // ---- Pass 3: Function bodies
 
     @private
@@ -777,9 +1227,17 @@ pub class CEmitter {
 
     @private
     func emitFunction(os: &OutputStream, fn: &const IrFunction): void {
+        _curFnId = fn.id
+        _curFnName = fn.name
+        _curFnHasSite = _callSiteFuncs.contains(fn.id)
+        _curFnSrcFile = fn.srcFile
+        _curFnSrcLine = fn.srcLine
         os << "\n"
         emitFuncSignature(os, fn)
         os << " {\n"
+        if _curFnHasSite {
+            os << "    (void)__site;\n"
+        }
 
         // Declare all locals at function top (C89/C11 label-safe)
         var vi = fn.paramCount
@@ -866,16 +1324,29 @@ pub class CEmitter {
             }
             case IrStmtTag.Eval => {
                 os << "    "
+                _discardedCallExpr = st.lhs
                 emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
+                _discardedCallExpr = NO_IR_ID
                 os << ";\n"
             }
             case IrStmtTag.Drop => {
+                var dropFile = st.locFile != 0 ? st.locFile : _curFnSrcFile
+                var dropLine = st.locFile != 0 ? st.locLine : _curFnSrcLine
+                var dropFileStr = dropFile != 0 ? _names.lookup(dropFile) : "".s
                 if st.varId == NO_IR_ID && st.lhs != NO_IR_ID {
                     var lTy = fn.exprs.[<i32>st.lhs].typeId
                     if _types.isClassHandle(lTy) {
-                        os << "    __smart_ptr_drop((sptr)("
-                        emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
-                        os << "));\n    "
+                        if _memoryTrace && !_withoutMm {
+                            os << "    __smart_ptr_drop_trace((sptr)("
+                            emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
+                            os << "), "
+                            emitEscapedStr(os, dropFileStr)
+                            os << ", " << dropLine << "ULL);\n    "
+                        } else {
+                            os << "    __smart_ptr_drop((sptr)("
+                            emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
+                            os << "));\n    "
+                        }
                         emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
                         os << " = nullptr;\n"
                     } else {
@@ -901,9 +1372,17 @@ pub class CEmitter {
                     os << ") {\n    "
                 }
                 if _types.isClassHandle(v.typeId) {
-                    os << "    __smart_ptr_drop((sptr)"
-                    formatIrVar(os, &_names, v)
-                    os << ");\n"
+                    if _memoryTrace && !_withoutMm {
+                        os << "    __smart_ptr_drop_trace((sptr)"
+                        formatIrVar(os, &_names, v)
+                        os << ", "
+                        emitEscapedStr(os, dropFileStr)
+                        os << ", " << dropLine << "ULL);\n"
+                    } else {
+                        os << "    __smart_ptr_drop((sptr)"
+                        formatIrVar(os, &_names, v)
+                        os << ");\n"
+                    }
                 } else {
                     var vd = _types.get(v.typeId)
                     if vd.dtorFunc != NO_IR_ID && <u64>vd.dtorFunc < _mod.funcs.size() {
@@ -1195,10 +1674,21 @@ pub class CEmitter {
             case IrExprTag.Member => {
                 var lhsE = &exprs.[<i32>e.lhs]
                 var ld = _types.get(lhsE.typeId)
+                var wrapRef = !_withoutMm && lhsE.tag == IrExprTag.Member && _types.isBorrowedClass(lhsE.typeId)
                 if ld.tag == IrTypeTag.Pointer {
-                    os << "("
-                    emitExpr(os, exprs, vars, e.lhs)
-                    os << ")->" << _names.lookup(e.memberName)
+                    if wrapRef {
+                        var rf = e.locFile != 0 ? e.locFile : _curFnSrcFile
+                        var rl = e.locFile != 0 ? e.locLine : _curFnSrcLine
+                        os << "(__mm_ref("
+                        emitExpr(os, exprs, vars, e.lhs)
+                        os << ", "
+                        emitEscapedStr(os, rf != 0 ? _names.lookup(rf) : "".s)
+                        os << ", " << rl << "ULL))->" << _names.lookup(e.memberName)
+                    } else {
+                        os << "("
+                        emitExpr(os, exprs, vars, e.lhs)
+                        os << ")->" << _names.lookup(e.memberName)
+                    }
                 } else {
                     os << "("
                     emitExpr(os, exprs, vars, e.lhs)
@@ -1239,19 +1729,47 @@ pub class CEmitter {
                 os << "))"
             }
             case IrExprTag.Call => {
-                if e.lhs == NO_IR_ID {
-                    os << e.strVal
+                var wrapRef = !_withoutMm && _types.isBorrowedClass(e.typeId) && id != _discardedCallExpr
+                if wrapRef { os << "__mm_ref(" }
+                var bufNm = (_memoryTrace && !_withoutMm) ? bufferAllocName(exprs, e) : 0.u32
+                if bufNm != 0 {
+                    os << _names.lookup(bufNm) << "_trace("
+                    var i = 0.u32
+                    while i < e.argsLen {
+                        emitExpr(os, exprs, vars, e.args.[i])
+                        os << ", "
+                        i += 1
+                    }
+                    emitSiteArg(os, e)
+                    os << ")"
                 } else {
-                    emitExpr(os, exprs, vars, e.lhs)
+                    if e.lhs == NO_IR_ID {
+                        os << e.strVal
+                    } else {
+                        emitExpr(os, exprs, vars, e.lhs)
+                    }
+                    os << "("
+                    var argOut = 0.u32
+                    if _memoryTrace && !_withoutMm && calleeHasCallSite(exprs, e) {
+                        emitSiteArg(os, e)
+                        argOut += 1
+                    }
+                    var i = 0.u32
+                    while i < e.argsLen {
+                        if argOut > 0 { os << ", " }
+                        emitExpr(os, exprs, vars, e.args.[i])
+                        argOut += 1
+                        i += 1
+                    }
+                    os << ")"
                 }
-                os << "("
-                var i = 0.u32
-                while i < e.argsLen {
-                    if i > 0 { os << ", " }
-                    emitExpr(os, exprs, vars, e.args.[i])
-                    i += 1
+                if wrapRef {
+                    var rf = e.locFile != 0 ? e.locFile : _curFnSrcFile
+                    var rl = e.locFile != 0 ? e.locLine : _curFnSrcLine
+                    os << ", "
+                    emitEscapedStr(os, rf != 0 ? _names.lookup(rf) : "".s)
+                    os << ", " << rl << "ULL)"
                 }
-                os << ")"
             }
             case IrExprTag.AddrOf => {
                 os << "(&("
@@ -1264,18 +1782,31 @@ pub class CEmitter {
                 os << "))"
             }
             case IrExprTag.Malloc => {
-                os << "(("
-                emitCType(os, e.typeId)
-                os << ")__smart_ptr_alloc(sizeof("
-                emitCType(os, e.elemType)
-                os << "), "
-                var ed = _types.get(e.elemType)
-                if ed.dtorFunc != NO_IR_ID && <u64>ed.dtorFunc < _mod.funcs.size() {
-                    os << "(sptr_dctor)" << _names.lookup(_mod.funcs.[<i32>ed.dtorFunc].name)
+                if !_withoutMm && canUseTypeInfo(e.elemType) {
+                    var ed = _types.get(e.elemType)
+                    os << "(("
+                    emitCType(os, e.typeId)
+                    if _memoryTrace {
+                        os << ")__mm_alloc_trace(&__ti_" << _names.lookup(ed.name) << ", "
+                        emitSiteArg(os, e)
+                        os << "))"
+                    } else {
+                        os << ")__mm_alloc(&__ti_" << _names.lookup(ed.name) << ", nullptr))"
+                    }
                 } else {
-                    os << "nullptr"
+                    os << "(("
+                    emitCType(os, e.typeId)
+                    os << ")__smart_ptr_alloc(sizeof("
+                    emitCType(os, e.elemType)
+                    os << "), "
+                    var ed = _types.get(e.elemType)
+                    if ed.dtorFunc != NO_IR_ID && <u64>ed.dtorFunc < _mod.funcs.size() {
+                        os << "(sptr_dctor)" << _names.lookup(_mod.funcs.[<i32>ed.dtorFunc].name)
+                    } else {
+                        os << "nullptr"
+                    }
+                    os << "))"
                 }
-                os << "))"
             }
             case IrExprTag.Alloca => {
                 os << "alloca(sizeof("
@@ -1303,9 +1834,19 @@ pub class CEmitter {
                 if _types.isClassHandle(e.typeId) {
                     os << "(("
                     emitCType(os, e.typeId)
-                    os << ")__smart_ptr_get((sptr)("
-                    emitExpr(os, exprs, vars, e.lhs)
-                    os << ")))"
+                    if _memoryTrace && !_withoutMm {
+                        var cf = e.locFile != 0 ? e.locFile : _curFnSrcFile
+                        var cl = e.locFile != 0 ? e.locLine : _curFnSrcLine
+                        os << ")__smart_ptr_get_trace((sptr)("
+                        emitExpr(os, exprs, vars, e.lhs)
+                        os << "), "
+                        emitEscapedStr(os, cf != 0 ? _names.lookup(cf) : "".s)
+                        os << ", " << cl << "ULL))"
+                    } else {
+                        os << ")__smart_ptr_get((sptr)("
+                        emitExpr(os, exprs, vars, e.lhs)
+                        os << ")))"
+                    }
                 } else {
                     var td = _types.get(e.typeId)
                     if td.copyFunc != NO_IR_ID && <u64>td.copyFunc < _mod.funcs.size() {
@@ -1355,6 +1896,7 @@ pub class CEmitter {
                 os << "};\n"
             }
             os << "\nint main(int argc, char **argv) {\n"
+            if !_withoutMm { os << "    __cxy_start_runtime();\n" }
             os << "    "
             emitCType(os, _mod.testArgsSliceType)
             os << " __cxy_args = { (const char **)argv, (uint64_t)argc };\n"
@@ -1377,6 +1919,7 @@ pub class CEmitter {
         var fn = &_mod.funcs.[<i32>_mod.entryFunc]
         if fn.name != symName(Sym.Main) { return }
         os << "\nint main(int argc, char **argv) {\n"
+        if !_withoutMm { os << "    __cxy_start_runtime();\n" }
         var hasArgs = fn.paramCount >= 1
         if hasArgs {
             os << "    "

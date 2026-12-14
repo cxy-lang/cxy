@@ -7,6 +7,7 @@ import { CompilerDb } from "../engine/db.cxy"
 import { Durability } from "../engine/query.cxy"
 import { lowerProgram } from "./lower.cxy"
 import { CEmitter, CCompileOptions, compileCToBinary } from "../codegen/c.cxy"
+import { resolveMemoryTraceLibDir } from "../driver/options.cxy"
 
 func runLoweredCxy(src: String, path: strview = "/p7/prog.cxy".s): !(i32, String) {
     var db = CompilerDb()
@@ -1533,4 +1534,128 @@ func main(): i32 {
     ok!(res.0 == 0)
     var expected = "xf=16,0,20,40,11,31,7,hi,true,42,false\nsw=0,1,2,2,3,4,9|cnt=7\nch=1,2,0\nstr=7,12,-1\nhint=6,99,-1\n".s
     ok!(res.1.view() == expected)
+}
+
+test "P7.4 --memory-trace C emission, cycle detection, and __mm_ref debug borrowed-ref check" {
+    // 1. Memory-trace C emission + link/run against libcxy-trace
+    var traceSrc = String("""
+import { Vector } from "stdlib/vector.cxy"
+
+class Node {
+    val: i32 = 0
+    peer: Node = null
+    func `init`(v: i32) { val = v }
+}
+
+@memtrace(callsite)
+func allocNode(v: i32): Node => Node(v)
+
+func makeCycle(): void {
+    var a = allocNode(1)
+    var b = allocNode(2)
+    a.peer = b
+    b.peer = a
+}
+
+var gItems = Vector[Node]()
+
+func main(): i32 {
+    makeCycle()
+    gItems.push(Node(3))
+    println("ok:", gItems.size())
+    return 0
+}
+""")
+    var db = CompilerDb()
+    db.setStdlibDir("../cxy/src/cxy".s)
+    var fid = db.setFileText("/p7/p74_trace.cxy".s, &&traceSrc, Durability.Low)
+    var diags = db.checkFile(fid) catch { ok!(false); return }
+    ok!(diags.empty())
+    var mod = lowerProgram(db, fid)
+    var emitter = CEmitter(mod, "".s, false, true)
+    var cSrc = emitter.emit()
+    var cv = cSrc.view()
+    ok!(cv.contains("#define ENABLE_MEMORY_TRACE 1".s))
+    ok!(cv.contains("__cxy_start_runtime();".s))
+    ok!(cv.contains("__TypeInfo __ti_".s))
+    ok!(cv.contains("static void __visit_".s))
+    ok!(cv.contains("__visitel_".s))
+    ok!(cv.contains("static const __Site __site_".s))
+    ok!(cv.contains("const __Site *__site".s))
+    ok!(cv.contains("__mm_alloc_trace(".s))
+    ok!(cv.contains("__alloc_buffer_trace(".s))
+    ok!(cv.contains("__smart_ptr_get_trace(".s))
+    ok!(cv.contains("__smart_ptr_drop_trace(".s))
+    ok!(cv.contains("const __RootInfo __cxy_roots[]".s))
+    ok!(cv.contains("const __Site *const __cxy_sites[]".s))
+    ok!(cv.contains("const __TypeInfo *const __cxy_types[]".s))
+
+    var libDir = resolveMemoryTraceLibDir()
+    if !libDir.empty() {
+        var cOpts = CCompileOptions{optFlag: String("-O0"), debug: true, memoryTrace: true}
+        cOpts.cLibDirs.push(String(libDir.view()))
+        cOpts.cLibs.push(String("cxy-trace"))
+        var cPath = "/tmp/cxy_p74_trace.c".s
+        var binPath = "/tmp/cxy_p74_trace".s
+        compileCToBinary(cv, cPath, binPath, &mod.linkLibs, &mod.nativeSources, "cc".s, &cOpts) catch {
+            println("trace compile failed: ", ex!.what())
+            ok!(false)
+            return
+        }
+        var argv: [string, 2] = ["/tmp/cxy_p74_trace", null]
+        var proc = execvp("/tmp/cxy_p74_trace", slice!(argv, 2)) catch { ok!(false); return }
+        var out = proc.stdout().readAsync() catch String("")
+        var err = proc.stderr().readAsync() catch String("")
+        var code = proc.wait() catch -1.i32
+        unistd.unlink("/tmp/cxy_p74_trace.c" !: ^const char)
+        unistd.unlink("/tmp/cxy_p74_trace" !: ^const char)
+        ok!(code == 0)
+        ok!(out.view().contains("ok:1".s))
+        var combined = f"{out}{err}"
+        ok!(combined.view().contains("cycle of 2 nodes".s))
+        ok!(combined.view().contains("/p7/p74_trace.cxy:13".s) || combined.view().contains("/p7/p74_trace.cxy:14".s))
+    }
+
+    // 2. Borrowed-ref __mm_ref debug check catches dangling &Class access
+    var refSrc = String("""
+class Box {
+    val: i32 = 7
+    func `init`(v: i32) { val = v }
+}
+struct Holder { ref: &Box = null }
+func borrow(b: &Box): &Box => b
+func main(): i32 {
+    var h = Holder{}
+    {
+        var b = Box(99)
+        h.ref = borrow(&b)
+    }
+    println(h.ref.val)
+    return 0
+}
+""")
+    var db2 = CompilerDb()
+    db2.setStdlibDir("../cxy/src/cxy".s)
+    var fid2 = db2.setFileText("/p7/p74_ref.cxy".s, &&refSrc, Durability.Low)
+    var diags2 = db2.checkFile(fid2) catch { ok!(false); return }
+    ok!(diags2.empty())
+    var mod2 = lowerProgram(db2, fid2)
+    var cSrc2 = CEmitter(mod2).emit()
+    ok!(cSrc2.view().contains("__mm_ref(".s))
+    ok!(cSrc2.view().contains("__mm_alloc(&__ti_".s))
+
+    var dbgOpts = CCompileOptions{optFlag: String("-O0"), debug: true}
+    compileCToBinary(cSrc2.view(), "/tmp/cxy_p74_ref.c".s, "/tmp/cxy_p74_ref".s, &mod2.linkLibs, &mod2.nativeSources, "cc".s, &dbgOpts) catch {
+        println("ref compile failed: ", ex!.what())
+        ok!(false)
+        return
+    }
+    var argv2: [string, 2] = ["/tmp/cxy_p74_ref", null]
+    var proc2 = execvp("/tmp/cxy_p74_ref", slice!(argv2, 2)) catch { ok!(false); return }
+    var err2 = proc2.stderr().readAsync() catch String("")
+    var _ = proc2.wait() catch -1.i32
+    unistd.unlink("/tmp/cxy_p74_ref.c" !: ^const char)
+    unistd.unlink("/tmp/cxy_p74_ref" !: ^const char)
+    ok!(err2.view().contains("borrowed reference used after its owner was destroyed".s))
+    ok!(err2.view().contains("/p7/p74_ref.cxy:14".s))
 }
