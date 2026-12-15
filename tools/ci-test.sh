@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run the full self-hosted compiler verification suite in CI.
+# Expects .cxy/build/cxy (stage1) to already exist (via tools/bootstrap.sh).
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$ROOT_DIR"
+
+STAGE1="${1:-.cxy/build/cxy}"
+STAGE0_DIR="${STAGE0_DIR:-../cxy}"
+STAGE0_ABS="$(cd "$STAGE0_DIR" && pwd)"
+export CXY_STDLIB_DIR="${CXY_STDLIB_DIR:-$STAGE0_ABS/src/cxy}"
+
+if [ -f /etc/alpine-release ] && [ -z "${CXY_OS:-}" ]; then
+    export CXY_OS="__ALPINE__"
+fi
+
+if [ ! -x "$STAGE1" ]; then
+    echo "ci-test: stage1 compiler not found: $STAGE1" >&2
+    exit 1
+fi
+
+echo "=== 1. Build cxy-lsp ==="
+"$STAGE1" build -O 0 tools/cxy-lsp.cxy -o .cxy/build/cxy-lsp
+
+echo "=== 2. Build compiler plugins (regex, jsonrpc) ==="
+mkdir -p .cxy/build/plugins
+"$STAGE1" build --plugin plugins/regex.cxy -o .cxy/build/plugins/regex
+"$STAGE1" build --plugin plugins/jsonrpc.cxy -o .cxy/build/plugins/jsonrpc
+
+echo "=== 3. 3-stage self-hosting fixpoint verification ==="
+./tools/fixpoint.sh "$STAGE1"
+
+echo "=== 4. IR lower / codegen / runtime spec (lower.spec.cxy) ==="
+"$STAGE1" test src/ir/lower.spec.cxy
+
+echo "=== 5. Unit test suites ==="
+for spec in \
+    src/ir/mem.cxy \
+    src/package/cxyfile.cxy \
+    src/ai/packages.cxy \
+    src/ai/scan.cxy \
+    src/plugin/host.cxy
+do
+    echo "--- $spec ---"
+    "$STAGE1" test "$spec"
+done
+
+echo "=== 6. Differential test suite (when Stage 0 is available) ==="
+if command -v cxy >/dev/null 2>&1; then
+    "$STAGE1" build -O 0 tools/diff-test.cxy -o .cxy/build/diff-test
+    .cxy/build/diff-test
+else
+    echo "Skipping diff-test (no Stage 0 'cxy' on PATH; bootstrapped from C seed)"
+fi
+
+echo "=== ALL CI CHECKS PASSED ==="
