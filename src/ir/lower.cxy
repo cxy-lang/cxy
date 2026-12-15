@@ -2428,19 +2428,61 @@ pub class IrLowerer : LowerCtx {
             iFn.emitStmt(initExitBB, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: 0})
             iFn.emitStmt(initExitBB, IrStmt{tag: IrStmtTag.Return})
 
-            // Synthesize process & @thread global finalizers in reverse init order
+            // Synthesize process & @thread global finalizers in reverse init order,
+            // plus any zero-initialized destructible globals (e.g. `@thread var __cxy_coro_scheduler = null`).
             var finiGids = Vector[IrGlobalId]()
             var threadFiniGids = Vector[IrGlobalId]()
+            var seenFini = HashMap[IrGlobalId, bool]()
             var fi = sorted.size()
             while fi > 0 {
                 fi -= 1
                 var fgid = sorted.[<i32>fi].0
                 var g = &mod.globals.[<i32>fgid]
                 if !g.isExtern && !(g.isConst && g.initExpr != NO_IR_ID) && mod.types.isDestructible(g.typeId) {
+                    seenFini.insert(fgid, true)
                     if g.isThreadLocal {
                         threadFiniGids.push(fgid)
                     } else {
                         finiGids.push(fgid)
+                    }
+                }
+            }
+            var gi = mod.globals.size()
+            while gi > 0 {
+                gi -= 1
+                var gid = <IrGlobalId>gi
+                if seenFini.[gid] { continue }
+                var g = &mod.globals.[<i32>gid]
+                if !g.isExtern && !(g.isConst && g.initExpr != NO_IR_ID) && mod.types.isDestructible(g.typeId) {
+                    seenFini.insert(gid, true)
+                    if g.isThreadLocal {
+                        threadFiniGids.push(gid)
+                    } else {
+                        finiGids.push(gid)
+                    }
+                }
+            }
+            if !finiGids.empty() {
+                emitGlobalFiniFunc(symName(Sym.CxyFiniGlobals), IR_FUNC_ATTR_MODULE_FINI, &finiGids)
+            }
+            if !threadFiniGids.empty() {
+                emitGlobalFiniFunc(symName(Sym.CxyFiniThreadGlobals), IR_FUNC_ATTR_THREAD_FINI, &threadFiniGids)
+            }
+        } else {
+            // Even without runtime global initializers, zero-initialized destructible
+            // globals (e.g. `@thread var __cxy_coro_scheduler = null`) still need teardown.
+            var finiGids = Vector[IrGlobalId]()
+            var threadFiniGids = Vector[IrGlobalId]()
+            var gi = mod.globals.size()
+            while gi > 0 {
+                gi -= 1
+                var gid = <IrGlobalId>gi
+                var g = &mod.globals.[<i32>gid]
+                if !g.isExtern && !(g.isConst && g.initExpr != NO_IR_ID) && mod.types.isDestructible(g.typeId) {
+                    if g.isThreadLocal {
+                        threadFiniGids.push(gid)
+                    } else {
+                        finiGids.push(gid)
                     }
                 }
             }
@@ -3603,8 +3645,18 @@ pub class IrLowerer : LowerCtx {
                mod.types.isDestructible(ve.typeId) {
                 val = b.fn.emitExpr(IrExpr{tag: IrExprTag.Move, typeId: ve.typeId, lhs: val})
             } else if mod.types.isClassHandle(dstIrW) {
-                if ve.tag != IrExprTag.Move && ve.tag != IrExprTag.Malloc &&
-                   ve.tag != IrExprTag.Copy && ve.tag != IrExprTag.NullConst {
+                var alreadyOwned = ve.tag == IrExprTag.Move || ve.tag == IrExprTag.Malloc ||
+                                   ve.tag == IrExprTag.Copy || ve.tag == IrExprTag.NullConst ||
+                                   (ve.tag == IrExprTag.Call && srcKind != TypeKind.Reference && mod.types.isClassHandle(ve.typeId))
+                if !alreadyOwned && ve.tag == IrExprTag.Cast && ve.lhs != NO_IR_ID && srcKind != TypeKind.Reference {
+                    var innerE = &b.fn.exprs.[<i32>ve.lhs]
+                    if innerE.tag == IrExprTag.Move || innerE.tag == IrExprTag.Malloc ||
+                       innerE.tag == IrExprTag.Copy || innerE.tag == IrExprTag.NullConst ||
+                       (innerE.tag == IrExprTag.Call && mod.types.isClassHandle(innerE.typeId)) {
+                        alreadyOwned = true
+                    }
+                }
+                if !alreadyOwned {
                     val = b.fn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: lowerType(srcBase), lhs: val})
                 }
             } else if mod.types.isDestructible(dstIrW) && mod.types.get(dstIrW).copyFunc != NO_IR_ID {
@@ -6080,6 +6132,7 @@ pub class IrLowerer : LowerCtx {
         }
         var lhs = lowerExpr(lExpr)
         var lCxyTy = exprType(lExpr.rawIndex())
+        var lhsWasRefDeref = false
         if db.types.get(lCxyTy).kind == TypeKind.Reference && !isClassType(lCxyTy) {
             var lBaseTy = db.types.stripRef(lCxyTy)
             if opK != SyntaxKind.Assign {
@@ -6091,6 +6144,7 @@ pub class IrLowerer : LowerCtx {
             } else {
                 lhs = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lowerType(lBaseTy), lhs: lhs})
             }
+            lhsWasRefDeref = true
             lCxyTy = lBaseTy
         }
         var rhs = lowerExpr(rExpr, true)
@@ -6104,6 +6158,28 @@ pub class IrLowerer : LowerCtx {
             rhs = b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: lTy, bop: assignOpToBinaryOp(opK), lhs: lhs, rhs: rhs})
         } else {
             rhs = wrapForExpected(rhs, rCxyTy, lCxyTy, false)
+        }
+        // Drop previous owned value when overwriting a managed non-local slot
+        // (struct/class field, global, `&T` deref, or array element — never raw `^T` storage).
+        var lhsE = &b.fn.exprs.[<i32>lhs]
+        var lhsIrTy = lhsE.typeId
+        var dropOldSlot = opK == SyntaxKind.Assign && !isUnmanaged && mod.types.isDestructible(lhsIrTy) && (
+            lhsE.tag == IrExprTag.Member ||
+            lhsE.tag == IrExprTag.GlobalRef ||
+            (lhsE.tag == IrExprTag.Deref && lhsWasRefDeref) ||
+            (lhsE.tag == IrExprTag.Index && lhsE.lhs != NO_IR_ID &&
+             mod.types.get(b.fn.exprs.[<i32>lhsE.lhs].typeId).tag != IrTypeTag.Pointer)
+        )
+        if dropOldSlot {
+            var lhsPtrTy = mod.types.pointer(lhsIrTy)
+            var lhsPtrV = b.initTemp(lhsPtrTy, b.fn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: lhsPtrTy, lhs: lhs}))
+            b.fn.vars.[<i32>lhsPtrV].isRefParam = true
+            var rhsV = b.initTemp(lhsIrTy, rhs)
+            var lhsSlot = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lhsIrTy, lhs: b.varRef(lhsPtrV, lhsPtrTy)})
+            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Drop, varId: NO_IR_ID, lhs: lhsSlot})
+            var rhsMove = b.fn.emitExpr(IrExpr{tag: IrExprTag.Move, typeId: lhsIrTy, lhs: b.varRef(rhsV, lhsIrTy)})
+            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhsSlot, rhs: rhsMove, isUnmanaged: true})
+            return isStmt ? NO_IR_ID : lhsSlot
         }
         b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: rhs, isUnmanaged: isUnmanaged})
         return isStmt ? NO_IR_ID : lhs

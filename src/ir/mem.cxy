@@ -396,6 +396,20 @@ class FuncMemPass {
     }
 
     @private
+    func exprUsesVar(eid: IrExprId, target: IrVarId): bool {
+        if eid == NO_IR_ID || <u64>eid >= _fn.exprs.size() { return false }
+        var e = &_fn.exprs.[<i32>eid]
+        if e.tag == IrExprTag.VarRef && e.varId == target { return true }
+        if exprUsesVar(e.lhs, target) || exprUsesVar(e.rhs, target) { return true }
+        var ai = 0.u32
+        while ai < e.argsLen {
+            if exprUsesVar(e.args.[ai], target) { return true }
+            ai += 1
+        }
+        return false
+    }
+
+    @private
     func assignedVarOf(lhs: IrExprId): IrVarId {
         if lhs == NO_IR_ID || <u64>lhs >= _fn.exprs.size() { return NO_IR_ID }
         var e = &_fn.exprs.[<i32>lhs]
@@ -617,9 +631,25 @@ class FuncMemPass {
                 var av = assignedVarOf(st.lhs)
                 var asl = av != NO_IR_ID ? slotOf(av) : -1
                 if asl >= 0 {
+                    var deferredOldVar = NO_IR_ID
+                    var deferredOldFlag = NO_IR_ID
                     if !st.isUnmanaged {
                         var curSt = state.[<u64>asl]
-                        if curSt == OWN_OWNED {
+                        var vTy = _fn.vars.[<i32>av].typeId
+                        var needDeferred = (curSt == OWN_OWNED || curSt == OWN_MAYBE) &&
+                                           _types.get(vTy).tag != IrTypeTag.Array &&
+                                           exprUsesVar(st.rhs, av)
+                        if needDeferred {
+                            // Self-referential overwrite (`x = f(x)` or `x = x.next`):
+                            // save old value before evaluating rhs, then drop it after assign.
+                            deferredOldVar = _fn.freshTemp(vTy, 0)
+                            var oldLhs = _fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: vTy, varId: deferredOldVar})
+                            var oldRhs = _fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: vTy, varId: av})
+                            out.push(IrStmt{tag: IrStmtTag.Assign, lhs: oldLhs, rhs: oldRhs, isUnmanaged: true})
+                            if curSt == OWN_MAYBE {
+                                deferredOldFlag = _dropFlagOfSlot.[<u64>asl]
+                            }
+                        } else if curSt == OWN_OWNED {
                             out.push(IrStmt{tag: IrStmtTag.Drop, varId: av, locFile: st.locFile, locLine: st.locLine})
                         } else if curSt == OWN_MAYBE {
                             out.push(IrStmt{
@@ -637,8 +667,25 @@ class FuncMemPass {
                         out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: _scratchMoved.[<i32>mi], locFile: st.locFile, locLine: st.locLine})
                         mi += 1
                     }
+                    if deferredOldVar != NO_IR_ID {
+                        out.push(IrStmt{
+                            tag: IrStmtTag.Drop,
+                            varId: deferredOldVar,
+                            flagVar: deferredOldFlag,
+                            locFile: st.locFile,
+                            locLine: st.locLine
+                        })
+                    }
                     state.[<u64>asl] = OWN_OWNED
                     emitFlagSet(&out, asl, true)
+                    // If a single-block temp is never read anywhere (e.g. discarded ExprStmt
+                    // returning an owning value), drop it immediately after assignment.
+                    if _fn.vars.[<i32>av].isTemp && !_fn.vars.[<i32>av].isScopeOwned &&
+                       _multiBlockSlot.[<u64>asl] == 0 && lastTempUseSlot.[<u64>asl] < 0 {
+                        out.push(IrStmt{tag: IrStmtTag.Drop, varId: av, locFile: st.locFile, locLine: st.locLine})
+                        state.[<u64>asl] = OWN_MOVED
+                        emitFlagSet(&out, asl, false)
+                    }
                 } else {
                     out.push(st)
                     mi = 0
