@@ -48,7 +48,7 @@ The engine already knows all of this: declarations with members (`documentSymbol
 
 | Command | Answers | Built from |
 |---|---|---|
-| `cxy ai scan <dir\|files…> [--builtins] [--source name]` | Every public declaration and member as records (§4), for an index. | `items`, `signatures`, `documentSymbols`, doc comments, import paths |
+| `cxy ai scan <dir\|files…> [--builtins] [--source name] [--package name]` | Every public declaration and member as records (§4), for an index. | `items`, `signatures`, `documentSymbols`, doc comments, import paths |
 | `cxy ai outline <file\|module>` | A module's public surface: the import line, then each declaration's signature and first doc line, members indented. A 1,000-line file in 60 lines. | same as scan, rendered |
 | `cxy ai members <Type> [--from file]` | Every member of a type, inherited ones marked, generics as written; an unknown name gets "did you mean" from the same list. | signatures, class bases |
 | `cxy ai at <file:line:col>` | What is under the cursor: kind, type, signature, doc, where it is defined. | `hoverAt`, `gotoDefinition` |
@@ -113,6 +113,17 @@ JSON Lines on stdout. A `file` record, then that file's `symbol` records:
 | `lines` | first and last line, 1-based |
 
 Optional fields may be null: a ctags producer has no `doc` or `import`, and lookups still work.
+
+### Package scanning (`--source package`)
+
+When scanning a package (`--source package`, or files under `--packages`), `cxy ai scan` writes records as the package's users see it:
+
+- The package name is read from the enclosing `Cxyfile.yaml` (or overridden with `--package <name>`).
+- File paths and symbol keys are namespaced with `@<package>/` so two packages with the same relative path (e.g. `src/path-field.cxy`) never collide:
+  - `path`: `"@ui-kit/src/path-field.cxy"`
+  - `key`: `"cxy:@ui-kit/src/path-field.cxy#PathField"`
+- Import lines import from the package root: `"import { PathField } from \"@ui-kit\""`.
+- `--source project` and `--source stdlib` keep file-relative paths, keys, and import lines unchanged.
 
 ### `cxy ai packages` records
 

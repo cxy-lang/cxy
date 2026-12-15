@@ -15,7 +15,7 @@ import {
     FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl,
     VarDecl, MacroDecl, ExceptionDecl, ReturnStmt
 } from "@cxy-core/src/syntax/ast.cxy"
-import { FileId, NO_FILE, joinPath } from "../engine/vfs.cxy"
+import { FileId, NO_FILE, dirName, joinPath } from "../engine/vfs.cxy"
 import { Durability } from "../engine/query.cxy"
 import { CompilerDb } from "../engine/db.cxy"
 import {
@@ -26,6 +26,7 @@ import { TypeId, NO_TYPE } from "../sema/types.cxy"
 import { ModuleSignatures } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
 import { fileExists, dirExists, expandGlob, getCwdString } from "../package/glob.cxy"
+import { findCxyfileDir, loadCxyfileFromDir } from "../package/cxyfile.cxy"
 
 pub struct AiSymbolRecord {
     key: String = String("")
@@ -561,6 +562,7 @@ func collectItemRecords(
     sigs: ModuleSignatures,
     itemIdx: u32,
     importPath: strview,
+    importFrom: strview,
     isBuiltins: bool,
     container: strview,
     topContainer: strview,
@@ -620,12 +622,13 @@ func collectItemRecords(
     }
     var doc = extractDocComment(src, declStart)
     var impTarget = hasContainer ? topContainer : nm
+    var impModule = importFrom.empty() ? importPath : importFrom
     var impLine = String("")
     if !isBuiltins {
         if isOverride && !hasContainer {
-            impLine << "import \"" << importPath << "\""
+            impLine << "import \"" << impModule << "\""
         } else {
-            impLine << "import { " << impTarget << " } from \"" << importPath << "\""
+            impLine << "import { " << impTarget << " } from \"" << impModule << "\""
         }
     }
 
@@ -650,7 +653,7 @@ func collectItemRecords(
         for (const mIdx, _: entry.members) {
             collectItemRecords(
                 db, tree, src, lineIdx, it, spans, sigs, mIdx,
-                importPath, isBuiltins, nextContainer.view(), nextTop.view(), isInternal, out
+                importPath, importFrom, isBuiltins, nextContainer.view(), nextTop.view(), isInternal, out
             )
         }
     }
@@ -661,7 +664,8 @@ pub func scanFileInDb(
     file: FileId,
     importPath: strview,
     sourceName: strview,
-    isBuiltins: bool
+    isBuiltins: bool,
+    importFrom: strview = "".s
 ): !AiFileRecord {
     var tree = db.parse(file)
     var it = db.items(file)
@@ -683,7 +687,7 @@ pub func scanFileInDb(
         var beforeCount = rec.symbols.size()
         collectItemRecords(
             db, tree, src, &lineIdx, it, spans, sigs, topIdx,
-            importPath, isBuiltins, "".s, "".s, false, &rec.symbols
+            importPath, importFrom, isBuiltins, "".s, "".s, false, &rec.symbols
         )
         if rec.symbols.size() > beforeCount {
             var topSym = &rec.symbols.[<i32>beforeCount]
@@ -712,7 +716,7 @@ pub func scanFileInDb(
         var beforeCount = rec.symbols.size()
         collectItemRecords(
             db, tree, src, &lineIdx, allIt, allSpans, noSigs, topIdx,
-            importPath, isBuiltins, "".s, "".s, false, &rec.symbols
+            importPath, importFrom, isBuiltins, "".s, "".s, false, &rec.symbols
         )
         if rec.symbols.size() > beforeCount {
             seenTopNames.[String(nm)] = true
@@ -744,6 +748,68 @@ func isTestOnlyFilename(path: strview): bool {
            path == "spec.cxy".s
 }
 
+func stripLeadingAt(name: strview): strview {
+    if !name.empty() && name.[0] == '@' {
+        return name.substr(1)
+    }
+    return name
+}
+
+func resolvePackageContext(
+    absFile: strview,
+    packagesDir: strview,
+    cwdDir: strview,
+    packageNameOverride: strview,
+    pkgNameCache: &HashMap[String, String]
+): (String, String) {
+    // Returns (pkgName without leading '@', path relative to package root)
+    var overrideClean = stripLeadingAt(packageNameOverride)
+    var fileDir = dirName(absFile)
+    var cxyDirOpt = findCxyfileDir(fileDir)
+    if cxyDirOpt {
+        var pkgRoot = String((*cxyDirOpt).view())
+        var relOpt = stripDirPrefix(absFile, pkgRoot.view())
+        var relStr = relOpt ? String(*relOpt) : String(absFile)
+        if !overrideClean.empty() {
+            return (String(overrideClean), &&relStr)
+        }
+        var cached = pkgNameCache.[pkgRoot]
+        if cached {
+            return (String((*cached).view()), &&relStr)
+        }
+        var meta = loadCxyfileFromDir(pkgRoot.view()) catch {
+            pkgNameCache.[String(pkgRoot.view())] = String("")
+            return (String(""), &&relStr)
+        }
+        var detected = stripLeadingAt(meta.name.view())
+        pkgNameCache.[String(pkgRoot.view())] = String(detected)
+        return (String(detected), &&relStr)
+    }
+
+    // Fallback when scanning under packagesDir without Cxyfile.yaml
+    var pkgRel = stripDirPrefix(absFile, packagesDir)
+    if pkgRel {
+        var rv = *pkgRel
+        var slashIdx = -1.i64
+        var i = 0.u64
+        while i < rv.size() {
+            if rv.[i] == '/' { slashIdx = <i64>i; break }
+            i += 1
+        }
+        if slashIdx > 0 {
+            var dirPkg = rv.substr(0, slashIdx)
+            var innerRel = rv.substr(<u64>(slashIdx + 1))
+            var nm = overrideClean.empty() ? dirPkg : overrideClean
+            return (String(nm), String(innerRel))
+        }
+        return (String(overrideClean), String(rv))
+    }
+
+    var cwdRel = stripDirPrefix(absFile, cwdDir)
+    var relPath = cwdRel ? String(*cwdRel) : String(absFile)
+    return (String(overrideClean), &&relPath)
+}
+
 pub func computeImportPathAndSource(
     absFile: strview,
     stdlibDir: strview,
@@ -768,6 +834,32 @@ pub func computeImportPathAndSource(
     }
     var src = sourceOverride.empty() ? String("project") : String(sourceOverride)
     return (String(absFile), &&src)
+}
+
+pub func computeScanTargets(
+    absFile: strview,
+    stdlibDir: strview,
+    packagesDir: strview,
+    cwdDir: strview,
+    sourceOverride: strview,
+    packageNameOverride: strview,
+    pkgNameCache: &HashMap[String, String]
+): (String, String, String) {
+    // Returns (fileAndKeyPath, sourceName, importFrom)
+    var effSourceOverride = (sourceOverride.empty() && !packageNameOverride.empty())
+        ? "package".s
+        : sourceOverride
+    var base = computeImportPathAndSource(absFile, stdlibDir, packagesDir, cwdDir, effSourceOverride)
+    if base.1.view() == "package".s {
+        var pkgCtx = resolvePackageContext(absFile, packagesDir, cwdDir, packageNameOverride, pkgNameCache)
+        if !pkgCtx.0.empty() {
+            var pkgAt = f"@{pkgCtx.0.view()}"
+            var keyPath = f"@{pkgCtx.0.view()}/{pkgCtx.1.view()}"
+            return (&&keyPath, &&base.1, &&pkgAt)
+        }
+    }
+    var impFrom = String(base.0.view())
+    return (&&base.0, &&base.1, &&impFrom)
 }
 
 pub func collectScanFiles(inputs: &const Vector[String], out: &Vector[String]): void {
@@ -800,7 +892,8 @@ pub func runAiScan(
     sourceOverride: strview,
     stdlibDir: strview,
     packagesDir: strview,
-    os: &OutputStream
+    os: &OutputStream,
+    packageNameOverride: strview = "".s
 ): !i32 {
     var db = CompilerDb()
     var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
@@ -818,6 +911,7 @@ pub func runAiScan(
 
     var files = Vector[String]()
     collectScanFiles(inputs, &files)
+    var pkgNameCache = HashMap[String, String]()
 
     for (const fPath, _: files) {
         var readOk = true
@@ -828,10 +922,11 @@ pub func runAiScan(
         }
         if !readOk { continue }
         var fid = db.vfs.setFileText(db.rt, fPath.view(), &&text, Durability.Low)
-        var pair = computeImportPathAndSource(
-            fPath.view(), absStdlib.view(), absPkgs.view(), cwdDir.view(), sourceOverride
+        var target = computeScanTargets(
+            fPath.view(), absStdlib.view(), absPkgs.view(), cwdDir.view(),
+            sourceOverride, packageNameOverride, &pkgNameCache
         )
-        var rec = scanFileInDb(db, fid, pair.0.view(), pair.1.view(), false)
+        var rec = scanFileInDb(db, fid, target.0.view(), target.1.view(), false, target.2.view())
         writeFileRecordJsonl(os, &rec)
     }
 
@@ -1000,4 +1095,59 @@ func __hook(): void {}
     ok!(foundInternalHook)
     ok!(foundMutex)
     ok!(foundTryLock)
+}
+
+test "cxy ai scan --source package namespaces keys and uses @pkg imports while leaving project/stdlib unchanged" {
+    var db = CompilerDb()
+    var src = """module path_field
+
+/// Renders a file path input field.
+pub class PathField {
+    /// Renders the widget.
+    func render(): void {}
+}
+"""
+    // Direct scanFileInDb check with package key path and @pkg importFrom
+    var fid = db.vfs.setFileText(db.rt, "src/path-field.cxy".s, String(src), Durability.Low)
+    var pkgRec = scanFileInDb(db, fid, "@ui-kit/src/path-field.cxy".s, "package".s, false, "@ui-kit".s)
+    ok!(pkgRec.source.view() == "package".s)
+    ok!(pkgRec.path.view() == "@ui-kit/src/path-field.cxy".s)
+    ok!(pkgRec.symbols.size() == 2)
+    ok!(pkgRec.symbols.[0].key.view() == "cxy:@ui-kit/src/path-field.cxy#PathField".s)
+    ok!(pkgRec.symbols.[0].importLine.view() == "import { PathField } from \"@ui-kit\"".s)
+    ok!(pkgRec.symbols.[1].key.view() == "cxy:@ui-kit/src/path-field.cxy#PathField.render".s)
+    ok!(pkgRec.symbols.[1].importLine.view() == "import { PathField } from \"@ui-kit\"".s)
+
+    // Real Cxyfile.yaml auto-detection via computeScanTargets on this repo (`cxy-cxy`)
+    var cwd = getCwdString()
+    var sampleFile = joinPath(cwd.view(), "src/ai/scan.cxy".s)
+    var cache = HashMap[String, String]()
+
+    // 1. --source package auto-detects `cxy-cxy` from Cxyfile.yaml
+    var tPkg = computeScanTargets(sampleFile.view(), "".s, "".s, cwd.view(), "package".s, "".s, &cache)
+    ok!(tPkg.0.view() == "@cxy-cxy/src/ai/scan.cxy".s)
+    ok!(tPkg.1.view() == "package".s)
+    ok!(tPkg.2.view() == "@cxy-cxy".s)
+
+    // 2. --source package --package ui-kit (and @ui-kit) overrides Cxyfile.yaml name
+    var tOv1 = computeScanTargets(sampleFile.view(), "".s, "".s, cwd.view(), "package".s, "ui-kit".s, &cache)
+    ok!(tOv1.0.view() == "@ui-kit/src/ai/scan.cxy".s)
+    ok!(tOv1.1.view() == "package".s)
+    ok!(tOv1.2.view() == "@ui-kit".s)
+
+    var tOv2 = computeScanTargets(sampleFile.view(), "".s, "".s, cwd.view(), "package".s, "@ui-kit".s, &cache)
+    ok!(tOv2.0.view() == "@ui-kit/src/ai/scan.cxy".s)
+    ok!(tOv2.2.view() == "@ui-kit".s)
+
+    // 3. --source project stays unchanged (no @pkg prefix, file-based import)
+    var tProj = computeScanTargets(sampleFile.view(), "".s, "".s, cwd.view(), "project".s, "".s, &cache)
+    ok!(tProj.0.view() == "src/ai/scan.cxy".s)
+    ok!(tProj.1.view() == "project".s)
+    ok!(tProj.2.view() == "src/ai/scan.cxy".s)
+
+    // 4. --source stdlib stays unchanged
+    var tStd = computeScanTargets(sampleFile.view(), cwd.view(), "".s, cwd.view(), "stdlib".s, "".s, &cache)
+    ok!(tStd.0.view() == "src/ai/scan.cxy".s)
+    ok!(tStd.1.view() == "stdlib".s)
+    ok!(tStd.2.view() == "src/ai/scan.cxy".s)
 }
