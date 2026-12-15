@@ -56,7 +56,7 @@ The engine already knows all of this: declarations with members (`documentSymbol
 | `cxy ai examples <symbol> [--in dirs] [--limit 3]` | Real call sites, 3 lines each, from the stdlib, its tests and given folders. A working call beats a signature. | `findReferences` |
 | `cxy ai refs <symbol> [--in dirs]` | Every use, one line each, for the impact of a change. | `findReferences` |
 | `cxy ai explain <code>` | What a diagnostic code means, the usual cause, a wrong and a right example. | a table beside the diagnostics |
-| `cxy ai guide [topic]` | The language rules agents get wrong (§6), short, versioned with the compiler. With no topic: the list. | `docs/ai-guide.md`, embedded |
+| `cxy ai guide [topic]` | The language rules agents get wrong (§6), short, versioned with the compiler. With no topic: the list. | `docs/ai-guide.yaml`, embedded |
 | `cxy ai serve` / `cxy ai mcp` | All of the above over stdio with a warm engine, as JSON-RPC or as an MCP server, so repeated calls skip parsing the stdlib again. | the query engine's memoization |
 
 Common flags: `--stdlib <dir>` (default: the installed stdlib, so answers match what projects
@@ -153,8 +153,8 @@ become a clear diagnostic with a code, an `explain` entry and a `guide` line.
 | Assigning through a `&i64` parameter (`*first = …`) | a type error | the rule, and "return a struct instead" |
 | `f"""…"""` | a lexer error | "multi-line f-strings are not supported; build the string with `<<`" |
 
-`docs/ai-guide.md` holds these as short rules with a wrong and a right example each, embedded in
-the binary for `cxy ai guide`.
+`docs/ai-guide.yaml` holds these as structured language cards (keywords, intents, rules, examples,
+pitfalls), embedded in the binary for `cxy ai guide`.
 
 ---
 

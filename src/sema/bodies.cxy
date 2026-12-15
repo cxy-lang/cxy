@@ -215,6 +215,8 @@ pub class BodyChecker[E] {
     - _catchExpectedTy: TypeId = NO_TYPE;
     - _inTestContext: bool = false;
     - _narrowStack = Vector[NarrowFrame]();
+    - _inAssignLhs: bool = false;
+    - _viewSources = HashMap[Name, Name]();
 
     func `init`(
         file: FileId,
@@ -2380,6 +2382,16 @@ pub class BodyChecker[E] {
                     return
                 }
                 var iterTy = fs.iter() ? checkExpr(*fs.iter(), NO_TYPE) : _types.tError
+                if _speculativeDepth == 0 && fs.iter() && isOwningTempExpr(*fs.iter()) {
+                    var iterBase = _types.stripRef(iterTy)
+                    if isOwningTempCollectionType(iterBase) {
+                        _out.diags.warning(
+                            (*fs.iter()).span(),
+                            String("iterating over a temporary collection outlives the temporary it points into; bind it to a `var` first"),
+                            "W0704".s
+                        )
+                    }
+                }
                 var isIterConst = _types.get(iterTy).kind == TypeKind.Reference && _types.get(iterTy).flag
                 if !isIterConst && fs.iter() && (*fs.iter()).kind() == SyntaxKind.PathExpr {
                     var segs = (*(*fs.iter()).to[PathExpr]()).segments()
@@ -3016,10 +3028,238 @@ pub class BodyChecker[E] {
                 }
             } else {
                 for (const tok, _: idents) {
-                    addLocal(_names.intern(tok.text()), finalTy, NO_DEF, vd.isConst())
+                    var vNm = _names.intern(tok.text())
+                    addLocal(vNm, finalTy, NO_DEF, vd.isConst())
+                    if vd.init() {
+                        var srcVar = extractBorrowedSourceVar(*vd.init())
+                        if srcVar != 0 {
+                            _viewSources.insert(vNm, srcVar)
+                        }
+                    }
                 }
             }
         }
+    }
+
+    // ---- §6 lifetime / trap helpers
+
+    - func isViewMethodName(nm: strview): bool =>
+        nm == "view".s || nm == "str".s || nm == "s".s ||
+        nm == "substr".s || nm == "trim".s || nm == "trimLeft".s || nm == "trimRight".s
+
+    - func isOwningStringType(ty: TypeId): bool {
+        var u = _types.stripRef(ty)
+        var d = _types.get(u)
+        if d.kind != TypeKind.Nominal { return false }
+        var info = _defs.info(d.defId)
+        if !info { return false }
+        return asSym((*info).name) == Sym.String
+    }
+
+    - func isOwningTempCollectionType(ty: TypeId): bool {
+        var u = _types.stripRef(ty)
+        var d = _types.get(u)
+        if d.kind != TypeKind.Nominal { return false }
+        var info = _defs.info(d.defId)
+        if !info { return false }
+        switch (asSym((*info).name)) {
+            case Sym.Vector, Sym.HashSet, Sym.HashMap, Sym.String => return true
+            ... => return (*info).kind == DefKind.Class
+        }
+        return false
+    }
+
+    - func isOwningTempExpr(e: Expr): bool {
+        var cur = e
+        while true {
+            if cur.kind() == SyntaxKind.ParenExpr {
+                var pe = *cur.to[ParenExpr]()
+                if !pe.expr() { return false }
+                cur = *pe.expr()
+                continue
+            }
+            if cur.kind() == SyntaxKind.CatchExpr {
+                var ce = *cur.to[CatchExpr]()
+                if !ce.expr() { return false }
+                cur = *ce.expr()
+                continue
+            }
+            break
+        }
+        switch (cur.kind()) {
+            case SyntaxKind.CallExpr, SyntaxKind.FStringExpr, SyntaxKind.BinaryExpr,
+                 SyntaxKind.StructExpr, SyntaxKind.TernaryExpr, SyntaxKind.CopyExpr => return true
+            ... => return false
+        }
+        return false
+    }
+
+    - func extractSimpleIdentName(e: Expr): Name {
+        var cur = e
+        while cur.kind() == SyntaxKind.ParenExpr {
+            var pe = *cur.to[ParenExpr]()
+            if !pe.expr() { return 0 }
+            cur = *pe.expr()
+        }
+        if cur.kind() == SyntaxKind.PathExpr {
+            var segs = (*cur.to[PathExpr]()).segments()
+            if segs.size() == 1 && segs.[0].name() {
+                return _names.intern((*segs.[0].name()).text())
+            }
+        }
+        return 0
+    }
+
+    - func extractBorrowedSourceVar(e: Expr): Name {
+        var cur = e
+        while true {
+            if cur.kind() == SyntaxKind.ParenExpr {
+                var pe = *cur.to[ParenExpr]()
+                if !pe.expr() { return 0 }
+                cur = *pe.expr()
+                continue
+            }
+            if cur.kind() == SyntaxKind.CatchExpr {
+                var ce = *cur.to[CatchExpr]()
+                if !ce.expr() { return 0 }
+                cur = *ce.expr()
+                continue
+            }
+            break
+        }
+        if cur.kind() == SyntaxKind.CallExpr {
+            var ce = *cur.to[CallExpr]()
+            if ce.callee() {
+                var cal = *ce.callee()
+                if cal.kind() == SyntaxKind.MemberExpr {
+                    var me = *cal.to[MemberExpr]()
+                    if me.member() && me.base() && isViewMethodName((*me.member()).text()) {
+                        var direct = extractSimpleIdentName(*me.base())
+                        if direct != 0 {
+                            var chain = _viewSources.[direct]
+                            return chain ? *chain : direct
+                        }
+                        return extractBorrowedSourceVar(*me.base())
+                    }
+                } else if cal.kind() == SyntaxKind.PathExpr {
+                    var segs = (*cal.to[PathExpr]()).segments()
+                    if segs.size() == 2 && segs.[0].name() && segs.[1].name() &&
+                       isViewMethodName((*segs.[1].name()).text()) {
+                        var direct = _names.intern((*segs.[0].name()).text())
+                        var chain = _viewSources.[direct]
+                        return chain ? *chain : direct
+                    }
+                }
+            }
+            return 0
+        }
+        if cur.kind() == SyntaxKind.MemberExpr {
+            var me = *cur.to[MemberExpr]()
+            if me.member() && me.base() && isViewMethodName((*me.member()).text()) {
+                var direct = extractSimpleIdentName(*me.base())
+                if direct != 0 {
+                    var chain = _viewSources.[direct]
+                    return chain ? *chain : direct
+                }
+                return extractBorrowedSourceVar(*me.base())
+            }
+            return 0
+        }
+        if cur.kind() == SyntaxKind.PathExpr {
+            var segs = (*cur.to[PathExpr]()).segments()
+            if segs.size() == 2 && segs.[0].name() && segs.[1].name() &&
+               isViewMethodName((*segs.[1].name()).text()) {
+                var direct = _names.intern((*segs.[0].name()).text())
+                var chain = _viewSources.[direct]
+                return chain ? *chain : direct
+            }
+        }
+        var idNm = extractSimpleIdentName(cur)
+        if idNm != 0 {
+            var srcOpt = _viewSources.[idNm]
+            if srcOpt { return *srcOpt }
+        }
+        return 0
+    }
+
+    - func exprUsesViewOf(nodeIdx: u32, targetNm: Name): bool {
+        var k = _tree.kind(nodeIdx)
+        if k == SyntaxKind.ClosureExpr || k == SyntaxKind.FuncDecl { return false }
+        if k == SyntaxKind.MemberExpr {
+            var meOpt = MemberExpr.cast(_tree, nodeIdx)
+            if meOpt && (*meOpt).member() && (*meOpt).base() && isViewMethodName((*(*meOpt).member()).text()) {
+                var bNm = extractSimpleIdentName(*(*meOpt).base())
+                if bNm == targetNm { return true }
+                if bNm != 0 {
+                    var chain = _viewSources.[bNm]
+                    if chain && *chain == targetNm { return true }
+                }
+            }
+        }
+        if k == SyntaxKind.PathExpr {
+            var peOpt = PathExpr.cast(_tree, nodeIdx)
+            if peOpt {
+                var segs = (*peOpt).segments()
+                if segs.size() == 1 && segs.[0].name() {
+                    var idNm = _names.intern((*segs.[0].name()).text())
+                    var srcOpt = _viewSources.[idNm]
+                    if srcOpt && *srcOpt == targetNm { return true }
+                } else if segs.size() == 2 && segs.[0].name() && segs.[1].name() &&
+                          isViewMethodName((*segs.[1].name()).text()) {
+                    var bNm = _names.intern((*segs.[0].name()).text())
+                    if bNm == targetNm { return true }
+                    var chain = _viewSources.[bNm]
+                    if chain && *chain == targetNm { return true }
+                }
+            }
+        }
+        var c = _tree.firstChild(nodeIdx)
+        while c != NO_ELEMENT {
+            if !_tree.isToken(c) && exprUsesViewOf(c, targetNm) {
+                return true
+            }
+            c = _tree.nextSibling(c)
+        }
+        return false
+    }
+
+    - func stmtContainsYield(nodeIdx: u32): bool {
+        var k = _tree.kind(nodeIdx)
+        if k == SyntaxKind.CatchExpr || k == SyntaxKind.ClosureExpr || k == SyntaxKind.FuncDecl {
+            return false
+        }
+        if k == SyntaxKind.YieldStmt { return true }
+        var c = _tree.firstChild(nodeIdx)
+        while c != NO_ELEMENT {
+            if !_tree.isToken(c) && stmtContainsYield(c) { return true }
+            c = _tree.nextSibling(c)
+        }
+        return false
+    }
+
+    - func blockAlwaysExitsFunc(blk: BlockStmt): bool {
+        var lastKind = SyntaxKind.Tombstone
+        var lastNode = NO_ELEMENT
+        for (const st, _: blk.stmts()) {
+            lastKind = st.kind()
+            lastNode = st.rawIndex()
+        }
+        if lastKind == SyntaxKind.ReturnStmt || lastKind == SyntaxKind.RaiseStmt {
+            return true
+        }
+        if lastKind == SyntaxKind.IfStmt && lastNode != NO_ELEMENT {
+            var ifs = IfStmt.of(_tree, lastNode)
+            if ifs.thenBranch() && ifs.elseBranch() {
+                var tb = *ifs.thenBranch()
+                var eb = *ifs.elseBranch()
+                var tExits = tb.kind() == SyntaxKind.ReturnStmt || tb.kind() == SyntaxKind.RaiseStmt ||
+                    (tb.kind() == SyntaxKind.BlockStmt && blockAlwaysExitsFunc(*tb.to[BlockStmt]()))
+                var eExits = eb.kind() == SyntaxKind.ReturnStmt || eb.kind() == SyntaxKind.RaiseStmt ||
+                    (eb.kind() == SyntaxKind.BlockStmt && blockAlwaysExitsFunc(*eb.to[BlockStmt]()))
+                return tExits && eExits
+            }
+        }
+        return false
     }
 
     - func concretizeLiteral(ty: TypeId): TypeId {
@@ -4028,7 +4268,9 @@ pub class BodyChecker[E] {
         }
         if op == SyntaxKind.Mult {
             var operand = *p.operand()
-            var inner = _types.stripRef(unwrapResultIfThrowing(checkExpr(operand, NO_TYPE)))
+            var rawInner = unwrapResultIfThrowing(checkExpr(operand, NO_TYPE))
+            var isRefOperand = _types.get(rawInner).kind == TypeKind.Reference
+            var inner = _types.stripRef(rawInner)
             if inner == _types.tAuto { return _types.tAuto }
             var d = _types.get(inner)
             if d.kind == TypeKind.Pointer || d.kind == TypeKind.Optional {
@@ -4063,7 +4305,24 @@ pub class BodyChecker[E] {
                 return _types.tAuto
             }
             if d.kind != TypeKind.Error {
-                _out.diags.error(p.span(), String("cannot dereference non-pointer type"))
+                if isRefOperand {
+                    var innerFmt = _types.format(inner, _names, _defs)
+                    if _inAssignLhs {
+                        _out.diags.error(
+                            p.span(),
+                            f"cannot dereference `&{innerFmt}` to assign; a `&T` parameter is used without `*` (assign directly or return a struct instead)",
+                            "E0506".s
+                        )
+                    } else {
+                        _out.diags.error(
+                            p.span(),
+                            f"cannot dereference `&{innerFmt}`; a `&T` parameter is used without `*`",
+                            "E0506".s
+                        )
+                    }
+                } else {
+                    _out.diags.error(p.span(), String("cannot dereference non-pointer type"), "E0506".s)
+                }
                 return _types.tError
             }
             return _types.tError
@@ -4262,6 +4521,16 @@ pub class BodyChecker[E] {
                 if (op == SyntaxKind.Equal || op == SyntaxKind.NotEqual) &&
                    ((rVal == _types.tNull && isNullComparable(lhsTy)) ||
                     (lVal == _types.tNull && isNullComparable(rhsTy))) {
+                    if _speculativeDepth == 0 {
+                        var otherTy = rVal == _types.tNull ? lVal : rVal
+                        if _types.get(otherTy).kind == TypeKind.Optional {
+                            _out.diags.warning(
+                                b.span(),
+                                String("comparing an optional with `null`; test an optional with `if x` / `!x`"),
+                                "W0706".s
+                            )
+                        }
+                    }
                     return _types.tBool
                 }
                 var lCmpD = _types.get(lVal)
@@ -4808,10 +5077,31 @@ pub class BodyChecker[E] {
         var isCompound = opKind != SyntaxKind.Assign
         var lhsExpr = *a.lhs()
         var rhsExpr = *a.rhs()
+        var savedInAssignLhs = _inAssignLhs
+        _inAssignLhs = true
         var lhsTy = checkExpr(lhsExpr, NO_TYPE)
+        _inAssignLhs = savedInAssignLhs
         var target = _types.stripRef(lhsTy)
         var rhsTy = checkExpr(rhsExpr, isCompound ? NO_TYPE : target)
         lhsExpr = unwrapUnmanagedExpr(lhsExpr)
+        if !isCompound && _speculativeDepth == 0 {
+            var lhsId = extractSimpleIdentName(lhsExpr)
+            if lhsId != 0 {
+                if isOwningStringType(target) && exprUsesViewOf(rhsExpr.rawIndex(), lhsId) {
+                    _out.diags.warning(
+                        a.span(),
+                        f"assigning over `{_names.lookup(lhsId)}` invalidates a view into it used on the right-hand side; assign to a new `var` first",
+                        "W0705".s
+                    )
+                }
+                var newSrc = extractBorrowedSourceVar(rhsExpr)
+                if newSrc != 0 {
+                    _viewSources.insert(lhsId, newSrc)
+                } else {
+                    _viewSources.remove(lhsId)
+                }
+            }
+        }
 
         // 1. Index assignment on a nominal container (`a.[i] = v` or value-indexed `a.[i] += v`)
         if lhsExpr.kind() == SyntaxKind.IndexExpr {
@@ -4970,9 +5260,19 @@ pub class BodyChecker[E] {
                 var savedCatchTy = _catchExpectedTy
                 _inCatchBlock = true
                 _catchExpectedTy = okTy
-                checkBlock(*h.to[BlockStmt]())
+                var hBlk = *h.to[BlockStmt]()
+                checkBlock(hBlk)
                 _inCatchBlock = savedInCatch
                 _catchExpectedTy = savedCatchTy
+                if _speculativeDepth == 0 &&
+                   okTy != _types.tVoid && okTy != _types.tError && okTy != _types.tAuto &&
+                   !stmtContainsYield(hBlk.rawIndex()) && !blockAlwaysExitsFunc(hBlk) {
+                    _out.diags.error(
+                        hBlk.span(),
+                        String("catch block must yield a default value; use `catch discard`, or `yield` a value"),
+                        "E0603".s
+                    )
+                }
             } else {
                 var hTy = checkExpr(h, okTy)
                 _inCatchHandler = savedInCatchH
@@ -6431,6 +6731,16 @@ pub class BodyChecker[E] {
                 var me = *callee.to[MemberExpr]()
                 if me.base() {
                     isRecvConst = isCallReceiverConst(*me.base())
+                    if _speculativeDepth == 0 &&
+                       isOwningStringType(savedRecvTy) &&
+                       isViewMethodName(_names.lookup(savedMemName)) &&
+                       isOwningTempExpr(*me.base()) {
+                        _out.diags.warning(
+                            ce.span(),
+                            String("view outlives the temporary it points into; bind it to a `var` first"),
+                            "W0704".s
+                        )
+                    }
                 }
             } else if callee.kind() == SyntaxKind.PathExpr {
                 var pe = *callee.to[PathExpr]()
