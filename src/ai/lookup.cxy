@@ -1,0 +1,1557 @@
+module ai_lookup
+
+// `cxy ai at`, `cxy ai refs`, and `cxy ai examples` (`docs/ai.md` §3, Phase A5).
+// Purely structural queries over CompilerDb: CST/AST nodes, interned Name IDs,
+// DefId, TypeTable, ItemTree, BodyResult, resolveAt, and the module import graph.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { readAll } from "stdlib/os.cxy"
+import { absolute as pathAbsolute } from "stdlib/path.cxy"
+import { TextRange, LineCol, LineIndex } from "../base/text.cxy"
+import { Name } from "../base/interner.cxy"
+import { SyntaxKind, isTrivia } from "../syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
+import {
+    SyntaxNode, Stmt, FuncDecl, StructDecl, ClassDecl, InterfaceDecl,
+    EnumDecl, FieldDecl, TypeAlias, VarDecl, MacroDecl, ExceptionDecl,
+    MemberExpr, PathExpr, CallExpr, StructExpr, TestDecl, BlockStmt
+} from "../syntax/ast.cxy"
+import { FileId, NO_FILE, joinPath } from "../engine/vfs.cxy"
+import { Durability } from "../engine/query.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans, DefSpan } from "../sema/items.cxy"
+import { TypeId, NO_TYPE } from "../sema/types.cxy"
+import { ModuleSignatures } from "../sema/signatures.cxy"
+import { BodyResult } from "../sema/bodies.cxy"
+import { Location, Resolution, resolveAt, gotoDefinition } from "../sema/resolve.cxy"
+import { fileExists, dirExists, expandGlob, getCwdString } from "../package/glob.cxy"
+import { emitJsonStr, extractSignature, extractDocComment } from "./scan.cxy"
+import { resolveAiTarget } from "./inspect.cxy"
+
+// ====================================================================== Data structures
+
+pub struct AiAtResult {
+    found: bool = false
+    kind: String = String("")
+    name: String = String("")
+    container: String = String("")
+    typeStr: String = String("")
+    signature: String = String("")
+    doc: String = String("")
+    defFile: String = String("")
+    defLine: u32 = 0
+    defCol: u32 = 0
+}
+
+pub struct AiRefItem {
+    file: String = String("")
+    line: u32 = 1
+    col: u32 = 1
+    lineText: String = String("")
+    isDecl: bool = false
+}
+
+pub struct AiRefsResult {
+    found: bool = false
+    symbol: String = String("")
+    defFile: String = String("")
+    defLine: u32 = 0
+    defCol: u32 = 0
+    refs = Vector[AiRefItem]()
+}
+
+pub struct AiExampleItem {
+    file: String = String("")
+    line: u32 = 1
+    col: u32 = 1
+    inTest: bool = false
+    isCall: bool = false
+    code: String = String("")
+}
+
+pub struct AiExamplesResult {
+    found: bool = false
+    symbol: String = String("")
+    defFile: String = String("")
+    defLine: u32 = 0
+    defCol: u32 = 0
+    examples = Vector[AiExampleItem]()
+}
+
+struct SymbolTarget {
+    displayName: String = String("")
+    targetName: Name = 0
+    defIds = Vector[DefId]()
+    defFile: FileId = NO_FILE
+    defSpan: TextRange = TextRange{}
+    isBuiltin: bool = false
+    isMember: bool = false
+    isLocal: bool = false
+}
+
+// ====================================================================== Helpers
+
+func parsePositiveU32(s: strview): u32? {
+    if s.empty() { return null }
+    var val = 0.u64
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c < '0' || c > '9' { return null }
+        val = val * 10 + <u64>(<u8>c - <u8>'0')
+        if val > 0x7FFFFFFF.u64 { return null }
+        i += 1
+    }
+    return <u32>val
+}
+
+// Parse `<file>:<line>:<col>` (1-based line and col) from right to left.
+pub func parseFileLineCol(spec: strview): (String, u32, u32)? {
+    var lastColon = -1.i64
+    var prevColon = -1.i64
+    var i = spec.size()
+    while i > 0 {
+        i -= 1
+        if spec.[i] == ':' {
+            if lastColon < 0 {
+                lastColon = <i64>i
+            } else {
+                prevColon = <i64>i
+                break
+            }
+        }
+    }
+    if prevColon <= 0 || lastColon <= prevColon + 1 || <u64>(lastColon + 1) >= spec.size() {
+        return null
+    }
+    var lineOpt = parsePositiveU32(spec.substr(<u64>(prevColon + 1), lastColon - prevColon - 1))
+    var colOpt = parsePositiveU32(spec.substr(<u64>(lastColon + 1)))
+    if !lineOpt || !colOpt || *lineOpt == 0 || *colOpt == 0 {
+        return null
+    }
+    return (String(spec.substr(0, prevColon)), *lineOpt, *colOpt)
+}
+
+func loadDiskFileInDb(db: CompilerDb, absPath: strview): FileId {
+    var existing = db.vfs.findPath(absPath)
+    if existing { return *existing }
+    var pOwned = String(absPath)
+    var text = readAll(pOwned.str()) catch { return NO_FILE }
+    return db.vfs.setFileText(db.rt, absPath, &&text, Durability.Low)
+}
+
+func formatDisplayFilePath(db: CompilerDb, fid: FileId, stdlibDir: strview, cwdDir: strview): String {
+    if fid == NO_FILE { return String("") }
+    if fid == db.builtinsFile() { return String("builtin") }
+    var p = db.vfs.pathOf(fid)
+    if !cwdDir.empty() && p.size() > cwdDir.size() && p.startswith(cwdDir) && p.[cwdDir.size()] == '/' {
+        return String(p.substr(cwdDir.size() + 1))
+    }
+    if !stdlibDir.empty() {
+        var normStd = stdlibDir
+        while normStd.size() > 1 && normStd.[normStd.size() - 1] == '/' {
+            normStd = normStd.substr(0, <i64>(normStd.size() - 1))
+        }
+        if p.size() > normStd.size() && p.startswith(normStd) && p.[normStd.size()] == '/' {
+            return String(p.substr(normStd.size() + 1))
+        }
+    }
+    return String(p)
+}
+
+func defKindLabel(k: DefKind, hasParent: bool): strview {
+    switch (k) {
+        case DefKind.Func => return hasParent ? "Method".s : "Function".s
+        case DefKind.Struct => return "Struct".s
+        case DefKind.Class => return "Class".s
+        case DefKind.Interface => return "Interface".s
+        case DefKind.Enum => return "Enum".s
+        case DefKind.EnumOption => return "EnumMember".s
+        case DefKind.Field => return "Field".s
+        case DefKind.TypeAlias => return "TypeAlias".s
+        case DefKind.Macro => return "Macro".s
+        case DefKind.Exception => return "Class".s
+        case DefKind.Var => return "Variable".s
+        case DefKind.Define => return "Constant".s
+        case DefKind.Param => return "Parameter".s
+        case DefKind.LocalVar => return "LocalVar".s
+        case DefKind.ForVar => return "ForVar".s
+        case DefKind.CatchVar => return "CatchVar".s
+        case DefKind.GenericParam => return "TypeParameter".s
+        case DefKind.Module, DefKind.ImportAlias => return "Module".s
+        ... => return "Symbol".s
+    }
+    return "Symbol".s
+}
+
+func firstNonTriviaOffset(tree: SyntaxTree, nodeIdx: u32, fallback: u32): u32 {
+    if nodeIdx == NO_ELEMENT { return fallback }
+    var c = tree.firstChild(nodeIdx)
+    while c != NO_ELEMENT {
+        var sp = tree.span(c)
+        if sp.start < sp.end {
+            if tree.isToken(c) {
+                if !isTrivia(tree.kind(c)) { return sp.start }
+            } else {
+                var inner = firstNonTriviaOffset(tree, c, NO_ELEMENT)
+                if inner != NO_ELEMENT { return inner }
+            }
+        }
+        c = tree.nextSibling(c)
+    }
+    return fallback
+}
+
+func lastNonTriviaOffset(tree: SyntaxTree, nodeIdx: u32, fallback: u32): u32 {
+    if nodeIdx == NO_ELEMENT { return fallback }
+    var last = NO_ELEMENT
+    var c = tree.firstChild(nodeIdx)
+    while c != NO_ELEMENT {
+        var sp = tree.span(c)
+        if sp.start < sp.end {
+            if tree.isToken(c) {
+                if !isTrivia(tree.kind(c)) { last = sp.end }
+            } else {
+                var inner = lastNonTriviaOffset(tree, c, NO_ELEMENT)
+                if inner != NO_ELEMENT { last = inner }
+            }
+        }
+        c = tree.nextSibling(c)
+    }
+    return last != NO_ELEMENT ? last : fallback
+}
+
+// Find enclosing FuncDecl or TestDecl DefId for a CST element.
+func findEnclosingCallableDef(
+    db: CompilerDb,
+    file: FileId,
+    tree: SyntaxTree,
+    elemIdx: u32
+): !DefId {
+    var cur = elemIdx
+    var declAst = NO_ELEMENT
+    while cur != NO_ELEMENT {
+        var k = tree.kind(cur)
+        if k == SyntaxKind.FuncDecl || k == SyntaxKind.TestDecl {
+            declAst = cur
+            break
+        }
+        cur = tree.parent(cur)
+    }
+    if declAst == NO_ELEMENT { return NO_DEF }
+    var it = db.items(file)
+    var spans = db.itemSpans(file)
+    for (const entry, _: it.items) {
+        if entry.kind == DefKind.Func || entry.kind == DefKind.Test {
+            var spOpt = spans.getDef(entry.defId)
+            if spOpt && (*spOpt).astIndex == declAst {
+                return entry.defId
+            }
+        }
+    }
+    return NO_DEF
+}
+
+// Structurally resolve an Ident token's exact DefId and inferred TypeId using
+// BodyResult (owning expression nodes only — never leaking from enclosing CallExpr
+// onto argument tokens) plus resolveAt.
+func resolveTokenStructurally(
+    db: CompilerDb,
+    file: FileId,
+    tree: SyntaxTree,
+    tokIdx: u32,
+    brOpt: BodyResult?
+): !(DefId, TypeId, Resolution?) {
+    var sp = tree.span(tokIdx)
+    var bodyDef = NO_DEF
+    var bodyTy = NO_TYPE
+
+    if brOpt {
+        var br = *brOpt
+        var cur = tree.parent(tokIdx)
+        var prev = tokIdx
+        while cur != NO_ELEMENT {
+            var k = tree.kind(cur)
+            var ownsToken = false
+            if k == SyntaxKind.PathSegment {
+                ownsToken = true
+            } else if k == SyntaxKind.PathExpr {
+                var pe = PathExpr.of(tree, cur)
+                var segs = pe.segments()
+                if !segs.empty() && segs.[<i32>(segs.size() - 1)].rawIndex() == prev {
+                    ownsToken = true
+                }
+            } else if k == SyntaxKind.MemberExpr {
+                var me = MemberExpr.of(tree, cur)
+                if me.member() && (*me.member()).rawIndex() == tokIdx {
+                    ownsToken = true
+                }
+            } else if k == SyntaxKind.CallExpr {
+                var ce = CallExpr.of(tree, cur)
+                if ce.callee() && (*ce.callee()).rawIndex() == prev {
+                    ownsToken = true
+                }
+            } else if k == SyntaxKind.StructExpr {
+                var se = StructExpr.of(tree, cur)
+                if se.path() && (*se.path()).rawIndex() == prev {
+                    ownsToken = true
+                }
+            } else if k == SyntaxKind.MacroCallExpr {
+                var mc = tree.firstChild(cur)
+                while mc != NO_ELEMENT && tree.isToken(mc) && isTrivia(tree.kind(mc)) {
+                    mc = tree.nextSibling(mc)
+                }
+                if mc == prev || mc == tokIdx {
+                    ownsToken = true
+                }
+            }
+            if !ownsToken { break }
+
+            if bodyTy == NO_TYPE {
+                var tyOpt = br.typeOf(cur)
+                if tyOpt && *tyOpt != NO_TYPE && *tyOpt != db.types.tError {
+                    bodyTy = *tyOpt
+                }
+            }
+            if bodyDef == NO_DEF {
+                var rOpt = br.resolutionOf(cur)
+                if rOpt && *rOpt != NO_DEF {
+                    bodyDef = *rOpt
+                }
+            }
+            prev = cur
+            cur = tree.parent(cur)
+        }
+    }
+
+    var resOpt = resolveAt(db, file, sp.start)
+    if bodyDef == NO_DEF && resOpt && (*resOpt).defId != NO_DEF {
+        bodyDef = (*resOpt).defId
+    }
+    return (bodyDef, bodyTy, resOpt)
+}
+
+func isIgnoredSearchRelPath(rel: strview): bool {
+    return rel.startswith(".git/".s) ||
+           rel.startswith(".cxy/".s) ||
+           rel.contains("/.git/".s) ||
+           rel.contains("/.cxy/".s)
+}
+
+func collectProjectCxyFiles(
+    dirs: &const Vector[String],
+    includeTests: bool,
+    out: &Vector[String]
+): void {
+    var seen = HashMap[String, bool]()
+    for (const raw, _: dirs) {
+        var p = raw.view()
+        if dirExists(p) {
+            var dirNorm = p
+            while dirNorm.size() > 1 && dirNorm.[dirNorm.size() - 1] == '/' {
+                dirNorm = dirNorm.substr(0, <i64>(dirNorm.size() - 1))
+            }
+            var found = Vector[String]()
+            expandGlob(dirNorm, "**/*.cxy".s, &found)
+            for (const rel, _: found) {
+                var rv = rel.view()
+                if isIgnoredSearchRelPath(rv) { continue }
+                if !includeTests && (rv.endswith(".spec.cxy".s) || rv.endswith(".test.cxy".s)) {
+                    continue
+                }
+                var joined = joinPath(dirNorm, rv)
+                var cand = fileExists(joined.view()) ? &&joined : String(rv)
+                var abs = pathAbsolute(cand) catch String(cand.view())
+                if !seen.contains(abs) {
+                    seen.[String(abs.view())] = true
+                    out.push(&&abs)
+                }
+            }
+        } else if fileExists(p) {
+            var abs = pathAbsolute(String(p)) catch String(p)
+            if !seen.contains(abs) {
+                seen.[String(abs.view())] = true
+                out.push(&&abs)
+            }
+        }
+    }
+}
+
+// ====================================================================== `cxy ai at`
+
+pub func queryAiAt(
+    db: CompilerDb,
+    file: FileId,
+    line1: u32,
+    col1: u32,
+    stdlibDir: strview,
+    cwdDir: strview
+): !AiAtResult {
+    var out = AiAtResult{}
+    var tree = db.parse(file)
+    var src = tree.text()
+    var lineIdx = LineIndex(src)
+    var offOpt = lineIdx.offset(LineCol{line: line1 > 0 ? line1 - 1 : 0.u32, col: col1 > 0 ? col1 - 1 : 0.u32})
+    if !offOpt { return &&out }
+    var offset = *offOpt
+
+    var tokIdx = tree.tokenAt(offset)
+    if tokIdx == NO_ELEMENT && offset > 0 {
+        tokIdx = tree.tokenAt(offset - 1)
+    }
+    if tokIdx == NO_ELEMENT { return &&out }
+
+    var fnDef = findEnclosingCallableDef(db, file, tree, tokIdx)
+    var brOpt: BodyResult? = null
+    if fnDef != NO_DEF {
+        brOpt = db.body(fnDef) catch null
+    }
+    var resolved = resolveTokenStructurally(db, file, tree, tokIdx, brOpt)
+    var defId = resolved.0
+    var bodyTy = resolved.1
+    var resOpt = resolved.2
+
+    // 1. Definition-backed symbol (DefId)
+    if defId != NO_DEF {
+        var infoOpt = db.defs.info(defId)
+        if infoOpt {
+            var info = *infoOpt
+            var defFile = info.file
+            var hasParent = info.parent != NO_DEF
+            out.found = true
+            out.kind = String(defKindLabel(info.kind, hasParent))
+            out.name = String(db.names.lookup(info.name))
+            if hasParent {
+                var pInfo = db.defs.info(info.parent)
+                if pInfo {
+                    out.container = String(db.names.lookup((*pInfo).name))
+                }
+            }
+            if bodyTy != NO_TYPE && bodyTy != db.types.tError {
+                out.typeStr = db.types.format(bodyTy, db.names, db.defs)
+            } else {
+                var sigsOpt: ModuleSignatures? = db.signatures(defFile) catch null
+                if sigsOpt {
+                    var sigs = *sigsOpt
+                    if info.kind == DefKind.Func {
+                        var fsOpt = sigs.getFunc(defId)
+                        if fsOpt {
+                            var fs = *fsOpt
+                            var ft = String(fs.isConst ? "const func(" : "func(")
+                            var pi = 0.u64
+                            while pi < fs.params.size() {
+                                if pi > 0 { ft << ", " }
+                                ft << db.types.format(fs.params.[<i32>pi].typeId, db.names, db.defs)
+                                pi += 1
+                            }
+                            ft << ") -> "
+                            if fs.isThrows { ft << "!" }
+                            ft << db.types.format(fs.retType, db.names, db.defs)
+                            out.typeStr = &&ft
+                        }
+                    } else if info.kind == DefKind.Var {
+                        var vsOpt = sigs.getVar(defId)
+                        if vsOpt && (*vsOpt).typeId != NO_TYPE {
+                            out.typeStr = db.types.format((*vsOpt).typeId, db.names, db.defs)
+                        }
+                    } else if info.kind == DefKind.TypeAlias {
+                        var alOpt = sigs.getAlias(defId)
+                        if alOpt && (*alOpt).target != NO_TYPE {
+                            out.typeStr = db.types.format((*alOpt).target, db.names, db.defs)
+                        }
+                    } else if info.kind == DefKind.Field && hasParent {
+                        var tdOpt = sigs.getTypeDef(info.parent)
+                        if tdOpt {
+                            for (const fld, _: (*tdOpt).fields) {
+                                if fld.defId == defId && fld.typeId != NO_TYPE {
+                                    out.typeStr = db.types.format(fld.typeId, db.names, db.defs)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            var targetTree = db.parse(defFile)
+            var targetSrc = targetTree.text()
+            var targetIt = db.items(defFile)
+            var targetSpans = db.itemSpans(defFile)
+            var dspOpt = targetSpans.getDef(defId)
+            if dspOpt {
+                var dsp = *dspOpt
+                var declStart = firstNonTriviaOffset(targetTree, dsp.astIndex, dsp.fullSpan.start)
+                var declEnd = lastNonTriviaOffset(targetTree, dsp.astIndex, dsp.fullSpan.end)
+                var targetLineIdx = LineIndex(targetSrc)
+                var defLC = targetLineIdx.lineCol(dsp.nameSpan.start)
+                out.defFile = formatDisplayFilePath(db, defFile, stdlibDir, cwdDir)
+                out.defLine = defLC.line + 1
+                out.defCol = defLC.col + 1
+                out.doc = extractDocComment(targetSrc, declStart)
+
+                var itemIdxOpt = targetIt.findByDef(defId)
+                if itemIdxOpt {
+                    var entry = &targetIt.items.[<i32>(*itemIdxOpt)]
+                    out.signature = extractSignature(targetTree, targetSrc, entry, &dsp, declStart, declEnd)
+                }
+            }
+            return &&out
+        }
+    }
+
+    // 2. Local variable / parameter / for / catch / generic param / expression type
+    if resOpt {
+        var res = *resOpt
+        out.found = true
+        out.kind = String(defKindLabel(res.kind, false))
+        if res.name != 0 {
+            out.name = String(db.names.lookup(res.name))
+        }
+        if bodyTy != NO_TYPE && bodyTy != db.types.tError {
+            out.typeStr = db.types.format(bodyTy, db.names, db.defs)
+        }
+        var sig = String("")
+        if res.kind == DefKind.Param { sig << "(param) " }
+        else if res.kind == DefKind.LocalVar { sig << "var " }
+        else if res.kind == DefKind.ForVar { sig << "(for) " }
+        else if res.kind == DefKind.CatchVar { sig << "(catch) " }
+        else if res.kind == DefKind.GenericParam { sig << "(type param) " }
+        sig << out.name.view()
+        if !out.typeStr.empty() { sig << ": " << out.typeStr.view() }
+        out.signature = &&sig
+        if res.file != NO_FILE {
+            var dTree = db.parse(res.file)
+            var dIdx = LineIndex(dTree.text())
+            var lc = dIdx.lineCol(res.span.start)
+            out.defFile = formatDisplayFilePath(db, res.file, stdlibDir, cwdDir)
+            out.defLine = lc.line + 1
+            out.defCol = lc.col + 1
+        }
+        return &&out
+    }
+
+    if bodyTy != NO_TYPE && bodyTy != db.types.tError {
+        out.found = true
+        out.kind = String("Expression")
+        out.name = String(tree.textOf(tokIdx))
+        out.typeStr = db.types.format(bodyTy, db.names, db.defs)
+        out.signature = String(out.typeStr.view())
+        return &&out
+    }
+
+    return &&out
+}
+
+pub func writeAiAtText(os: &OutputStream, res: &const AiAtResult): void {
+    if !res.found {
+        os << "nothing resolvable at that location\n"
+        return
+    }
+    os << res.kind << " "
+    if !res.container.empty() {
+        os << res.container << "."
+    }
+    os << res.name
+    if !res.defFile.empty() && res.defLine > 0 {
+        os << "  (" << res.defFile << ":" << res.defLine << ":" << res.defCol << ")"
+    }
+    os << "\n"
+    if !res.signature.empty() {
+        os << "  " << res.signature << "\n"
+    }
+    if !res.typeStr.empty() && res.typeStr.view() != res.signature.view() {
+        os << "  type: " << res.typeStr << "\n"
+    }
+    if !res.doc.empty() {
+        var dv = res.doc.view()
+        var pos = 0.u64
+        var lines = 0
+        while pos <= dv.size() && lines < 3 {
+            var end = pos
+            while end < dv.size() && dv.[end] != '\n' { end += 1 }
+            os << "  " << dv.substr(pos, <i64>(end - pos)) << "\n"
+            lines += 1
+            if end >= dv.size() { break }
+            pos = end + 1
+        }
+    }
+}
+
+pub func writeAiAtJson(os: &OutputStream, res: &const AiAtResult): void {
+    os << "{\"v\":1,\"found\":" << (res.found ? "true" : "false")
+    if res.found {
+        os << ",\"kind\":"
+        emitJsonStr(os, res.kind.view())
+        os << ",\"name\":"
+        emitJsonStr(os, res.name.view())
+        os << ",\"container\":"
+        if res.container.empty() { os << "null" } else { emitJsonStr(os, res.container.view()) }
+        os << ",\"type\":"
+        if res.typeStr.empty() { os << "null" } else { emitJsonStr(os, res.typeStr.view()) }
+        os << ",\"signature\":"
+        if res.signature.empty() { os << "null" } else { emitJsonStr(os, res.signature.view()) }
+        os << ",\"doc\":"
+        if res.doc.empty() { os << "null" } else { emitJsonStr(os, res.doc.view()) }
+        os << ",\"defined\":"
+        if res.defFile.empty() || res.defLine == 0 {
+            os << "null"
+        } else {
+            os << "{\"file\":"
+            emitJsonStr(os, res.defFile.view())
+            os << ",\"line\":" << res.defLine << ",\"col\":" << res.defCol << "}"
+        }
+    }
+    os << "}\n"
+}
+
+// ====================================================================== Structural symbol target resolution
+
+func matchSymbolInFile(
+    db: CompilerDb,
+    fid: FileId,
+    containerName: Name,
+    symNameId: Name,
+    isBuiltins: bool,
+    out: &SymbolTarget
+): !bool {
+    var it = db.items(fid)
+    var spans = db.itemSpans(fid)
+    var matched = false
+
+    if containerName != 0 {
+        for (const topIdx, _: it.topItems) {
+            var top = &it.items.[<i32>topIdx]
+            if top.name != containerName { continue }
+            for (const mIdx, _: top.members) {
+                var mem = &it.items.[<i32>mIdx]
+                if mem.name == symNameId {
+                    out.defIds.push(mem.defId)
+                    if !matched {
+                        out.defFile = fid
+                        out.targetName = symNameId
+                        out.isMember = true
+                        out.isBuiltin = isBuiltins
+                        var dspOpt = spans.getDef(mem.defId)
+                        if dspOpt { out.defSpan = (*dspOpt).nameSpan }
+                        matched = true
+                    }
+                }
+            }
+        }
+        return matched
+    }
+
+    for (const topIdx, _: it.topItems) {
+        var top = &it.items.[<i32>topIdx]
+        var isMatch = top.name == symNameId || (top.isBuiltinOverride && top.aliasName == symNameId)
+        if isMatch {
+            out.defIds.push(top.defId)
+            if !matched {
+                out.defFile = fid
+                out.targetName = symNameId
+                out.isMember = false
+                out.isBuiltin = isBuiltins || top.isBuiltinOverride
+                var dspOpt = spans.getDef(top.defId)
+                if dspOpt { out.defSpan = (*dspOpt).nameSpan }
+                matched = true
+            }
+        }
+    }
+    return matched
+}
+
+func resolveSymbolTarget(
+    db: CompilerDb,
+    symbolSpec: strview,
+    fromSpec: strview,
+    candidateFiles: &const Vector[FileId],
+    stdlibDir: strview,
+    packagesDir: strview
+): !SymbolTarget? {
+    // 1. `file:line:col` form
+    var flcOpt = parseFileLineCol(symbolSpec)
+    if flcOpt {
+        var absPath = pathAbsolute(String((*flcOpt).0.view())) catch String((*flcOpt).0.view())
+        var fid = loadDiskFileInDb(db, absPath.view())
+        if fid == NO_FILE { return null }
+        var tree = db.parse(fid)
+        var lineIdx = LineIndex(tree.text())
+        var offOpt = lineIdx.offset(LineCol{line: (*flcOpt).1 - 1, col: (*flcOpt).2 - 1})
+        if !offOpt { return null }
+        var tokIdx = tree.tokenAt(*offOpt)
+        if tokIdx == NO_ELEMENT && *offOpt > 0 { tokIdx = tree.tokenAt(*offOpt - 1) }
+        if tokIdx == NO_ELEMENT { return null }
+
+        var fnDef = findEnclosingCallableDef(db, fid, tree, tokIdx)
+        var brOpt: BodyResult? = fnDef != NO_DEF ? (db.body(fnDef) catch null) : null
+        var resolved = resolveTokenStructurally(db, fid, tree, tokIdx, brOpt)
+        var defId = resolved.0
+        var resOpt = resolved.2
+
+        var target = SymbolTarget{}
+        if defId != NO_DEF {
+            var infoOpt = db.defs.info(defId)
+            if !infoOpt { return null }
+            var info = *infoOpt
+            target.defIds.push(defId)
+            target.defFile = info.file
+            target.targetName = info.name
+            target.isMember = info.parent != NO_DEF
+            target.isBuiltin = info.file == db.builtinsFile()
+            var dspOpt = db.defSpan(defId)
+            if dspOpt { target.defSpan = (*dspOpt).nameSpan }
+            if info.parent != NO_DEF {
+                var pInfo = db.defs.info(info.parent)
+                if pInfo {
+                    target.displayName = f"{db.names.lookup((*pInfo).name)}.{db.names.lookup(info.name)}"
+                } else {
+                    target.displayName = String(db.names.lookup(info.name))
+                }
+            } else {
+                target.displayName = String(db.names.lookup(info.name))
+            }
+            return &&target
+        }
+        if resOpt && (*resOpt).name != 0 {
+            var res = *resOpt
+            target.displayName = String(db.names.lookup(res.name))
+            target.targetName = res.name
+            target.defFile = res.file
+            target.defSpan = res.span
+            target.isLocal = true
+            return &&target
+        }
+        return null
+    }
+
+    // 2. `Container.member` or `Symbol` form
+    var dotPos = -1.i64
+    var i = 0.u64
+    while i < symbolSpec.size() {
+        if symbolSpec.[i] == '.' {
+            dotPos = <i64>i
+            break
+        }
+        i += 1
+    }
+    var containerNm: Name = 0
+    var symNm: Name = 0
+    if dotPos > 0 && <u64>(dotPos + 1) < symbolSpec.size() {
+        containerNm = db.names.intern(symbolSpec.substr(0, dotPos))
+        symNm = db.names.intern(symbolSpec.substr(<u64>(dotPos + 1)))
+    } else {
+        symNm = db.names.intern(symbolSpec)
+    }
+
+    var target = SymbolTarget{displayName: String(symbolSpec)}
+
+    // 2a. Explicit `--from` file/module first
+    if !fromSpec.empty() {
+        var tgtOpt = resolveAiTarget(fromSpec, stdlibDir, packagesDir)
+        if tgtOpt {
+            var fid = (*tgtOpt).isBuiltins
+                ? db.ensureBuiltinsFile()
+                : loadDiskFileInDb(db, (*tgtOpt).absPath.view())
+            if fid != NO_FILE && matchSymbolInFile(db, fid, containerNm, symNm, (*tgtOpt).isBuiltins, &target) {
+                return &&target
+            }
+        }
+    }
+
+    // 2b. Candidate workspace files
+    for (const fid, _: candidateFiles) {
+        if matchSymbolInFile(db, fid, containerNm, symNm, fid == db.builtinsFile(), &target) {
+            return &&target
+        }
+    }
+
+    // 2c. Embedded builtins
+    var bFile = db.ensureBuiltinsFile()
+    if matchSymbolInFile(db, bFile, containerNm, symNm, true, &target) {
+        return &&target
+    }
+
+    // 2d. Stdlib modules
+    if !stdlibDir.empty() {
+        var stdSub = joinPath(stdlibDir, "stdlib".s)
+        var stdRoot = dirExists(stdSub.view()) ? stdSub.view() : stdlibDir
+        var stdDirs = Vector[String]()
+        stdDirs.push(String(stdRoot))
+        var stdFiles = Vector[String]()
+        collectProjectCxyFiles(&stdDirs, false, &stdFiles)
+        for (const sf, _: stdFiles) {
+            var fid = loadDiskFileInDb(db, sf.view())
+            if fid != NO_FILE && matchSymbolInFile(db, fid, containerNm, symNm, false, &target) {
+                return &&target
+            }
+        }
+    }
+
+    return null
+}
+
+// ====================================================================== Structural reference & example collector
+
+func targetContainsDef(target: &const SymbolTarget, defId: DefId): bool {
+    if defId == NO_DEF { return false }
+    for (const d, _: target.defIds) {
+        if d == defId { return true }
+    }
+    return false
+}
+
+// Structural import-graph check: can `fid` reference a non-builtin top-level symbol from `target.defFile`?
+func fileImportsModule(db: CompilerDb, fid: FileId, targetFile: FileId): !bool {
+    if fid == targetFile { return true }
+    var it = db.items(fid)
+    for (const imp, _: it.imports) {
+        if imp.spec == 0 { continue }
+        var specStr = db.names.lookup(imp.spec)
+        var impFidOpt = db.resolveImport(fid, specStr)
+        if !impFidOpt { continue }
+        var impFid = *impFidOpt
+        if impFid == targetFile { return true }
+        // Check 1-hop `export` re-exports
+        var impIt = db.items(impFid)
+        for (const imp2, _: impIt.imports) {
+            if !imp2.isExport || imp2.spec == 0 { continue }
+            var reOpt = db.resolveImport(impFid, db.names.lookup(imp2.spec))
+            if reOpt && *reOpt == targetFile { return true }
+        }
+    }
+    return false
+}
+
+func isTokenInsideNodeKind(tree: SyntaxTree, tokIdx: u32, kind: SyntaxKind): bool {
+    var cur = tree.parent(tokIdx)
+    while cur != NO_ELEMENT {
+        if tree.kind(cur) == kind { return true }
+        cur = tree.parent(cur)
+    }
+    return false
+}
+
+func isDeclNameToken(tree: SyntaxTree, tokIdx: u32): bool {
+    var p = tree.parent(tokIdx)
+    if p == NO_ELEMENT { return false }
+    var pk = tree.kind(p)
+    if pk == SyntaxKind.FuncDecl {
+        var fn = FuncDecl.of(tree, p)
+        return fn.name() && (*fn.name()).rawIndex() == tokIdx
+    }
+    if pk == SyntaxKind.StructDecl {
+        var s = StructDecl.of(tree, p)
+        return s.name() && (*s.name()).rawIndex() == tokIdx
+    }
+    if pk == SyntaxKind.ClassDecl {
+        var c = ClassDecl.of(tree, p)
+        return c.name() && (*c.name()).rawIndex() == tokIdx
+    }
+    if pk == SyntaxKind.InterfaceDecl {
+        var iv = InterfaceDecl.of(tree, p)
+        return iv.name() && (*iv.name()).rawIndex() == tokIdx
+    }
+    if pk == SyntaxKind.EnumDecl {
+        var e = EnumDecl.of(tree, p)
+        return e.name() && (*e.name()).rawIndex() == tokIdx
+    }
+    if pk == SyntaxKind.TypeAlias {
+        var t = TypeAlias.of(tree, p)
+        return t.name() && (*t.name()).rawIndex() == tokIdx
+    }
+    if pk == SyntaxKind.MacroDecl {
+        var m = MacroDecl.of(tree, p)
+        return m.name() && (*m.name()).rawIndex() == tokIdx
+    }
+    if pk == SyntaxKind.ExceptionDecl {
+        var ex = ExceptionDecl.of(tree, p)
+        return ex.name() && (*ex.name()).rawIndex() == tokIdx
+    }
+    if pk == SyntaxKind.FieldDecl {
+        var f = FieldDecl.of(tree, p)
+        return f.name() && (*f.name()).rawIndex() == tokIdx
+    }
+    return false
+}
+
+func isCallOrConstructUse(tree: SyntaxTree, tokIdx: u32): bool {
+    var cur = tree.parent(tokIdx)
+    var prev = tokIdx
+    while cur != NO_ELEMENT {
+        var k = tree.kind(cur)
+        if k == SyntaxKind.PathSegment || k == SyntaxKind.PathExpr {
+            prev = cur
+            cur = tree.parent(cur)
+            continue
+        }
+        if k == SyntaxKind.MemberExpr {
+            var me = MemberExpr.of(tree, cur)
+            if me.member() && (*me.member()).rawIndex() == tokIdx {
+                prev = cur
+                cur = tree.parent(cur)
+                continue
+            }
+            return false
+        }
+        if k == SyntaxKind.CallExpr {
+            var ce = CallExpr.of(tree, cur)
+            return ce.callee() && (*ce.callee()).rawIndex() == prev
+        }
+        if k == SyntaxKind.StructExpr {
+            var se = StructExpr.of(tree, cur)
+            return se.path() && (*se.path()).rawIndex() == prev
+        }
+        if k == SyntaxKind.MacroCallExpr {
+            return true
+        }
+        return false
+    }
+    return false
+}
+
+func dedentLines(raw: strview, maxSnippetLines: u32): String {
+    var lines = Vector[strview]()
+    var pos = 0.u64
+    var n = raw.size()
+    while pos <= n {
+        var end = pos
+        while end < n && raw.[end] != '\n' { end += 1 }
+        var line = raw.substr(pos, <i64>(end - pos))
+        if line.size() > 0 && line.[line.size() - 1] == '\r' {
+            line = line.substr(0, <i64>(line.size() - 1))
+        }
+        lines.push(line)
+        if end >= n { break }
+        pos = end + 1
+    }
+
+    var minIndent = 0xFFFFFFFF.u64
+    for (const ln, _: lines) {
+        if ln.trim().empty() { continue }
+        var ind = 0.u64
+        while ind < ln.size() && (ln.[ind] == ' ' || ln.[ind] == '\t') { ind += 1 }
+        if ind < minIndent { minIndent = ind }
+    }
+    if minIndent == 0xFFFFFFFF.u64 { minIndent = 0 }
+
+    var out = String("")
+    var count = 0.u32
+    var i = 0.u64
+    while i < lines.size() {
+        if count >= maxSnippetLines {
+            out << "\n..."
+            break
+        }
+        var ln = lines.[<i32>i]
+        var trimmed = ln.size() >= minIndent ? ln.substr(minIndent) : ln.trim()
+        if count > 0 { out << "\n" }
+        out << trimmed
+        count += 1
+        i += 1
+    }
+    return &&out
+}
+
+// Extract the enclosing statement AST node (plus 1 preceding setup sibling statement
+// in the same BlockStmt when the statement itself is a single line).
+func extractAstExampleSnippet(tree: SyntaxTree, src: strview, lineIdx: &const LineIndex, tokIdx: u32): String {
+    var stmtIdx = NO_ELEMENT
+    var cur = tree.parent(tokIdx)
+    while cur != NO_ELEMENT {
+        var k = tree.kind(cur)
+        if Stmt.canCast(k) && k != SyntaxKind.BlockStmt {
+            stmtIdx = cur
+            break
+        }
+        cur = tree.parent(cur)
+    }
+
+    if stmtIdx == NO_ELEMENT {
+        var lc = lineIdx.lineCol(tree.span(tokIdx).start)
+        var lr = lineIdx.lineRange(lc.line)
+        return String(src.substr(lr.start, <i64>lr.len()).trim())
+    }
+
+    var startOff = firstNonTriviaOffset(tree, stmtIdx, tree.span(stmtIdx).start)
+    var endOff = lastNonTriviaOffset(tree, stmtIdx, tree.span(stmtIdx).end)
+
+    var sLine = lineIdx.lineCol(startOff).line
+    var eLine = endOff > startOff ? lineIdx.lineCol(endOff - 1).line : sLine
+
+    // If this is a 1-line statement inside a BlockStmt, include the preceding sibling Stmt for context
+    if eLine == sLine {
+        var parentBlk = tree.parent(stmtIdx)
+        if parentBlk != NO_ELEMENT && tree.kind(parentBlk) == SyntaxKind.BlockStmt {
+            var prevStmt = NO_ELEMENT
+            var c = tree.firstChild(parentBlk)
+            while c != NO_ELEMENT && c != stmtIdx {
+                if !tree.isToken(c) && Stmt.canCast(tree.kind(c)) {
+                    prevStmt = c
+                }
+                c = tree.nextSibling(c)
+            }
+            if prevStmt != NO_ELEMENT {
+                var pStart = firstNonTriviaOffset(tree, prevStmt, tree.span(prevStmt).start)
+                var pLine = lineIdx.lineCol(pStart).line
+                if sLine >= pLine && (sLine - pLine) <= 2 {
+                    startOff = pStart
+                }
+            }
+        }
+    }
+
+    // Align to start of first line so dedent preserves relative indentation
+    var firstLineRange = lineIdx.lineRange(lineIdx.lineCol(startOff).line)
+    var sliceStart = firstLineRange.start
+    if endOff > <u32>src.size() { endOff = <u32>src.size() }
+    if sliceStart >= endOff { return String("") }
+    return dedentLines(src.substr(sliceStart, <i64>(endOff - sliceStart)), 6)
+}
+
+pub func queryAiRefs(
+    db: CompilerDb,
+    symbolSpec: strview,
+    fromSpec: strview,
+    searchFiles: &const Vector[FileId],
+    stdlibDir: strview,
+    packagesDir: strview,
+    cwdDir: strview
+): !AiRefsResult {
+    var out = AiRefsResult{symbol: String(symbolSpec)}
+    var targetOpt = resolveSymbolTarget(db, symbolSpec, fromSpec, searchFiles, stdlibDir, packagesDir)
+    if !targetOpt { return &&out }
+    var target = *targetOpt
+
+    out.found = true
+    out.symbol = String(target.displayName.view())
+    out.defFile = formatDisplayFilePath(db, target.defFile, stdlibDir, cwdDir)
+    if target.defFile != NO_FILE {
+        var dTree = db.parse(target.defFile)
+        var dIdx = LineIndex(dTree.text())
+        var lc = dIdx.lineCol(target.defSpan.start)
+        out.defLine = lc.line + 1
+        out.defCol = lc.col + 1
+    }
+
+    var filesToScan = Vector[FileId]()
+    if target.isLocal {
+        filesToScan.push(target.defFile)
+    } else {
+        for (const fid, _: searchFiles) { filesToScan.push(fid) }
+    }
+
+    for (const fid, _: filesToScan) {
+        if !target.isLocal && !target.isBuiltin && !target.isMember {
+            if !fileImportsModule(db, fid, target.defFile) { continue }
+        }
+        var tree = db.parse(fid)
+        var src = tree.text()
+        var lineIdx = LineIndex(src)
+        var dispFile = formatDisplayFilePath(db, fid, stdlibDir, cwdDir)
+
+        var idx = 0.u32
+        while idx < tree.size() {
+            if tree.kind(idx) == SyntaxKind.Ident {
+                var tokName = db.names.intern(tree.textOf(idx))
+                if tokName == target.targetName {
+                    var sp = tree.span(idx)
+                    var isDecl = fid == target.defFile && sp == target.defSpan
+                    var matched = isDecl
+                    if !matched {
+                        var fnDef = findEnclosingCallableDef(db, fid, tree, idx)
+                        var brOpt: BodyResult? = fnDef != NO_DEF ? (db.body(fnDef) catch null) : null
+                        var resolved = resolveTokenStructurally(db, fid, tree, idx, brOpt)
+                        if target.isLocal {
+                            if resolved.2 && (*resolved.2).file == target.defFile && (*resolved.2).span == target.defSpan {
+                                matched = true
+                            }
+                        } else if targetContainsDef(&target, resolved.0) {
+                            matched = true
+                        }
+                    }
+
+                    if matched {
+                        var lc = lineIdx.lineCol(sp.start)
+                        var lr = lineIdx.lineRange(lc.line)
+                        var ltxt = src.substr(lr.start, <i64>lr.len()).trim()
+                        out.refs.push(AiRefItem{
+                            file: String(dispFile.view()),
+                            line: lc.line + 1,
+                            col: lc.col + 1,
+                            lineText: String(ltxt),
+                            isDecl: isDecl
+                        })
+                    }
+                }
+            }
+            idx += 1
+        }
+    }
+    return &&out
+}
+
+pub func queryAiExamples(
+    db: CompilerDb,
+    symbolSpec: strview,
+    fromSpec: strview,
+    searchFiles: &const Vector[FileId],
+    limit: i64,
+    stdlibDir: strview,
+    packagesDir: strview,
+    cwdDir: strview
+): !AiExamplesResult {
+    var out = AiExamplesResult{symbol: String(symbolSpec)}
+    var maxEx = limit > 0 ? <u64>limit : 3.u64
+    var targetOpt = resolveSymbolTarget(db, symbolSpec, fromSpec, searchFiles, stdlibDir, packagesDir)
+    if !targetOpt { return &&out }
+    var target = *targetOpt
+
+    out.found = true
+    out.symbol = String(target.displayName.view())
+    out.defFile = formatDisplayFilePath(db, target.defFile, stdlibDir, cwdDir)
+    if target.defFile != NO_FILE {
+        var dTree = db.parse(target.defFile)
+        var dIdx = LineIndex(dTree.text())
+        var lc = dIdx.lineCol(target.defSpan.start)
+        out.defLine = lc.line + 1
+        out.defCol = lc.col + 1
+    }
+
+    var testCallExamples = Vector[AiExampleItem]()
+    var otherCallExamples = Vector[AiExampleItem]()
+    var fallbackExamples = Vector[AiExampleItem]()
+    var seenCode = HashMap[String, bool]()
+
+    for (const fid, _: searchFiles) {
+        if testCallExamples.size() >= maxEx { break }
+        if !target.isLocal && !target.isBuiltin && !target.isMember {
+            if !fileImportsModule(db, fid, target.defFile) { continue }
+        }
+        var tree = db.parse(fid)
+        var src = tree.text()
+        var lineIdx = LineIndex(src)
+        var dispFile = formatDisplayFilePath(db, fid, stdlibDir, cwdDir)
+
+        var idx = 0.u32
+        while idx < tree.size() {
+            if testCallExamples.size() >= maxEx { break }
+            if tree.kind(idx) == SyntaxKind.Ident {
+                var tokName = db.names.intern(tree.textOf(idx))
+                if tokName == target.targetName {
+                    if isTokenInsideNodeKind(tree, idx, SyntaxKind.ImportDecl) ||
+                       isTokenInsideNodeKind(tree, idx, SyntaxKind.ModuleDecl) ||
+                       isDeclNameToken(tree, idx) {
+                        idx += 1
+                        continue
+                    }
+                    var fnDef = findEnclosingCallableDef(db, fid, tree, idx)
+                    var brOpt: BodyResult? = fnDef != NO_DEF ? (db.body(fnDef) catch null) : null
+                    var resolved = resolveTokenStructurally(db, fid, tree, idx, brOpt)
+                    var matched = false
+                    if target.isLocal {
+                        if resolved.2 && (*resolved.2).file == target.defFile && (*resolved.2).span == target.defSpan {
+                            matched = true
+                        }
+                    } else if targetContainsDef(&target, resolved.0) {
+                        matched = true
+                    }
+
+                    if matched {
+                        var sp = tree.span(idx)
+                        if fid == target.defFile && sp == target.defSpan {
+                            idx += 1
+                            continue
+                        }
+                        var code = extractAstExampleSnippet(tree, src, &lineIdx, idx)
+                        if code.empty() || seenCode.contains(code) {
+                            idx += 1
+                            continue
+                        }
+                        seenCode.[String(code.view())] = true
+                        var lc = lineIdx.lineCol(sp.start)
+                        var inTest = isTokenInsideNodeKind(tree, idx, SyntaxKind.TestDecl)
+                        var isCall = isCallOrConstructUse(tree, idx)
+                        var item = AiExampleItem{
+                            file: String(dispFile.view()),
+                            line: lc.line + 1,
+                            col: lc.col + 1,
+                            inTest: inTest,
+                            isCall: isCall,
+                            code: &&code
+                        }
+                        if inTest && isCall {
+                            testCallExamples.push(&&item)
+                        } else if isCall {
+                            otherCallExamples.push(&&item)
+                        } else {
+                            fallbackExamples.push(&&item)
+                        }
+                    }
+                }
+            }
+            idx += 1
+        }
+    }
+
+    for (const e, _: testCallExamples) {
+        if out.examples.size() >= maxEx { break }
+        out.examples.push(AiExampleItem{
+            file: String(e.file.view()), line: e.line, col: e.col,
+            inTest: e.inTest, isCall: e.isCall, code: String(e.code.view())
+        })
+    }
+    for (const e, _: otherCallExamples) {
+        if out.examples.size() >= maxEx { break }
+        out.examples.push(AiExampleItem{
+            file: String(e.file.view()), line: e.line, col: e.col,
+            inTest: e.inTest, isCall: e.isCall, code: String(e.code.view())
+        })
+    }
+    for (const e, _: fallbackExamples) {
+        if out.examples.size() >= maxEx { break }
+        out.examples.push(AiExampleItem{
+            file: String(e.file.view()), line: e.line, col: e.col,
+            inTest: e.inTest, isCall: e.isCall, code: String(e.code.view())
+        })
+    }
+    return &&out
+}
+
+// ====================================================================== Formatting for refs & examples
+
+pub func writeAiRefsText(os: &OutputStream, res: &const AiRefsResult, maxLines: i64): void {
+    if !res.found {
+        os << "symbol `" << res.symbol << "` not found\n"
+        return
+    }
+    var limit = maxLines > 0 ? maxLines : 60.i64
+    os << res.symbol
+    if !res.defFile.empty() && res.defLine > 0 {
+        os << "  (defined " << res.defFile << ":" << res.defLine << ":" << res.defCol << ")"
+    }
+    os << " — " << res.refs.size() << " ref"
+    if res.refs.size() != 1 { os << "s" }
+    os << "\n"
+
+    var used = 1.i64
+    var omitted = 0.u64
+    for (const r, _: res.refs) {
+        if used >= limit - 1 {
+            omitted += 1
+            continue
+        }
+        os << "  " << r.file << ":" << r.line << ":" << r.col << "  " << r.lineText << "\n"
+        used += 1
+    }
+    if omitted > 0 {
+        os << "... " << omitted << " more refs (narrow with --in or raise --max-lines)\n"
+    }
+}
+
+pub func writeAiRefsJson(os: &OutputStream, res: &const AiRefsResult): void {
+    os << "{\"v\":1,\"found\":" << (res.found ? "true" : "false")
+    os << ",\"symbol\":"
+    emitJsonStr(os, res.symbol.view())
+    if res.found {
+        os << ",\"defined\":"
+        if res.defFile.empty() || res.defLine == 0 {
+            os << "null"
+        } else {
+            os << "{\"file\":"
+            emitJsonStr(os, res.defFile.view())
+            os << ",\"line\":" << res.defLine << ",\"col\":" << res.defCol << "}"
+        }
+        os << ",\"total\":" << res.refs.size() << ",\"refs\":["
+        var i = 0.u64
+        while i < res.refs.size() {
+            if i > 0 { os << "," }
+            var r = &res.refs.[<i32>i]
+            os << "{\"file\":"
+            emitJsonStr(os, r.file.view())
+            os << ",\"line\":" << r.line << ",\"col\":" << r.col
+            os << ",\"isDecl\":" << (r.isDecl ? "true" : "false")
+            os << ",\"text\":"
+            emitJsonStr(os, r.lineText.view())
+            os << "}"
+            i += 1
+        }
+        os << "]"
+    }
+    os << "}\n"
+}
+
+pub func writeAiExamplesText(os: &OutputStream, res: &const AiExamplesResult): void {
+    if !res.found {
+        os << "symbol `" << res.symbol << "` not found\n"
+        return
+    }
+    if res.examples.empty() {
+        os << "no call-site examples found for `" << res.symbol << "`\n"
+        return
+    }
+    os << "Examples of " << res.symbol << " (" << res.examples.size() << " shown):\n"
+    var i = 0.u64
+    while i < res.examples.size() {
+        var e = &res.examples.[<i32>i]
+        os << (i + 1) << ". " << e.file << ":" << e.line
+        if e.inTest { os << " (test)" }
+        os << "\n"
+        var cv = e.code.view()
+        var pos = 0.u64
+        while pos <= cv.size() {
+            var end = pos
+            while end < cv.size() && cv.[end] != '\n' { end += 1 }
+            os << "   " << cv.substr(pos, <i64>(end - pos)) << "\n"
+            if end >= cv.size() { break }
+            pos = end + 1
+        }
+        i += 1
+    }
+}
+
+pub func writeAiExamplesJson(os: &OutputStream, res: &const AiExamplesResult): void {
+    os << "{\"v\":1,\"found\":" << (res.found ? "true" : "false")
+    os << ",\"symbol\":"
+    emitJsonStr(os, res.symbol.view())
+    if res.found {
+        os << ",\"defined\":"
+        if res.defFile.empty() || res.defLine == 0 {
+            os << "null"
+        } else {
+            os << "{\"file\":"
+            emitJsonStr(os, res.defFile.view())
+            os << ",\"line\":" << res.defLine << ",\"col\":" << res.defCol << "}"
+        }
+        os << ",\"examples\":["
+        var i = 0.u64
+        while i < res.examples.size() {
+            if i > 0 { os << "," }
+            var e = &res.examples.[<i32>i]
+            os << "{\"file\":"
+            emitJsonStr(os, e.file.view())
+            os << ",\"line\":" << e.line << ",\"col\":" << e.col
+            os << ",\"inTest\":" << (e.inTest ? "true" : "false")
+            os << ",\"code\":"
+            emitJsonStr(os, e.code.view())
+            os << "}"
+            i += 1
+        }
+        os << "]"
+    }
+    os << "}\n"
+}
+
+// ====================================================================== CLI Entry points
+
+pub func runAiAt(
+    locSpec: strview,
+    asJson: bool,
+    stdlibDir: strview,
+    packagesDir: strview,
+    os: &OutputStream
+): !i32 {
+    var flcOpt = parseFileLineCol(locSpec)
+    if !flcOpt {
+        stderr << "cxy ai at: expected <file>:<line>:<col>, got '" << locSpec << "'\n"
+        return 1
+    }
+    var db = CompilerDb()
+    db.setTestMode(true)
+    var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
+    var absPkgs = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
+    if !absStdlib.empty() { db.setStdlibDir(absStdlib.view()) }
+    if !absPkgs.empty() { db.setPackagesDir(absPkgs.view()) }
+    var cwdDir = getCwdString()
+
+    var absFile = pathAbsolute(String((*flcOpt).0.view())) catch String((*flcOpt).0.view())
+    var fid = loadDiskFileInDb(db, absFile.view())
+    if fid == NO_FILE {
+        stderr << "cxy ai at: failed to read '" << (*flcOpt).0 << "'\n"
+        return 1
+    }
+
+    var res = queryAiAt(db, fid, (*flcOpt).1, (*flcOpt).2, absStdlib.view(), cwdDir.view())
+    if asJson {
+        writeAiAtJson(os, &res)
+    } else {
+        writeAiAtText(os, &res)
+    }
+    return res.found ? 0 : 1
+}
+
+pub func runAiRefs(
+    symbolSpec: strview,
+    fromSpec: strview,
+    inDirs: &const Vector[String],
+    maxLines: i64,
+    asJson: bool,
+    stdlibDir: strview,
+    packagesDir: strview,
+    os: &OutputStream
+): !i32 {
+    var db = CompilerDb()
+    db.setTestMode(true)
+    var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
+    var absPkgs = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
+    if !absStdlib.empty() { db.setStdlibDir(absStdlib.view()) }
+    if !absPkgs.empty() { db.setPackagesDir(absPkgs.view()) }
+    var cwdDir = getCwdString()
+
+    var dirs = Vector[String]()
+    if inDirs.empty() {
+        dirs.push(String("."))
+    } else {
+        for (const d, _: inDirs) { dirs.push(String(d.view())) }
+    }
+    var paths = Vector[String]()
+    collectProjectCxyFiles(&dirs, true, &paths)
+    var fids = Vector[FileId]()
+    for (const p, _: paths) {
+        var fid = loadDiskFileInDb(db, p.view())
+        if fid != NO_FILE { fids.push(fid) }
+    }
+
+    var res = queryAiRefs(db, symbolSpec, fromSpec, &fids, absStdlib.view(), absPkgs.view(), cwdDir.view())
+    if asJson {
+        writeAiRefsJson(os, &res)
+    } else {
+        writeAiRefsText(os, &res, maxLines)
+    }
+    return res.found ? 0 : 1
+}
+
+pub func runAiExamples(
+    symbolSpec: strview,
+    fromSpec: strview,
+    inDirs: &const Vector[String],
+    limit: i64,
+    asJson: bool,
+    stdlibDir: strview,
+    packagesDir: strview,
+    os: &OutputStream
+): !i32 {
+    var db = CompilerDb()
+    db.setTestMode(true)
+    var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
+    var absPkgs = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
+    if !absStdlib.empty() { db.setStdlibDir(absStdlib.view()) }
+    if !absPkgs.empty() { db.setPackagesDir(absPkgs.view()) }
+    var cwdDir = getCwdString()
+
+    var dirs = Vector[String]()
+    if !inDirs.empty() {
+        for (const d, _: inDirs) { dirs.push(String(d.view())) }
+    } else {
+        // Default: search stdlib (with tests) first, then current project
+        if !absStdlib.empty() {
+            var stdSub = joinPath(absStdlib.view(), "stdlib".s)
+            dirs.push(dirExists(stdSub.view()) ? &&stdSub : String(absStdlib.view()))
+        }
+        dirs.push(String("."))
+    }
+    var paths = Vector[String]()
+    collectProjectCxyFiles(&dirs, true, &paths)
+    var fids = Vector[FileId]()
+    for (const p, _: paths) {
+        var fid = loadDiskFileInDb(db, p.view())
+        if fid != NO_FILE { fids.push(fid) }
+    }
+
+    var res = queryAiExamples(
+        db, symbolSpec, fromSpec, &fids, limit,
+        absStdlib.view(), absPkgs.view(), cwdDir.view()
+    )
+    if asJson {
+        writeAiExamplesJson(os, &res)
+    } else {
+        writeAiExamplesText(os, &res)
+    }
+    return res.found ? 0 : 1
+}
+
+// ====================================================================== tests
+
+test "cxy ai at resolves builtin method, local variable, and doc comment structurally" {
+    var db = CompilerDb()
+    db.setTestMode(true)
+    var src = """module at_demo
+
+func check(name: strview): bool {
+    var okFlag = name.endswith(".cxy".s)
+    return okFlag
+}
+"""
+    var fid = db.vfs.setFileText(db.rt, "/tmp/at_demo.cxy".s, String(src), Durability.Low)
+
+    // Line 4, col 23 is inside `endswith`
+    var atMethod = queryAiAt(db, fid, 4, 23, "".s, "/tmp".s)
+    ok!(atMethod.found)
+    ok!(atMethod.kind.view() == "Method".s)
+    ok!(atMethod.container.view() == "strview".s)
+    ok!(atMethod.name.view() == "endswith".s)
+    ok!(atMethod.defFile.view() == "builtin".s)
+    ok!(!atMethod.doc.empty())
+
+    // Line 5, col 12 is `okFlag`
+    var atLocal = queryAiAt(db, fid, 5, 12, "".s, "/tmp".s)
+    ok!(atLocal.found)
+    ok!(atLocal.name.view() == "okFlag".s)
+    ok!(atLocal.typeStr.view() == "bool".s)
+}
+
+test "cxy ai refs and examples distinguish symbols with the same name by DefId" {
+    var db = CompilerDb()
+    db.setTestMode(true)
+
+    var libA = """module lib_a
+
+/// Joins two numbers by summing them.
+pub struct Adder {
+    func join(a: i32, b: i32): i32 => a + b
+}
+"""
+    var libB = """module lib_b
+
+pub struct Joiner {
+    func join(x: i32): i32 => x * 2
+}
+"""
+    var app = """module app
+import { Adder } from "/tmp/a5_lib_a.cxy"
+import { Joiner } from "/tmp/a5_lib_b.cxy"
+
+func useBoth(): i32 {
+    var a = Adder{}
+    var j = Joiner{}
+    // comment mentioning join should be ignored
+    var s = "join"
+    return a.join(1, 2) + j.join(3)
+}
+
+test "Adder.join example" {
+    var a = Adder{}
+    ok!(a.join(10, 20) == 30)
+}
+"""
+    var fidA = db.vfs.setFileText(db.rt, "/tmp/a5_lib_a.cxy".s, String(libA), Durability.Low)
+    var fidB = db.vfs.setFileText(db.rt, "/tmp/a5_lib_b.cxy".s, String(libB), Durability.Low)
+    var fidApp = db.vfs.setFileText(db.rt, "/tmp/a5_app.cxy".s, String(app), Durability.Low)
+    var allFiles = Vector[FileId]()
+    allFiles.push(fidA)
+    allFiles.push(fidB)
+    allFiles.push(fidApp)
+
+    // Refs for Adder.join must match ONLY Adder.join (decl + 2 calls), NOT Joiner.join, comment, or string
+    var refs = queryAiRefs(db, "Adder.join".s, "".s, &allFiles, "".s, "".s, "/tmp".s)
+    ok!(refs.found)
+    ok!(refs.refs.size() == 3)
+
+    // Examples for Adder.join must prioritize the test call site and exclude Joiner.join
+    var ex = queryAiExamples(db, "Adder.join".s, "".s, &allFiles, 3, "".s, "".s, "/tmp".s)
+    ok!(ex.found)
+    ok!(ex.examples.size() == 2)
+    ok!(ex.examples.[0].inTest)
+    ok!(ex.examples.[0].code.view().contains("a.join(10, 20)".s))
+    ok!(!ex.examples.[0].code.view().contains("j.join".s))
+}
