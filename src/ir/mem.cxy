@@ -7,7 +7,7 @@ module ir_mem
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { Name, Sym, symName } from "@cxy-core/src/base/interner.cxy"
-import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory, IrTypeTable } from "./types.cxy"
+import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory, IrField, IrTypeTable } from "./types.cxy"
 import {
     IrExprId, IrVarId, IrBlockId, NO_IR_ID, IrExprTag, IrExpr,
     IrStmtTag, IrStmt, IrVar, BlockLabel, IrBasicBlock, IrFunction, IrModule
@@ -29,10 +29,12 @@ const OWN_MOVED: u8 = 2
 const OWN_MAYBE: u8 = 3
 
 class FuncMemPass {
+    _mod: IrModule;
     _fn: IrFunction;
     _types: IrTypeTable;
     _nVars: u64 = 0;
     _slotCount: u64 = 0;
+    _hasManagedNonLocalAssign: bool = false;
     _varToSlot: ^i32 = null;
     _multiBlockSlot: ^u8 = null;
     _dropFlagOfSlot: ^IrVarId = null;
@@ -42,9 +44,10 @@ class FuncMemPass {
     _scratchUsed = Vector[IrVarId]();
     _flagCounter: u32 = 0;
 
-    func `init`(fn: IrFunction, types: IrTypeTable) {
+    func `init`(mod: IrModule, fn: IrFunction) {
+        _mod = mod
         _fn = fn
-        _types = types
+        _types = mod.types
     }
 
     func `deinit`() {
@@ -90,16 +93,341 @@ class FuncMemPass {
         }
     }
 
+    // ---- Pass 1: Normalize ownership (Copy/Move insertion & ephemeral Eval spilling)
+
+    @private
+    func isOwningRvalue(eid: IrExprId): bool {
+        if eid == NO_IR_ID || <u64>eid >= _fn.exprs.size() { return false }
+        var e = &_fn.exprs.[<i32>eid]
+        switch (e.tag) {
+            case IrExprTag.Move, IrExprTag.Malloc, IrExprTag.Copy,
+                 IrExprTag.NullConst, IrExprTag.StructConst, IrExprTag.ArrayConst => return true
+            case IrExprTag.Call => return _types.isDestructible(e.typeId)
+            case IrExprTag.Cast => return e.lhs != NO_IR_ID && isOwningRvalue(e.lhs)
+            ... => return false
+        }
+    }
+
+    @private
+    func isEphemeralOwningExpr(eid: IrExprId): bool {
+        if eid == NO_IR_ID || <u64>eid >= _fn.exprs.size() { return false }
+        var e = &_fn.exprs.[<i32>eid]
+        if !_types.isDestructible(e.typeId) { return false }
+        switch (e.tag) {
+            case IrExprTag.Call, IrExprTag.Malloc, IrExprTag.StructConst,
+                 IrExprTag.ArrayConst, IrExprTag.Copy => return true
+            case IrExprTag.Cast => {
+                if e.lhs == NO_IR_ID || <u64>e.lhs >= _fn.exprs.size() { return false }
+                var it = _fn.exprs.[<i32>e.lhs].tag
+                return it == IrExprTag.Call || it == IrExprTag.Malloc ||
+                       it == IrExprTag.StructConst || it == IrExprTag.ArrayConst ||
+                       it == IrExprTag.Copy
+            }
+            ... => return false
+        }
+    }
+
+    @private
+    func isManagedNonLocalTarget(lhs: IrExprId): bool {
+        if lhs == NO_IR_ID || <u64>lhs >= _fn.exprs.size() { return false }
+        var lhsE = &_fn.exprs.[<i32>lhs]
+        if !_types.isDestructible(lhsE.typeId) { return false }
+        if lhsE.tag == IrExprTag.Member || lhsE.tag == IrExprTag.GlobalRef { return true }
+        if lhsE.tag == IrExprTag.Deref && lhsE.lhs != NO_IR_ID && <u64>lhsE.lhs < _fn.exprs.size() {
+            return _types.get(_fn.exprs.[<i32>lhsE.lhs].typeId).category == IrTypeCategory.Reference
+        }
+        if lhsE.tag == IrExprTag.Index && lhsE.lhs != NO_IR_ID && <u64>lhsE.lhs < _fn.exprs.size() {
+            return _types.get(_fn.exprs.[<i32>lhsE.lhs].typeId).tag != IrTypeTag.Pointer
+        }
+        return false
+    }
+
+    @private
+    func ensureOwnedValue(eid: IrExprId, dstTy: IrTypeId): IrExprId {
+        if eid == NO_IR_ID || <u64>eid >= _fn.exprs.size() || !_types.isDestructible(dstTy) {
+            return eid
+        }
+        var tag = _fn.exprs.[<i32>eid].tag
+        var eTy = _fn.exprs.[<i32>eid].typeId
+        var eVar = _fn.exprs.[<i32>eid].varId
+        var eLhs = _fn.exprs.[<i32>eid].lhs
+
+        if tag == IrExprTag.VarRef {
+            if <u64>eVar < _fn.vars.size() {
+                var v = &_fn.vars.[<i32>eVar]
+                if v.isTemp && !v.isScopeOwned && !v.isRefParam && _types.isDestructible(eTy) {
+                    return _fn.emitExpr(IrExpr{tag: IrExprTag.Move, typeId: eTy, lhs: eid})
+                }
+            }
+            if _types.isClassHandle(dstTy) {
+                var cTy = _types.isClassHandle(eTy) ? eTy : dstTy
+                return _fn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: cTy, lhs: eid})
+            }
+            if _types.get(dstTy).copyFunc != NO_IR_ID {
+                return _fn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: dstTy, lhs: eid})
+            }
+            return eid
+        }
+
+        if isOwningRvalue(eid) {
+            return eid
+        }
+
+        if tag == IrExprTag.Cast && eLhs != NO_IR_ID && <u64>eLhs < _fn.exprs.size() {
+            var innerTy = _fn.exprs.[<i32>eLhs].typeId
+            // Only retain/move through a Cast when the source is a managed class or
+            // borrowed class reference (upcast/downcast). Unsafe bitcasts from raw
+            // pointers (`p !: T`, e.g. `Weak.upgrade`) transfer ownership as-is.
+            if _types.isClassHandle(innerTy) || _types.isBorrowedClass(innerTy) {
+                var copyTarget = _types.isClassHandle(innerTy) ? innerTy : dstTy
+                var ownedInner = ensureOwnedValue(eLhs, copyTarget)
+                if ownedInner != eLhs {
+                    _fn.exprs.[<i32>eid].lhs = ownedInner
+                }
+            }
+            return eid
+        }
+
+        if _types.isClassHandle(dstTy) {
+            var cTy = _types.isClassHandle(eTy) ? eTy : dstTy
+            return _fn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: cTy, lhs: eid})
+        }
+        if _types.get(dstTy).copyFunc != NO_IR_ID {
+            return _fn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: dstTy, lhs: eid})
+        }
+        return eid
+    }
+
+    @private
+    func structFieldTypeForArg(
+        structTy: IrTypeId,
+        argIdx: u32,
+        memberIdx: u32,
+        fieldNames: ^Name,
+        fieldNamesLen: u32
+    ): IrTypeId {
+        if structTy == NO_IR_TYPE { return NO_IR_TYPE }
+        var sd = _types.get(structTy)
+        if fieldNamesLen > 0 && argIdx < fieldNamesLen {
+            var fnm = fieldNames.[argIdx]
+            for (const f, _: sd.fields) {
+                if f.name == fnm { return f.typeId }
+            }
+            return NO_IR_TYPE
+        }
+        if sd.tag == IrTypeTag.UntaggedUnion {
+            return <u64>memberIdx < sd.fields.size() ? sd.fields.[<i32>memberIdx].typeId : NO_IR_TYPE
+        }
+        return <u64>argIdx < sd.fields.size() ? sd.fields.[<i32>argIdx].typeId : NO_IR_TYPE
+    }
+
+    @private
+    func normalizeExpr(eid: IrExprId, visited: ^u8, origExprCount: u64): void {
+        if eid == NO_IR_ID || <u64>eid >= origExprCount { return }
+        if visited.[eid] != 0.u8 { return }
+        visited.[eid] = 1.u8
+
+        var tag = _fn.exprs.[<i32>eid].tag
+        var lhs = _fn.exprs.[<i32>eid].lhs
+        var rhs = _fn.exprs.[<i32>eid].rhs
+        var ty = _fn.exprs.[<i32>eid].typeId
+        var args = _fn.exprs.[<i32>eid].args
+        var argsLen = _fn.exprs.[<i32>eid].argsLen
+        var memberIdx = _fn.exprs.[<i32>eid].memberIdx
+        var fieldNames = _fn.exprs.[<i32>eid].fieldNames
+        var fieldNamesLen = _fn.exprs.[<i32>eid].fieldNamesLen
+
+        normalizeExpr(lhs, visited, origExprCount)
+        normalizeExpr(rhs, visited, origExprCount)
+
+        if tag == IrExprTag.Call {
+            var directCalleeId = NO_IR_ID
+            if lhs != NO_IR_ID && <u64>lhs < _fn.exprs.size() && _fn.exprs.[<i32>lhs].tag == IrExprTag.FuncRef {
+                directCalleeId = _fn.exprs.[<i32>lhs].funcId
+            }
+            var indirectFuncTy = NO_IR_TYPE
+            if directCalleeId == NO_IR_ID && lhs != NO_IR_ID && <u64>lhs < _fn.exprs.size() {
+                var cTy = _fn.exprs.[<i32>lhs].typeId
+                if cTy != NO_IR_TYPE {
+                    var cd = _types.get(cTy)
+                    if cd.tag == IrTypeTag.Pointer && cd.inner != NO_IR_TYPE && _types.get(cd.inner).tag == IrTypeTag.Func {
+                        indirectFuncTy = cd.inner
+                    } else if cd.tag == IrTypeTag.Func {
+                        indirectFuncTy = cTy
+                    }
+                }
+            }
+            var ai = 0.u32
+            while ai < argsLen {
+                var argId = args.[ai]
+                normalizeExpr(argId, visited, origExprCount)
+                var pTy = NO_IR_TYPE
+                if directCalleeId != NO_IR_ID && <u64>directCalleeId < _mod.funcs.size() {
+                    var cfn = &_mod.funcs.[<i32>directCalleeId]
+                    if !cfn.isExtern && ai < cfn.paramCount && <u64>ai < cfn.vars.size() {
+                        var pv = &cfn.vars.[<i32>ai]
+                        if !pv.isRefParam && _types.isDestructible(pv.typeId) {
+                            pTy = pv.typeId
+                        }
+                    }
+                } else if indirectFuncTy != NO_IR_TYPE {
+                    var ftd = _types.get(indirectFuncTy)
+                    if <u64>ai < ftd.params.size() && _types.isDestructible(ftd.params.[<i32>ai]) {
+                        pTy = ftd.params.[<i32>ai]
+                    }
+                }
+                if pTy != NO_IR_TYPE {
+                    var newArg = ensureOwnedValue(argId, pTy)
+                    if newArg != argId {
+                        args.[ai] = newArg
+                    }
+                }
+                ai += 1
+            }
+            return
+        }
+
+        if tag == IrExprTag.StructConst {
+            var ai = 0.u32
+            while ai < argsLen {
+                var argId = args.[ai]
+                normalizeExpr(argId, visited, origExprCount)
+                var fTy = structFieldTypeForArg(ty, ai, memberIdx, fieldNames, fieldNamesLen)
+                if fTy != NO_IR_TYPE && _types.isDestructible(fTy) {
+                    var newArg = ensureOwnedValue(argId, fTy)
+                    if newArg != argId {
+                        args.[ai] = newArg
+                    }
+                }
+                ai += 1
+            }
+            return
+        }
+
+        if tag == IrExprTag.ArrayConst {
+            var elTy = ty != NO_IR_TYPE ? _types.get(ty).inner : NO_IR_TYPE
+            var elDest = elTy != NO_IR_TYPE && _types.isDestructible(elTy)
+            var ai = 0.u32
+            while ai < argsLen {
+                var argId = args.[ai]
+                normalizeExpr(argId, visited, origExprCount)
+                if elDest {
+                    var newArg = ensureOwnedValue(argId, elTy)
+                    if newArg != argId {
+                        args.[ai] = newArg
+                    }
+                }
+                ai += 1
+            }
+            return
+        }
+
+        var ai = 0.u32
+        while ai < argsLen {
+            normalizeExpr(args.[ai], visited, origExprCount)
+            ai += 1
+        }
+    }
+
+    @private
+    func normalizeOwnership(): void {
+        if _fn.isGlue {
+            var fnNm = _mod.names.lookup(_fn.name)
+            if fnNm.startswith("__copy_".s) || fnNm.startswith("__dtor_".s) {
+                return
+            }
+        }
+        var origExprCount = _fn.exprs.size()
+        var visited: ^u8 = origExprCount > 0 ? (__calloc_buffer(origExprCount) !: ^u8) : null
+        var bi = 0.u64
+        while bi < _fn.blocks.size() {
+            var nStmts = _fn.blocks.[<i32>bi].stmts.size()
+            var hasEphem = false
+            var si = 0.i32
+            while <u64>si < nStmts {
+                var stTag = _fn.blocks.[<i32>bi].stmts.[si].tag
+                if stTag == IrStmtTag.Assign {
+                    var stLhs = _fn.blocks.[<i32>bi].stmts.[si].lhs
+                    var stRhs = _fn.blocks.[<i32>bi].stmts.[si].rhs
+                    var stUnm = _fn.blocks.[<i32>bi].stmts.[si].isUnmanaged
+                    normalizeExpr(stLhs, visited, origExprCount)
+                    normalizeExpr(stRhs, visited, origExprCount)
+                    if stLhs != NO_IR_ID && <u64>stLhs < _fn.exprs.size() {
+                        var lhsTag = _fn.exprs.[<i32>stLhs].tag
+                        var lhsTy = _fn.exprs.[<i32>stLhs].typeId
+                        var lhsVar = _fn.exprs.[<i32>stLhs].varId
+                        var lhsIsRefOrFlag = lhsTag == IrExprTag.VarRef && <u64>lhsVar < _fn.vars.size() &&
+                                             (_fn.vars.[<i32>lhsVar].isRefParam || _fn.vars.[<i32>lhsVar].isDropFlag)
+                        if !lhsIsRefOrFlag && _types.isDestructible(lhsTy) {
+                            var newRhs = ensureOwnedValue(stRhs, lhsTy)
+                            if newRhs != stRhs {
+                                _fn.blocks.[<i32>bi].stmts.[si].rhs = newRhs
+                            }
+                        }
+                        if !stUnm && lhsTag != IrExprTag.VarRef && isManagedNonLocalTarget(stLhs) {
+                            _hasManagedNonLocalAssign = true
+                        }
+                    }
+                } else if stTag == IrStmtTag.Eval {
+                    var stLhs = _fn.blocks.[<i32>bi].stmts.[si].lhs
+                    normalizeExpr(stLhs, visited, origExprCount)
+                    if isEphemeralOwningExpr(stLhs) {
+                        hasEphem = true
+                    }
+                } else if stTag == IrStmtTag.BranchIf || stTag == IrStmtTag.Switch {
+                    normalizeExpr(_fn.blocks.[<i32>bi].stmts.[si].cond, visited, origExprCount)
+                } else if stTag == IrStmtTag.Return {
+                    normalizeExpr(_fn.blocks.[<i32>bi].stmts.[si].retVal, visited, origExprCount)
+                } else if stTag == IrStmtTag.Drop {
+                    normalizeExpr(_fn.blocks.[<i32>bi].stmts.[si].lhs, visited, origExprCount)
+                } else if stTag == IrStmtTag.InlineAsm {
+                    var ad = _fn.blocks.[<i32>bi].stmts.[si].asmData
+                    if ad != null {
+                        var oi = 0.u32
+                        while oi < ad.outputsLen { normalizeExpr(ad.outputs.[oi].expr, visited, origExprCount); oi += 1 }
+                        var ii = 0.u32
+                        while ii < ad.inputsLen { normalizeExpr(ad.inputs.[ii].expr, visited, origExprCount); ii += 1 }
+                    }
+                }
+                si += 1
+            }
+
+            if hasEphem {
+                var out = Vector[IrStmt]()
+                si = 0
+                while <u64>si < nStmts {
+                    var st = _fn.blocks.[<i32>bi].stmts.[si].copyStmt()
+                    if st.tag == IrStmtTag.Eval && isEphemeralOwningExpr(st.lhs) {
+                        var eTy = _fn.exprs.[<i32>st.lhs].typeId
+                        var tmpV = _fn.freshTemp(eTy, 0)
+                        out.push(IrStmt{tag: IrStmtTag.VarDecl, varId: tmpV, scopeId: 0, locFile: st.locFile, locLine: st.locLine})
+                        var tmpRef = _fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: eTy, varId: tmpV})
+                        out.push(IrStmt{tag: IrStmtTag.Assign, lhs: tmpRef, rhs: st.lhs, isUnmanaged: true, locFile: st.locFile, locLine: st.locLine})
+                    } else {
+                        out.push(st)
+                    }
+                    si += 1
+                }
+                _fn.blocks.[<i32>bi].stmts = &&out
+            }
+            bi += 1
+        }
+        if visited != null { __free_buffer(visited !: ^void) }
+    }
+
     func run(): void {
         if _fn.isExtern || _fn.blocks.empty() { return }
 
+        // Pass 1: normalize ownership (Copy/Move insertion & ephemeral Eval spilling)
+        normalizeOwnership()
+
         _nVars = _fn.vars.size()
-        if _nVars == 0 {
+        if _nVars == 0 && !_hasManagedNonLocalAssign {
             stripScopeMarkersOnly()
             return
         }
 
-        _varToSlot = __alloc_buffer(_nVars * sizeof!(#i32)) !: ^i32
+        _varToSlot = _nVars > 0 ? (__alloc_buffer(_nVars * sizeof!(#i32)) !: ^i32) : null
         var slotCount = 0.u64
         var vi = 0.u64
         while vi < _nVars {
@@ -119,9 +447,17 @@ class FuncMemPass {
         }
         _slotCount = slotCount
 
-        // Fast path: zero destructible variables -> no ownership tracking or drops needed.
+        // Fast path: zero destructible variables and zero managed non-local overwrites.
         if _slotCount == 0 {
-            stripScopeMarkersOnly()
+            if !_hasManagedNonLocalAssign {
+                stripScopeMarkersOnly()
+                return
+            }
+            var bi0 = 0.u64
+            while bi0 < _fn.blocks.size() {
+                rewriteBlock(null, <IrBlockId>bi0, null)
+                bi0 += 1
+            }
             return
         }
 
@@ -512,32 +848,37 @@ class FuncMemPass {
     func rewriteBlock(state: ^u8, bid: IrBlockId, lastTempUseSlot: ^i32): void {
         // Precompute last statement index using each temporary so `init(__t0, ...)`
         // before `x = &&__t0` does not prematurely drop `__t0`.
-        memset(lastTempUseSlot !: ^void, -1, _slotCount * sizeof!(#i32))
-        var scanIdx = 0.i32
-        while <u64>scanIdx < _fn.blocks.[<i32>bid].stmts.size() {
-            var sRef = &_fn.blocks.[<i32>bid].stmts.[scanIdx]
-            _scratchUsed.clear()
-            if sRef.tag == IrStmtTag.Assign {
-                collectTempUsesInExpr(sRef.rhs, &_scratchUsed)
-            } else if sRef.tag == IrStmtTag.Eval {
-                collectTempUsesInExpr(sRef.lhs, &_scratchUsed)
-            } else if sRef.tag == IrStmtTag.BranchIf || sRef.tag == IrStmtTag.Switch {
-                collectTempUsesInExpr(sRef.cond, &_scratchUsed)
-            } else if sRef.tag == IrStmtTag.Return {
-                collectTempUsesInExpr(sRef.retVal, &_scratchUsed)
-            } else if sRef.tag == IrStmtTag.InlineAsm && sRef.asmData != null {
-                var ad = sRef.asmData
-                var oi = 0.u32
-                while oi < ad.outputsLen { collectTempUsesInExpr(ad.outputs.[oi].expr, &_scratchUsed); oi += 1 }
-                var ii = 0.u32
-                while ii < ad.inputsLen { collectTempUsesInExpr(ad.inputs.[ii].expr, &_scratchUsed); ii += 1 }
+        if lastTempUseSlot != null && _slotCount > 0 {
+            memset(lastTempUseSlot !: ^void, -1, _slotCount * sizeof!(#i32))
+            var scanIdx = 0.i32
+            while <u64>scanIdx < _fn.blocks.[<i32>bid].stmts.size() {
+                var sRef = &_fn.blocks.[<i32>bid].stmts.[scanIdx]
+                _scratchUsed.clear()
+                if sRef.tag == IrStmtTag.Assign {
+                    if assignedVarOf(sRef.lhs) == NO_IR_ID {
+                        collectTempUsesInExpr(sRef.lhs, &_scratchUsed)
+                    }
+                    collectTempUsesInExpr(sRef.rhs, &_scratchUsed)
+                } else if sRef.tag == IrStmtTag.Eval {
+                    collectTempUsesInExpr(sRef.lhs, &_scratchUsed)
+                } else if sRef.tag == IrStmtTag.BranchIf || sRef.tag == IrStmtTag.Switch {
+                    collectTempUsesInExpr(sRef.cond, &_scratchUsed)
+                } else if sRef.tag == IrStmtTag.Return {
+                    collectTempUsesInExpr(sRef.retVal, &_scratchUsed)
+                } else if sRef.tag == IrStmtTag.InlineAsm && sRef.asmData != null {
+                    var ad = sRef.asmData
+                    var oi = 0.u32
+                    while oi < ad.outputsLen { collectTempUsesInExpr(ad.outputs.[oi].expr, &_scratchUsed); oi += 1 }
+                    var ii = 0.u32
+                    while ii < ad.inputsLen { collectTempUsesInExpr(ad.inputs.[ii].expr, &_scratchUsed); ii += 1 }
+                }
+                var ui = 0.u64
+                while ui < _scratchUsed.size() {
+                    lastTempUseSlot.[<u64>slotOf(_scratchUsed.[<i32>ui])] = scanIdx
+                    ui += 1
+                }
+                scanIdx += 1
             }
-            var ui = 0.u64
-            while ui < _scratchUsed.size() {
-                lastTempUseSlot.[<u64>slotOf(_scratchUsed.[<i32>ui])] = scanIdx
-                ui += 1
-            }
-            scanIdx += 1
         }
 
         var out = Vector[IrStmt]()
@@ -626,6 +967,9 @@ class FuncMemPass {
                 }
 
                 _scratchUsed.clear()
+                if assignedVarOf(st.lhs) == NO_IR_ID {
+                    collectTempUsesInExpr(st.lhs, &_scratchUsed)
+                }
                 collectTempUsesInExpr(st.rhs, &_scratchUsed)
 
                 var av = assignedVarOf(st.lhs)
@@ -686,6 +1030,54 @@ class FuncMemPass {
                         state.[<u64>asl] = OWN_MOVED
                         emitFlagSet(&out, asl, false)
                     }
+                } else if !st.isUnmanaged && isManagedNonLocalTarget(st.lhs) {
+                    // Managed non-local overwrite (field, global, `&T` deref, or fixed-array slot):
+                    // spill target address once, evaluate rhs first (self-referential safe),
+                    // drop the old value, then move the new value in.
+                    var lhsTy = _fn.exprs.[<i32>st.lhs].typeId
+                    var lhsPtrTy = _types.pointer(lhsTy)
+                    var lhsPtrV = _fn.freshTemp(lhsPtrTy, 0)
+                    _fn.vars.[<i32>lhsPtrV].isRefParam = true
+                    out.push(IrStmt{tag: IrStmtTag.VarDecl, varId: lhsPtrV, scopeId: 0, locFile: st.locFile, locLine: st.locLine})
+                    var addrExpr = _fn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: lhsPtrTy, lhs: st.lhs})
+                    out.push(IrStmt{
+                        tag: IrStmtTag.Assign,
+                        lhs: _fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: lhsPtrTy, varId: lhsPtrV}),
+                        rhs: addrExpr,
+                        isUnmanaged: true,
+                        locFile: st.locFile,
+                        locLine: st.locLine
+                    })
+
+                    var rhsV = _fn.freshTemp(lhsTy, 0)
+                    out.push(IrStmt{tag: IrStmtTag.VarDecl, varId: rhsV, scopeId: 0, locFile: st.locFile, locLine: st.locLine})
+                    out.push(IrStmt{
+                        tag: IrStmtTag.Assign,
+                        lhs: _fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: lhsTy, varId: rhsV}),
+                        rhs: st.rhs,
+                        isUnmanaged: true,
+                        locFile: st.locFile,
+                        locLine: st.locLine
+                    })
+                    mi = 0
+                    while mi < _scratchMoved.size() {
+                        out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: _scratchMoved.[<i32>mi], locFile: st.locFile, locLine: st.locLine})
+                        mi += 1
+                    }
+
+                    var lhsSlot = _fn.emitExpr(IrExpr{
+                        tag: IrExprTag.Deref,
+                        typeId: lhsTy,
+                        lhs: _fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: lhsPtrTy, varId: lhsPtrV})
+                    })
+                    out.push(IrStmt{tag: IrStmtTag.Drop, varId: NO_IR_ID, lhs: lhsSlot, locFile: st.locFile, locLine: st.locLine})
+                    var rhsMove = _fn.emitExpr(IrExpr{
+                        tag: IrExprTag.Move,
+                        typeId: lhsTy,
+                        lhs: _fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: lhsTy, varId: rhsV})
+                    })
+                    out.push(IrStmt{tag: IrStmtTag.Assign, lhs: lhsSlot, rhs: rhsMove, isUnmanaged: true, locFile: st.locFile, locLine: st.locLine})
+                    out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: rhsV, locFile: st.locFile, locLine: st.locLine})
                 } else {
                     out.push(st)
                     mi = 0
@@ -695,7 +1087,9 @@ class FuncMemPass {
                     }
                 }
 
-                dropLastUseTemps(&out, state, lastTempUseSlot, curStmtIdx, st.locFile, st.locLine)
+                if state != null && lastTempUseSlot != null {
+                    dropLastUseTemps(&out, state, lastTempUseSlot, curStmtIdx, st.locFile, st.locLine)
+                }
                 continue
             }
 
@@ -718,7 +1112,7 @@ class FuncMemPass {
 
                 // Check whether any last-use temp will be dropped for this statement
                 var hasPostOps = !_scratchMoved.empty()
-                if !hasPostOps {
+                if !hasPostOps && state != null && lastTempUseSlot != null {
                     var ui = 0.u64
                     while ui < _scratchUsed.size() {
                         var tv = _scratchUsed.[<i32>ui]
@@ -766,7 +1160,9 @@ class FuncMemPass {
                     out.push(IrStmt{tag: IrStmtTag.Zeromem, varId: _scratchMoved.[<i32>mi], locFile: st.locFile, locLine: st.locLine})
                     mi += 1
                 }
-                dropLastUseTemps(&out, state, lastTempUseSlot, curStmtIdx, st.locFile, st.locLine)
+                if state != null && lastTempUseSlot != null {
+                    dropLastUseTemps(&out, state, lastTempUseSlot, curStmtIdx, st.locFile, st.locLine)
+                }
                 continue
             }
 
@@ -827,10 +1223,66 @@ pub func runMemoryMgmt(mod: IrModule): void {
     var fi = 0.i32
     while <u64>fi < mod.funcs.size() {
         var fn = mod.getFunction(<u32>fi)
-        var pass = FuncMemPass(fn, mod.types)
+        var pass = FuncMemPass(mod, fn)
         pass.run()
         fi += 1
     }
+}
+
+// Static IR memory-invariant verifier (Pass 5):
+// asserts after `runMemoryMgmt` that no `Copy` wraps an already-owning rvalue,
+// no `Eval` discards an owning destructible rvalue, and no `Drop` targets a borrow.
+pub func verifyIrMemory(mod: IrModule): Vector[String] {
+    var errs = Vector[String]()
+    var fi = 0.i32
+    while <u64>fi < mod.funcs.size() {
+        var fn = &mod.funcs.[fi]
+        if fn.isExtern || fn.isGlue || fn.blocks.empty() {
+            fi += 1
+            continue
+        }
+        var fnNm = mod.names.lookup(fn.name)
+        var ei = 0.u64
+        while ei < fn.exprs.size() {
+            var e = &fn.exprs.[<i32>ei]
+            if e.tag == IrExprTag.Copy && e.lhs != NO_IR_ID && <u64>e.lhs < fn.exprs.size() {
+                var inner = &fn.exprs.[<i32>e.lhs]
+                var badInner = inner.tag == IrExprTag.Malloc || inner.tag == IrExprTag.Move ||
+                               inner.tag == IrExprTag.Copy || inner.tag == IrExprTag.NullConst ||
+                               inner.tag == IrExprTag.StructConst || inner.tag == IrExprTag.ArrayConst ||
+                               (inner.tag == IrExprTag.Call && mod.types.isDestructible(inner.typeId))
+                if badInner {
+                    errs.push(f"{fnNm}: Copy wraps already-owning rvalue expr #{e.lhs}")
+                }
+            }
+            ei += 1
+        }
+        for (const bb, _: fn.blocks) {
+            for (const st, _: bb.stmts) {
+                if st.tag == IrStmtTag.Eval && st.lhs != NO_IR_ID && <u64>st.lhs < fn.exprs.size() {
+                    var ev = &fn.exprs.[<i32>st.lhs]
+                    if mod.types.isDestructible(ev.typeId) &&
+                       (ev.tag == IrExprTag.Call || ev.tag == IrExprTag.Malloc ||
+                        ev.tag == IrExprTag.StructConst || ev.tag == IrExprTag.Copy) {
+                        errs.push(f"{fnNm}: Eval discards owning destructible rvalue expr #{st.lhs}")
+                    }
+                } else if st.tag == IrStmtTag.Drop {
+                    if st.varId != NO_IR_ID && <u64>st.varId < fn.vars.size() {
+                        var dv = &fn.vars.[<i32>st.varId]
+                        if dv.isRefParam || mod.types.isBorrowedClass(dv.typeId) {
+                            errs.push(f"{fnNm}: Drop targets borrowed var #{st.varId}")
+                        }
+                    } else if st.lhs != NO_IR_ID && <u64>st.lhs < fn.exprs.size() {
+                        if mod.types.isBorrowedClass(fn.exprs.[<i32>st.lhs].typeId) {
+                            errs.push(f"{fnNm}: Drop targets borrowed expr #{st.lhs}")
+                        }
+                    }
+                }
+            }
+        }
+        fi += 1
+    }
+    return &&errs
 }
 
 // ====================================================================== tests
@@ -938,4 +1390,71 @@ test "MemoryMgmt handles reverse RAII drops, reassignment drop, move, temp drop,
     ok!(!dv.contains("drop y".s))
     // Test 2: guarded drop flag
     ok!(dv.contains("drop b if __drop_0".s))
+    ok!(verifyIrMemory(mod).empty())
+}
+
+test "MemoryMgmt normalizes copies, drops ephemeral Eval, handles field overwrite, and passes verifyIrMemory" {
+    var mod = IrModule()
+    var boxBody = mod.types.declareAggregate(IrTypeTag.Struct, IrTypeCategory.Class, mod.names.intern("Box".s))
+    var boxPtr = mod.types.pointer(boxBody, IrTypeCategory.Class)
+    var boxRef = mod.types.pointer(boxBody, IrTypeCategory.Reference)
+    var holderBody = mod.types.declareAggregate(IrTypeTag.Struct, IrTypeCategory.Class, mod.names.intern("Holder".s))
+    var hFields = Vector[IrField]()
+    hFields.push(IrField{name: mod.names.intern("item".s), typeId: boxPtr, index: 0})
+    mod.types.setFields(holderBody, &&hFields)
+    var holderPtr = mod.types.pointer(holderBody, IrTypeCategory.Class)
+
+    var makeOwned = mod.addFunction(mod.names.intern("makeOwned".s), boxPtr)
+    var getBorrowed = mod.addFunction(mod.names.intern("getBorrowed".s), boxRef)
+
+    var fid = mod.addFunction(mod.names.intern("checkNorm".s), mod.types.tVoid)
+    var fn = mod.getFunction(fid)
+    var pHolder = fn.addParam(mod.names.intern("h".s), holderPtr, true)
+    var entry = fn.addBlock(BlockLabel.Entry)
+    var exitBB = fn.addBlock(BlockLabel.Exit)
+    fn.entryBlock = entry
+    fn.exitBlock = exitBB
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: 0})
+
+    // 1. Owned call -> NO Copy; borrowed call -> Copy inserted
+    var vA = fn.addLocal(mod.names.intern("a".s), boxPtr, 0)
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.VarDecl, varId: vA, scopeId: 0})
+    var cOwned = fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: boxPtr, lhs: fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: makeOwned})})
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Assign, lhs: fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: boxPtr, varId: vA}), rhs: cOwned})
+
+    var vB = fn.addLocal(mod.names.intern("b".s), boxPtr, 0)
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.VarDecl, varId: vB, scopeId: 0})
+    var cBorrow = fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: boxRef, lhs: fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: getBorrowed})})
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Assign, lhs: fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: boxPtr, varId: vB}), rhs: cBorrow})
+
+    // 2. Discarded owning Eval -> spilled to ephemeral temp and dropped
+    var cEphem = fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: boxPtr, lhs: fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: makeOwned})})
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Eval, lhs: cEphem})
+
+    // 3. Managed field overwrite (`h.item = a`) -> copies `a`, drops old `h.item`, stores new
+    var hItem = fn.emitExpr(IrExpr{
+        tag: IrExprTag.Member,
+        typeId: boxPtr,
+        lhs: fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: holderPtr, varId: pHolder}),
+        memberIdx: 0,
+        memberName: mod.names.intern("item".s)
+    })
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Assign, lhs: hItem, rhs: fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: boxPtr, varId: vA})})
+
+    fn.emitStmt(entry, IrStmt{tag: IrStmtTag.Branch, target: exitBB})
+    fn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: 0})
+    fn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.Return})
+
+    runMemoryMgmt(mod)
+
+    var vErrs = verifyIrMemory(mod)
+    ok!(vErrs.empty())
+    var dv = mod.dump()
+    // Owned call must NOT be copied; borrowed call and local `a` MUST be copied
+    ok!(!dv.view().contains("copy makeOwned(".s))
+    ok!(dv.view().contains("copy getBorrowed(".s))
+    ok!(dv.view().contains("copy a".s))
+    // Ephemeral Eval was spilled & dropped; field overwrite dropped old slot
+    ok!(dv.view().contains("drop __t0".s))
+    ok!(dv.view().contains("drop *__t1".s))
 }
