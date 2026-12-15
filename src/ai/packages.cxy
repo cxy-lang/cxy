@@ -1,0 +1,353 @@
+module ai_packages
+
+// `cxy ai packages [--json]`:
+// Lists installed project dependencies (including dev-dependencies and transitive
+// entries from `Cxyfile.lock`) with canonical symlink-resolved `root` directories.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { readAll } from "stdlib/os.cxy"
+import { Value } from "stdlib/value.cxy"
+import { parse as parseYaml } from "stdlib/yaml.cxy"
+import "stdlib.h" as cstdlib
+import "unistd.h" as unistd
+import "sys/stat.h" as stat
+import "fcntl.h" as fcntl
+import { joinPath } from "../engine/vfs.cxy"
+import { loadCxyfileFromDir, PackageMetadata } from "../package/cxyfile.cxy"
+import { fileExists, dirExists, getCwdString } from "../package/glob.cxy"
+import { emitJsonStr } from "./scan.cxy"
+
+pub struct AiPackageRecord {
+    name: String = String("")
+    version: String = String("")
+    root: String = String("")
+    dev: bool = false
+}
+
+struct LockDepEntry {
+    name: String = String("")
+    version: String = String("")
+}
+
+func resolveRealPath(path: strview): String? {
+    var pOwned = String(path)
+    var resolved = cstdlib.realpath(pOwned.str() !: ^const char, null)
+    if resolved == null {
+        return null
+    }
+    var out = String(resolved !: string)
+    cstdlib.free(resolved !: ^void)
+    return &&out
+}
+
+func lockValStr(v: &const Value, key: strview): String {
+    var fOpt = v.get(String(key))
+    if !fOpt { return String("") }
+    var sOpt = (*fOpt).getString()
+    if sOpt { return String((*sOpt).view()) }
+    var iOpt = (*fOpt).getInt()
+    if iOpt {
+        var out = String("")
+        out << *iOpt
+        return &&out
+    }
+    return String("")
+}
+
+func loadLockfileDeps(lockPath: strview): Vector[LockDepEntry] {
+    var out = Vector[LockDepEntry]()
+    if !fileExists(lockPath) { return &&out }
+    var pOwned = String(lockPath)
+    var raw = readAll(pOwned.str()) catch { return &&out }
+    var root = parseYaml(raw.view()) catch { return &&out }
+    var depsOpt = root.get(String("dependencies"))
+    if !depsOpt || !(*depsOpt).isArray() { return &&out }
+    var arr = (*depsOpt).getArray()
+    var i = 0.u64
+    while i < arr.size() {
+        var item = &arr.[<i32>i]
+        var nm = lockValStr(item, "name".s)
+        var ver = lockValStr(item, "version".s)
+        if !nm.empty() {
+            out.push(LockDepEntry{name: &&nm, version: &&ver})
+        }
+        i += 1
+    }
+    return &&out
+}
+
+func readInstalledPackageVersion(rootDir: strview): String {
+    var meta = loadCxyfileFromDir(rootDir) catch { return String("") }
+    return String(meta.version.view())
+}
+
+func resolveDepVersion(
+    name: strview,
+    declaredVer: strview,
+    declaredTag: strview,
+    declaredBranch: strview,
+    lockVersions: &const HashMap[String, String],
+    installedRoot: strview
+): String {
+    var key = String(name)
+    var lockOpt = lockVersions.[key]
+    var lockVer = lockOpt ? (*lockOpt).view() : "".s
+
+    // Prefer a concrete (non-placeholder) lockfile version first
+    if !lockVer.empty() && lockVer != "0.0.0".s {
+        return String(lockVer)
+    }
+
+    // For path deps (`0.0.0` in lockfile) or dev deps absent from lockfile, read installed Cxyfile.yaml
+    var instVer = readInstalledPackageVersion(installedRoot)
+    if !instVer.empty() {
+        return &&instVer
+    }
+
+    if !lockVer.empty() {
+        return String(lockVer)
+    }
+    if !declaredVer.empty() && declaredVer != "*".s {
+        return String(declaredVer)
+    }
+    if !declaredTag.empty() {
+        return String(declaredTag)
+    }
+    if !declaredBranch.empty() {
+        return String(declaredBranch)
+    }
+    return String("")
+}
+
+func emitPackageJsonLine(os: &OutputStream, rec: &const AiPackageRecord): void {
+    os << "{\"name\":"
+    emitJsonStr(os, rec.name.view())
+    os << ",\"version\":"
+    emitJsonStr(os, rec.version.view())
+    os << ",\"root\":"
+    emitJsonStr(os, rec.root.view())
+    os << ",\"dev\":"
+    os << (rec.dev ? "true" : "false")
+    os << "}\n"
+}
+
+func emitPackageTextLine(os: &OutputStream, rec: &const AiPackageRecord): void {
+    os << rec.name
+    if !rec.version.empty() {
+        os << " " << rec.version
+    }
+    if rec.dev {
+        os << " [dev]"
+    }
+    os << "  " << rec.root << "\n"
+}
+
+pub func collectProjectPackages(
+    projectDir: strview,
+    packagesDirSpec: strview,
+    out: &Vector[AiPackageRecord],
+    errOs: &OutputStream
+): !void {
+    var meta = loadCxyfileFromDir(projectDir)
+
+    var lockPath = joinPath(projectDir, "Cxyfile.lock".s)
+    var lockEntries = loadLockfileDeps(lockPath.view())
+    var lockVersions = HashMap[String, String]()
+    for (const le, _: lockEntries) {
+        lockVersions.[String(le.name.view())] = String(le.version.view())
+    }
+
+    var pkgsDir = packagesDirSpec.empty()
+        ? joinPath(projectDir, ".cxy/packages".s)
+        : (packagesDirSpec.[0] == '/' ? String(packagesDirSpec) : joinPath(projectDir, packagesDirSpec))
+
+    var seen = HashMap[String, bool]()
+
+    // 1. Direct dependencies from Cxyfile.yaml
+    for (const dep, _: meta.dependencies) {
+        var nm = dep.name.view()
+        if nm.empty() { continue }
+        var nmKey = String(nm)
+        if seen.contains(nmKey) { continue }
+        seen.[String(nm)] = true
+
+        var installPath = joinPath(pkgsDir.view(), nm)
+        var realOpt = resolveRealPath(installPath.view())
+        if !realOpt || !dirExists((*realOpt).view()) {
+            errOs << "cxy ai packages: dependency '" << nm << "' is not installed (" << installPath << ")\n"
+            continue
+        }
+        var realRoot = &&(*realOpt)
+        var ver = resolveDepVersion(
+            nm, dep.version.view(), dep.tag.view(), dep.branch.view(),
+            &lockVersions, realRoot.view()
+        )
+        out.push(AiPackageRecord{
+            name: String(nm),
+            version: &&ver,
+            root: &&realRoot,
+            dev: false
+        })
+    }
+
+    // 2. Dev dependencies from Cxyfile.yaml
+    for (const dep, _: meta.devDependencies) {
+        var nm = dep.name.view()
+        if nm.empty() { continue }
+        var nmKey = String(nm)
+        if seen.contains(nmKey) { continue }
+        seen.[String(nm)] = true
+
+        var installPath = joinPath(pkgsDir.view(), nm)
+        var realOpt = resolveRealPath(installPath.view())
+        if !realOpt || !dirExists((*realOpt).view()) {
+            errOs << "cxy ai packages: dependency '" << nm << "' is not installed (" << installPath << ")\n"
+            continue
+        }
+        var realRoot = &&(*realOpt)
+        var ver = resolveDepVersion(
+            nm, dep.version.view(), dep.tag.view(), dep.branch.view(),
+            &lockVersions, realRoot.view()
+        )
+        out.push(AiPackageRecord{
+            name: String(nm),
+            version: &&ver,
+            root: &&realRoot,
+            dev: true
+        })
+    }
+
+    // 3. Transitive dependencies present in Cxyfile.lock (not already listed)
+    for (const le, _: lockEntries) {
+        var nm = le.name.view()
+        if nm.empty() { continue }
+        var nmKey = String(nm)
+        if seen.contains(nmKey) { continue }
+        seen.[String(nm)] = true
+
+        var installPath = joinPath(pkgsDir.view(), nm)
+        var realOpt = resolveRealPath(installPath.view())
+        if !realOpt || !dirExists((*realOpt).view()) {
+            errOs << "cxy ai packages: dependency '" << nm << "' is not installed (" << installPath << ")\n"
+            continue
+        }
+        var realRoot = &&(*realOpt)
+        var ver = resolveDepVersion(nm, "".s, "".s, "".s, &lockVersions, realRoot.view())
+        out.push(AiPackageRecord{
+            name: String(nm),
+            version: &&ver,
+            root: &&realRoot,
+            dev: false
+        })
+    }
+}
+
+pub func runAiPackages(
+    projectDir: strview,
+    packagesDirSpec: strview,
+    asJson: bool,
+    outOs: &OutputStream,
+    errOs: &OutputStream
+): i32 {
+    var dir = projectDir.empty() ? getCwdString() : String(projectDir)
+    var recs = Vector[AiPackageRecord]()
+    collectProjectPackages(dir.view(), packagesDirSpec, &recs, errOs) catch {
+        errOs << "cxy ai packages: " << ex!.what() << "\n"
+        return 1
+    }
+    for (const rec, _: recs) {
+        if asJson {
+            emitPackageJsonLine(outOs, &rec)
+        } else {
+            emitPackageTextLine(outOs, &rec)
+        }
+    }
+    return 0
+}
+
+// ====================================================================== tests
+
+test {
+    func writeTestFile(path: strview, content: strview): void {
+        var pOwned = String(path)
+        var fd = fcntl.open(pOwned.str() !: ^const char, O_WRONLY! | O_CREAT! | O_TRUNC!, 0o644)
+        if fd >= 0 {
+            unistd.write(fd, content.data() !: ^const void, content.size())
+            unistd.close(fd)
+        }
+    }
+}
+
+test "cxy ai packages resolves direct, dev, symlinked path deps and skips missing with stderr warning" {
+    var base = "/tmp/cxy_ai_pkgs_test"
+    var proj = "/tmp/cxy_ai_pkgs_test/proj"
+    var localDep = "/tmp/cxy_ai_pkgs_test/local-kit"
+    var pkgs = "/tmp/cxy_ai_pkgs_test/proj/.cxy/packages"
+    var appKit = "/tmp/cxy_ai_pkgs_test/proj/.cxy/packages/app-kit"
+    var devKit = "/tmp/cxy_ai_pkgs_test/proj/.cxy/packages/dev-kit"
+    var linkPath = "/tmp/cxy_ai_pkgs_test/proj/.cxy/packages/local-kit"
+
+    stat.mkdir(base !: ^const char, 0o755)
+    stat.mkdir(proj !: ^const char, 0o755)
+    stat.mkdir(localDep !: ^const char, 0o755)
+    stat.mkdir("/tmp/cxy_ai_pkgs_test/proj/.cxy" !: ^const char, 0o755)
+    stat.mkdir(pkgs !: ^const char, 0o755)
+    stat.mkdir(appKit !: ^const char, 0o755)
+    stat.mkdir(devKit !: ^const char, 0o755)
+    unistd.unlink(linkPath !: ^const char)
+    unistd.symlink(localDep !: ^const char, linkPath !: ^const char)
+
+    writeTestFile("/tmp/cxy_ai_pkgs_test/local-kit/Cxyfile.yaml".s, "package:\n  name: local-kit\n  version: 0.3.2\n".s)
+    writeTestFile("/tmp/cxy_ai_pkgs_test/proj/.cxy/packages/dev-kit/Cxyfile.yaml".s, "package:\n  name: dev-kit\n  version: 1.2.0\n".s)
+    writeTestFile(
+        "/tmp/cxy_ai_pkgs_test/proj/Cxyfile.yaml".s,
+        """package:
+  name: demo
+  version: 0.1.0
+dependencies:
+  - name: app-kit
+    repository: https://example.com/app-kit.git
+    version: '*'
+  - name: local-kit
+    path: ../local-kit
+  - name: missing-kit
+    repository: https://example.com/missing.git
+    version: '*'
+dev-dependencies:
+  - name: dev-kit
+    repository: https://example.com/dev-kit.git
+    version: '*'
+""".s
+    )
+    writeTestFile(
+        "/tmp/cxy_ai_pkgs_test/proj/Cxyfile.lock".s,
+        """---
+dependencies:
+- name: app-kit
+  version: 0.1.1
+- name: local-kit
+  path: ../local-kit
+  version: 0.0.0
+""".s
+    )
+
+    var out = String("")
+    var err = String("")
+    var rc = runAiPackages(strview(proj), ".cxy/packages".s, true, &out, &err)
+    ok!(rc == 0)
+    ok!(out.view().contains("\"name\":\"app-kit\",\"version\":\"0.1.1\"".s))
+    ok!(out.view().contains("\"dev\":false".s))
+    ok!(out.view().contains("\"name\":\"local-kit\",\"version\":\"0.3.2\"".s))
+    ok!(out.view().contains("/local-kit\",\"dev\":false".s))
+    ok!(!out.view().contains(".cxy/packages/local-kit".s))
+    ok!(out.view().contains("\"name\":\"dev-kit\",\"version\":\"1.2.0\"".s))
+    ok!(out.view().contains("\"dev\":true".s))
+    ok!(!out.view().contains("missing-kit".s))
+    ok!(err.view().contains("missing-kit".s))
+
+    // Missing Cxyfile.yaml exits non-zero
+    var outBad = String("")
+    var errBad = String("")
+    ok!(runAiPackages("/tmp/cxy_ai_pkgs_nonexistent_dir_xyz".s, ".cxy/packages".s, true, &outBad, &errBad) == 1)
+}
