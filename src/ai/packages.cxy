@@ -1,20 +1,24 @@
 module ai_packages
 
-// `cxy ai packages [--json]`:
+// `cxy ai packages [--json] [--meta]`:
 // Lists installed project dependencies (including dev-dependencies and transitive
 // entries from `Cxyfile.lock`) with canonical symlink-resolved `root` directories.
+// With `--meta`, emits the project itself first and includes each package's
+// `Cxyfile.yaml` `metadata:` section (omitted when absent), failing if any
+// dependency is not installed.
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { readAll } from "stdlib/os.cxy"
 import { Value } from "stdlib/value.cxy"
 import { parse as parseYaml } from "stdlib/yaml.cxy"
+import { toJSON } from "stdlib/json.cxy"
 import "stdlib.h" as cstdlib
 import "unistd.h" as unistd
 import "sys/stat.h" as stat
 import "fcntl.h" as fcntl
 import { joinPath } from "../engine/vfs.cxy"
-import { loadCxyfileFromDir, PackageMetadata } from "../package/cxyfile.cxy"
+import { loadCxyfileFromDir, PackageError, PackageMetadata } from "../package/cxyfile.cxy"
 import { fileExists, dirExists, getCwdString } from "../package/glob.cxy"
 import { emitJsonStr } from "./scan.cxy"
 
@@ -23,6 +27,7 @@ pub struct AiPackageRecord {
     version: String = String("")
     root: String = String("")
     dev: bool = false
+    metadata = Value()
 }
 
 struct LockDepEntry {
@@ -77,18 +82,13 @@ func loadLockfileDeps(lockPath: strview): Vector[LockDepEntry] {
     return &&out
 }
 
-func readInstalledPackageVersion(rootDir: strview): String {
-    var meta = loadCxyfileFromDir(rootDir) catch { return String("") }
-    return String(meta.version.view())
-}
-
 func resolveDepVersion(
     name: strview,
     declaredVer: strview,
     declaredTag: strview,
     declaredBranch: strview,
     lockVersions: &const HashMap[String, String],
-    installedRoot: strview
+    installedVer: strview
 ): String {
     var key = String(name)
     var lockOpt = lockVersions.[key]
@@ -99,10 +99,9 @@ func resolveDepVersion(
         return String(lockVer)
     }
 
-    // For path deps (`0.0.0` in lockfile) or dev deps absent from lockfile, read installed Cxyfile.yaml
-    var instVer = readInstalledPackageVersion(installedRoot)
-    if !instVer.empty() {
-        return &&instVer
+    // For path deps (`0.0.0` in lockfile) or dev deps absent from lockfile, use installed Cxyfile.yaml
+    if !installedVer.empty() {
+        return String(installedVer)
     }
 
     if !lockVer.empty() {
@@ -120,7 +119,7 @@ func resolveDepVersion(
     return String("")
 }
 
-func emitPackageJsonLine(os: &OutputStream, rec: &const AiPackageRecord): void {
+func emitPackageJsonLine(os: &OutputStream, rec: &const AiPackageRecord, includeMeta: bool): void {
     os << "{\"name\":"
     emitJsonStr(os, rec.name.view())
     os << ",\"version\":"
@@ -129,10 +128,14 @@ func emitPackageJsonLine(os: &OutputStream, rec: &const AiPackageRecord): void {
     emitJsonStr(os, rec.root.view())
     os << ",\"dev\":"
     os << (rec.dev ? "true" : "false")
+    if includeMeta && !rec.metadata.isNull() {
+        os << ",\"metadata\":"
+        toJSON[Value](os, &rec.metadata)
+    }
     os << "}\n"
 }
 
-func emitPackageTextLine(os: &OutputStream, rec: &const AiPackageRecord): void {
+func emitPackageTextLine(os: &OutputStream, rec: &const AiPackageRecord, includeMeta: bool): void {
     os << rec.name
     if !rec.version.empty() {
         os << " " << rec.version
@@ -141,15 +144,75 @@ func emitPackageTextLine(os: &OutputStream, rec: &const AiPackageRecord): void {
         os << " [dev]"
     }
     os << "  " << rec.root << "\n"
+    if includeMeta && !rec.metadata.isNull() {
+        os << "  metadata: "
+        toJSON[Value](os, &rec.metadata)
+        os << "\n"
+    }
+}
+
+func appendInstalledDep(
+    nm: strview,
+    declaredVer: strview,
+    declaredTag: strview,
+    declaredBranch: strview,
+    isDev: bool,
+    pkgsDir: strview,
+    lockVersions: &const HashMap[String, String],
+    seen: &HashMap[String, bool],
+    includeMeta: bool,
+    out: &Vector[AiPackageRecord],
+    errOs: &OutputStream
+): !void {
+    if nm.empty() { return }
+    var nmKey = String(nm)
+    if seen.contains(nmKey) { return }
+    seen.[String(nm)] = true
+
+    var installPath = joinPath(pkgsDir, nm)
+    var realOpt = resolveRealPath(installPath.view())
+    if !realOpt || !dirExists((*realOpt).view()) {
+        if includeMeta {
+            raise PackageError(f"dependency '{nm}' is not installed ({installPath}); run cxy package install")
+        }
+        errOs << "cxy ai packages: dependency '" << nm << "' is not installed (" << installPath << ")\n"
+        return
+    }
+    var realRoot = &&(*realOpt)
+    var instMeta = loadCxyfileFromDir(realRoot.view()) catch PackageMetadata{}
+    var ver = resolveDepVersion(
+        nm, declaredVer, declaredTag, declaredBranch,
+        lockVersions, instMeta.version.view()
+    )
+    out.push(AiPackageRecord{
+        name: String(nm),
+        version: &&ver,
+        root: &&realRoot,
+        dev: isDev,
+        metadata: includeMeta ? @copy instMeta.metadata : Value()
+    })
 }
 
 pub func collectProjectPackages(
     projectDir: strview,
     packagesDirSpec: strview,
     out: &Vector[AiPackageRecord],
-    errOs: &OutputStream
+    errOs: &OutputStream,
+    includeMeta: bool = false
 ): !void {
     var meta = loadCxyfileFromDir(projectDir)
+
+    if includeMeta {
+        var projRealOpt = resolveRealPath(projectDir)
+        var projRoot = projRealOpt ? &&(*projRealOpt) : String(projectDir)
+        out.push(AiPackageRecord{
+            name: String(meta.name.view()),
+            version: String(meta.version.view()),
+            root: &&projRoot,
+            dev: false,
+            metadata: @copy meta.metadata
+        })
+    }
 
     var lockPath = joinPath(projectDir, "Cxyfile.lock".s)
     var lockEntries = loadLockfileDeps(lockPath.view())
@@ -166,80 +229,26 @@ pub func collectProjectPackages(
 
     // 1. Direct dependencies from Cxyfile.yaml
     for (const dep, _: meta.dependencies) {
-        var nm = dep.name.view()
-        if nm.empty() { continue }
-        var nmKey = String(nm)
-        if seen.contains(nmKey) { continue }
-        seen.[String(nm)] = true
-
-        var installPath = joinPath(pkgsDir.view(), nm)
-        var realOpt = resolveRealPath(installPath.view())
-        if !realOpt || !dirExists((*realOpt).view()) {
-            errOs << "cxy ai packages: dependency '" << nm << "' is not installed (" << installPath << ")\n"
-            continue
-        }
-        var realRoot = &&(*realOpt)
-        var ver = resolveDepVersion(
-            nm, dep.version.view(), dep.tag.view(), dep.branch.view(),
-            &lockVersions, realRoot.view()
+        appendInstalledDep(
+            dep.name.view(), dep.version.view(), dep.tag.view(), dep.branch.view(),
+            false, pkgsDir.view(), &lockVersions, &seen, includeMeta, out, errOs
         )
-        out.push(AiPackageRecord{
-            name: String(nm),
-            version: &&ver,
-            root: &&realRoot,
-            dev: false
-        })
     }
 
     // 2. Dev dependencies from Cxyfile.yaml
     for (const dep, _: meta.devDependencies) {
-        var nm = dep.name.view()
-        if nm.empty() { continue }
-        var nmKey = String(nm)
-        if seen.contains(nmKey) { continue }
-        seen.[String(nm)] = true
-
-        var installPath = joinPath(pkgsDir.view(), nm)
-        var realOpt = resolveRealPath(installPath.view())
-        if !realOpt || !dirExists((*realOpt).view()) {
-            errOs << "cxy ai packages: dependency '" << nm << "' is not installed (" << installPath << ")\n"
-            continue
-        }
-        var realRoot = &&(*realOpt)
-        var ver = resolveDepVersion(
-            nm, dep.version.view(), dep.tag.view(), dep.branch.view(),
-            &lockVersions, realRoot.view()
+        appendInstalledDep(
+            dep.name.view(), dep.version.view(), dep.tag.view(), dep.branch.view(),
+            true, pkgsDir.view(), &lockVersions, &seen, includeMeta, out, errOs
         )
-        out.push(AiPackageRecord{
-            name: String(nm),
-            version: &&ver,
-            root: &&realRoot,
-            dev: true
-        })
     }
 
     // 3. Transitive dependencies present in Cxyfile.lock (not already listed)
     for (const le, _: lockEntries) {
-        var nm = le.name.view()
-        if nm.empty() { continue }
-        var nmKey = String(nm)
-        if seen.contains(nmKey) { continue }
-        seen.[String(nm)] = true
-
-        var installPath = joinPath(pkgsDir.view(), nm)
-        var realOpt = resolveRealPath(installPath.view())
-        if !realOpt || !dirExists((*realOpt).view()) {
-            errOs << "cxy ai packages: dependency '" << nm << "' is not installed (" << installPath << ")\n"
-            continue
-        }
-        var realRoot = &&(*realOpt)
-        var ver = resolveDepVersion(nm, "".s, "".s, "".s, &lockVersions, realRoot.view())
-        out.push(AiPackageRecord{
-            name: String(nm),
-            version: &&ver,
-            root: &&realRoot,
-            dev: false
-        })
+        appendInstalledDep(
+            le.name.view(), "".s, "".s, "".s,
+            false, pkgsDir.view(), &lockVersions, &seen, includeMeta, out, errOs
+        )
     }
 }
 
@@ -248,19 +257,20 @@ pub func runAiPackages(
     packagesDirSpec: strview,
     asJson: bool,
     outOs: &OutputStream,
-    errOs: &OutputStream
+    errOs: &OutputStream,
+    includeMeta: bool = false
 ): i32 {
     var dir = projectDir.empty() ? getCwdString() : String(projectDir)
     var recs = Vector[AiPackageRecord]()
-    collectProjectPackages(dir.view(), packagesDirSpec, &recs, errOs) catch {
+    collectProjectPackages(dir.view(), packagesDirSpec, &recs, errOs, includeMeta) catch {
         errOs << "cxy ai packages: " << ex!.what() << "\n"
         return 1
     }
     for (const rec, _: recs) {
         if asJson {
-            emitPackageJsonLine(outOs, &rec)
+            emitPackageJsonLine(outOs, &rec, includeMeta)
         } else {
-            emitPackageTextLine(outOs, &rec)
+            emitPackageTextLine(outOs, &rec, includeMeta)
         }
     }
     return 0
@@ -350,4 +360,108 @@ dependencies:
     var outBad = String("")
     var errBad = String("")
     ok!(runAiPackages("/tmp/cxy_ai_pkgs_nonexistent_dir_xyz".s, ".cxy/packages".s, true, &outBad, &errBad) == 1)
+
+    // With --meta, missing-kit is a hard error instructing the user to run `cxy package install`
+    var outMetaErr = String("")
+    var errMetaErr = String("")
+    var rcMetaErr = runAiPackages(strview(proj), ".cxy/packages".s, true, &outMetaErr, &errMetaErr, true)
+    ok!(rcMetaErr == 1)
+    ok!(outMetaErr.empty())
+    ok!(errMetaErr.view().contains("missing-kit".s))
+    ok!(errMetaErr.view().contains("run cxy package install".s))
+}
+
+test "cxy ai packages --json --meta emits project first then deps with metadata omitted when absent" {
+    var base = "/tmp/cxy_ai_pkgs_meta_test"
+    var proj = "/tmp/cxy_ai_pkgs_meta_test/proj"
+    var localDep = "/tmp/cxy_ai_pkgs_meta_test/local-kit"
+    var pkgs = "/tmp/cxy_ai_pkgs_meta_test/proj/.cxy/packages"
+    var plainDep = "/tmp/cxy_ai_pkgs_meta_test/proj/.cxy/packages/plain-kit"
+    var linkPath = "/tmp/cxy_ai_pkgs_meta_test/proj/.cxy/packages/local-kit"
+
+    stat.mkdir(base !: ^const char, 0o755)
+    stat.mkdir(proj !: ^const char, 0o755)
+    stat.mkdir(localDep !: ^const char, 0o755)
+    stat.mkdir("/tmp/cxy_ai_pkgs_meta_test/proj/.cxy" !: ^const char, 0o755)
+    stat.mkdir(pkgs !: ^const char, 0o755)
+    stat.mkdir(plainDep !: ^const char, 0o755)
+    unistd.unlink(linkPath !: ^const char)
+    unistd.symlink(localDep !: ^const char, linkPath !: ^const char)
+
+    writeTestFile(
+        "/tmp/cxy_ai_pkgs_meta_test/proj/Cxyfile.yaml".s,
+        """package:
+  name: my-app
+  version: 1.0.0
+dependencies:
+  - name: local-kit
+    path: ../local-kit
+dev-dependencies:
+  - name: plain-kit
+    version: '*'
+metadata:
+  ai:
+    languages:
+      js: [ js ]
+      cxy: [ src, index.cxy ]
+""".s
+    )
+    writeTestFile(
+        "/tmp/cxy_ai_pkgs_meta_test/local-kit/Cxyfile.yaml".s,
+        """package:
+  name: local-kit
+  version: 0.4.0
+metadata:
+  role: ui-kit
+""".s
+    )
+    writeTestFile(
+        "/tmp/cxy_ai_pkgs_meta_test/proj/.cxy/packages/plain-kit/Cxyfile.yaml".s,
+        """package:
+  name: plain-kit
+  version: 2.1.0
+""".s
+    )
+
+    // Without --meta: output has only deps, no project record, no metadata key
+    var outNoMeta = String("")
+    var errNoMeta = String("")
+    var rcNoMeta = runAiPackages(strview(proj), ".cxy/packages".s, true, &outNoMeta, &errNoMeta, false)
+    ok!(rcNoMeta == 0)
+    ok!(errNoMeta.empty())
+    ok!(!outNoMeta.view().contains("\"name\":\"my-app\"".s))
+    ok!(!outNoMeta.view().contains("\"metadata\"".s))
+    ok!(outNoMeta.view().contains("\"name\":\"local-kit\"".s))
+    ok!(outNoMeta.view().contains("\"name\":\"plain-kit\"".s))
+
+    // With --meta: line 0 is project itself with metadata, line 1 is local-kit with metadata, line 2 is plain-kit without metadata
+    var outMeta = String("")
+    var errMeta = String("")
+    var rcMeta = runAiPackages(strview(proj), ".cxy/packages".s, true, &outMeta, &errMeta, true)
+    ok!(rcMeta == 0)
+    ok!(errMeta.empty())
+
+    var lines = Vector[strview]()
+    var view = outMeta.view()
+    var start = 0.u64
+    var i = 0.u64
+    while i < view.size() {
+        if view.[i] == '\n' {
+            if i > start { lines.push(view.substr(start, <i64>(i - start))) }
+            start = i + 1
+        }
+        i += 1
+    }
+    ok!(lines.size() == 3)
+    ok!(lines.[0].contains("\"name\":\"my-app\",\"version\":\"1.0.0\"".s))
+    ok!(lines.[0].contains("\"dev\":false,\"metadata\":".s))
+    ok!(lines.[0].contains("\"cxy\":[\"src\",\"index.cxy\"]".s))
+    ok!(lines.[0].contains("\"js\":[\"js\"]".s))
+
+    ok!(lines.[1].contains("\"name\":\"local-kit\",\"version\":\"0.4.0\"".s))
+    ok!(lines.[1].contains("\"dev\":false,\"metadata\":{\"role\":\"ui-kit\"}".s))
+
+    ok!(lines.[2].contains("\"name\":\"plain-kit\",\"version\":\"2.1.0\"".s))
+    ok!(lines.[2].contains("\"dev\":true}".s))
+    ok!(!lines.[2].contains("\"metadata\"".s))
 }

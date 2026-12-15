@@ -57,6 +57,7 @@ The engine already knows all of this: declarations with members (`documentSymbol
 | `cxy ai refs <symbol> [--in dirs]` | Every use, one line each, for the impact of a change. | `findReferences` |
 | `cxy ai explain <code>` | What a diagnostic code means, the usual cause, a wrong and a right example. | a table beside the diagnostics |
 | `cxy ai guide [topic]` | The language rules agents get wrong (§6), short, versioned with the compiler. With no topic: the list. | `docs/ai-guide.yaml`, embedded |
+| `cxy ai packages [--json] [--meta]` | Lists the project's installed dependencies (including dev) with symlink-resolved roots; with `--meta`, emits the project itself first and includes each package's `Cxyfile.yaml` `metadata:` section. | `Cxyfile.yaml`, `Cxyfile.lock`, `realpath` |
 | `cxy ai serve` / `cxy ai mcp` | All of the above over stdio with a warm engine, as JSON-RPC or as an MCP server, so repeated calls skip parsing the stdlib again. | the query engine's memoization |
 
 Common flags: `--stdlib <dir>` (default: the installed stdlib, so answers match what projects
@@ -112,6 +113,33 @@ JSON Lines on stdout. A `file` record, then that file's `symbol` records:
 | `lines` | first and last line, 1-based |
 
 Optional fields may be null: a ctags producer has no `doc` or `import`, and lookups still work.
+
+### `cxy ai packages` records
+
+`cxy ai packages --json` emits one JSON object per line for each installed dependency (including `dev-dependencies` and lockfile entries), with `root` resolved through symlinks:
+
+```json
+{"name":"cxy-core","version":"0.1.0","root":"/abs/path/to/cxy-core","dev":false}
+```
+
+Dependencies that are not installed are skipped with a warning on stderr (exit 0).
+
+With `--meta`, `cxy ai packages --json --meta` emits the project itself first followed by each dependency, attaching each package's free-form `metadata:` section from its `Cxyfile.yaml` (omitted when absent):
+
+```yaml
+metadata:
+  ai:
+    languages:
+      js: [ js ]
+      cxy: [ src, index.cxy ]
+```
+
+```json
+{"name":"my-app","version":"0.1.0","root":"/abs/path/to/my-app","dev":false,"metadata":{"ai":{"languages":{"js":["js"],"cxy":["src","index.cxy"]}}}}
+{"name":"cxy-core","version":"0.1.0","root":"/abs/path/to/cxy-core","dev":false}
+```
+
+`cxy` does not interpret `metadata:`; it is preserved as-is by `formatCxyfile` (e.g. during `cxy package add`). When `--meta` is passed, any dependency that is not installed is a hard error (`run cxy package install`) and exits 1.
 
 ---
 
