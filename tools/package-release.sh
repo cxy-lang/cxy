@@ -70,6 +70,7 @@ echo "[3/6] Building cxy-lsp (-O2) and compiler plugins..."
 CXY_RT_LIB_DIR="$STAGE_DIR/lib" "$STAGE_DIR/bin/cxy" build -O 2 --shared-rt -o "$STAGE_DIR/bin/cxy-lsp" tools/cxy-lsp.cxy
 CXY_RT_LIB_DIR="$STAGE_DIR/lib" "$STAGE_DIR/bin/cxy" build --plugin plugins/regex.cxy -o "$STAGE_DIR/lib/cxy/plugins/regex"
 CXY_RT_LIB_DIR="$STAGE_DIR/lib" "$STAGE_DIR/bin/cxy" build --plugin plugins/jsonrpc.cxy -o "$STAGE_DIR/lib/cxy/plugins/jsonrpc"
+rm -f "$STAGE_DIR/bin/"*.c "$STAGE_DIR/lib/cxy/plugins/"*.c
 
 echo "[4/6] Staging stdlib, LLDB helper, and docs..."
 cp -R "$STDLIB_ROOT/stdlib" "$STAGE_DIR/lib/cxy/std/stdlib"
@@ -89,7 +90,10 @@ gzip -9 -c "$TMP_DIR/${PREFIX}.c" > "$SEED_GZ"
 echo "[6/6] Smoke-testing extracted tarball and C seed..."
 SMOKE_DIR="$TMP_DIR/smoke"
 mkdir -p "$SMOKE_DIR"
-tar -C "$SMOKE_DIR" -xzf "$TARBALL"
+if ! tar -C "$SMOKE_DIR" -xzf "$TARBALL" 2>/dev/null; then
+    # Fallback for GNU tar 1.35 openat2 ENOSYS under Rosetta x86_64 emulation
+    python3 -c 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2])' "$TARBALL" "$SMOKE_DIR"
+fi
 EXT_ROOT="$SMOKE_DIR/$PREFIX"
 
 cat > "$SMOKE_DIR/hello.cxy" <<'EOF'

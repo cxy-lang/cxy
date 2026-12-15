@@ -220,10 +220,16 @@ static unsigned __cxy_thread_fini_count = 0;
 static void (*__cxy_process_finis[__CXY_MAX_FINIS])(void);
 static unsigned __cxy_process_fini_count = 0;
 
+static void rt_write_stderr(const char *s, size_t n)
+{
+    ssize_t r = write(2, s, n);
+    (void)r;
+}
+
 CXY_RT_EXPORT void __cxy_register_thread_fini(void (*fn)(void))
 {
     if (__cxy_thread_fini_count >= __CXY_MAX_FINIS) {
-        (void)write(2, "cxy: too many thread finalizers\n", 32);
+        rt_write_stderr("cxy: too many thread finalizers\n", 32);
         abort();
     }
     __cxy_thread_finis[__cxy_thread_fini_count++] = fn;
@@ -238,7 +244,7 @@ CXY_RT_EXPORT void __cxy_run_thread_finis(void)
 CXY_RT_EXPORT void __cxy_register_process_fini(void (*fn)(void))
 {
     if (__cxy_process_fini_count >= __CXY_MAX_FINIS) {
-        (void)write(2, "cxy: too many module finalizers\n", 32);
+        rt_write_stderr("cxy: too many module finalizers\n", 32);
         abort();
     }
     __cxy_process_finis[__cxy_process_fini_count++] = fn;
@@ -267,15 +273,15 @@ CXY_RT_EXPORT void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, co
     }
 
     char buf[256];
-    (void)write(2, "panic: ", 7);
-    (void)write(2, msg, strlen(msg));
+    rt_write_stderr("panic: ", 7);
+    rt_write_stderr(msg, strlen(msg));
     int len = snprintf(buf, sizeof(buf), " [%s] ptr=%p\n  @ %s:%llu:0\n",
                        reason,
                        ptr,
                        file ? file : "<unknown>",
                        (unsigned long long)line);
     if (len > 0)
-        (void)write(2, buf, (size_t)len);
+        rt_write_stderr(buf, (size_t)len);
     rt_trace_dump(ptr);
     abort();
 }

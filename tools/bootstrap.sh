@@ -57,6 +57,17 @@ fi
 
 mkdir -p "$BUILD_DIR"
 
+CLEANUP_DIRS=()
+cleanup_temp_dirs() {
+    local d
+    for d in "${CLEANUP_DIRS[@]:-}"; do
+        if [ -n "$d" ]; then
+            rm -rf "$d"
+        fi
+    done
+}
+trap cleanup_temp_dirs EXIT
+
 # Generate .cxy/build/embedded.c with plain `cc` (zero Stage 0 / Python deps)
 # so a C seed can compile before `tools/gen-runtime.cxy` is built.
 generate_bootstrap_embedded() {
@@ -180,7 +191,7 @@ download_latest_seed() {
 try_seed_bootstrap() {
     local tmp_dir
     tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cxy-seed.XXXXXX")"
-    trap 'rm -rf "$tmp_dir"' RETURN
+    CLEANUP_DIRS+=("$tmp_dir")
 
     if ! download_latest_seed "$tmp_dir/seed.c.gz"; then
         return 1
@@ -236,10 +247,10 @@ ensure_stage0() {
     local prefix="${STAGE0_CACHE_DIR:-$ROOT_DIR/.cxy/stage0}"
     local build_tmp
     build_tmp="$(mktemp -d "${TMPDIR:-/tmp}/cxy-stage0-build.XXXXXX")"
-    trap 'rm -rf "$build_tmp"' RETURN
+    CLEANUP_DIRS+=("$build_tmp")
 
     echo "bootstrap: building Stage 0 from $STAGE0_ABS into $prefix..."
-    local cmake_args=(-S "$STAGE0_ABS" -B "$build_tmp" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix")
+    local cmake_args=(-S "$STAGE0_ABS" -B "$build_tmp" -DCMAKE_BUILD_TYPE=Release -DENABLE_UNIT_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$prefix")
 
     if [ "$(uname -s)" = "Darwin" ]; then
         if ! command -v llvm-config >/dev/null 2>&1; then
@@ -265,7 +276,7 @@ ensure_stage0() {
     local jobs
     jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 4)"
     cmake "${cmake_args[@]}"
-    cmake --build "$build_tmp" --target cxy --parallel "$jobs"
+    cmake --build "$build_tmp" --parallel "$jobs"
     cmake --install "$build_tmp"
 
     export PATH="$prefix/bin:$PATH"

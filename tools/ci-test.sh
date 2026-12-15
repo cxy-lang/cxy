@@ -34,6 +34,12 @@ echo "=== 3. 3-stage self-hosting fixpoint verification ==="
 ./tools/fixpoint.sh "$STAGE1"
 
 echo "=== 4. IR lower / codegen / runtime spec (lower.spec.cxy) ==="
+if [ ! -f .cxy/build/libcxy-trace.a ] && [ -f "$STAGE0_ABS/src/cxy/stdlib/trace/mem.c" ]; then
+    cc -std=gnu11 -O2 -c "$STAGE0_ABS/src/cxy/stdlib/trace/coro.c" -o .cxy/build/trace_coro.o
+    cc -std=gnu11 -O2 -c "$STAGE0_ABS/src/cxy/stdlib/trace/mem.c" -o .cxy/build/trace_mem.o
+    ar rcs .cxy/build/libcxy-trace.a .cxy/build/trace_coro.o .cxy/build/trace_mem.o
+    rm -f .cxy/build/trace_coro.o .cxy/build/trace_mem.o
+fi
 "$STAGE1" test src/ir/lower.spec.cxy
 
 echo "=== 5. Unit test suites ==="
@@ -50,7 +56,7 @@ done
 
 echo "=== 6. Differential test suite (when Stage 0 is available) ==="
 if command -v cxy >/dev/null 2>&1; then
-    "$STAGE1" build -O 0 tools/diff-test.cxy -o .cxy/build/diff-test
+    cxy package build diff-test
     .cxy/build/diff-test
 else
     echo "Skipping diff-test (no Stage 0 'cxy' on PATH; bootstrapped from C seed)"
