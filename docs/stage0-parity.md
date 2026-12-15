@@ -2,7 +2,7 @@
 
 Tracks every feature and architectural gap between the stage-0 C compiler (`/Users/dc/projects/mono-cxy/cxy`) and `cxy-cxy`, ordered by implementation priority.
 
-**Baseline:** P1–P8 core pipeline complete, `stage2 == stage3` byte-for-byte fixpoint (`201,850` lines of C, `0` bytes diff), `59 / 59` package tests passing.
+**Baseline:** Phases 1–8.4 + 9.1/9.2/9.5 complete, automated `stage1 -> stage2 -> stage3` byte-for-byte fixpoint (`0` bytes diff via `tools/fixpoint.sh`), `88 / 88` differential tests passing, `0` leaks under `--shared-rt --memory-trace` on self-host.
 
 ---
 
@@ -100,7 +100,7 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 | 7.2 | `static` linkage for internal C functions + `__attribute__((constructor))` for `@moduleInit`/`@moduleFini` | [x] | [x] | `src/codegen/c.cxy`: `static` / `static inline` default linkage for all non-extern functions & globals (unless `@linkage("External")` / `@linkage("Weak")`); all `@moduleFini` functions registered via `__attribute__((constructor))` -> `__cxy_register_process_fini` so LIFO shutdown runs user `@moduleFini` before `__cxy_fini_globals` and `__mm_trace_report` |
 | 7.3 | Debug info under `-g` (`#line`, artificial glue, readable symbols, `__cxy_symtab`, LLDB formatters) | [x] | [x] | Smart `#line` on user functions/statements only (glue + runtime + `__builtins.cxy` emitted before `#line` with `__attribute__((artificial, nodebug))`); direct `int main` for `func main(): void/i32`; unmangled non-colliding local names; `IrFunction.displayName` (`Owner.method`); non-`static` / non-inlined user symbols under `-g`; embedded `__cxy_symtab` + `tools/cxy_lldb.py` (`String`/`strview`/`Vector`/slice/`Optional`/`Result` summaries + `cxy-vars`/`cxy-bt`) |
 | 7.4 | Borrowed-ref debug check (`__mm_ref`), `__cxy_start_runtime()`, & full `--memory-trace` (`mm_trace.h`, `__TypeInfo`, `__Site`, `__cxy_sites`, `__cxy_roots`, `*_trace`, `@memtrace(callsite)`) | [x] | [x] | Embedded `mm_trace.h` in `tools/gen-runtime.cxy` & `src/runtime/embedded.cxy`; `resolveMemoryTraceLibDir()` `$HOME/.cxy/lib` fallback; `@memtrace(callsite)` sema validation (`SIG_FUNC_ATTR_CALLSITE` -> `IR_FUNC_ATTR_CALLSITE` + `__defaults_init_*` callsite forwarding); source `(file, line, col)` & `displayName` on IR; `__TypeInfo`, `__visit_*`, `__visitel_*`, `__Site`, `__cxy_roots`/`__cxy_sites`/`__cxy_types`, `__mm_alloc`/`__mm_alloc_trace`, `__*_buffer_trace`, `__smart_ptr_{get,drop}_trace`, `__mm_ref` on borrowed class member loads & call returns, and `__cxy_start_runtime()` in `main()` |
-| 7.5 | Per-module C translation unit emission (`emitC(unit) -> cc`) | [ ] | [ ] | `design.md` §5.6 (both currently emit single C file) |
+| 7.5 | Per-module C translation unit emission (`emitC(unit) -> cc`) | [ ] | [ ] | Skipped for now (`design.md` §5.6; both currently emit single C file) |
 | 7.6 | Full Stage 0 parity re-audit (codegen, runtime hooks, CLI flags, diagnostics, stdlib) | — | [x] | Completed; uncovered gaps broken into rows `6.11`–`6.15` and expanded `7.4` |
 
 ### Phase 8 — CLI, `cxy package` & Bootstrap Seed
@@ -109,8 +109,8 @@ Tracks every feature and architectural gap between the stage-0 C compiler (`/Use
 | 8.1 | `--dump-ast=SEXP` | [x] | [x] | Matches stage 0 (`--last-stage=Parse`) |
 | 8.2 | `--dump-ast=CXY` (source pretty-printer) | [x] | [x] | `src/syntax/pretty.cxy` (`CxyPrinter`, `prettyPrintCxy`); wired via `--dump-ast=CXY` (`-o` and `--clean-ast`); `--dump-ast=JSON` and `--dump-ast=YAML` deferred for this version |
 | 8.3 | `cxy package` subcommand (full Stage 0 parity: `create`, `add`, `remove`, `update`, `install`, `build`, `test`, `run`, `publish`, `yank`, `list`, `info`, `clean`, `find-system`, `login`, `completion`) | [x] | [x] | Detached command group + `bash`/`zsh`/`fish` shell completion in `stdlib/args.cxy`; `src/package/{glob,cxyfile,env,semver,system,manage,registry}.cxy` + `src/driver/commands/package.cxy`: YAML `Cxyfile.yaml` loader/writer, recursive `**` globbing, mtime script caching, `{{VAR}}` env templates, script DAG + `@dep:script`, semver constraint resolution, 3-tier system library discovery, `/api/v1` HTTP registry client, and `fork()`-isolated `test`; `cxy-cxy` builds and tests itself without Stage 0 |
-| 8.4 | Automated CI fixpoint check (`stage1 -> stage2 -> stage3`, 0-byte diff) | [ ] | [ ] | `design.md` §10 |
-| 8.5 | Bootstrap seed (`seed/*.c`, buildable with `cc seed/*.c -o cxy`) | [ ] | [ ] | `design.md` §8 — final step before retiring stage 0 |
+| 8.4 | Automated CI fixpoint check (`stage1 -> stage2 -> stage3`, 0-byte diff) | [x] | [x] | `tools/fixpoint.sh` + `fixpoint` script in `Cxyfile.yaml`; builds `stage1 -> stage2 -> stage3`, verifies 0-byte diff on emitted C, and smoke-tests `stage3` (`mem.cxy` + `regex` plugin) |
+| 8.5 | Bootstrap seed (`seed/*.c`, buildable with `cc seed/*.c -o cxy`) | [ ] | [ ] | Deferred until Stage 0 retirement (`design.md` §8) |
 
 ### Phase 9 — IDE & Extensible Platform (`design.md`)
 | # | Feature | Stage 0 | cxy-cxy | Notes |
