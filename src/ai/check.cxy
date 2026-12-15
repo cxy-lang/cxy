@@ -1,0 +1,701 @@
+module ai_check
+
+// `cxy ai check` (`docs/ai.md` §5, Phase A3):
+// Compact, colour-free, bounded diagnostics with stable error codes and
+// per-function-body cascade cutting.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { readAll } from "stdlib/os.cxy"
+import { absolute as pathAbsolute } from "stdlib/path.cxy"
+import { TextRange, LineIndex } from "../base/text.cxy"
+import { Severity, Diagnostic, Diagnostics, resolveDiagnosticCode } from "../base/diagnostics.cxy"
+import { SyntaxKind } from "../syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "../syntax/tree.cxy"
+import { FuncDecl, TestDecl, VarDecl } from "../syntax/ast.cxy"
+import { FileId, NO_FILE } from "../engine/vfs.cxy"
+import { Durability } from "../engine/query.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { getCwdString } from "../package/glob.cxy"
+import { emitJsonStr, collectScanFiles } from "./scan.cxy"
+
+pub struct AiDiagnostic {
+    file: String = String("")
+    line: u32 = 1
+    col: u32 = 1
+    endLine: u32 = 1
+    endCol: u32 = 1
+    severity: String = String("error")
+    code: String = String("")
+    message: String = String("")
+    snippet: String = String("")
+    caretPad: u32 = 0
+    caretLen: u32 = 1
+}
+
+pub struct AiCheckResult {
+    filesChecked: u64 = 0
+    errors: u64 = 0
+    warnings: u64 = 0
+    dropped: u64 = 0
+    diagnostics = Vector[AiDiagnostic]()
+}
+
+// ====================================================================== Tree span helpers
+
+struct VarDeclInfo {
+    span: TextRange
+    names = Vector[String]()
+}
+
+struct BodyCascadeState {
+    hasParseError: bool = false
+    errorCount: u32 = 0
+    keptLines = Vector[u32]()
+    keptSpans = Vector[TextRange]()
+    poisonedNames = Vector[String]()
+}
+
+func collectBodyAndVarSpans(
+    tree: SyntaxTree,
+    nodeIdx: u32,
+    bodySpans: &Vector[TextRange],
+    varDecls: &Vector[VarDeclInfo]
+): void {
+    var k = tree.kind(nodeIdx)
+    if k == SyntaxKind.FuncDecl {
+        var fnOpt = FuncDecl.cast(tree, nodeIdx)
+        if fnOpt {
+            if (*fnOpt).bodyBlock() {
+                bodySpans.push((*(*fnOpt).bodyBlock()).span())
+            } else if (*fnOpt).bodyExpr() {
+                bodySpans.push((*(*fnOpt).bodyExpr()).span())
+            } else {
+                bodySpans.push((*fnOpt).span())
+            }
+        }
+    } else if k == SyntaxKind.TestDecl {
+        var tdOpt = TestDecl.cast(tree, nodeIdx)
+        if tdOpt {
+            if (*tdOpt).body() {
+                bodySpans.push((*(*tdOpt).body()).span())
+            } else {
+                bodySpans.push((*tdOpt).span())
+            }
+        }
+    } else if k == SyntaxKind.VarDecl {
+        var vdOpt = VarDecl.cast(tree, nodeIdx)
+        if vdOpt && (*vdOpt).names() {
+            var info = VarDeclInfo{span: (*vdOpt).span()}
+            for (const tok, _: (*(*vdOpt).names()).idents()) {
+                var txt = tok.text()
+                if !txt.empty() {
+                    info.names.push(String(txt))
+                }
+            }
+            if !info.names.empty() {
+                varDecls.push(&&info)
+            }
+        }
+    }
+
+    var c = tree.firstChild(nodeIdx)
+    while c != NO_ELEMENT {
+        if !tree.isToken(c) {
+            collectBodyAndVarSpans(tree, c, bodySpans, varDecls)
+        }
+        c = tree.nextSibling(c)
+    }
+}
+
+// Find the innermost enclosing function/test body span index, or -1 if top-level.
+func findEnclosingBody(bodySpans: &const Vector[TextRange], offset: u32): i32 {
+    var bestIdx = -1.i32
+    var bestLen = 0xFFFFFFFF.u32
+    var i = 0.i32
+    while <u64>i < bodySpans.size() {
+        var sp = bodySpans.[i]
+        if offset >= sp.start && offset <= sp.end {
+            var len = sp.end - sp.start
+            if len <= bestLen {
+                bestLen = len
+                bestIdx = i
+            }
+        }
+        i += 1
+    }
+    return bestIdx
+}
+
+func spansOverlap(a: &const TextRange, b: &const TextRange): bool {
+    if a.start == b.start && a.end == b.end { return true }
+    var aEnd = a.end > a.start ? a.end : a.start + 1
+    var bEnd = b.end > b.start ? b.end : b.start + 1
+    return a.start < bEnd && b.start < aEnd
+}
+
+func messageMentionsIdent(msg: strview, ident: strview): bool {
+    if ident.empty() { return false }
+    var sq = String("'")
+    sq << ident << "'"
+    if msg.contains(sq.view()) { return true }
+    var bq = String("`")
+    bq << ident << "`"
+    if msg.contains(bq.view()) { return true }
+    return false
+}
+
+func isSyntaxCode(code: strview): bool =>
+    code.startswith("E01".s) || code.startswith("E02".s)
+
+// ====================================================================== Line snippet extraction
+
+func extractLineSnippet(
+    src: strview,
+    lineIdx: &const LineIndex,
+    span: TextRange,
+    lineNum: u32,
+    colNum: u32,
+    endLineNum: u32,
+    endColNum: u32
+): (String, u32, u32) {
+    if src.empty() || lineNum == 0 {
+        return (String(""), 0.u32, 1.u32)
+    }
+    // Find start and end byte offsets of `lineNum` (1-based)
+    var curLine = 1.u32
+    var lineStart = 0.u64
+    var i = 0.u64
+    while i < src.size() && curLine < lineNum {
+        if src.[i] == '\n' {
+            curLine += 1
+            lineStart = i + 1
+        }
+        i += 1
+    }
+    if curLine != lineNum || lineStart >= src.size() {
+        return (String(""), 0.u32, 1.u32)
+    }
+    var lineEnd = lineStart
+    while lineEnd < src.size() && src.[lineEnd] != '\n' && src.[lineEnd] != '\r' {
+        lineEnd += 1
+    }
+    var rawLine = src.substr(lineStart, <i64>(lineEnd - lineStart))
+
+    // Strip shared leading indentation so snippets stay compact while preserving caret alignment
+    var leadTrim = 0.u64
+    while leadTrim < rawLine.size() && (rawLine.[leadTrim] == ' ' || rawLine.[leadTrim] == '\t') {
+        leadTrim += 1
+    }
+    var trimmed = rawLine.substr(leadTrim)
+
+    var col0 = colNum > 0 ? <u64>(colNum - 1) : 0.u64
+    var pad = col0 > leadTrim ? <u32>(col0 - leadTrim) : 0.u32
+    var caretLen = 1.u32
+    if endLineNum == lineNum && endColNum > colNum {
+        caretLen = endColNum - colNum
+    } else if span.end > span.start {
+        var spanBytes = span.end - span.start
+        if spanBytes > 0 && spanBytes < 80 {
+            caretLen = spanBytes
+        }
+    }
+    if trimmed.size() > 0 && <u64>pad < trimmed.size() {
+        var avail = <u32>(trimmed.size() - <u64>pad)
+        if caretLen > avail { caretLen = avail }
+    }
+    if caretLen == 0 { caretLen = 1 }
+    return (String(trimmed), pad, caretLen)
+}
+
+// ====================================================================== Cascade cutting
+
+func checkFileWithCascadeCut(
+    db: CompilerDb,
+    file: FileId,
+    displayPath: strview,
+    out: &AiCheckResult
+): !void {
+    out.filesChecked += 1
+    var tree = db.parse(file)
+    var src = tree.text()
+    var lineIdx = LineIndex(src)
+    var rawDiags = db.checkFile(file)
+    if rawDiags.empty() { return }
+
+    // Gather enclosing function/test body spans and VarDecl spans for cascade cutting
+    var bodySpans = Vector[TextRange]()
+    var varDecls = Vector[VarDeclInfo]()
+    collectBodyAndVarSpans(tree, tree.root(), &bodySpans, &varDecls)
+
+    var bodyStates = Vector[BodyCascadeState]()
+    var bi = 0.u64
+    while bi < bodySpans.size() {
+        bodyStates.push(BodyCascadeState{})
+        bi += 1
+    }
+
+    // Build an index array sorted by (span.start, syntax-first, original index)
+    var order = Vector[i32]()
+    var di = 0.i32
+    while <u64>di < rawDiags.size() {
+        order.push(di)
+        di += 1
+    }
+    // Insertion sort (diagnostic counts per file are small)
+    var oi = 1.i32
+    while <u64>oi < order.size() {
+        var keyIdx = order.[oi]
+        var keyStart = rawDiags.[keyIdx].span.start
+        var keyCode = resolveDiagnosticCode(&rawDiags.[keyIdx])
+        var keySyn = isSyntaxCode(keyCode) ? 0.i32 : 1.i32
+        var oj = oi - 1
+        while oj >= 0 {
+            var curIdx = order.[oj]
+            var curStart = rawDiags.[curIdx].span.start
+            var curCode = resolveDiagnosticCode(&rawDiags.[curIdx])
+            var curSyn = isSyntaxCode(curCode) ? 0.i32 : 1.i32
+            var shouldSwap = (curStart > keyStart) || (curStart == keyStart && curSyn > keySyn)
+            if !shouldSwap { break }
+            order.[oj + 1] = curIdx
+            oj -= 1
+        }
+        order.[oj + 1] = keyIdx
+        oi += 1
+    }
+
+    var seenExact = HashMap[String, bool]()
+    var topSyntaxLines = Vector[u32]()
+
+    for (const rawIdx, _: order) {
+        var d = &rawDiags.[rawIdx]
+        if d.severity == Severity.Note {
+            continue
+        }
+        var code = resolveDiagnosticCode(d)
+        var msg = d.message.view()
+
+        // Deduplicate exact repeats (e.g. generic instantiations)
+        var dedupKey = f"{d.span.start}:{d.span.end}:{code}:{msg}"
+        if seenExact.contains(dedupKey) {
+            continue
+        }
+        seenExact.[String(dedupKey.view())] = true
+
+        // Suppress `<error>` type propagation cascades
+        if msg.contains("<error>".s) {
+            out.dropped += 1
+            continue
+        }
+
+        var startLC = lineIdx.lineCol(d.span.start)
+        var endOff = d.span.end > d.span.start ? d.span.end : d.span.start
+        var endLC = lineIdx.lineCol(endOff)
+        var lineNum = startLC.line + 1
+        var colNum = startLC.col + 1
+        var endLineNum = endLC.line + 1
+        var endColNum = endLC.col + 1
+
+        var bodyId = findEnclosingBody(&bodySpans, d.span.start)
+        var isSyn = isSyntaxCode(code)
+
+        if d.severity == Severity.Warning {
+            if bodyId >= 0 && bodyStates.[bodyId].hasParseError {
+                out.dropped += 1
+                continue
+            }
+            var snip = extractLineSnippet(src, &lineIdx, d.span, lineNum, colNum, endLineNum, endColNum)
+            out.warnings += 1
+            out.diagnostics.push(AiDiagnostic{
+                file: String(displayPath),
+                line: lineNum,
+                col: colNum,
+                endLine: endLineNum,
+                endCol: endColNum,
+                severity: String("warning"),
+                code: String(code),
+                message: String(msg),
+                snippet: &&snip.0,
+                caretPad: snip.1,
+                caretLen: snip.2
+            })
+            continue
+        }
+
+        // Error cascade cutting
+        if bodyId >= 0 {
+            var st = &bodyStates.[bodyId]
+            if st.hasParseError {
+                out.dropped += 1
+                continue
+            }
+            if st.errorCount > 0 {
+                if isSyn {
+                    out.dropped += 1
+                    continue
+                }
+                // Drop follow-on errors on the same line or overlapping span
+                var sameLineOrOverlap = false
+                for (const kl, _: st.keptLines) {
+                    if kl == lineNum { sameLineOrOverlap = true; break }
+                }
+                if !sameLineOrOverlap {
+                    for (const ks, _: st.keptSpans) {
+                        if spansOverlap(&ks, &d.span) { sameLineOrOverlap = true; break }
+                    }
+                }
+                if sameLineOrOverlap {
+                    out.dropped += 1
+                    continue
+                }
+                // Drop errors referencing a variable whose declaration already errored in this body
+                var mentionsPoison = false
+                for (const pn, _: st.poisonedNames) {
+                    if messageMentionsIdent(msg, pn.view()) {
+                        mentionsPoison = true
+                        break
+                    }
+                }
+                if mentionsPoison {
+                    out.dropped += 1
+                    continue
+                }
+                // Drop return-value cascade after an earlier error in the same body
+                if code == "E0601".s || msg.contains("return value".s) || msg.contains("return type".s) {
+                    out.dropped += 1
+                    continue
+                }
+            }
+
+            st.errorCount += 1
+            if isSyn { st.hasParseError = true }
+            st.keptLines.push(lineNum)
+            st.keptSpans.push(d.span)
+            // If this error sits inside a VarDecl, poison its declared identifiers in this body
+            for (const vd, _: varDecls) {
+                if d.span.start >= vd.span.start && d.span.start <= vd.span.end {
+                    for (const nm, _: vd.names) {
+                        st.poisonedNames.push(String(nm.view()))
+                    }
+                }
+            }
+        } else {
+            // Top-level syntax cascade suppression on the same line
+            if isSyn {
+                var dupLine = false
+                for (const tl, _: topSyntaxLines) {
+                    if tl == lineNum { dupLine = true; break }
+                }
+                if dupLine {
+                    out.dropped += 1
+                    continue
+                }
+                topSyntaxLines.push(lineNum)
+            }
+        }
+
+        var snip = extractLineSnippet(src, &lineIdx, d.span, lineNum, colNum, endLineNum, endColNum)
+        out.errors += 1
+        out.diagnostics.push(AiDiagnostic{
+            file: String(displayPath),
+            line: lineNum,
+            col: colNum,
+            endLine: endLineNum,
+            endCol: endColNum,
+            severity: String("error"),
+            code: String(code),
+            message: String(msg),
+            snippet: &&snip.0,
+            caretPad: snip.1,
+            caretLen: snip.2
+        })
+    }
+}
+
+// Helper for mapping an internal generated-C failure back to a single Cxy diagnostic (`E0899`).
+pub func addInternalCError(out: &AiCheckResult, cxyFile: strview, line: u32): void {
+    for (const d, _: out.diagnostics) {
+        if d.code.view() == "E0899".s && d.file.view() == cxyFile && d.line == line {
+            return
+        }
+    }
+    out.errors += 1
+    out.diagnostics.push(AiDiagnostic{
+        file: String(cxyFile),
+        line: line > 0 ? line : 1.u32,
+        col: 1,
+        endLine: line > 0 ? line : 1.u32,
+        endCol: 1,
+        severity: String("error"),
+        code: String("E0899"),
+        message: String("internal: generated C failed here")
+    })
+}
+
+// ====================================================================== Formatting
+
+func relativeDisplayPath(absPath: strview, cwdDir: strview): String {
+    if !cwdDir.empty() && absPath.size() > cwdDir.size() &&
+       absPath.startswith(cwdDir) && absPath.[cwdDir.size()] == '/' {
+        return String(absPath.substr(cwdDir.size() + 1))
+    }
+    return String(absPath)
+}
+
+pub func writeAiCheckText(os: &OutputStream, res: &const AiCheckResult, maxLines: i64): void {
+    var limit = maxLines > 0 ? maxLines : 60.i64
+    var usedLines = 0.i64
+    var omitted = 0.u64
+    var firstErrCode = "".s
+
+    for (const d, _: res.diagnostics) {
+        if firstErrCode.empty() && d.severity.view() == "error".s && !d.code.empty() {
+            firstErrCode = d.code.view()
+        }
+        var blockLines = d.snippet.empty() ? 1.i64 : 3.i64
+        // Reserve 2 lines for truncation notice + summary footer
+        if usedLines > 0 && usedLines + blockLines + 2 > limit {
+            omitted += 1
+            continue
+        }
+        os << d.file << ":" << d.line << ":" << d.col << " " << d.code << " " << d.message << "\n"
+        usedLines += 1
+        if !d.snippet.empty() {
+            os << "    " << d.snippet << "\n"
+            os << "    "
+            var pi = 0.u32
+            while pi < d.caretPad {
+                os << ' '
+                pi += 1
+            }
+            var ci = 0.u32
+            while ci < d.caretLen {
+                os << '^'
+                ci += 1
+            }
+            os << "\n"
+            usedLines += 2
+        }
+    }
+
+    if omitted > 0 {
+        os << "... " << omitted << " more diagnostic"
+        if omitted != 1 { os << "s" }
+        os << " omitted (use --max-lines to see more)\n"
+    }
+
+    if res.errors == 0 && res.warnings == 0 {
+        os << "0 errors.\n"
+        return
+    }
+
+    if res.errors > 0 {
+        os << res.errors << " error"
+        if res.errors != 1 { os << "s" }
+        if res.warnings > 0 {
+            os << ", " << res.warnings << " warning"
+            if res.warnings != 1 { os << "s" }
+        }
+        if res.dropped > 0 {
+            os << " (" << res.dropped << " cascade dropped)"
+        }
+        os << "."
+        if !firstErrCode.empty() {
+            os << " `cxy ai explain " << firstErrCode << "` for more."
+        }
+        os << "\n"
+    } else {
+        os << "0 errors, " << res.warnings << " warning"
+        if res.warnings != 1 { os << "s" }
+        os << ".\n"
+    }
+}
+
+pub func writeAiCheckJson(os: &OutputStream, res: &const AiCheckResult): void {
+    os << "{\"v\":1,\"ok\":" << (res.errors == 0 ? "true" : "false")
+    os << ",\"files\":" << res.filesChecked
+    os << ",\"errors\":" << res.errors
+    os << ",\"warnings\":" << res.warnings
+    os << ",\"dropped\":" << res.dropped
+    os << ",\"diagnostics\":["
+    var i = 0.i32
+    while <u64>i < res.diagnostics.size() {
+        if i > 0 { os << "," }
+        var d = &res.diagnostics.[i]
+        os << "{\"file\":"
+        emitJsonStr(os, d.file.view())
+        os << ",\"line\":" << d.line
+        os << ",\"col\":" << d.col
+        os << ",\"endLine\":" << d.endLine
+        os << ",\"endCol\":" << d.endCol
+        os << ",\"severity\":"
+        emitJsonStr(os, d.severity.view())
+        os << ",\"code\":"
+        emitJsonStr(os, d.code.view())
+        os << ",\"message\":"
+        emitJsonStr(os, d.message.view())
+        os << ",\"snippet\":"
+        if d.snippet.empty() {
+            os << "null"
+        } else {
+            emitJsonStr(os, d.snippet.view())
+        }
+        os << "}"
+        i += 1
+    }
+    os << "]}\n"
+}
+
+// ====================================================================== Entry points
+
+pub func checkSourceInDb(
+    db: CompilerDb,
+    file: FileId,
+    displayPath: strview
+): !AiCheckResult {
+    var res = AiCheckResult{}
+    checkFileWithCascadeCut(db, file, displayPath, &res)
+    return &&res
+}
+
+pub func runAiCheck(
+    inputs: &const Vector[String],
+    maxLines: i64,
+    asJson: bool,
+    stdlibDir: strview,
+    packagesDir: strview,
+    os: &OutputStream
+): !i32 {
+    var db = CompilerDb()
+    var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
+    var absPkgs = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
+    if !absStdlib.empty() { db.setStdlibDir(absStdlib.view()) }
+    if !absPkgs.empty() { db.setPackagesDir(absPkgs.view()) }
+    var cwdDir = getCwdString()
+
+    var files = Vector[String]()
+    collectScanFiles(inputs, &files)
+    if files.empty() {
+        stderr << "cxy ai check: no matching .cxy files found\n"
+        return 1
+    }
+
+    var res = AiCheckResult{}
+    for (const fPath, _: files) {
+        var readOk = true
+        var text = readAll(fPath.str()) catch {
+            stderr << "cxy ai check: failed to read '" << fPath << "'\n"
+            readOk = false
+            yield String("")
+        }
+        if !readOk {
+            res.errors += 1
+            continue
+        }
+        var fid = db.vfs.setFileText(db.rt, fPath.view(), &&text, Durability.Low)
+        var disp = relativeDisplayPath(fPath.view(), cwdDir.view())
+        checkFileWithCascadeCut(db, fid, disp.view(), &res)
+    }
+
+    if asJson {
+        writeAiCheckJson(os, &res)
+    } else {
+        writeAiCheckText(os, &res, maxLines)
+    }
+    return res.errors == 0 ? 0 : 1
+}
+
+// ====================================================================== tests
+
+test "cxy ai check emits E0412 with near-miss suggestion and compact golden format" {
+    var db = CompilerDb()
+    var src = """module meeting
+
+func checkName(name: strview): bool {
+    if name.endsWith(".md") {
+        return true
+    }
+    return false
+}
+"""
+    var fid = db.vfs.setFileText(db.rt, "src/meeting.cxy".s, String(src), Durability.Low)
+    var res = checkSourceInDb(db, fid, "src/meeting.cxy".s)
+    ok!(res.errors == 1)
+    ok!(res.diagnostics.size() == 1)
+    ok!(res.diagnostics.[0].code.view() == "E0412".s)
+    ok!(res.diagnostics.[0].message.view().contains("endsWith".s))
+    ok!(res.diagnostics.[0].message.view().contains("strview".s))
+    ok!(res.diagnostics.[0].message.view().contains("did you mean `endswith`".s))
+
+    var out = String("")
+    writeAiCheckText(&out, &res, 60)
+    ok!(out.view().contains("src/meeting.cxy:4:13 E0412".s))
+    ok!(out.view().contains("if name.endsWith(\".md\") {".s))
+    ok!(out.view().contains("1 error.".s))
+    ok!(out.view().contains("cxy ai explain E0412".s))
+    ok!(!out.view().contains("\x1b[".s))
+}
+
+test "cxy ai check emits E0207 for keyword used as identifier and cuts cascades" {
+    var db = CompilerDb()
+    var src = """module docs
+
+func f(): i32 {
+    var range = 10
+    return range + 1
+}
+"""
+    var fid = db.vfs.setFileText(db.rt, "src/docs.cxy".s, String(src), Durability.Low)
+    var res = checkSourceInDb(db, fid, "src/docs.cxy".s)
+    ok!(res.errors == 1)
+    ok!(res.diagnostics.size() == 1)
+    ok!(res.diagnostics.[0].code.view() == "E0207".s)
+    ok!(res.diagnostics.[0].message.view().contains("`range` is a keyword and cannot be a name".s))
+
+    var jsonOut = String("")
+    writeAiCheckJson(&jsonOut, &res)
+    ok!(jsonOut.view().contains("\"v\":1".s))
+    ok!(jsonOut.view().contains("\"ok\":false".s))
+    ok!(jsonOut.view().contains("\"code\":\"E0207\"".s))
+}
+
+test "cxy ai check cuts poisoned-variable cascades inside a function body" {
+    var db = CompilerDb()
+    var src = """module cascade_demo
+
+func f(): i32 {
+    var x = unknownFn()
+    var y = x + 1
+    return y
+}
+
+func g(): void {
+    var z = anotherUnknown()
+}
+"""
+    var fid = db.vfs.setFileText(db.rt, "cascade.cxy".s, String(src), Durability.Low)
+    var res = checkSourceInDb(db, fid, "cascade.cxy".s)
+    // Both functions' independent root errors are reported; cascades inside `f` are cut
+    ok!(res.errors == 2)
+    ok!(res.diagnostics.[0].code.view() == "E0401".s)
+    ok!(res.diagnostics.[0].line == 4)
+    ok!(res.diagnostics.[1].code.view() == "E0401".s)
+    ok!(res.diagnostics.[1].line == 10)
+}
+
+test "cxy ai check reports 0 errors on clean file" {
+    var db = CompilerDb()
+    var src = """module clean
+
+func add(a: i32, b: i32): i32 {
+    return a + b
+}
+"""
+    var fid = db.vfs.setFileText(db.rt, "clean.cxy".s, String(src), Durability.Low)
+    var res = checkSourceInDb(db, fid, "clean.cxy".s)
+    ok!(res.errors == 0)
+    ok!(res.diagnostics.empty())
+    var out = String("")
+    writeAiCheckText(&out, &res, 60)
+    ok!(out.view() == "0 errors.\n".s)
+}
