@@ -1,0 +1,112 @@
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__APPLE__)
+#define CXY_RT_LIB_NAME "libcxy-rt.dylib"
+#else
+#define CXY_RT_LIB_NAME "libcxy-rt.so"
+#endif
+
+static void *cxy_rt_fallback_handle = NULL;
+
+static void cxy_ensure_shared_rt(const char *pluginPath) {
+    /* If the host executable already linked libcxy-rt or libcxy-rt-trace,
+     * its symbols are already in the process global namespace. */
+    if (dlsym(RTLD_DEFAULT, "__cxy_rt_version") != NULL)
+        return;
+    if (cxy_rt_fallback_handle != NULL)
+        return;
+
+    char buf[1024];
+    /* 1. Try <pluginDir>/../libcxy-rt.{dylib,so} and <pluginDir>/libcxy-rt.{dylib,so} */
+    if (pluginPath != NULL) {
+        const char *slash = strrchr(pluginPath, '/');
+        if (slash != NULL) {
+            size_t dirLen = (size_t)(slash - pluginPath);
+            if (dirLen > 0 && dirLen + 64 < sizeof(buf)) {
+                snprintf(buf, sizeof(buf), "%.*s/../%s", (int)dirLen, pluginPath, CXY_RT_LIB_NAME);
+                cxy_rt_fallback_handle = dlopen(buf, RTLD_NOW | RTLD_GLOBAL);
+                if (cxy_rt_fallback_handle != NULL)
+                    return;
+                snprintf(buf, sizeof(buf), "%.*s/%s", (int)dirLen, pluginPath, CXY_RT_LIB_NAME);
+                cxy_rt_fallback_handle = dlopen(buf, RTLD_NOW | RTLD_GLOBAL);
+                if (cxy_rt_fallback_handle != NULL)
+                    return;
+            }
+        }
+    }
+
+    /* 2. $CXY_RT_LIB_DIR */
+    const char *envDir = getenv("CXY_RT_LIB_DIR");
+    if (envDir != NULL && envDir[0] != '\0') {
+        snprintf(buf, sizeof(buf), "%s/%s", envDir, CXY_RT_LIB_NAME);
+        cxy_rt_fallback_handle = dlopen(buf, RTLD_NOW | RTLD_GLOBAL);
+        if (cxy_rt_fallback_handle != NULL)
+            return;
+    }
+
+    /* 3. .cxy/build */
+    snprintf(buf, sizeof(buf), ".cxy/build/%s", CXY_RT_LIB_NAME);
+    cxy_rt_fallback_handle = dlopen(buf, RTLD_NOW | RTLD_GLOBAL);
+    if (cxy_rt_fallback_handle != NULL)
+        return;
+
+    /* 4. $CXY_ROOT/lib */
+    const char *rootDir = getenv("CXY_ROOT");
+    if (rootDir != NULL && rootDir[0] != '\0') {
+        snprintf(buf, sizeof(buf), "%s/lib/%s", rootDir, CXY_RT_LIB_NAME);
+        cxy_rt_fallback_handle = dlopen(buf, RTLD_NOW | RTLD_GLOBAL);
+        if (cxy_rt_fallback_handle != NULL)
+            return;
+    }
+
+    /* 5. $HOME/.cxy/lib */
+    const char *homeDir = getenv("HOME");
+    if (homeDir != NULL && homeDir[0] != '\0') {
+        snprintf(buf, sizeof(buf), "%s/.cxy/lib/%s", homeDir, CXY_RT_LIB_NAME);
+        cxy_rt_fallback_handle = dlopen(buf, RTLD_NOW | RTLD_GLOBAL);
+        if (cxy_rt_fallback_handle != NULL)
+            return;
+    }
+
+    /* 6. Default dynamic loader search path */
+    cxy_rt_fallback_handle = dlopen(CXY_RT_LIB_NAME, RTLD_NOW | RTLD_GLOBAL);
+}
+
+void *cxy_dl_open(const char *path) {
+    cxy_ensure_shared_rt(path);
+    return dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+}
+
+void *cxy_dl_sym(void *handle, const char *symbol) {
+    return dlsym(handle, symbol);
+}
+
+int cxy_dl_close(void *handle) {
+    return handle ? dlclose(handle) : 0;
+}
+
+const char *cxy_dl_error(void) {
+    const char *err = dlerror();
+    return err ? err : "";
+}
+
+uint32_t cxy_dl_call_version(void *fn) {
+    typedef uint32_t (*version_fn)(void);
+    return ((version_fn)fn)();
+}
+
+bool cxy_dl_call_init(void *fn, const void *host) {
+    typedef bool (*init_fn)(const void *);
+    return ((init_fn)fn)(host);
+}
+
+bool cxy_dl_call_action(void *fn, const void *ctx, void *userData) {
+    typedef bool (*action_fn)(const void *, void *);
+    return ((action_fn)fn)(ctx, userData);
+}

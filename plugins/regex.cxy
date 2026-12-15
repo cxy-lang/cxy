@@ -1,0 +1,229 @@
+// Built-in `regex` compiler plugin (parse phase).
+// Compiles `/pattern/flags` string literals at compile time and constructs the
+// `Regex.fromCompiled(...)` AST directly via `AstBuilder` (zero re-lexing/re-parsing).
+
+import { Options } from "stdlib/regex.cxy"
+import "stdlib/native/regex/compiler.h" as rc
+import {
+    Name,
+    CXY_PLUGIN_API_VERSION,
+    CXY_PLUGIN_SYNTAX_HASH,
+    CxyPluginSpan,
+    CxyPluginHost,
+    CxyPluginActionCtx,
+    PluginHost,
+    PluginCtx,
+    AstBuilder
+} from "@cxy-core"
+
+var S_Regex: Name = 0
+var S_fromCompiled: Name = 0
+
+struct ParsedRegex {
+    ok: bool = false
+    pattern: String = String("")
+    opts: u32 = 0
+}
+
+func parseDelimitedPattern(ctx: &PluginCtx, argSpan: CxyPluginSpan, raw: strview): ParsedRegex {
+    if raw.empty() || raw.[0] != '/' {
+        return ParsedRegex{ok: true, pattern: String(raw), opts: <u32>Options.None}
+    }
+
+    var pat = String()
+    var i = 1.u64
+    var closed = false
+    while i < raw.size() {
+        var c = raw.[i]
+        if c == '\\' && i + 1 < raw.size() {
+            if raw.[i + 1] == '/' {
+                pat << '/'
+            } else {
+                pat << '\\' << raw.[i + 1]
+            }
+            i += 2
+            continue
+        }
+        if c == '/' {
+            closed = true
+            i += 1
+            break
+        }
+        pat << c
+        i += 1
+    }
+
+    if !closed {
+        ctx.errorAt(argSpan, "unterminated regex literal: expected closing '/' (escape literal '/' as '\\/')".s)
+        return ParsedRegex{ok: false}
+    }
+
+    var opts = 0.u32
+    while i < raw.size() {
+        var f = raw.[i]
+        var bit = 0.u32
+        if f == 'i' { bit = <u32>Options.CaseInsensitive }
+        else if f == 'm' { bit = <u32>Options.Multiline }
+        else if f == 's' { bit = <u32>Options.DotAll }
+        else if f == 'g' { bit = <u32>Options.Global }
+        else if f == 'U' { bit = <u32>Options.Ungreedy }
+        else {
+            var msg = f"invalid regex flag '{f}' after closing '/' (valid flags: i, m, s, g, U)"
+            ctx.errorAt(argSpan, msg.view())
+            return ParsedRegex{ok: false}
+        }
+        if (opts & bit) != 0 {
+            var msg = f"duplicate regex flag '{f}'"
+            ctx.errorAt(argSpan, msg.view())
+            return ParsedRegex{ok: false}
+        }
+        opts |= bit
+        i += 1
+    }
+
+    return ParsedRegex{ok: true, pattern: &&pat, opts: opts}
+}
+
+func compileAction(rawCtx: ^const CxyPluginActionCtx, userData: ^void): bool {
+    var ctx = PluginCtx.of(rawCtx)
+    var argOpt = ctx.arg(0)
+    if !argOpt || !(*argOpt).isString() {
+        var sp = argOpt ? (*argOpt).span() : ctx.callSiteSpan()
+        ctx.errorAt(sp, "regex::compile expects a compile-time string literal pattern (e.g. \"/pattern/flags\")".s)
+        return false
+    }
+    if ctx.argCount() > 1 {
+        var extraOpt = ctx.arg(1)
+        var sp = extraOpt ? (*extraOpt).span() : ctx.callSiteSpan()
+        ctx.errorAt(sp, "regex::compile takes a single string literal; specify flags with \"/pattern/flags\" syntax".s)
+        return false
+    }
+
+    var arg0 = *argOpt
+    var parsed = parseDelimitedPattern(&ctx, arg0.span(), arg0.strVal())
+    if !parsed.ok {
+        return false
+    }
+
+    var patView = parsed.pattern.view()
+    var res = rc.regexCompile(patView.data() !: ^const char, patView.size(), parsed.opts)
+    if !res.ok {
+        var em = res.errorMsg != null ? strview(res.errorMsg !: string) : "invalid regex".s
+        var msg = f"regex::compile syntax error at offset {res.errorOffset}: {em}"
+        ctx.errorAt(arg0.span(), msg.view())
+        rc.regexFreeResult(ptrof res)
+        return false
+    }
+
+    // Build `Regex.fromCompiled(...)` AST directly (zero re-lexing, zero re-parsing)
+    var b = ctx.newBuilder()
+    b.startSourceFile()
+    b.startCall()
+    b.path2("Regex".s, "fromCompiled".s, S_Regex, S_fromCompiled)
+    b.startArgList()
+
+    // arg 0: pattern
+    b.stringLit(patView)
+    b.comma()
+    // arg 1: options
+    b.u32Lit(parsed.opts)
+    b.comma()
+
+    // arg 2: instSlice [(op, flags, arg0, arg1), ...]
+    b.startArrayExpr()
+    var ii = 0.u64
+    while ii < res.instCount {
+        if ii > 0 { b.comma() }
+        var inst = res.insts.[<i32>ii]
+        b.startTupleExpr()
+        b.u8Lit(inst.op)
+        b.comma()
+        b.u8Lit(inst.flags)
+        b.comma()
+        b.i32Lit(inst.arg0)
+        b.comma()
+        b.i32Lit(inst.arg1)
+        b.finishTupleExpr()
+        ii += 1
+    }
+    b.finishArrayExpr()
+    b.comma()
+
+    // arg 3: classSlice [(b0, b1, b2, b3), ...]
+    b.startArrayExpr()
+    if res.classCount == 0 {
+        b.startTupleExpr()
+        b.u64Lit(0.u64)
+        b.comma()
+        b.u64Lit(0.u64)
+        b.comma()
+        b.u64Lit(0.u64)
+        b.comma()
+        b.u64Lit(0.u64)
+        b.finishTupleExpr()
+    } else {
+        var ci = 0.u64
+        while ci < res.classCount {
+            if ci > 0 { b.comma() }
+            var cc = res.classes.[<i32>ci]
+            b.startTupleExpr()
+            b.u64Lit(cc.bits.[0])
+            b.comma()
+            b.u64Lit(cc.bits.[1])
+            b.comma()
+            b.u64Lit(cc.bits.[2])
+            b.comma()
+            b.u64Lit(cc.bits.[3])
+            b.finishTupleExpr()
+            ci += 1
+        }
+    }
+    b.finishArrayExpr()
+    b.comma()
+
+    // arg 4 & 5: classCount, groupCount
+    b.u64Lit(res.classCount)
+    b.comma()
+    b.u64Lit(res.groupCount)
+    b.comma()
+
+    // arg 6: groupNameSlice ["", ...]
+    b.startArrayExpr()
+    var gi = 0.u64
+    while gi <= res.groupCount {
+        if gi > 0 { b.comma() }
+        var nm = "".s
+        if res.groupNames != null {
+            var p = res.groupNames.[<i32>gi]
+            if p != null { nm = strview(p !: string) }
+        }
+        b.stringLit(nm)
+        gi += 1
+    }
+    b.finishArrayExpr()
+    b.comma()
+
+    // arg 7: prefixByte
+    b.i16Lit(res.prefixByte)
+
+    b.finishArgList()
+    b.finishNode() // CallExpr
+    b.finishNode() // SourceFile
+
+    rc.regexFreeResult(ptrof res)
+    return ctx.emitExprTree(&b)
+}
+
+@[used, linkage("External")]
+pub func cxy_plugin_api_version(): u32 => CXY_PLUGIN_API_VERSION
+
+@[used, linkage("External")]
+pub func cxy_plugin_syntax_hash(): u32 => CXY_PLUGIN_SYNTAX_HASH
+
+@[used, linkage("External")]
+pub func cxy_plugin_init(rawHost: ^const CxyPluginHost): bool {
+    var host = PluginHost.of(rawHost)
+    S_Regex = host.intern("Regex".s)
+    S_fromCompiled = host.intern("fromCompiled".s)
+    return host.registerParse("compile".s, compileAction)
+}

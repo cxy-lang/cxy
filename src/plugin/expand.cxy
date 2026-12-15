@@ -1,0 +1,325 @@
+module plugin_expand
+
+// Parse-phase plugin expansion (`regex::compile(...)`, `cxyml::render(...)`, etc.).
+//
+// Fast path: files with no `import plugin` declarations return immediately with
+// zero allocation or extra pass. Files with parse-phase plugin calls invoke the
+// loaded plugin (memoized in `PluginManager`), validate the emitted Cxy AST, and
+// splice the expanded source text cleanly before re-parsing into an immutable CST.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { TextRange, textRange, LineIndex } from "@cxy-core/src/base/text.cxy"
+import { Diagnostics, Severity } from "@cxy-core/src/base/diagnostics.cxy"
+import { Interner } from "@cxy-core/src/base/interner.cxy"
+import { unquoteString, parseCxyInt } from "@cxy-core/src/base/strings.cxy"
+import { SyntaxKind } from "@cxy-core/src/syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT, TreeSplice, spliceSyntaxTree } from "@cxy-core/src/syntax/tree.cxy"
+import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
+import {
+    SourceFile, ImportDecl, PluginActionExpr, MacroCallExpr, ExprMember,
+    ArgList, Expr, Literal, PathExpr, TupleExpr, SyntaxNode,
+    AttributeList
+} from "@cxy-core/src/syntax/ast.cxy"
+import {
+    CXY_PLUGIN_PHASE_PARSE,
+    CXY_PLUGIN_EMIT_EXPR,
+    CXY_PLUGIN_EMIT_STMT,
+    CXY_PLUGIN_EMIT_MEMBERS,
+    CXY_PLUGIN_EMIT_ITEMS,
+    CXY_PLUGIN_DIAG_ERROR,
+    CXY_PLUGIN_DIAG_WARNING,
+    CXY_PLUGIN_DIAG_NOTE,
+    CXY_PLUGIN_ARG_RAW,
+    CXY_PLUGIN_ARG_STRING,
+    CXY_PLUGIN_ARG_INT,
+    CXY_PLUGIN_ARG_FLOAT,
+    CXY_PLUGIN_ARG_BOOL,
+    CXY_PLUGIN_ARG_IDENT,
+    CXY_PLUGIN_ARG_PATH,
+    CXY_PLUGIN_ARG_TUPLE
+} from "@cxy-core"
+import {
+    PluginManager,
+    LoadedPlugin,
+    PluginArgSpec,
+    PluginDiagEntry,
+    ReflectedAttr
+} from "./host.cxy"
+
+// Extract `@name` / `@name(args...)` attributes from an AST AttributeList.
+pub func extractAttrsFromAst(attrsOpt: AttributeList?, names: Interner = null): Vector[ReflectedAttr] {
+    var out = Vector[ReflectedAttr]()
+    if !attrsOpt { return &&out }
+    for (const a, _: (*attrsOpt).attributes()) {
+        if !a.name() { continue }
+        var nTxt = (*a.name()).text()
+        var nm = String(nTxt)
+        var nmId = names != null ? names.intern(nTxt) : 0.u32
+        var argsTxt = String("")
+        if a.args() {
+            argsTxt = String((*a.args()).text().trim())
+        }
+        out.push(ReflectedAttr{nameId: nmId, name: &&nm, args: &&argsTxt})
+    }
+    return &&out
+}
+
+// Extract the `ArgList` from an `ExprMember` wrapping a plugin `MacroCallExpr` or `PluginActionExpr`.
+pub func extractHookArgList(tree: SyntaxTree, exprMemberAstIdx: u32): ArgList? {
+    var emOpt = ExprMember.cast(tree, exprMemberAstIdx)
+    if !emOpt || !(*emOpt).expr() { return null }
+    var ex = *(*emOpt).expr()
+    if ex.kind() == SyntaxKind.MacroCallExpr {
+        return (*ex.to[MacroCallExpr]()).args()
+    } else if ex.kind() == SyntaxKind.PluginActionExpr {
+        return (*ex.to[PluginActionExpr]()).args()
+    }
+    return null
+}
+
+pub struct PluginAliasEntry {
+    alias: String = String("")
+    spec: String = String("")
+    span: TextRange = textRange(0, 0)
+}
+
+// Collect all `import plugin "<spec>" as <alias>` declarations in `tree`.
+pub func collectPluginImports(tree: SyntaxTree): Vector[PluginAliasEntry] {
+    var out = Vector[PluginAliasEntry]()
+    var root = SourceFile.cast(tree, tree.root())
+    if !root { return &&out }
+    for (const item, _: (*root).items()) {
+        var node = item.syntax()
+        if node.kind() != SyntaxKind.ImportDecl { continue }
+        var impOpt = ImportDecl.cast(tree, node.rawIndex())
+        if !impOpt || !(*impOpt).isPlugin() { continue }
+        var pathTok = (*impOpt).path()
+        var aliasTok = (*impOpt).alias()
+        if !pathTok || !aliasTok { continue }
+        var spec = unquoteString((*pathTok).text())
+        var alias = String((*aliasTok).text())
+        out.push(PluginAliasEntry{
+            alias: &&alias,
+            spec: &&spec,
+            span: (*impOpt).span()
+        })
+    }
+    return &&out
+}
+
+// Convert an `ArgList` AST node into flat `PluginArgSpec` entries.
+pub func buildPluginArgSpecs(
+    tree: SyntaxTree,
+    argsOpt: ArgList?,
+    filePath: strview,
+    lineIdx: &const LineIndex
+): Vector[PluginArgSpec] {
+    var out = Vector[PluginArgSpec]()
+    if !argsOpt { return &&out }
+    for (const expr, _: (*argsOpt).args()) {
+        var sp = expr.span()
+        var lc = lineIdx.lineCol(sp.start)
+        var raw = expr.text().trim()
+        var spec = PluginArgSpec{
+            kind: CXY_PLUGIN_ARG_RAW,
+            rawText: String(raw),
+            filePath: String(filePath),
+            line: lc.line,
+            col: lc.col,
+            offset: sp.start,
+            len: sp.end - sp.start
+        }
+        var k = expr.kind()
+        if k == SyntaxKind.Literal {
+            var litOpt = Literal.cast(tree, expr.rawIndex())
+            if litOpt {
+                var tok = (*litOpt).token()
+                if tok {
+                    var tk = (*tok).kind()
+                    if tk == SyntaxKind.StringLiteral {
+                        spec.kind = CXY_PLUGIN_ARG_STRING
+                        spec.strVal = unquoteString(raw)
+                    } else if tk == SyntaxKind.IntLiteral {
+                        spec.kind = CXY_PLUGIN_ARG_INT
+                        spec.intVal = parseCxyInt(raw)
+                    } else if tk == SyntaxKind.FloatLiteral {
+                        spec.kind = CXY_PLUGIN_ARG_FLOAT
+                    } else if tk == SyntaxKind.KwTrue || tk == SyntaxKind.KwFalse {
+                        spec.kind = CXY_PLUGIN_ARG_BOOL
+                        spec.boolVal = tk == SyntaxKind.KwTrue
+                    }
+                }
+            }
+        } else if k == SyntaxKind.PathExpr {
+            var peOpt = PathExpr.cast(tree, expr.rawIndex())
+            if peOpt {
+                var segCount = 0.u32
+                for (const _, _: (*peOpt).segments()) { segCount += 1 }
+                spec.kind = segCount <= 1 ? CXY_PLUGIN_ARG_IDENT : CXY_PLUGIN_ARG_PATH
+            }
+        } else if k == SyntaxKind.TupleExpr {
+            spec.kind = CXY_PLUGIN_ARG_TUPLE
+        }
+        out.push(&&spec)
+    }
+    return &&out
+}
+
+struct TextSplice {
+    start: u32 = 0
+    end: u32 = 0
+    replacement: String = String("")
+}
+
+func emitPluginDiags(dst: Diagnostics, entries: &const Vector[PluginDiagEntry]): void {
+    for (const d, _: entries) {
+        if d.severity == CXY_PLUGIN_DIAG_ERROR {
+            dst.error(d.span, String(d.message.view()))
+        } else if d.severity == CXY_PLUGIN_DIAG_WARNING {
+            dst.warning(d.span, String(d.message.view()))
+        } else {
+            dst.note(d.span, String(d.message.view()))
+        }
+    }
+}
+
+// Expand all parse-phase `PluginActionExpr` calls in `rawTree`.
+// Returns `rawTree` untouched if the file declares no plugins or has no parse-phase expansions.
+pub func expandParsePlugins(
+    rawTree: SyntaxTree,
+    filePath: strview,
+    pm: PluginManager,
+    names: Interner
+): SyntaxTree {
+    var aliases = collectPluginImports(rawTree)
+    if aliases.empty() {
+        return rawTree
+    }
+
+    var aliasMap = HashMap[String, LoadedPlugin]()
+    var loadErrs = Vector[PluginDiagEntry]()
+    for (const entry, _: aliases) {
+        var err = String()
+        var loaded = pm.load(entry.spec.view(), &err)
+        if loaded == null {
+            loadErrs.push(PluginDiagEntry{
+                severity: CXY_PLUGIN_DIAG_ERROR,
+                span: entry.span,
+                message: &&err
+            })
+        } else {
+            aliasMap.insert(String(entry.alias.view()), loaded)
+        }
+    }
+
+    var src = rawTree.text()
+    var lineIdx = LineIndex(src)
+    var treeSplices = Vector[TreeSplice]()
+    var extraDiags = Vector[PluginDiagEntry]()
+
+    // Linear scan over all tree elements in pre-order (fast, non-recursive).
+    var elemCount = rawTree.size()
+    var idx = 0.u32
+    while idx < elemCount {
+        if rawTree.kind(idx) != SyntaxKind.PluginActionExpr {
+            idx += 1
+            continue
+        }
+        var paIdx = idx
+        var paOpt = PluginActionExpr.cast(rawTree, paIdx)
+        idx += 1
+        if !paOpt { continue }
+        var pa = *paOpt
+        var baseOpt = pa.base()
+        var actOpt = pa.action()
+        if !baseOpt || !actOpt { continue }
+
+        var aliasStr = String((*baseOpt).text().trim())
+        var loadedOpt = aliasMap.get(aliasStr)
+        if !loadedOpt { continue }
+        var loaded = @copy *loadedOpt
+        var actName = (*actOpt).text()
+        var actInfo = loaded.findAction(actName)
+        if actInfo == null {
+            extraDiags.push(PluginDiagEntry{
+                severity: CXY_PLUGIN_DIAG_ERROR,
+                span: pa.span(),
+                message: f"plugin '{loaded.spec.view()}' has no action named '{actName}'"
+            })
+            continue
+        }
+        // Leave sema-phase actions untouched for semantic expansion
+        if (*actInfo).phase != CXY_PLUGIN_PHASE_PARSE {
+            continue
+        }
+
+        var args = buildPluginArgSpecs(rawTree, pa.args(), filePath, &lineIdx)
+        var callSpan = pa.span()
+        var lc = lineIdx.lineCol(callSpan.start)
+        var exp = pm.invokeAction(
+            loaded,
+            actName,
+            CXY_PLUGIN_PHASE_PARSE,
+            filePath,
+            lc.line,
+            lc.col,
+            callSpan,
+            &args,
+            names
+        )
+        for (const d, _: exp.diags) {
+            extraDiags.push(PluginDiagEntry{
+                severity: d.severity,
+                span: d.span,
+                message: String(d.message.view())
+            })
+        }
+        if !exp.ok || !exp.hasEmission || exp.tree == null || exp.tree.size() == 0 {
+            continue
+        }
+
+        // Direct zero-reparse CST splice!
+        var targetIdx = paIdx
+        var replTree = exp.tree
+        var replRoot = 0.u32
+        if replTree.kind(0) == SyntaxKind.SourceFile {
+            var ch = replTree.firstChild(0)
+            if ch != NO_ELEMENT { replRoot = ch }
+        }
+        if exp.emitKind == CXY_PLUGIN_EMIT_STMT {
+            var parentOpt = pa.parent()
+            if parentOpt && (*parentOpt).kind() == SyntaxKind.ExprStmt {
+                targetIdx = (*parentOpt).rawIndex()
+            }
+            // If plugin emitted raw statements via `emit` (not wrapped in BlockStmt), wrap in BlockStmt
+            if replTree.kind(replRoot) != SyntaxKind.BlockStmt {
+                var wrapped = String("{ ")
+                wrapped << exp.emittedCode.view() << " }"
+                var wTree = parseSource(&&wrapped, names)
+                var wCh = wTree.firstChild(0)
+                if wCh != NO_ELEMENT {
+                    replTree = wTree
+                    replRoot = wCh
+                }
+            }
+        }
+
+        treeSplices.push(TreeSplice{
+            targetIdx: targetIdx,
+            replTree: replTree,
+            replRoot: replRoot
+        })
+    }
+
+    if treeSplices.empty() {
+        emitPluginDiags(rawTree.diagnostics(), &loadErrs)
+        emitPluginDiags(rawTree.diagnostics(), &extraDiags)
+        return rawTree
+    }
+
+    var newTree = spliceSyntaxTree(rawTree, &treeSplices)
+    emitPluginDiags(newTree.diagnostics(), &loadErrs)
+    emitPluginDiags(newTree.diagnostics(), &extraDiags)
+    return newTree
+}

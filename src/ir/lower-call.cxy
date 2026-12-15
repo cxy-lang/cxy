@@ -11,7 +11,7 @@ import { SyntaxKind, demangleOpName } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree } from "@cxy-core/src/syntax/tree.cxy"
 import {
     SyntaxNode, Expr, TypeNode, BlockStmt, FuncDecl, ExceptionDecl, ParamList, PathExpr, MemberExpr, CallExpr, CatchExpr,
-    PrefixExpr, SpreadExpr, MacroCallExpr, ModulePathExpr
+    PrefixExpr, SpreadExpr, MacroCallExpr, ModulePathExpr, Literal, GenericArgList
 } from "@cxy-core/src/syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
 import { BindingKind, ModuleExports } from "../sema/scope.cxy"
@@ -45,6 +45,34 @@ func resolveCallFnTypeArgs(ctx: &LowerCtx, ce: CallExpr): Vector[TypeId] {
     var rawFnTArgs = ctx.curBody.callTypeArgsOf(ce.rawIndex()) ?? Vector[TypeId]()
     var out = Vector[TypeId]()
     for (const fa, _: rawFnTArgs) { out.push(ctx.substType(fa)) }
+    if out.empty() && ce.callee() {
+        var callee = *ce.callee()
+        var gArgsOpt: GenericArgList? = null
+        if callee.kind() == SyntaxKind.MemberExpr {
+            var me = *callee.to[MemberExpr]()
+            if me.member() {
+                var segs = (*me.member()).segments()
+                if !segs.empty() { gArgsOpt = segs.[<i32>(segs.size() - 1)].genericArgs() }
+            }
+        } else if callee.kind() == SyntaxKind.PathExpr {
+            var segs = (*callee.to[PathExpr]()).segments()
+            if !segs.empty() { gArgsOpt = segs.[<i32>(segs.size() - 1)].genericArgs() }
+        }
+        if gArgsOpt {
+            for (const ga, _: (*gArgsOpt).args()) {
+                var litOpt = decodeGenericArgLiteral(ga, ctx.db.types, ctx.db.names)
+                if litOpt {
+                    out.push(*litOpt)
+                } else if TypeNode.canCast(ga.kind()) {
+                    var gaTy = ctx.resolveAstTypeNodeCtHook(TypeNode.of(ga.rawTree(), ga.rawIndex()))
+                    if gaTy != NO_TYPE { out.push(gaTy) }
+                } else if Expr.canCast(ga.kind()) {
+                    var cv = evalCtExpr(ctx, *Expr.castNode(&ga))
+                    if cv.kind == ComptimeKind.Type && cv.typeVal != NO_TYPE { out.push(cv.typeVal) }
+                }
+            }
+        }
+    }
     return &&out
 }
 
@@ -261,6 +289,10 @@ pub func lowerDefaultParamValue(ctx: &LowerCtx, fnDef: DefId, paramIdx: u64, exp
 func normalizeVariadicArgType(ctx: &LowerCtx, aTy: TypeId): TypeId {
     if !ctx.isValidCxyType(aTy) { return ctx.db.types.tI32 }
     var d = ctx.db.types.get(aTy)
+    if d.kind == TypeKind.Result {
+        aTy = d.inner
+        d = ctx.db.types.get(aTy)
+    }
     if d.kind == TypeKind.Primitive {
         if d.prim == PrimKind.UntypedInt { return ctx.db.types.tI32 }
         if d.prim == PrimKind.UntypedFloat { return ctx.db.types.tF64 }
@@ -635,6 +667,17 @@ func firstArgCxyType(ctx: &LowerCtx, ce: CallExpr): TypeId {
                 return NO_TYPE
             }
             var ty = ctx.exprType(a0.rawIndex())
+            if !ctx.isValidCxyType(ty) && a0.kind() == SyntaxKind.Literal {
+                var litOpt = a0.to[Literal]()
+                if litOpt && (*litOpt).token() {
+                    var tk = (*(*litOpt).token()).kind()
+                    if tk == SyntaxKind.StringLiteral { return ctx.db.types.tString }
+                    if tk == SyntaxKind.IntLiteral { return ctx.db.types.tI32 }
+                    if tk == SyntaxKind.FloatLiteral { return ctx.db.types.tF64 }
+                    if tk == SyntaxKind.KwTrue || tk == SyntaxKind.KwFalse { return ctx.db.types.tBool }
+                    if tk == SyntaxKind.CharLiteral { return ctx.db.types.tChar }
+                }
+            }
             if !ctx.isValidCxyType(ty) && a0.kind() == SyntaxKind.SubstituteExpr {
                 var cv = evalCtExpr(ctx, a0)
                 switch (cv.kind) {
@@ -784,9 +827,30 @@ func resolveFallbackMethodCallee(
         var me = *callee.to[MemberExpr]()
         if me.base() && me.member() {
             dynRecvTy = ctx.exprType((*me.base()).rawIndex())
+            if !ctx.isValidCxyType(dynRecvTy) && (*me.base()).kind() == SyntaxKind.PathExpr {
+                var bSegs = (*(*me.base()).to[PathExpr]()).segments()
+                if bSegs.size() == 1 && bSegs.[0].name() {
+                    var loc = ctx.lookupLocal(ctx.db.names.intern((*bSegs.[0].name()).text()))
+                    if loc { dynRecvTy = (*loc).1 }
+                }
+            }
             var mSegs = (*me.member()).segments()
             if !mSegs.empty() && mSegs.[<i32>(mSegs.size() - 1)].name() {
                 dynMethodName = (*mSegs.[<i32>(mSegs.size() - 1)].name()).text()
+            }
+        } else if me.base() && me.substitute() {
+            dynRecvTy = ctx.exprType((*me.base()).rawIndex())
+            if !ctx.isValidCxyType(dynRecvTy) && (*me.base()).kind() == SyntaxKind.PathExpr {
+                var bSegs = (*(*me.base()).to[PathExpr]()).segments()
+                if bSegs.size() == 1 && bSegs.[0].name() {
+                    var loc = ctx.lookupLocal(ctx.db.names.intern((*bSegs.[0].name()).text()))
+                    if loc { dynRecvTy = (*loc).1 }
+                }
+            }
+            var sub = *me.substitute()
+            var cv = evalCtExpr(ctx, Expr.of(sub.rawTree(), sub.rawIndex()))
+            if (cv.kind == ComptimeKind.Str || cv.kind == ComptimeKind.Ident) && cv.strVal != 0 {
+                dynMethodName = ctx.db.names.lookup(cv.strVal)
             }
         }
     } else if callee.kind() == SyntaxKind.PathExpr {
@@ -815,6 +879,10 @@ func resolveFallbackMethodCallee(
         return (NO_DEF, ty, irTy)
     }
     var rd = ctx.db.types.get(ctx.db.types.stripRef(dynRecvTy))
+    if rd.kind == TypeKind.Optional {
+        var oInner = ctx.db.types.stripRef(rd.inner)
+        rd = ctx.db.types.get(oInner)
+    }
     if rd.kind == TypeKind.Pointer {
         var rInner = rd.inner
         rd = ctx.db.types.get(rInner)
@@ -840,6 +908,9 @@ func resolveFallbackMethodCallee(
         if unm { mDef = matchMethodByArg0(ctx, rd.defId, ctx.db.names.intern(*unm), a0Ty, false, true, effCnt) }
     }
     if mDef == NO_DEF {
+        mDef = ctx.db.findPluginMethod(rd.defId, &rd.elems, ctx.db.names.intern(dynMethodName))
+    }
+    if mDef == NO_DEF {
         return (NO_DEF, ty, irTy)
     }
 
@@ -855,6 +926,10 @@ func resolveFallbackMethodCallee(
                 }
             }
             rTy = ctx.db.types.substitute(rTy, rd.defId, &rd.elems)
+            var fnTArgsFb = resolveCallFnTypeArgs(ctx, ce)
+            if !fnTArgsFb.empty() {
+                rTy = ctx.db.types.substitute(rTy, mDef, &fnTArgsFb)
+            }
             if (*mfs).isThrows { rTy = ctx.db.types.result(rTy) }
             ty = rTy
             irTy = ctx.lowerTypeHook(ty)
@@ -1747,7 +1822,7 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
                                 if zDef != NO_DEF { calleeRes = zDef }
                             } else {
                                 var a0Ty = firstArgCxyType(ctx, ce)
-                                var mDef = matchMethodByArg0(ctx, (*cSc).defId, initNm, a0Ty, false, true)
+                                var mDef = matchMethodByArg0(ctx, (*cSc).defId, initNm, a0Ty, false, true, <i32>argCount)
                                 if mDef != NO_DEF { calleeRes = mDef }
                             }
                             if !calleeRes { calleeRes = (*cSc).defId }

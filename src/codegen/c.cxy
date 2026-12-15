@@ -23,7 +23,8 @@ import {
     IR_FUNC_ATTR_MODULE_INIT, IR_FUNC_ATTR_MODULE_FINI, IR_FUNC_ATTR_THREAD_FINI, IR_FUNC_ATTR_CALLSITE
 } from "../ir/ir.cxy"
 import {
-    embeddedPrologueSource, embeddedMmSource, embeddedMmTraceSource, embeddedEpilogueSource
+    embeddedPrologueSource, embeddedMmSource, embeddedMmTraceSource,
+    embeddedEpilogueSource, embeddedSharedRtHeaderSource
 } from "../runtime/embedded.cxy"
 
 func makePrologueExterns(): HashSet[strview] {
@@ -231,6 +232,9 @@ pub struct CCompileOptions {
     optFlag: String = String("-O2")
     debug: bool = false
     noPie: bool = false
+    shared: bool = false
+    sharedRt: bool = false
+    sharedRtDir: String = String("")
     withoutMm: bool = false
     memoryTrace: bool = false
     cflags: Vector[String] = Vector[String]()
@@ -267,6 +271,8 @@ pub class CEmitter {
     _withoutMm: bool = false;
     _memoryTrace: bool = false;
     _debug: bool = false;
+    _sharedRt: bool = false;
+    _pluginMode: bool = false;
     _lastLineFile: Name = 0;
     _modReservedNames = HashSet[Name]();
     _unshadowedVars = HashSet[IrVarId]();
@@ -299,7 +305,9 @@ pub class CEmitter {
         runtimeDir: strview = "".s,
         withoutMm: bool = false,
         memoryTrace: bool = false,
-        debug: bool = false
+        debug: bool = false,
+        sharedRt: bool = false,
+        pluginMode: bool = false
     ) {
         _mod = mod
         _types = mod.types
@@ -308,6 +316,8 @@ pub class CEmitter {
         _withoutMm = withoutMm
         _memoryTrace = memoryTrace
         _debug = debug || memoryTrace
+        _sharedRt = sharedRt || pluginMode
+        _pluginMode = pluginMode
     }
 
     func emit(os: &OutputStream): void {
@@ -446,11 +456,21 @@ pub class CEmitter {
             os << "#endif\n"
             os << "#define inline inline __CXY_ARTIFICIAL\n"
         }
-        os << proView << "\n"
-        if !_withoutMm {
-            os << mmView << "\n"
-            if _memoryTrace {
-                os << mmTraceView << "\n"
+        if _sharedRt && !_withoutMm {
+            var finiPos = proView.find("#define __CXY_MAX_THREAD_FINIS".s)
+            if finiPos {
+                os << proView.substr(0, <i64>(*finiPos)) << "\n"
+            } else {
+                os << proView << "\n"
+            }
+            os << embeddedSharedRtHeaderSource() << "\n"
+        } else {
+            os << proView << "\n"
+            if !_withoutMm {
+                os << mmView << "\n"
+                if _memoryTrace {
+                    os << mmTraceView << "\n"
+                }
             }
         }
         os << "typedef struct __cxy_rtti_hdr { uint64_t __tid; const void *__base; } __cxy_rtti_hdr;\n"
@@ -1011,6 +1031,10 @@ pub class CEmitter {
                 os << (first ? "__attribute__((weak" : ", weak")
                 first = false
             }
+            if isExternal || isWeak {
+                os << (first ? "__attribute__((visibility(\"default\")" : ", visibility(\"default\")")
+                first = false
+            }
             if hasSec {
                 os << (first ? "__attribute__((section(\"" : ", section(\"")
                 os << _names.lookup(fn.section) << "\")"
@@ -1130,6 +1154,7 @@ pub class CEmitter {
             if !g.isExtern && g.isUsed { os << "__attribute__((used)) " }
             if !g.isExtern && g.isUnused { os << "__attribute__((unused)) " }
             if !g.isExtern && gLink == "Weak".s { os << "__attribute__((weak)) " }
+            if !g.isExtern && isExtG { os << "__attribute__((visibility(\"default\"))) " }
             if !g.isExtern && g.section != 0 {
                 os << "__attribute__((section(\"" << _names.lookup(g.section) << "\"))) "
             }
@@ -1408,7 +1433,8 @@ pub class CEmitter {
         emitCType(os, elemIr)
         os << "), .align = _Alignof("
         emitCType(os, elemIr)
-        os << "), .index = " << idx << "U, .dropFields = "
+        var tiIndex = (_memoryTrace && !_pluginMode) ? idx : 0xFFFFFFFF.u32
+        os << "), .index = " << tiIndex << "U, .dropFields = "
         if st.dtorFunc != NO_IR_ID && <u64>st.dtorFunc < _mod.funcs.size() {
             os << "(sptr_dctor)" << _names.lookup(_mod.funcs.[<i32>st.dtorFunc].name)
         } else {
@@ -1434,7 +1460,8 @@ pub class CEmitter {
         emitEscapedStr(os, fStr)
         os << ", .line = " << line << "U, .column = " << col << "U, .function = "
         emitEscapedStr(os, fnStr)
-        os << ", .index = " << idx << "U };\n"
+        var siteIndex = (_memoryTrace && !_pluginMode) ? idx : 0xFFFFFFFF.u32
+        os << ", .index = " << siteIndex << "U };\n"
         return idx
     }
 
@@ -1503,6 +1530,8 @@ pub class CEmitter {
 
     @private
     func emitTraceTables(os: &OutputStream): void {
+        if _pluginMode { return }
+        var tblVis = _sharedRt ? "__attribute__((used, visibility(\"default\"))) ".s : "".s
         var rootGlobals = Vector[IrGlobalId]()
         var gi = 0.u64
         while gi < _mod.globals.size() {
@@ -1522,7 +1551,7 @@ pub class CEmitter {
             }
             gi += 1
         }
-        os << "\nconst __RootInfo __cxy_roots[] = { "
+        os << "\n" << tblVis << "const __RootInfo __cxy_roots[] = { "
         var ri = 0.u64
         while ri < rootGlobals.size() {
             var g = &_mod.globals.[<i32>rootGlobals.[<i32>ri]]
@@ -1533,23 +1562,23 @@ pub class CEmitter {
             ri += 1
         }
         os << "{ nullptr, nullptr, 0, nullptr } };\n"
-        os << "const uint32_t __cxy_root_count = " << rootGlobals.size() << "U;\n"
+        os << tblVis << "const uint32_t __cxy_root_count = " << rootGlobals.size() << "U;\n"
 
-        os << "const __Site *const __cxy_sites[] = { "
+        os << tblVis << "const __Site *const __cxy_sites[] = { "
         var si = 0.u64
         while si < _sites.size() {
             os << "&__site_" << si << ", "
             si += 1
         }
         os << "nullptr };\n"
-        os << "const uint32_t __cxy_site_count = " << _sites.size() << "U;\n"
+        os << tblVis << "const uint32_t __cxy_site_count = " << _sites.size() << "U;\n"
 
-        os << "const __TypeInfo *const __cxy_types[] = { "
+        os << tblVis << "const __TypeInfo *const __cxy_types[] = { "
         for (const tid, _: _typeInfoTypes) {
             os << "&__ti_" << _names.lookup(_types.get(tid).name) << ", "
         }
         os << "nullptr };\n"
-        os << "const uint32_t __cxy_type_count = " << _typeInfoTypes.size() << "U;\n"
+        os << tblVis << "const uint32_t __cxy_type_count = " << _typeInfoTypes.size() << "U;\n"
     }
 
     // ---- Debug metadata (#line directives and __cxy_symtab)
@@ -2186,6 +2215,16 @@ pub class CEmitter {
                 os << "]"
             }
             case IrExprTag.Cast => {
+                var dstD = _types.get(e.typeId)
+                if dstD.tag == IrTypeTag.Bool && e.lhs != NO_IR_ID {
+                    var srcD = _types.get(exprs.[<i32>e.lhs].typeId)
+                    if srcD.category == IrTypeCategory.Optional {
+                        os << "(("
+                        emitExpr(os, exprs, vars, e.lhs)
+                        os << ").tag != 0)"
+                        return
+                    }
+                }
                 os << "(("
                 emitCType(os, e.typeId)
                 os << ")("
@@ -2467,6 +2506,10 @@ pub func compileCFileToBinary(
         cCmd.push(String("-c"))
         cCmd.push(String(optArg))
         if cOpts.debug { cCmd.push(String("-g")) }
+        if cOpts.shared {
+            cCmd.push(String("-fPIC"))
+            cCmd.push(String("-fvisibility=hidden"))
+        }
         cCmd.push(String("-w"))
         #if (defined MACOS) {
             cCmd.push(String("-D_DARWIN_C_SOURCE"))
@@ -2496,7 +2539,16 @@ pub func compileCFileToBinary(
     owned.push(String(cc))
     owned.push(String(optArg))
     if cOpts.debug { owned.push(String("-g")) }
-    if cOpts.noPie { owned.push(String("-fno-pie")) }
+    if cOpts.shared {
+        owned.push(String("-shared"))
+        owned.push(String("-fPIC"))
+        owned.push(String("-fvisibility=hidden"))
+        #if (defined MACOS) {
+            owned.push(String("-Wl,-undefined,dynamic_lookup"))
+        }
+    } else if cOpts.noPie {
+        owned.push(String("-fno-pie"))
+    }
     owned.push(String("-w"))
     owned.push(String("-I."))
     for (const hd, _: cOpts.cHeaderDirs) { owned.push(f"-I{hd.view()}") }
@@ -2509,6 +2561,26 @@ pub func compileCFileToBinary(
     owned.push(String("-o"))
     owned.push(String(binPath))
     for (const ld, _: cOpts.cLibDirs) { owned.push(f"-L{ld.view()}") }
+    if cOpts.sharedRt && !cOpts.shared && !cOpts.withoutMm {
+        if !cOpts.sharedRtDir.empty() {
+            owned.push(f"-L{cOpts.sharedRtDir.view()}")
+        }
+        #if (defined MACOS) {
+            owned.push(String("-Wl,-rpath,@executable_path"))
+            owned.push(String("-Wl,-rpath,@executable_path/../lib"))
+            if !cOpts.sharedRtDir.empty() {
+                owned.push(f"-Wl,-rpath,{cOpts.sharedRtDir.view()}")
+            }
+        } else {
+            owned.push(String("-rdynamic"))
+            owned.push(String("-Wl,-rpath,$ORIGIN"))
+            owned.push(String("-Wl,-rpath,$ORIGIN/../lib"))
+            if !cOpts.sharedRtDir.empty() {
+                owned.push(f"-Wl,-rpath,{cOpts.sharedRtDir.view()}")
+            }
+        }
+        owned.push(String(cOpts.memoryTrace ? "-lcxy-rt-trace" : "-lcxy-rt"))
+    }
     #if (defined MACOS) {
         if !linkLibs.empty() || !cOpts.cLibs.empty() {
             owned.push(String("-L/opt/homebrew/lib"))

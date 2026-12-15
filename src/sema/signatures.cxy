@@ -21,7 +21,7 @@ import {
     ConstType, Literal, ComptimeIf, ComptimeBlock, BlockStmt, ExprStmt, ReturnStmt, IfStmt, ForStmt,
     WhileStmt, Expr, CallExpr, StructExpr, PathExpr, PathSegment, SuffixExpr,
     PrefixExpr, CastExpr, TypedExpr, ParenExpr, TernaryExpr, BinaryExpr,
-    MemberExpr, TypeinfoExpr,
+    MemberExpr, TypeinfoExpr, ExprMember, PluginActionExpr,
     MacroDecl, MacroCallExpr, ArrayExpr, SubstituteExpr, SymbolExpr, XformType
 } from "@cxy-core/src/syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
@@ -149,6 +149,12 @@ pub struct FieldSig {
     isPromoted: bool = false
 }
 
+pub struct PluginMemberHook {
+    pluginSpec: Name = 0
+    actionName: Name = 0
+    astIndex: u32 = 0
+}
+
 pub struct TypeDefSig {
     defId: DefId = NO_DEF
     kind: DefKind = DefKind.Struct
@@ -159,6 +165,7 @@ pub struct TypeDefSig {
     interfaces: Vector[TypeId] = Vector[TypeId]()
     fields: Vector[FieldSig] = Vector[FieldSig]()
     methods: Vector[DefId] = Vector[DefId]()
+    pluginMemberHooks: Vector[PluginMemberHook] = Vector[PluginMemberHook]()
     isUnion: bool = false
     isPacked: bool = false
     isNoCopy: bool = false
@@ -328,6 +335,11 @@ pub class ModuleSignatures {
                 for (const fld, _: (*t).fields) {
                     h.writeU32(fld.defId)
                     h.writeU32(fld.typeId)
+                }
+                for (const ph, _: (*t).pluginMemberHooks) {
+                    h.writeU32(ph.pluginSpec)
+                    h.writeU32(ph.actionName)
+                    h.writeU32(ph.astIndex)
                 }
             }
         }
@@ -1926,6 +1938,7 @@ pub class SignatureBuilder[E] {
     - _out: ModuleSignatures;
     - _byAst = HashMap[u32, DefId]();
     - _defines = HashMap[Name, bool]();
+    - _pluginAliases = HashMap[Name, Name]();
     - _isBuiltins: bool = false;
 
     func `init`(
@@ -1958,6 +1971,28 @@ pub class SignatureBuilder[E] {
                 _byAst.insert((*spOpt).astIndex, entry.defId)
             }
         }
+        for (const imp, _: it.imports) {
+            if imp.isPlugin && imp.alias != 0 && imp.spec != 0 {
+                _pluginAliases.insert(imp.alias, imp.spec)
+            }
+        }
+    }
+
+    // Build a FuncSig for a single plugin-generated method AST node inside an expansion SyntaxTree.
+    func buildPluginMethodSig(
+        fn: FuncDecl,
+        defId: DefId,
+        ownerDef: DefId,
+        ownerSelfTy: TypeId,
+        ownerGps: &const Vector[GenericParamSig]
+    ): FuncSig {
+        _byAst.insert(fn.rawIndex(), defId)
+        _res.pushFrame(ownerDef, ownerSelfTy, ownerGps)
+        buildFunc(fn, true)
+        _res.popFrame()
+        var fsOpt = _out.getFunc(defId)
+        if fsOpt { return @copy *fsOpt }
+        return FuncSig{defId: defId, isMethod: true}
     }
 
     func build(): ModuleSignatures {
@@ -2219,10 +2254,46 @@ pub class SignatureBuilder[E] {
         return defId
     }
 
+    - func tryRecordPluginMemberHook(m: Member, hooks: &Vector[PluginMemberHook]): void {
+        if _pluginAliases.empty() { return }
+        var emOpt = m.to[ExprMember]()
+        if !emOpt || !(*emOpt).expr() { return }
+        var ex = *(*emOpt).expr()
+        if ex.kind() == SyntaxKind.MacroCallExpr {
+            var mc = *ex.to[MacroCallExpr]()
+            if !mc.callee() || (*mc.callee()).kind() != SyntaxKind.PathExpr { return }
+            var pe = *(*mc.callee()).to[PathExpr]()
+            var segs = pe.segments()
+            if segs.size() != 2 || !segs.[0].name() || !segs.[1].name() { return }
+            var aliasNm = _names.intern((*segs.[0].name()).text())
+            var specOpt = _pluginAliases.[aliasNm]
+            if !specOpt { return }
+            var actNm = _names.intern((*segs.[1].name()).text())
+            hooks.push(PluginMemberHook{
+                pluginSpec: *specOpt,
+                actionName: actNm,
+                astIndex: m.rawIndex()
+            })
+        } else if ex.kind() == SyntaxKind.PluginActionExpr {
+            var pa = *ex.to[PluginActionExpr]()
+            if !pa.base() || !pa.action() { return }
+            var aliasNm = _names.intern((*pa.base()).text().trim())
+            var specOpt = _pluginAliases.[aliasNm]
+            if !specOpt { return }
+            var actNm = _names.intern((*pa.action()).text())
+            hooks.push(PluginMemberHook{
+                pluginSpec: *specOpt,
+                actionName: actNm,
+                astIndex: m.rawIndex()
+            })
+        }
+    }
+
     - func buildMemberItem(
         m: Member,
         fields: &Vector[FieldSig],
-        methods: &Vector[DefId]
+        methods: &Vector[DefId],
+        pluginHooks: &Vector[PluginMemberHook]
     ): void {
         switch (m.kind()) {
             case SyntaxKind.FieldDecl => {
@@ -2266,8 +2337,9 @@ pub class SignatureBuilder[E] {
                 )
             }
             case SyntaxKind.EnumDecl => buildEnum(*m.to[EnumDecl]())
+            case SyntaxKind.ExprMember => tryRecordPluginMemberHook(m, pluginHooks)
             case SyntaxKind.ComptimeIf => {
-                buildComptimeIfMembers(*m.to[ComptimeIf](), fields, methods)
+                buildComptimeIfMembers(*m.to[ComptimeIf](), fields, methods, pluginHooks)
             }
             ... => {}
         }
@@ -2276,7 +2348,8 @@ pub class SignatureBuilder[E] {
     - func buildComptimeIfMembers(
         ci: ComptimeIf,
         fields: &Vector[FieldSig],
-        methods: &Vector[DefId]
+        methods: &Vector[DefId],
+        pluginHooks: &Vector[PluginMemberHook]
     ): void {
         var condVal: bool? = null
         if ci.cond() {
@@ -2287,25 +2360,26 @@ pub class SignatureBuilder[E] {
         }
         if condVal {
             if *condVal {
-                if ci.thenBlock() { buildComptimeMembers(*ci.thenBlock(), fields, methods) }
+                if ci.thenBlock() { buildComptimeMembers(*ci.thenBlock(), fields, methods, pluginHooks) }
             } else {
-                if ci.elseIf() { buildComptimeIfMembers(*ci.elseIf(), fields, methods) }
-                else if ci.elseBlock() { buildComptimeMembers(*ci.elseBlock(), fields, methods) }
+                if ci.elseIf() { buildComptimeIfMembers(*ci.elseIf(), fields, methods, pluginHooks) }
+                else if ci.elseBlock() { buildComptimeMembers(*ci.elseBlock(), fields, methods, pluginHooks) }
             }
         } else {
-            if ci.thenBlock() { buildComptimeMembers(*ci.thenBlock(), fields, methods) }
-            if ci.elseIf() { buildComptimeIfMembers(*ci.elseIf(), fields, methods) }
-            if ci.elseBlock() { buildComptimeMembers(*ci.elseBlock(), fields, methods) }
+            if ci.thenBlock() { buildComptimeMembers(*ci.thenBlock(), fields, methods, pluginHooks) }
+            if ci.elseIf() { buildComptimeIfMembers(*ci.elseIf(), fields, methods, pluginHooks) }
+            if ci.elseBlock() { buildComptimeMembers(*ci.elseBlock(), fields, methods, pluginHooks) }
         }
     }
 
     - func buildComptimeMembers(
         blk: ComptimeBlock,
         fields: &Vector[FieldSig],
-        methods: &Vector[DefId]
+        methods: &Vector[DefId],
+        pluginHooks: &Vector[PluginMemberHook]
     ): void {
         for (const m, _: blk.members()) {
-            buildMemberItem(m, fields, methods)
+            buildMemberItem(m, fields, methods, pluginHooks)
         }
     }
 
@@ -2356,9 +2430,10 @@ pub class SignatureBuilder[E] {
 
         var fields = Vector[FieldSig]()
         var methods = Vector[DefId]()
+        var pluginHooks = Vector[PluginMemberHook]()
         if memListOpt {
             for (const m, _: (*memListOpt).members()) {
-                buildMemberItem(m, &fields, &methods)
+                buildMemberItem(m, &fields, &methods, &pluginHooks)
             }
         }
         _res.popFrame()
@@ -2404,6 +2479,7 @@ pub class SignatureBuilder[E] {
             interfaces: &&ifaces,
             fields: &&fields,
             methods: &&methods,
+            pluginMemberHooks: &&pluginHooks,
             isPacked: hasAttrSym(attrsOpt, Sym.Packed),
             isNoCopy: hasAttrSym(attrsOpt, Sym.NoCopy),
             isFinal: hasAttrSym(attrsOpt, Sym.Final),

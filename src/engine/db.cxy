@@ -7,8 +7,13 @@ import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { Interner, Name, Sym, symName } from "@cxy-core/src/base/interner.cxy"
 import { Hasher64 } from "@cxy-core/src/base/hash.cxy"
-import { SyntaxTree } from "@cxy-core/src/syntax/tree.cxy"
+import { SyntaxKind } from "@cxy-core/src/syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
+import {
+    SyntaxNode, SourceFile, MemberList, FuncDecl, StructDecl, ClassDecl,
+    FieldDecl, TypeinfoExpr
+} from "@cxy-core/src/syntax/ast.cxy"
 import { Durability, DepKey, QueryRuntime, MemoTable, QueryCycle } from "./query.cxy"
 import { FileId, NO_FILE, Vfs, dirName, joinPath } from "./vfs.cxy"
 import {
@@ -19,16 +24,44 @@ import {
     BindingKind, ScopeBinding, ModuleExports, ModuleScope, resolveImportSpec,
     isCHeaderSpec
 } from "../sema/scope.cxy"
-import { TypeId, NO_TYPE, TypeTable, cloneTypeIds } from "../sema/types.cxy"
+import { TypeId, NO_TYPE, TypeKind, TypeTable, cloneTypeIds } from "../sema/types.cxy"
 import {
-    ModuleSignatures, ConstValKind, SignatureBuilder
+    ModuleSignatures, ConstValKind, FuncSig, TypeDefSig, GenericParamSig,
+    TypeResolver, SignatureBuilder
 } from "../sema/signatures.cxy"
 import { InstantiationReq, BodyResult, BodyChecker } from "../sema/bodies.cxy"
-import { TextRange } from "@cxy-core/src/base/text.cxy"
+import { TextRange, LineIndex } from "@cxy-core/src/base/text.cxy"
 import { Diagnostics } from "@cxy-core/src/base/diagnostics.cxy"
 import { CToolchainConfig } from "../cimport/config.cxy"
 import { resolveCHeaderPath, CImportSession } from "../cimport/cimport.cxy"
 import { embeddedBuiltinsSource } from "../runtime/embedded.cxy"
+import {
+    CXY_PLUGIN_PHASE_SEMA,
+    CXY_PLUGIN_ARG_TYPE,
+    CXY_PLUGIN_TYPE_UNKNOWN,
+    CXY_PLUGIN_TYPE_CLASS,
+    CXY_PLUGIN_TYPE_STRUCT,
+    CXY_PLUGIN_TYPE_ENUM,
+    CXY_PLUGIN_TYPE_INTERFACE,
+    CXY_PLUGIN_TYPE_PRIMITIVE,
+    CXY_PLUGIN_TYPE_OTHER
+} from "@cxy-core"
+import {
+    PluginManager,
+    ReflectedTypeTable,
+    ReflectedType,
+    ReflectedMethod,
+    ReflectedParam,
+    ReflectedField,
+    ReflectedAttr,
+    PluginArgSpec
+} from "../plugin/host.cxy"
+import {
+    expandParsePlugins,
+    buildPluginArgSpecs,
+    extractAttrsFromAst,
+    extractHookArgList
+} from "../plugin/expand.cxy"
 
 const Q_FILE: u16 = 1
 const Q_CONFIG: u16 = 2
@@ -61,6 +94,22 @@ struct BodyInstKey {
     }
 }
 
+pub struct PluginMethodDecl {
+    defId: DefId = NO_DEF
+    ownerDef: DefId = NO_DEF
+    ownerFile: FileId = NO_FILE
+    extraScopeFile: FileId = NO_FILE
+    tree: SyntaxTree = null
+    astIndex: u32 = 0
+}
+
+pub class ExpandedTypePlugins {
+    methods = Vector[DefId]();
+    byName = HashMap[Name, DefId]();
+
+    func `init`() {}
+}
+
 pub class CompilerDb {
     rt = QueryRuntime();
     vfs = Vfs();
@@ -69,6 +118,8 @@ pub class CompilerDb {
     types = TypeTable();
     defines = HashMap[Name, bool]();
     cConfig = CToolchainConfig();
+    plugins = PluginManager();
+    - _pluginsDir = String("");
 
     - _parseMemo = MemoTable[SyntaxTree](Q_PARSE);
     - _itemsMemo = MemoTable[ItemTree](Q_ITEMS);
@@ -81,6 +132,10 @@ pub class CompilerDb {
     - _bodyInstActive = HashMap[BodyInstKey, bool]();
     - _bodyInstRev: u64 = 0;
     - _bodyInstComputes: u64 = 0;
+    - _typePluginCache = HashMap[BodyInstKey, ExpandedTypePlugins]();
+    - _typePluginRev: u64 = 0;
+    - _pluginMethods = HashMap[DefId, PluginMethodDecl]();
+    - _pluginMethodSeq: u32 = 10000;
     _cHeaderFiles = HashMap[FileId, bool]();
     _cHeaderConfigHash = HashMap[FileId, u64]();
     _cExportsCache = HashMap[FileId, ModuleExports]();
@@ -109,12 +164,23 @@ pub class CompilerDb {
             defines.insert(symName(Sym.__x86_64__), true)
         }
         ensureBuiltinsFile()
+        plugins.setInterner(names)
+        plugins.configureDefaults("".s, "".s)
     }
 
     // ---- inputs / config
 
     func setStdlibDir(dir: strview): void {
         vfs.setStdlibDir(rt, dir)
+        plugins.clearSearchDirs()
+        plugins.configureDefaults(_pluginsDir.view(), dir)
+    }
+
+    func setPluginsDir(dir: strview): void {
+        _pluginsDir = String(dir)
+        plugins.clearSearchDirs()
+        plugins.configureDefaults(_pluginsDir.view(), vfs.stdlibDir())
+        rt.bumpRevision(Durability.High)
     }
 
     func ensureBuiltinsFile(): FileId {
@@ -318,6 +384,18 @@ pub class CompilerDb {
         var spans = itemSpans(file)
         var sc = scope(file)
         var sigs = signatures(file)
+        var pmOpt = _pluginMethods.[fnDefId]
+        if pmOpt {
+            var pm = @copy *pmOpt
+            tree = pm.tree
+            var synSpans = ItemSpans()
+            var sp = tree.span(pm.astIndex)
+            synSpans.setDef(fnDefId, sp, sp, pm.astIndex)
+            spans = synSpans
+            if pm.extraScopeFile != NO_FILE && pm.extraScopeFile != file {
+                sc = mergedPluginScope(file, pm.extraScopeFile)
+            }
+        }
         var env = DbBodyEnv(@copy this)
         var definesCopy = @copy defines
         var checker = BodyChecker[DbBodyEnv](
@@ -327,6 +405,361 @@ pub class CompilerDb {
         _bodyInstActive.remove(key)
         _bodyInstCache.insert(&&key, @copy res)
         return res
+    }
+
+    // ---- Sema-phase type-member plugin expansion (e.g. jsonrpc.addClientMethods!)
+
+    const func getPluginMethod(defId: DefId): PluginMethodDecl? {
+        var found = _pluginMethods.[defId]
+        if found { return @copy *found }
+        return null
+    }
+
+    func mergedPluginScope(ownerFile: FileId, extraFile: FileId): !ModuleScope {
+        var base = scope(ownerFile)
+        if extraFile == NO_FILE || extraFile == ownerFile { return base }
+        var extra = scope(extraFile)
+        var merged = ModuleScope(ownerFile)
+        for (const k, b: base.bindings) {
+            merged.insert(k, @copy b)
+        }
+        for (const ns, tf: base.namespaces) {
+            merged.insertNamespace(ns, tf)
+        }
+        for (const k, b: extra.bindings) {
+            if !merged.bindings.[k] {
+                merged.insert(k, @copy b)
+            }
+        }
+        for (const ns, tf: extra.namespaces) {
+            if !merged.namespaces.[ns] {
+                merged.insertNamespace(ns, tf)
+            }
+        }
+        return merged
+    }
+
+    - func isConcreteType(ty: TypeId): bool {
+        if ty == NO_TYPE || ty == types.tError || ty == types.tAuto { return false }
+        var d = types.get(ty)
+        if d.kind == TypeKind.TypeVar { return false }
+        if d.inner != NO_TYPE && !isConcreteType(d.inner) { return false }
+        for (const el, _: d.elems) {
+            if !isConcreteType(el) { return false }
+        }
+        return true
+    }
+
+    - func reflectTypeForPlugin(ty: TypeId, tbl: ReflectedTypeTable): (u64, FileId) {
+        var stripped = types.stripRef(ty)
+        var td = types.get(stripped)
+        if td.kind == TypeKind.Primitive {
+            var rt = ReflectedType{
+                name: types.format(stripped, names, defs),
+                kind: CXY_PLUGIN_TYPE_PRIMITIVE
+            }
+            return (tbl.addType(&&rt), NO_FILE)
+        }
+        if td.kind != TypeKind.Nominal {
+            var rt = ReflectedType{
+                name: types.format(stripped, names, defs),
+                kind: CXY_PLUGIN_TYPE_OTHER
+            }
+            return (tbl.addType(&&rt), NO_FILE)
+        }
+        var infoOpt = defs.info(td.defId)
+        if !infoOpt { return (0.u64, NO_FILE) }
+        var info = *infoOpt
+        var targetFile = info.file
+        var tKind = CXY_PLUGIN_TYPE_OTHER
+        if info.kind == DefKind.Class { tKind = CXY_PLUGIN_TYPE_CLASS }
+        else if info.kind == DefKind.Struct { tKind = CXY_PLUGIN_TYPE_STRUCT }
+        else if info.kind == DefKind.Enum { tKind = CXY_PLUGIN_TYPE_ENUM }
+        else if info.kind == DefKind.Interface { tKind = CXY_PLUGIN_TYPE_INTERFACE }
+
+        var rt = ReflectedType{
+            nameId: info.name,
+            name: String(names.lookup(info.name)),
+            kind: tKind
+        }
+
+        var tTree = parse(targetFile) catch { return (tbl.addType(&&rt), targetFile) }
+        var tSpans = itemSpans(targetFile) catch ItemSpans()
+        var tSigs = signatures(targetFile) catch ModuleSignatures(targetFile)
+
+        // Type-level attributes
+        var typeSp = tSpans.getDef(td.defId)
+        if typeSp {
+            var tn = SyntaxNode.of(tTree, (*typeSp).astIndex)
+            if tn.kind() == SyntaxKind.ClassDecl {
+                rt.attrs = extractAttrsFromAst((*tn.to[ClassDecl]()).attrs(), names)
+            } else if tn.kind() == SyntaxKind.StructDecl {
+                rt.attrs = extractAttrsFromAst((*tn.to[StructDecl]()).attrs(), names)
+            }
+        }
+
+        var tDefOpt = tSigs.getTypeDef(td.defId)
+        if tDefOpt {
+            var tDef = *tDefOpt
+            for (const f, _: tDef.fields) {
+                var fTy = types.substitute(f.typeId, td.defId, &td.elems)
+                var fAttrs = Vector[ReflectedAttr]()
+                var fSp = tSpans.getDef(f.defId)
+                if fSp {
+                    var fdOpt = FieldDecl.cast(tTree, (*fSp).astIndex)
+                    if fdOpt { fAttrs = extractAttrsFromAst((*fdOpt).attrs(), names) }
+                }
+                rt.fields.push(ReflectedField{
+                    nameId: f.name,
+                    name: String(names.lookup(f.name)),
+                    typeText: types.format(fTy, names, defs),
+                    isConst: f.isConst,
+                    isPub: !f.isPrivate,
+                    attrs: &&fAttrs
+                })
+            }
+            for (const mDef, _: tDef.methods) {
+                var fsOpt = tSigs.getFunc(mDef)
+                if !fsOpt { continue }
+                var fs = *fsOpt
+                var rTy = types.substitute(fs.retType, td.defId, &td.elems)
+                if rTy == NO_TYPE || rTy == types.tAuto {
+                    var br = body(mDef) catch BodyResult(mDef, targetFile)
+                    if br.inferredRet != NO_TYPE && br.inferredRet != types.tAuto {
+                        rTy = types.substitute(br.inferredRet, td.defId, &td.elems)
+                    } else {
+                        rTy = types.tVoid
+                    }
+                }
+                var isVoidRet = rTy == types.tVoid
+                var mParams = Vector[ReflectedParam]()
+                for (const p, _: fs.params) {
+                    var pTy = types.substitute(p.typeId, td.defId, &td.elems)
+                    mParams.push(ReflectedParam{
+                        nameId: p.name,
+                        name: String(names.lookup(p.name)),
+                        typeText: types.format(pTy, names, defs),
+                        isConst: p.isConst
+                    })
+                }
+                var mAttrs = Vector[ReflectedAttr]()
+                var mSp = tSpans.getDef(mDef)
+                if mSp {
+                    var fnOpt = FuncDecl.cast(tTree, (*mSp).astIndex)
+                    if fnOpt { mAttrs = extractAttrsFromAst((*fnOpt).attrs(), names) }
+                }
+                rt.methods.push(ReflectedMethod{
+                    nameId: fs.name,
+                    name: String(names.lookup(fs.name)),
+                    retTypeText: types.format(rTy, names, defs),
+                    isStatic: !fs.isMethod,
+                    isConst: fs.isConst,
+                    isPub: !fs.isPrivate,
+                    isThrows: fs.isThrows,
+                    isVoid: isVoidRet,
+                    params: &&mParams,
+                    attrs: &&mAttrs
+                })
+            }
+        }
+        return (tbl.addType(&&rt), targetFile)
+    }
+
+    func expandTypePlugins(
+        typeDefId: DefId,
+        typeArgs: &const Vector[TypeId]
+    ): ExpandedTypePlugins {
+        var curRev = rt.revision()
+        if _typePluginRev != curRev {
+            _typePluginCache.clear()
+            _typePluginRev = curRev
+        }
+        var emptyVec = Vector[TypeId]()
+        var key = makeBodyInstKey(typeDefId, typeArgs, &emptyVec, &emptyVec)
+        var cached = _typePluginCache.[key]
+        if cached {
+            return @copy *cached
+        }
+
+        var infoOpt = defs.info(typeDefId)
+        if !infoOpt { return null }
+        var ownerFile = (*infoOpt).file
+        var sigs = signatures(ownerFile) catch { return null }
+        var tdOpt = sigs.getTypeDef(typeDefId)
+        if !tdOpt || (*tdOpt).pluginMemberHooks.empty() {
+            return null
+        }
+        var td = *tdOpt
+        if !td.genericParams.empty() {
+            if typeArgs.size() < td.genericParams.size() { return null }
+            for (const ta, _: typeArgs) {
+                if !isConcreteType(ta) { return null }
+            }
+        }
+
+        var result = ExpandedTypePlugins()
+        // Insert early to prevent any recursive re-entry cycles
+        var keyCopy = BodyInstKey{elems: cloneTypeIds(&key.elems)}
+        _typePluginCache.insert(&&keyCopy, result)
+
+        var ownerTree = parse(ownerFile) catch { return result }
+        var ownerSpans = itemSpans(ownerFile) catch ItemSpans()
+        var ownerScope = scope(ownerFile) catch ModuleScope(ownerFile)
+        var ownerPath = vfs.pathOf(ownerFile)
+        var lineIdx = LineIndex(ownerTree.text())
+        var sigEnv = DbSigEnv(@copy this)
+        var typeRes = TypeResolver[DbSigEnv](
+            ownerFile, names, types, ownerScope, sigEnv, sigs.diags, ownerTree, ownerSpans
+        )
+        typeRes.setLocalSigs(sigs)
+        typeRes.pushFrame(typeDefId, td.selfType, &td.genericParams)
+
+        var extraKey = String()
+        extraKey << typeDefId << ":"
+        for (const ta, _: typeArgs) { extraKey << ta << "," }
+
+        for (const hook, _: td.pluginMemberHooks) {
+            var specStr = names.lookup(hook.pluginSpec)
+            var actStr = names.lookup(hook.actionName)
+            var loadErr = String()
+            var loaded = plugins.load(specStr, &loadErr)
+            if loaded == null {
+                sigs.diags.error(ownerTree.span(hook.astIndex), &&loadErr)
+                continue
+            }
+
+            var argListOpt = extractHookArgList(ownerTree, hook.astIndex)
+            var argSpecs = buildPluginArgSpecs(ownerTree, argListOpt, ownerPath, &lineIdx)
+            var refTbl = ReflectedTypeTable()
+            var extraScopeFile = NO_FILE
+
+            // Resolve any `#T` / TypeinfoExpr arguments against concrete typeArgs
+            if argListOpt {
+                var ai = 0.i32
+                for (const expr, _: (*argListOpt).args()) {
+                    if <u64>ai < argSpecs.size() && expr.kind() == SyntaxKind.TypeinfoExpr {
+                        var tiOpt = expr.to[TypeinfoExpr]()
+                        if tiOpt {
+                            var rawTy = NO_TYPE
+                            if (*tiOpt).typeNode() {
+                                rawTy = typeRes.resolveTypeNode(*(*tiOpt).typeNode())
+                            } else if (*tiOpt).path() {
+                                var pSegs = (*(*tiOpt).path()).segments()
+                                if pSegs.size() == 1 && pSegs.[0].name() {
+                                    var gNm = names.intern((*pSegs.[0].name()).text())
+                                    var gi = 0.u64
+                                    while gi < td.genericParams.size() && gi < typeArgs.size() {
+                                        if td.genericParams.[<i32>gi].name == gNm {
+                                            rawTy = typeArgs.[<i32>gi]
+                                            break
+                                        }
+                                        gi += 1
+                                    }
+                                    if rawTy == NO_TYPE {
+                                        var bOpt = ownerScope.get(gNm)
+                                        if bOpt && (*bOpt).kind == BindingKind.Def {
+                                            rawTy = types.nominal((*bOpt).defId, Vector[TypeId]())
+                                        }
+                                    }
+                                }
+                            }
+                            if rawTy != NO_TYPE {
+                                var concreteTy = types.substitute(rawTy, typeDefId, typeArgs)
+                                var rPair = reflectTypeForPlugin(concreteTy, refTbl)
+                                if rPair.0 != 0 {
+                                    argSpecs.[ai].kind = CXY_PLUGIN_ARG_TYPE
+                                    argSpecs.[ai].typeHandle = rPair.0
+                                }
+                                if extraScopeFile == NO_FILE && rPair.1 != NO_FILE {
+                                    extraScopeFile = rPair.1
+                                }
+                            }
+                        }
+                    }
+                    ai += 1
+                }
+            }
+
+            var callSpan = ownerTree.span(hook.astIndex)
+            var lc = lineIdx.lineCol(callSpan.start)
+            var exp = plugins.invokeAction(
+                loaded,
+                actStr,
+                CXY_PLUGIN_PHASE_SEMA,
+                ownerPath,
+                lc.line,
+                lc.col,
+                callSpan,
+                &argSpecs,
+                names,
+                refTbl,
+                extraKey.view()
+            )
+            for (const d, _: exp.diags) {
+                if d.severity == 0 {
+                    sigs.diags.error(d.span, String(d.message.view()))
+                } else {
+                    sigs.diags.warning(d.span, String(d.message.view()))
+                }
+            }
+            if !exp.ok || !exp.hasEmission || exp.tree == null {
+                continue
+            }
+
+            var expTree = exp.tree
+            var effScope = (extraScopeFile != NO_FILE && extraScopeFile != ownerFile)
+                ? (mergedPluginScope(ownerFile, extraScopeFile) catch ownerScope)
+                : ownerScope
+            var emptyIt = ItemTree(ownerFile)
+            var emptySp = ItemSpans()
+            var sigBld = SignatureBuilder[DbSigEnv](
+                ownerFile, expTree, emptyIt, emptySp, names, types, effScope,
+                DbSigEnv(@copy this), @copy defines, false
+            )
+
+            // Walk emitted MemberList / FuncDecl nodes and register each method
+            var ei = 0.u32
+            while ei < expTree.size() {
+                if expTree.kind(ei) == SyntaxKind.FuncDecl {
+                    var fnOpt = FuncDecl.cast(expTree, ei)
+                    if fnOpt {
+                        var fn = *fnOpt
+                        var mName = 0.u32
+                        if fn.name() { mName = names.intern((*fn.name()).text()) }
+                        if mName != 0 {
+                            _pluginMethodSeq += 1
+                            var mDef = defs.intern(ownerFile, typeDefId, DefKind.Func, mName, _pluginMethodSeq)
+                            var mSig = sigBld.buildPluginMethodSig(fn, mDef, typeDefId, td.selfType, &td.genericParams)
+                            sigs.addFunc(@copy mSig)
+                            _pluginMethods.insert(mDef, PluginMethodDecl{
+                                defId: mDef,
+                                ownerDef: typeDefId,
+                                ownerFile: ownerFile,
+                                extraScopeFile: extraScopeFile,
+                                tree: expTree,
+                                astIndex: ei
+                            })
+                            result.methods.push(mDef)
+                            result.byName.insert(mName, mDef)
+                        }
+                    }
+                }
+                ei += 1
+            }
+        }
+        typeRes.popFrame()
+        return result
+    }
+
+    func findPluginMethod(
+        ownerDef: DefId,
+        ownerTypeArgs: &const Vector[TypeId],
+        memberName: Name
+    ): DefId {
+        var exp = expandTypePlugins(ownerDef, ownerTypeArgs)
+        if exp == null { return NO_DEF }
+        var hit = exp.byName.[memberName]
+        return hit ? *hit : NO_DEF
     }
 
     @inline const func bodyInstanceCount(): u64 => _bodyInstComputes
@@ -601,7 +1034,8 @@ func computeParse(db: &CompilerDb, file: u32): !SyntaxTree {
     if !textOpt {
         return parseSource(String(""), db.names)
     }
-    return parseSource(&&(*textOpt), db.names)
+    var rawTree = parseSource(&&(*textOpt), db.names)
+    return expandParsePlugins(rawTree, db.vfs.pathOf(file), db.plugins, db.names)
 }
 
 func computeItems(db: &CompilerDb, file: u32): !ItemTree {
@@ -992,6 +1426,21 @@ pub class DbBodyEnv {
     func getSignatures(file: FileId): !ModuleSignatures => _db.signatures(file)
     func getMember(file: FileId, parentDef: DefId, name: Name): !ScopeBinding? =>
         _db.resolveMember(file, parentDef, name)
+    func getPluginMember(
+        parentDef: DefId,
+        ownerTypeArgs: &const Vector[TypeId],
+        name: Name
+    ): ScopeBinding? {
+        var mDef = _db.findPluginMethod(parentDef, ownerTypeArgs, name)
+        if mDef == NO_DEF { return null }
+        var mInfo = _db.defs.info(mDef)
+        return ScopeBinding{
+            kind: BindingKind.Def,
+            defId: mDef,
+            defKind: DefKind.Func,
+            file: mInfo ? (*mInfo).file : NO_FILE
+        }
+    }
     func getMembers(file: FileId, parentDef: DefId, name: Name): !Vector[ScopeBinding] =>
         _db.resolveMembers(file, parentDef, name)
     func getTopFuncs(file: FileId, name: Name): !Vector[DefId] {
@@ -1053,6 +1502,18 @@ func computeBody(db: &CompilerDb, fnDefId: u32): !BodyResult {
     var spans = db.itemSpans(file)
     var sc = db.scope(file)
     var sigs = db.signatures(file)
+    var pmOpt = db.getPluginMethod(fnDefId)
+    if pmOpt {
+        var pm = *pmOpt
+        tree = pm.tree
+        var synSpans = ItemSpans()
+        var sp = tree.span(pm.astIndex)
+        synSpans.setDef(fnDefId, sp, sp, pm.astIndex)
+        spans = synSpans
+        if pm.extraScopeFile != NO_FILE && pm.extraScopeFile != file {
+            sc = db.mergedPluginScope(file, pm.extraScopeFile)
+        }
+    }
     var env = DbBodyEnv(@copy db)
     var definesCopy = @copy db.defines
     var checker = BodyChecker[DbBodyEnv](

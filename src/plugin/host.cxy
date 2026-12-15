@@ -1,0 +1,957 @@
+module plugin_host
+
+// Dynamic compiler plugin loader (`dlopen`), v2 C-ABI host callbacks
+// (shared host Interner, persistent + scratch Arena, direct zero-reparse `emitTree`),
+// type reflection table, and memoized expansion CST cache (Phase 9.2 + 9.5).
+
+import "stdlib.h" as cstdlib
+import "unistd.h" as unistd
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { getenv } from "stdlib/os.cxy"
+import { Arena } from "@cxy-core/src/base/arena.cxy"
+import { TextRange, textRange } from "@cxy-core/src/base/text.cxy"
+import { Diagnostics, Severity } from "@cxy-core/src/base/diagnostics.cxy"
+import { Name, Interner } from "@cxy-core/src/base/interner.cxy"
+import { SyntaxKind, isKeyword } from "@cxy-core/src/syntax/kinds.cxy"
+import { Element, SyntaxTree } from "@cxy-core/src/syntax/tree.cxy"
+import {
+    parse,
+    parseExpressionText,
+    parseStatementsText,
+    parseMembersText
+} from "@cxy-core/src/syntax/grammar.cxy"
+import {
+    CXY_PLUGIN_API_VERSION,
+    CXY_PLUGIN_SYNTAX_HASH,
+    CXY_PLUGIN_PHASE_PARSE,
+    CXY_PLUGIN_PHASE_SEMA,
+    CXY_PLUGIN_EMIT_EXPR,
+    CXY_PLUGIN_EMIT_STMT,
+    CXY_PLUGIN_EMIT_MEMBERS,
+    CXY_PLUGIN_EMIT_ITEMS,
+    CXY_PLUGIN_DIAG_ERROR,
+    CXY_PLUGIN_DIAG_WARNING,
+    CXY_PLUGIN_DIAG_NOTE,
+    CXY_PLUGIN_ARG_RAW,
+    CXY_PLUGIN_ARG_STRING,
+    CXY_PLUGIN_ARG_INT,
+    CXY_PLUGIN_ARG_FLOAT,
+    CXY_PLUGIN_ARG_BOOL,
+    CXY_PLUGIN_ARG_IDENT,
+    CXY_PLUGIN_ARG_PATH,
+    CXY_PLUGIN_ARG_TYPE,
+    CXY_PLUGIN_ARG_TUPLE,
+    CxyPluginSpan,
+    CxyPluginArg,
+    CxyPluginTypeInfo,
+    CxyPluginMethodInfo,
+    CxyPluginParamInfo,
+    CxyPluginFieldInfo,
+    CxyPluginAttrInfo,
+    CxyPluginHost,
+    CxyPluginActionCtx,
+    pluginSlice
+} from "@cxy-core"
+import { joinPath } from "../engine/vfs.cxy"
+import { fileExists } from "../package/glob.cxy"
+
+@__cc "./dl_shim.c"
+##if (defined LINUX) {
+    __cc:clib "dl"
+}
+
+extern func cxy_dl_open(path: ^const char): ^void;
+extern func cxy_dl_sym(handle: ^void, sym: ^const char): ^void;
+extern func cxy_dl_close(handle: ^void): i32;
+extern func cxy_dl_error(): ^const char;
+extern func cxy_dl_call_version(fn: ^void): u32;
+extern func cxy_dl_call_init(fn: ^void, host: ^const void): bool;
+extern func cxy_dl_call_action(fn: ^void, ctx: ^const void, userData: ^void): bool;
+
+// ====================================================================== Type Reflection Data
+
+pub struct ReflectedAttr {
+    nameId: Name = 0
+    name: String = String("")
+    args: String = String("")
+}
+
+pub struct ReflectedParam {
+    nameId: Name = 0
+    name: String = String("")
+    typeText: String = String("")
+    isConst: bool = false
+}
+
+pub struct ReflectedMethod {
+    nameId: Name = 0
+    name: String = String("")
+    retTypeText: String = String("")
+    isStatic: bool = false
+    isConst: bool = false
+    isPub: bool = false
+    isThrows: bool = false
+    isVoid: bool = false
+    params: Vector[ReflectedParam] = Vector[ReflectedParam]()
+    attrs: Vector[ReflectedAttr] = Vector[ReflectedAttr]()
+}
+
+pub struct ReflectedField {
+    nameId: Name = 0
+    name: String = String("")
+    typeText: String = String("")
+    isConst: bool = false
+    isPub: bool = false
+    attrs: Vector[ReflectedAttr] = Vector[ReflectedAttr]()
+}
+
+pub struct ReflectedType {
+    nameId: Name = 0
+    name: String = String("")
+    kind: u32 = 0
+    fields: Vector[ReflectedField] = Vector[ReflectedField]()
+    methods: Vector[ReflectedMethod] = Vector[ReflectedMethod]()
+    attrs: Vector[ReflectedAttr] = Vector[ReflectedAttr]()
+}
+
+// Self-contained per-invocation table of reflected types. Handles are 1-based indices.
+pub class ReflectedTypeTable {
+    types: Vector[ReflectedType] = Vector[ReflectedType]()
+
+    func `init`() {}
+
+    func addType(t: ReflectedType): u64 {
+        types.push(&&t)
+        return types.size()
+    }
+
+    func getType(handle: u64): ^const ReflectedType {
+        if handle == 0 || handle > types.size() {
+            return null
+        }
+        return ptrof types.[<i32>(handle - 1)]
+    }
+}
+
+// ====================================================================== Invocation Args & Results
+
+pub struct PluginArgSpec {
+    kind: u32 = CXY_PLUGIN_ARG_RAW
+    rawText: String = String("")
+    strVal: String = String("")
+    intVal: i64 = 0
+    floatVal: f64 = 0.0
+    boolVal: bool = false
+    typeHandle: u64 = 0
+    filePath: String = String("")
+    line: u32 = 0
+    col: u32 = 0
+    offset: u32 = 0
+    len: u32 = 0
+}
+
+pub struct PluginDiagEntry {
+    severity: u32 = CXY_PLUGIN_DIAG_ERROR
+    span: TextRange = textRange(0, 0)
+    message: String = String("")
+}
+
+pub class PluginExpansionResult {
+    ok: bool = false
+    hasEmission: bool = false
+    emitKind: u32 = CXY_PLUGIN_EMIT_EXPR
+    emittedCode: String = String("")
+    tree: SyntaxTree = null
+    diags: Vector[PluginDiagEntry] = Vector[PluginDiagEntry]()
+
+    func `init`() {}
+}
+
+// ====================================================================== Loaded Plugin & Actions
+
+pub struct RegisteredPluginAction {
+    name: String = String("")
+    phase: u32 = CXY_PLUGIN_PHASE_PARSE
+    @pure fn: func(ctx: ^const CxyPluginActionCtx, userData: ^void) -> bool = null
+    userData: ^void = null
+}
+
+pub class LoadedPlugin {
+    spec: String = String("")
+    resolvedPath: String = String("")
+    handle: ^void = null
+    actions: Vector[RegisteredPluginAction] = Vector[RegisteredPluginAction]()
+
+    func `init`(spec: String, resolvedPath: String, handle: ^void) {
+        this.spec = &&spec
+        this.resolvedPath = &&resolvedPath
+        this.handle = handle
+    }
+
+    func findAction(name: strview): ^const RegisteredPluginAction {
+        var i = 0.i32
+        while <u64>i < actions.size() {
+            if actions.[i].name.view() == name {
+                return ptrof actions.[i]
+            }
+            i += 1
+        }
+        return null
+    }
+}
+
+// ====================================================================== C-ABI Trampolines
+
+struct HostSharedState {
+    target: LoadedPlugin = null
+    names: Interner = null
+    arena: Arena = null
+}
+
+struct ActiveCallState {
+    defaultRange: TextRange = textRange(0, 0)
+    hasEmission: bool = false
+    hasDirectTree: bool = false
+    emitKind: u32 = CXY_PLUGIN_EMIT_EXPR
+    emittedCode: String = String("")
+    directTree: SyntaxTree = null
+    diags: Vector[PluginDiagEntry] = Vector[PluginDiagEntry]()
+    types: ReflectedTypeTable = null
+    names: Interner = null
+    scratch: Arena = null
+}
+
+@pure
+func hostRegisterAction(
+    hostData: ^void,
+    namePtr: ^const char,
+    nameLen: u64,
+    phase: u32,
+    fn: func(ctx: ^const CxyPluginActionCtx, userData: ^void) -> bool,
+    userData: ^void
+): bool {
+    if hostData == null || namePtr == null || nameLen == 0 || fn == null {
+        return false
+    }
+    var st = hostData !: ^HostSharedState
+    if (*st).target == null { return false }
+    var nm = String(pluginSlice(namePtr, nameLen));
+    (*st).target.actions.push(RegisteredPluginAction{
+        name: &&nm,
+        phase: phase,
+        fn: fn,
+        userData: userData
+    })
+    return true
+}
+
+func hostIntern(
+    hostData: ^void,
+    strPtr: ^const char,
+    strLen: u64
+): u32 {
+    if hostData == null || strPtr == null || strLen == 0 {
+        return 0.u32
+    }
+    var st = hostData !: ^HostSharedState
+    if (*st).names == null { return 0.u32 }
+    return (*st).names.intern(pluginSlice(strPtr, strLen))
+}
+
+func hostLookupName(
+    hostData: ^void,
+    nameId: u32,
+    outLen: ^u64
+): ^const char {
+    if hostData == null || nameId == 0 {
+        if outLen != null { (*outLen) = 0 }
+        return null
+    }
+    var st = hostData !: ^HostSharedState
+    if (*st).names == null {
+        if outLen != null { (*outLen) = 0 }
+        return null
+    }
+    var sv = (*st).names.lookup(nameId)
+    if outLen != null { (*outLen) = sv.size() }
+    return sv.data() !: ^const char
+}
+
+func hostAlloc(
+    hostData: ^void,
+    size: u64,
+    align: u64
+): ^void {
+    if hostData == null || size == 0 { return null }
+    var st = hostData !: ^HostSharedState
+    if (*st).arena == null { return null }
+    return (*st).arena.allocBytes(size, align)
+}
+
+func hostCallAlloc(
+    callData: ^void,
+    size: u64,
+    align: u64
+): ^void {
+    if callData == null || size == 0 { return null }
+    var st = callData !: ^ActiveCallState
+    if (*st).scratch == null { return null }
+    return (*st).scratch.allocBytes(size, align)
+}
+
+func hostEmitTree(
+    callData: ^void,
+    emitKind: u32,
+    textPtr: ^const char,
+    textLen: u64,
+    elemsPtr: ^const Element,
+    elemCount: u32
+): bool {
+    if callData == null || elemsPtr == null || elemCount == 0 {
+        return false
+    }
+    var st = callData !: ^ActiveCallState
+    var textView = pluginSlice(textPtr, textLen)
+    var textOwned = String(textView)
+    var elems = Vector[Element]()
+    var i = 0.u32
+    while i < elemCount {
+        var e = elemsPtr.[<i32>i]
+        // If plugin didn't pre-intern an Ident/keyword, intern on copy
+        if e.name == 0 && (*st).names != null && (e.kind == SyntaxKind.Ident || isKeyword(e.kind)) {
+            if <u64>e.end <= textView.size() && e.start <= e.end {
+                e.name = (*st).names.intern(textView.substr(<u64>e.start, <i64>(e.end - e.start)))
+            }
+        }
+        elems.push(e)
+        i += 1
+    }
+    var diags = Diagnostics();
+    (*st).hasEmission = true;
+    (*st).hasDirectTree = true;
+    (*st).emitKind = emitKind;
+    (*st).emittedCode = String(textOwned.view());
+    (*st).directTree = SyntaxTree(&&textOwned, &&elems, diags)
+    return true
+}
+
+func hostEmit(
+    callData: ^void,
+    emitKind: u32,
+    codePtr: ^const char,
+    codeLen: u64
+): bool {
+    if callData == null {
+        return false
+    }
+    var st = callData !: ^ActiveCallState;
+    (*st).hasEmission = true;
+    (*st).hasDirectTree = false;
+    (*st).emitKind = emitKind;
+    (*st).emittedCode = String(pluginSlice(codePtr, codeLen))
+    return true
+}
+
+func hostDiag(
+    callData: ^void,
+    severity: u32,
+    span: ^const CxyPluginSpan,
+    msgPtr: ^const char,
+    msgLen: u64
+): void {
+    if callData == null {
+        return
+    }
+    var st = callData !: ^ActiveCallState
+    var rng = (*st).defaultRange
+    if span != null && (*span).len > 0 {
+        rng = textRange((*span).offset, (*span).offset + (*span).len)
+    }
+    var msg = String(pluginSlice(msgPtr, msgLen));
+    (*st).diags.push(PluginDiagEntry{
+        severity: severity,
+        span: rng,
+        message: &&msg
+    })
+}
+
+func hostTypeInfo(
+    callData: ^void,
+    typeHandle: u64,
+    out: ^CxyPluginTypeInfo
+): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).types == null { return false }
+    var t = (*st).types.getType(typeHandle)
+    if t == null { return false }
+    var nv = (*t).name.view();
+    (*out) = CxyPluginTypeInfo{
+        kind: (*t).kind,
+        nameId: (*t).nameId,
+        fieldCount: <u32>(*t).fields.size(),
+        methodCount: <u32>(*t).methods.size(),
+        attrCount: <u32>(*t).attrs.size(),
+        namePtr: nv.data() !: ^const char,
+        nameLen: nv.size()
+    }
+    return true
+}
+
+func hostTypeMethod(
+    callData: ^void,
+    typeHandle: u64,
+    idx: u32,
+    out: ^CxyPluginMethodInfo
+): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).types == null { return false }
+    var t = (*st).types.getType(typeHandle)
+    if t == null || <u64>idx >= (*t).methods.size() { return false }
+    var m = ptrof (*t).methods.[<i32>idx]
+    var nv = (*m).name.view()
+    var rv = (*m).retTypeText.view();
+    (*out) = CxyPluginMethodInfo{
+        nameId: (*m).nameId,
+        paramCount: <u32>(*m).params.size(),
+        attrCount: <u32>(*m).attrs.size(),
+        namePtr: nv.data() !: ^const char,
+        nameLen: nv.size(),
+        retTypePtr: rv.data() !: ^const char,
+        retTypeLen: rv.size(),
+        isStatic: (*m).isStatic,
+        isConst: (*m).isConst,
+        isPub: (*m).isPub,
+        isThrows: (*m).isThrows,
+        isVoid: (*m).isVoid
+    }
+    return true
+}
+
+func hostTypeMethodParam(
+    callData: ^void,
+    typeHandle: u64,
+    methodIdx: u32,
+    paramIdx: u32,
+    out: ^CxyPluginParamInfo
+): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).types == null { return false }
+    var t = (*st).types.getType(typeHandle)
+    if t == null || <u64>methodIdx >= (*t).methods.size() { return false }
+    var m = ptrof (*t).methods.[<i32>methodIdx]
+    if <u64>paramIdx >= (*m).params.size() { return false }
+    var p = ptrof (*m).params.[<i32>paramIdx]
+    var nv = (*p).name.view()
+    var tv = (*p).typeText.view();
+    (*out) = CxyPluginParamInfo{
+        nameId: (*p).nameId,
+        namePtr: nv.data() !: ^const char,
+        nameLen: nv.size(),
+        typePtr: tv.data() !: ^const char,
+        typeLen: tv.size(),
+        isConst: (*p).isConst
+    }
+    return true
+}
+
+func hostTypeMethodAttr(
+    callData: ^void,
+    typeHandle: u64,
+    methodIdx: u32,
+    attrIdx: u32,
+    out: ^CxyPluginAttrInfo
+): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).types == null { return false }
+    var t = (*st).types.getType(typeHandle)
+    if t == null || <u64>methodIdx >= (*t).methods.size() { return false }
+    var m = ptrof (*t).methods.[<i32>methodIdx]
+    if <u64>attrIdx >= (*m).attrs.size() { return false }
+    var a = ptrof (*m).attrs.[<i32>attrIdx]
+    var nv = (*a).name.view()
+    var av = (*a).args.view();
+    (*out) = CxyPluginAttrInfo{
+        nameId: (*a).nameId,
+        namePtr: nv.data() !: ^const char,
+        nameLen: nv.size(),
+        argsPtr: av.data() !: ^const char,
+        argsLen: av.size()
+    }
+    return true
+}
+
+func hostTypeField(
+    callData: ^void,
+    typeHandle: u64,
+    idx: u32,
+    out: ^CxyPluginFieldInfo
+): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).types == null { return false }
+    var t = (*st).types.getType(typeHandle)
+    if t == null || <u64>idx >= (*t).fields.size() { return false }
+    var f = ptrof (*t).fields.[<i32>idx]
+    var nv = (*f).name.view()
+    var tv = (*f).typeText.view();
+    (*out) = CxyPluginFieldInfo{
+        nameId: (*f).nameId,
+        attrCount: <u32>(*f).attrs.size(),
+        namePtr: nv.data() !: ^const char,
+        nameLen: nv.size(),
+        typePtr: tv.data() !: ^const char,
+        typeLen: tv.size(),
+        isConst: (*f).isConst,
+        isPub: (*f).isPub
+    }
+    return true
+}
+
+func hostTypeFieldAttr(
+    callData: ^void,
+    typeHandle: u64,
+    fieldIdx: u32,
+    attrIdx: u32,
+    out: ^CxyPluginAttrInfo
+): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).types == null { return false }
+    var t = (*st).types.getType(typeHandle)
+    if t == null || <u64>fieldIdx >= (*t).fields.size() { return false }
+    var f = ptrof (*t).fields.[<i32>fieldIdx]
+    if <u64>attrIdx >= (*f).attrs.size() { return false }
+    var a = ptrof (*f).attrs.[<i32>attrIdx]
+    var nv = (*a).name.view()
+    var av = (*a).args.view();
+    (*out) = CxyPluginAttrInfo{
+        nameId: (*a).nameId,
+        namePtr: nv.data() !: ^const char,
+        nameLen: nv.size(),
+        argsPtr: av.data() !: ^const char,
+        argsLen: av.size()
+    }
+    return true
+}
+
+func hostTypeAttr(
+    callData: ^void,
+    typeHandle: u64,
+    attrIdx: u32,
+    out: ^CxyPluginAttrInfo
+): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).types == null { return false }
+    var t = (*st).types.getType(typeHandle)
+    if t == null || <u64>attrIdx >= (*t).attrs.size() { return false }
+    var a = ptrof (*t).attrs.[<i32>attrIdx]
+    var nv = (*a).name.view()
+    var av = (*a).args.view();
+    (*out) = CxyPluginAttrInfo{
+        nameId: (*a).nameId,
+        namePtr: nv.data() !: ^const char,
+        nameLen: nv.size(),
+        argsPtr: av.data() !: ^const char,
+        argsLen: av.size()
+    }
+    return true
+}
+
+func makeHostVtable(hostData: ^void): CxyPluginHost => CxyPluginHost{
+    apiVersion: CXY_PLUGIN_API_VERSION,
+    syntaxHash: CXY_PLUGIN_SYNTAX_HASH,
+    hostData: hostData,
+    registerAction: hostRegisterAction,
+    intern: hostIntern,
+    lookupName: hostLookupName,
+    alloc: hostAlloc,
+    callAlloc: hostCallAlloc,
+    emitTree: hostEmitTree,
+    emit: hostEmit,
+    diag: hostDiag,
+    typeInfo: hostTypeInfo,
+    typeMethod: hostTypeMethod,
+    typeMethodParam: hostTypeMethodParam,
+    typeMethodAttr: hostTypeMethodAttr,
+    typeField: hostTypeField,
+    typeFieldAttr: hostTypeFieldAttr,
+    typeAttr: hostTypeAttr
+}
+
+// ====================================================================== PluginManager
+
+func parseEmittedCode(emitKind: u32, code: strview, names: Interner): SyntaxTree {
+    var owned = String(code)
+    if emitKind == CXY_PLUGIN_EMIT_EXPR {
+        return parseExpressionText(&&owned, names)
+    } else if emitKind == CXY_PLUGIN_EMIT_STMT {
+        return parseStatementsText(&&owned, names)
+    } else if emitKind == CXY_PLUGIN_EMIT_MEMBERS {
+        return parseMembersText(&&owned, names)
+    }
+    return parse(&&owned, names)
+}
+
+pub class PluginManager {
+    - _names: Interner = null;
+    - _arena = Arena();
+    - _searchDirs = Vector[String]();
+    - _loadedByPath = HashMap[String, LoadedPlugin]();
+    - _loadedBySpec = HashMap[String, LoadedPlugin]();
+    - _expansions = HashMap[String, PluginExpansionResult]();
+
+    func `init`(names: Interner = null) {
+        _names = names
+    }
+
+    func setInterner(names: Interner): void {
+        _names = names
+    }
+
+    func clearSearchDirs(): void {
+        _searchDirs.clear()
+    }
+
+    func addSearchDir(dir: strview): void {
+        if dir.empty() { return }
+        for (const existing, _: _searchDirs) {
+            if existing.view() == dir { return }
+        }
+        _searchDirs.push(String(dir))
+    }
+
+    // Configure default plugin search directories from CLI option + environment.
+    func configureDefaults(pluginsDirOpt: strview, stdlibDirOpt: strview = "".s): void {
+        if !pluginsDirOpt.empty() {
+            addSearchDir(pluginsDirOpt)
+        }
+        var envDir = getenv("CXY_PLUGINS_DIR") catch "".s
+        if !envDir.empty() {
+            addSearchDir(envDir)
+        }
+        addSearchDir(".cxy/build/plugins".s)
+        addSearchDir("./plugins".s)
+        if !stdlibDirOpt.empty() {
+            var parentPlugins = joinPath(stdlibDirOpt, "../plugins".s)
+            addSearchDir(parentPlugins.view())
+        }
+        var cxyRoot = getenv("CXY_ROOT") catch "".s
+        if !cxyRoot.empty() {
+            var rootPlugins = joinPath(cxyRoot, "lib/cxy/plugins".s)
+            addSearchDir(rootPlugins.view())
+        }
+        var home = getenv("HOME") catch "".s
+        if !home.empty() {
+            var homePlugins = joinPath(home, ".cxy/lib/cxy/plugins".s)
+            addSearchDir(homePlugins.view())
+        }
+    }
+
+    // Resolve a plugin spec (e.g. "regex", "jsonrpc", "cxyml") to a concrete file path.
+    func resolvePluginPath(spec: strview): String? {
+        if spec.empty() { return null }
+        if fileExists(spec) {
+            return String(spec)
+        }
+        for (const dir, _: _searchDirs) {
+            #if (defined MACOS) {
+                var extName = f"{spec}.dylib"
+                var withExt = joinPath(dir.view(), extName.view())
+                if fileExists(withExt.view()) { return &&withExt }
+            } else {
+                var extName = f"{spec}.so"
+                var withExt = joinPath(dir.view(), extName.view())
+                if fileExists(withExt.view()) { return &&withExt }
+            }
+            var plain = joinPath(dir.view(), spec)
+            if fileExists(plain.view()) { return &&plain }
+        }
+        return null
+    }
+
+    // Load (or return cached) plugin by spec name. Reports errors into `errOut`.
+    func load(spec: strview, errOut: &String): LoadedPlugin {
+        var specKey = String(spec)
+        var cached = _loadedBySpec.get(specKey)
+        if cached {
+            return @copy *cached
+        }
+
+        var pathOpt = resolvePluginPath(spec)
+        if !pathOpt {
+            var dirs = String()
+            var i = 0.i32
+            while <u64>i < _searchDirs.size() {
+                if i > 0 { dirs << ", " }
+                dirs << _searchDirs.[i].view()
+                i += 1
+            }
+            errOut.clear()
+            errOut << "plugin '" << spec << "' not found in lookup paths (" << dirs.view() << ")"
+            return null
+        }
+        var resolved = *pathOpt
+
+        var byPath = _loadedByPath.get(resolved)
+        if byPath {
+            var pCopy = @copy *byPath
+            _loadedBySpec.insert(String(spec), pCopy)
+            return pCopy
+        }
+
+        var handle = cxy_dl_open(resolved.str() !: ^const char)
+        if handle == null {
+            var derr = cxy_dl_error()
+            var dmsg = derr != null ? strview(derr !: string) : "unknown dlopen error".s
+            errOut.clear()
+            errOut << "failed to load plugin '" << spec << "' from '" << resolved.view() << "': " << dmsg
+            return null
+        }
+
+        var verSym = cxy_dl_sym(handle, "cxy_plugin_api_version" !: ^const char)
+        if verSym == null {
+            cxy_dl_close(handle)
+            errOut.clear()
+            errOut << "plugin '" << spec << "' at '" << resolved.view() << "' does not export cxy_plugin_api_version (rebuild with 'cxy build --plugin' using @cxy-core)"
+            return null
+        }
+        var ver = cxy_dl_call_version(verSym)
+        if ver != CXY_PLUGIN_API_VERSION {
+            cxy_dl_close(handle)
+            errOut.clear()
+            errOut << "plugin '" << spec << "' ABI version mismatch: plugin reports v" << ver << ", compiler expects v" << CXY_PLUGIN_API_VERSION
+            return null
+        }
+
+        var synSym = cxy_dl_sym(handle, "cxy_plugin_syntax_hash" !: ^const char)
+        if synSym != null {
+            var sh = cxy_dl_call_version(synSym)
+            if sh != CXY_PLUGIN_SYNTAX_HASH {
+                cxy_dl_close(handle)
+                errOut.clear()
+                errOut << "plugin '" << spec << "' syntax schema mismatch (rebuild plugin against current @cxy-core)"
+                return null
+            }
+        }
+
+        var initSym = cxy_dl_sym(handle, "cxy_plugin_init" !: ^const char)
+        if initSym == null {
+            cxy_dl_close(handle)
+            errOut.clear()
+            errOut << "plugin '" << spec << "' at '" << resolved.view() << "' does not export cxy_plugin_init"
+            return null
+        }
+
+        var loaded = LoadedPlugin(String(spec), String(resolved.view()), handle)
+        var sharedState = HostSharedState{target: loaded, names: _names, arena: _arena}
+        var host = makeHostVtable(ptrof sharedState !: ^void)
+        var okInit = cxy_dl_call_init(initSym, ptrof host !: ^const void)
+        if !okInit {
+            cxy_dl_close(handle)
+            errOut.clear()
+            errOut << "plugin '" << spec << "' initialization failed"
+            return null
+        }
+
+        _loadedByPath.insert(String(resolved.view()), loaded)
+        _loadedBySpec.insert(String(spec), loaded)
+        return loaded
+    }
+
+    @private
+    func buildCacheKey(
+        loaded: LoadedPlugin,
+        actionName: strview,
+        phase: u32,
+        callSiteFile: strview,
+        args: &const Vector[PluginArgSpec],
+        extraKey: strview
+    ): String {
+        var k = String()
+        k << loaded.resolvedPath.view() << "\x01"
+        k << actionName << "\x01"
+        k << phase << "\x01"
+        k << callSiteFile << "\x01"
+        k << extraKey << "\x01"
+        for (const a, _: args) {
+            k << a.kind << ":" << a.rawText.view() << ":" << a.strVal.view() << ":" << a.typeHandle << "\x02"
+        }
+        return &&k
+    }
+
+    // Invoke a registered action on `loaded`, memoizing the immutable expansion SyntaxTree.
+    func invokeAction(
+        loaded: LoadedPlugin,
+        actionName: strview,
+        expectedPhase: u32,
+        callSiteFile: strview,
+        callSiteLine: u32,
+        callSiteCol: u32,
+        callSiteRange: TextRange,
+        args: &const Vector[PluginArgSpec],
+        names: Interner,
+        types: ReflectedTypeTable = null,
+        extraCacheKey: strview = "".s
+    ): PluginExpansionResult {
+        var cacheKey = buildCacheKey(loaded, actionName, expectedPhase, callSiteFile, args, extraCacheKey)
+        var hit = _expansions.get(cacheKey)
+        if hit {
+            return @copy *hit
+        }
+
+        var res = PluginExpansionResult()
+        var act = loaded.findAction(actionName)
+        if act == null {
+            res.diags.push(PluginDiagEntry{
+                severity: CXY_PLUGIN_DIAG_ERROR,
+                span: callSiteRange,
+                message: f"plugin '{loaded.spec.view()}' has no action named '{actionName}'"
+            })
+            return res
+        }
+        if (*act).phase != expectedPhase {
+            res.diags.push(PluginDiagEntry{
+                severity: CXY_PLUGIN_DIAG_ERROR,
+                span: callSiteRange,
+                message: f"plugin action '{loaded.spec.view()}::{actionName}' runs in a different phase"
+            })
+            return res
+        }
+
+        var rawArgs = Vector[CxyPluginArg]()
+        for (const a, _: args) {
+            var rv = a.rawText.view()
+            var sv = a.strVal.view()
+            var fv = a.filePath.view()
+            rawArgs.push(CxyPluginArg{
+                kind: a.kind,
+                rawPtr: rv.data() !: ^const char,
+                rawLen: rv.size(),
+                strPtr: sv.data() !: ^const char,
+                strLen: sv.size(),
+                intVal: a.intVal,
+                floatVal: a.floatVal,
+                boolVal: a.boolVal,
+                typeHandle: a.typeHandle,
+                span: CxyPluginSpan{
+                    filePath: fv.data() !: ^const char,
+                    filePathLen: fv.size(),
+                    line: a.line,
+                    col: a.col,
+                    offset: a.offset,
+                    len: a.len
+                }
+            })
+        }
+
+        var effNames = names != null ? names : _names
+        var scratchArena = Arena(16384)
+        var sharedState = HostSharedState{target: null, names: effNames, arena: _arena}
+        var callState = ActiveCallState{
+            defaultRange: callSiteRange,
+            types: types,
+            names: effNames,
+            scratch: scratchArena
+        }
+        var host = makeHostVtable(ptrof sharedState !: ^void)
+        var actionCtx = CxyPluginActionCtx{
+            host: ptrof host !: ^const void,
+            callData: ptrof callState !: ^void,
+            callSite: CxyPluginSpan{
+                filePath: callSiteFile.data() !: ^const char,
+                filePathLen: callSiteFile.size(),
+                line: callSiteLine,
+                col: callSiteCol,
+                offset: callSiteRange.start,
+                len: callSiteRange.end - callSiteRange.start
+            },
+            args: rawArgs.empty() ? (null !: ^const CxyPluginArg) : (rawArgs.data() !: ^const CxyPluginArg),
+            argCount: <u32>rawArgs.size(),
+            phase: expectedPhase
+        }
+
+        var okCall = (*act).fn(ptrof actionCtx, (*act).userData)
+        res.ok = okCall
+        res.hasEmission = callState.hasEmission
+        res.emitKind = callState.emitKind
+        res.emittedCode = &&callState.emittedCode
+        res.diags = &&callState.diags
+
+        if okCall && res.hasEmission {
+            if callState.hasDirectTree && callState.directTree != null {
+                // Fast zero-reparse path: direct Element[] SyntaxTree from plugin!
+                res.tree = callState.directTree
+            } else {
+                // Fallback source-emission path
+                var tree = parseEmittedCode(res.emitKind, res.emittedCode.view(), effNames)
+                if tree.diagnostics().hasErrors() {
+                    var pDiags = tree.diagnostics()
+                    var di = 0.i32
+                    while <u64>di < pDiags.size() {
+                        var d = pDiags.[di]
+                        if d.severity == Severity.Error {
+                            res.diags.push(PluginDiagEntry{
+                                severity: CXY_PLUGIN_DIAG_ERROR,
+                                span: callSiteRange,
+                                message: f"plugin '{loaded.spec.view()}::{actionName}' emitted invalid Cxy syntax: {d.message.view()}"
+                            })
+                        }
+                        di += 1
+                    }
+                    res.ok = false
+                }
+                res.tree = tree
+            }
+        }
+
+        if res.ok {
+            _expansions.insert(&&cacheKey, res)
+        }
+        return res
+    }
+}
+
+// ====================================================================== tests
+
+test "PluginManager resolves, loads, invokes, and memoizes a real compiled Cxy plugin" {
+    var names = Interner()
+    var pm = PluginManager(names)
+    pm.configureDefaults(".cxy/build/plugins".s)
+    var err = String()
+    var missing = pm.load("nonexistent_plugin_xyz".s, &err)
+    ok!(missing == null)
+    ok!(err.view().contains("not found".s))
+
+    // Exercise live dlopen, shared host Interner, AstBuilder emitTree, and memoized expansion cache
+    if fileExists(".cxy/build/plugins/regex".s) {
+        var rxErr = String()
+        var rx = pm.load("regex".s, &rxErr)
+        ok!(rx != null)
+        ok!(rx.findAction("compile".s) != null)
+
+        var args = Vector[PluginArgSpec]()
+        args.push(PluginArgSpec{
+            kind: CXY_PLUGIN_ARG_STRING,
+            rawText: String("\"/^hi$/i\""),
+            strVal: String("/^hi$/i")
+        })
+        var r1 = pm.invokeAction(
+            rx, "compile".s, CXY_PLUGIN_PHASE_PARSE,
+            "test.cxy".s, 1, 1, textRange(0, 20), &args, names
+        )
+        ok!(r1.ok && r1.hasEmission && r1.tree != null)
+        ok!(r1.tree.text().startswith("Regex.fromCompiled(\"^hi$\", 1.u32".s))
+        // Second identical invocation returns the memoized SyntaxTree
+        var r2 = pm.invokeAction(
+            rx, "compile".s, CXY_PLUGIN_PHASE_PARSE,
+            "test.cxy".s, 1, 1, textRange(0, 20), &args, names
+        )
+        ok!(r2.ok && r2.tree != null && r2.tree.text() == r1.tree.text())
+    }
+}

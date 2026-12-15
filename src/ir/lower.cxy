@@ -16,7 +16,7 @@ import {
     VarDecl, BlockStmt, ExprStmt, IfStmt, WhileStmt, ForStmt, ForBinding,
     SwitchStmt, MatchStmt, CaseClause, DeferStmt, ReturnStmt, RaiseStmt,
     Literal, SuffixExpr, TypedExpr, PathExpr, PathSegment, ParenExpr,
-    TupleExpr, ArrayExpr, StructExpr, FieldInit, PrefixExpr, PostfixExpr,
+    TupleExpr, ArrayExpr, StructExpr, FieldInit, PrefixExpr, PostfixExpr, SpreadExpr,
     BinaryExpr, AssignExpr, TernaryExpr, CastExpr, MemberExpr,
     ImplicitMemberExpr, IndexExpr, CallExpr, MacroCallExpr, MacroDecl, ClosureExpr, IteratorExpr,
     LaunchExpr, AsyncExpr, AsyncTaskExpr, ModulePathExpr,
@@ -85,7 +85,7 @@ import {
 import {
     lookupCurrentGenericParamType,
     resolveAstTypeNodeCt, resolveComptimeTypeinfo, resolveCtType, evalCtExpr,
-    resolveComptimeEnumOption, evalComptimeForItems, isCtTruthy, setCtVar, literalTypeToCtVal
+    resolveComptimeEnumOption, evalComptimeForItems, isCtTruthy, setCtVar, findCtVar, literalTypeToCtVal
 } from "./lower-comptime.cxy"
 import {
     wrapTruthyCond, wrapThrowsOk, emitScopeDefers, emitScopeExitsDownTo,
@@ -252,7 +252,9 @@ pub class IrLowerer : LowerCtx {
                 var fsOpt = entrySigsAll.getFunc(e.defId)
                 if fsOpt && (*fsOpt).genericParams.empty() && !(*fsOpt).isExtern {
                     var fa = (*fsOpt).funcAttrs
-                    if (fa & (SIG_FUNC_ATTR_USED | SIG_FUNC_ATTR_MODULE_INIT | SIG_FUNC_ATTR_MODULE_FINI)) != 0 {
+                    var fLink = (*fsOpt).linkage != 0 ? db.names.lookup((*fsOpt).linkage) : "".s
+                    var isExtLink = fLink == "External".s || fLink == "Weak".s
+                    if isExtLink || (fa & (SIG_FUNC_ATTR_USED | SIG_FUNC_ATTR_MODULE_INIT | SIG_FUNC_ATTR_MODULE_FINI)) != 0 {
                         enqueueFunc(e.defId, Vector[TypeId]())
                     }
                 }
@@ -596,8 +598,20 @@ pub class IrLowerer : LowerCtx {
             }
         }
         if !db.isCHeaderFile(info.file) && info.parent == NO_DEF && typeArgs.empty() && !hasVariadic {
-            // Avoid collisions across modules while keeping main readable
-            if nm != "main".s {
+            // Preserve exact C symbol name for @linkage("External") / @linkage("Weak") functions
+            var isUnmangledLink = false
+            if info.kind == DefKind.Func {
+                var fSigs = db.signatures(info.file) catch ModuleSignatures(info.file)
+                var fOpt = fSigs.getFunc(defId)
+                if fOpt && (*fOpt).linkage != 0 {
+                    var lStr = db.names.lookup((*fOpt).linkage)
+                    if lStr == "External".s || lStr == "Weak".s {
+                        isUnmangledLink = true
+                    }
+                }
+            }
+            // Avoid collisions across modules while keeping main and External exports readable
+            if nm != "main".s && !isUnmangledLink {
                 s << "_" << defId
             }
         } else if info.parent != NO_DEF {
@@ -2720,6 +2734,18 @@ pub class IrLowerer : LowerCtx {
         var it = db.items(file)
         var spans = db.itemSpans(file)
         var sc = db.scope(file)
+        var pmOpt = db.getPluginMethod(defId)
+        if pmOpt {
+            var pm = *pmOpt
+            tree = pm.tree
+            var synSpans = ItemSpans()
+            var sp = tree.span(pm.astIndex)
+            synSpans.setDef(defId, sp, sp, pm.astIndex)
+            spans = synSpans
+            if pm.extraScopeFile != NO_FILE && pm.extraScopeFile != file {
+                sc = db.mergedPluginScope(file, pm.extraScopeFile)
+            }
+        }
         var body = (!curTypeArgs.empty() || !curFuncTypeArgs.empty() || !variadicTypes.empty())
             ? db.bodyInstance(defId, &curTypeArgs, &curFuncTypeArgs, variadicTypes)
             : db.body(defId)
@@ -3780,6 +3806,18 @@ pub class IrLowerer : LowerCtx {
                         }
                     }
                     var inner = lowerExpr(innerE, isDirectInit)
+                    var innerTy = resolveExprCxyType(innerE.rawIndex(), lastExprCxyType)
+                    if inner != NO_IR_ID && isValidCxyType(innerTy) && db.types.get(innerTy).kind == TypeKind.Reference &&
+                       !isClassType(innerTy) && isValidCxyType(ty) {
+                        var dstK = db.types.get(ty).kind
+                        if dstK != TypeKind.Reference && dstK != TypeKind.Pointer {
+                            inner = b.fn.emitExpr(IrExpr{
+                                tag: IrExprTag.Deref,
+                                typeId: lowerType(db.types.stripRef(innerTy)),
+                                lhs: inner
+                            })
+                        }
+                    }
                     if isValidCxyType(ty) { lastExprCxyType = ty }
                     return b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: irTy, lhs: inner})
                 }
@@ -3814,13 +3852,34 @@ pub class IrLowerer : LowerCtx {
                     }
                 }
                 var idxOpDef = curBody.resolutionOf(ix.rawIndex())
+                if !idxOpDef {
+                    var recvExprChk = *ix.base()
+                    var rChkTy = exprType(recvExprChk.rawIndex())
+                    if !isValidCxyType(rChkTy) && recvExprChk.kind() == SyntaxKind.PathExpr {
+                        var rSegs = (*recvExprChk.to[PathExpr]()).segments()
+                        if rSegs.size() == 1 && rSegs.[0].name() {
+                            var loc = lookupLocal(db.names.intern((*rSegs.[0].name()).text()))
+                            if loc { rChkTy = (*loc).1 }
+                        }
+                    }
+                    if isValidCxyType(rChkTy) {
+                        var rStripD = db.types.get(db.types.stripRef(rChkTy))
+                        if rStripD.kind == TypeKind.Nominal {
+                            var foundIdx = findMethodOnDef(rStripD.defId, symName(Sym.RawOpIndex))
+                            if foundIdx == NO_DEF { foundIdx = findMethodOnDef(rStripD.defId, symName(Sym.OpIndex)) }
+                            if foundIdx != NO_DEF { idxOpDef = foundIdx }
+                        }
+                    }
+                }
                 if idxOpDef {
                     var recvExpr = *ix.base()
-                    var recvTy = exprType(recvExpr.rawIndex())
+                    var recvValRaw = lowerExpr(recvExpr)
+                    var recvTy = resolveExprCxyType(recvExpr.rawIndex(), lastExprCxyType)
                     var recvStrip = db.types.get(db.types.stripRef(recvTy))
                     var opInfo0 = db.defs.info(*idxOpDef)
-                    var mIr = enqueueFunc(*idxOpDef, resolveOwnerTypeArgs(recvTy, opInfo0 ? (*opInfo0).parent : recvStrip.defId))
-                    var recvVal = ensureMethodReceiver(lowerExpr(recvExpr), recvTy)
+                    var ownerArgsIdx = resolveOwnerTypeArgs(recvTy, opInfo0 ? (*opInfo0).parent : recvStrip.defId)
+                    var mIr = enqueueFunc(*idxOpDef, cloneTypeIds(&ownerArgsIdx))
+                    var recvVal = ensureMethodReceiver(recvValRaw, recvTy)
                     if isSliceOp {
                         var sArgs = Vector[IrExprId]()
                         sArgs.push(recvVal)
@@ -3838,7 +3897,7 @@ pub class IrLowerer : LowerCtx {
                                     var argE: Expr? = pi == 0 ? sliceLo : (pi == 1 ? sliceHi : null)
                                     if argE {
                                         var av = lowerExpr(*argE)
-                                        av = wrapForExpected(av, exprType((*argE).rawIndex()), pTy, db.types.get(pTy).kind == TypeKind.Reference)
+                                        av = wrapForExpected(av, resolveExprCxyType((*argE).rawIndex(), lastExprCxyType), pTy, db.types.get(pTy).kind == TypeKind.Reference)
                                         sArgs.push(av)
                                     } else {
                                         sArgs.push(lowerDefaultParamValue(this, *idxOpDef, pi, pTy))
@@ -3852,16 +3911,36 @@ pub class IrLowerer : LowerCtx {
                         return b.fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: irTy, lhs: fnRef, args: cA.0, argsLen: cA.1})
                     }
                     var iVal = lowerExpr(idxExpr)
+                    var iValTy = resolveExprCxyType(idxExpr.rawIndex(), lastExprCxyType)
                     var opInfo = db.defs.info(*idxOpDef)
                     if opInfo {
                         var sg = db.signatures((*opInfo).file) catch ModuleSignatures((*opInfo).file)
                         var fsOpt = sg.getFunc(*idxOpDef)
-                        if fsOpt && !(*fsOpt).params.empty() {
-                            var p0Ty = (*fsOpt).params.[0].typeId
-                            if recvStrip.defId != NO_DEF && !recvStrip.elems.empty() {
-                                p0Ty = db.types.substitute(p0Ty, recvStrip.defId, &recvStrip.elems)
+                        if fsOpt {
+                            if !(*fsOpt).params.empty() {
+                                var p0Ty = (*fsOpt).params.[0].typeId
+                                if recvStrip.defId != NO_DEF && !recvStrip.elems.empty() {
+                                    p0Ty = db.types.substitute(p0Ty, recvStrip.defId, &recvStrip.elems)
+                                }
+                                iVal = wrapForExpected(iVal, iValTy, p0Ty, db.types.get(p0Ty).kind == TypeKind.Reference)
                             }
-                            iVal = wrapForExpected(iVal, exprType(idxExpr.rawIndex()), p0Ty, db.types.get(p0Ty).kind == TypeKind.Reference)
+                            if !isValidCxyType(ty) {
+                                var rRet = (*fsOpt).retType
+                                if rRet == db.types.tAuto || rRet == NO_TYPE {
+                                    var br = db.body(*idxOpDef) catch BodyResult(*idxOpDef, (*opInfo).file)
+                                    if br.inferredRet != NO_TYPE && br.inferredRet != db.types.tAuto {
+                                        rRet = br.inferredRet
+                                    }
+                                }
+                                if recvStrip.defId != NO_DEF && !recvStrip.elems.empty() {
+                                    rRet = db.types.substitute(rRet, recvStrip.defId, &recvStrip.elems)
+                                }
+                                if isValidCxyType(rRet) {
+                                    ty = rRet
+                                    irTy = lowerType(ty)
+                                    lastExprCxyType = ty
+                                }
+                            }
                         }
                     }
                     var cA = b.fn.allocArgs2(recvVal, iVal)
@@ -3958,14 +4037,80 @@ pub class IrLowerer : LowerCtx {
                 var tx = *e.to[TupleExpr]()
                 var tdTup = db.types.get(db.types.stripRef(ty))
                 var args = Vector[IrExprId]()
+                var actualElemTypes = Vector[TypeId]()
+                var expandedSpread = false
                 var ti = 0.u64
                 for (const el, _: tx.elems()) {
+                    if el.kind() == SyntaxKind.SpreadExpr {
+                        var sp = *el.to[SpreadExpr]()
+                        var spHandled = false
+                        if sp.inner() && Expr.canCast((*sp.inner()).kind()) {
+                            var inn = *Expr.castNode(&(*sp.inner()))
+                            var isMove = false
+                            var isAddr = false
+                            if inn.kind() == SyntaxKind.PrefixExpr {
+                                var px = *inn.to[PrefixExpr]()
+                                if px.op() && px.operand() {
+                                    var pk = (*px.op()).kind()
+                                    if pk == SyntaxKind.LAnd { isMove = true; inn = *px.operand() }
+                                    else if pk == SyntaxKind.BAnd { isAddr = true; inn = *px.operand() }
+                                }
+                            }
+                            if inn.kind() == SyntaxKind.PathExpr {
+                                var segs = (*inn.to[PathExpr]()).segments()
+                                if segs.size() == 1 && segs.[0].name() {
+                                    var cvOpt = findCtVar(this, db.names.intern((*segs.[0].name()).text()))
+                                    if cvOpt && (*cvOpt).kind == ComptimeKind.ParamPack {
+                                        for (const pv, _: (*cvOpt).packVars) {
+                                            var vTy = pv.1
+                                            var vIr = lowerType(vTy)
+                                            var vExpr = b.varRef(pv.0, vIr)
+                                            if isMove { vExpr = b.move(vExpr, vIr) }
+                                            else if isAddr && db.types.get(vTy).kind != TypeKind.Reference {
+                                                vTy = db.types.reference(vTy)
+                                                vExpr = b.addrOf(vExpr, lowerType(vTy))
+                                            }
+                                            args.push(vExpr)
+                                            actualElemTypes.push(vTy)
+                                        }
+                                        spHandled = true
+                                        expandedSpread = true
+                                    }
+                                }
+                            }
+                        }
+                        if spHandled { continue }
+                    }
                     var ev = lowerExpr(el)
-                    if tdTup.kind == TypeKind.Tuple && ti < tdTup.elems.size() {
-                        ev = wrapForExpected(ev, exprType(el.rawIndex()), tdTup.elems.[<i32>ti], false)
+                    var elTy = resolveExprCxyType(el.rawIndex(), lastExprCxyType)
+                    if !expandedSpread && tdTup.kind == TypeKind.Tuple && ti < tdTup.elems.size() &&
+                       isValidCxyType(tdTup.elems.[<i32>ti]) {
+                        var expElTy = tdTup.elems.[<i32>ti]
+                        ev = wrapForExpected(ev, elTy, expElTy, false)
+                        actualElemTypes.push(expElTy)
+                    } else {
+                        actualElemTypes.push(elTy)
                     }
                     args.push(ev)
                     ti += 1
+                }
+                var needRebuildTuple = expandedSpread || !isValidCxyType(ty) || tdTup.kind != TypeKind.Tuple ||
+                   actualElemTypes.size() != tdTup.elems.size()
+                if !needRebuildTuple {
+                    for (const tel, _: tdTup.elems) {
+                        if !isValidCxyType(tel) { needRebuildTuple = true; break }
+                    }
+                }
+                if needRebuildTuple {
+                    var hasConcrete = !actualElemTypes.empty()
+                    for (const aet, _: actualElemTypes) {
+                        if !isValidCxyType(aet) { hasConcrete = false; break }
+                    }
+                    if hasConcrete {
+                        ty = db.types.tuple(&&actualElemTypes)
+                        irTy = lowerType(ty)
+                        lastExprCxyType = ty
+                    }
                 }
                 var tA = b.fn.allocArgs(&args)
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: irTy, args: tA.0, argsLen: tA.1})
