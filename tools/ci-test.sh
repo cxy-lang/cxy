@@ -48,7 +48,12 @@ for spec in \
     src/package/cxyfile.cxy \
     src/ai/packages.cxy \
     src/ai/scan.cxy \
-    src/plugin/host.cxy
+    src/plugin/host.cxy \
+    src/utils/async_cmd.cxy \
+    src/utils/wait_lock.cxy \
+    src/utils/mem_client.cxy \
+    src/utils/mem_snapshot.cxy \
+    src/utils/mem_report.cxy
 do
     echo "--- $spec ---"
     "$STAGE1" test "$spec"

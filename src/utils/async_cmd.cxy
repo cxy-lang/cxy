@@ -1,0 +1,563 @@
+module utils_async_cmd
+
+// Background process management (`async-cmd-start`, `async-cmd-stop`,
+// `async-cmd-logs`, `async-cmd-status`) and per-script `AsyncTracker`
+// integrated with `cxy package run`.
+
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+import "signal.h" as csignal
+import "errno.h" as cerrno
+import "sys/file.h" as sysfile
+import "sys/wait.h" as syswait
+import "dirent.h" as dirent
+import { Vector } from "stdlib/vector.cxy"
+import { getenv, setenv, unsetenv } from "stdlib/os.cxy"
+import { joinPath } from "../engine/vfs.cxy"
+import { mkdirp } from "../package/glob.cxy"
+
+extern func flock(fd: i32, operation: i32): i32
+
+const TRACKER_MAGIC = "CXYASYNC1".s
+const TRACKER_PREFIX = ".async-cmds.".s
+const MAX_ASYNC_PROCESSES = 64.u64
+
+pub struct TrackedProcess {
+    pid: i32 = 0
+    captured: bool = false
+}
+
+func parsePositiveI32(s: strview): i32 {
+    var trimmed = s.trim()
+    if trimmed.empty() { return -1 }
+    var val = 0.i64
+    var i = 0.u64
+    while i < trimmed.size() {
+        var c = trimmed.[i]
+        if c < '0' || c > '9' { return -1 }
+        val = val * 10 + <i64>(c - '0')
+        if val > 2147483647 { return -1 }
+        i += 1
+    }
+    return val > 0 ? <i32>val : -1
+}
+
+pub func asyncTrackerDir(trackerFile: strview): String {
+    var lastSlash = -1.i64
+    var i = 0.u64
+    while i < trackerFile.size() {
+        if trackerFile.[i] == '/' { lastSlash = <i64>i }
+        i += 1
+    }
+    if lastSlash <= 0 {
+        return lastSlash == 0 ? String("/") : String(".")
+    }
+    return String(trackerFile.substr(0, lastSlash))
+}
+
+func asyncLogPath(buildDir: strview, pid: i32): String {
+    var name = f".async-cmd-{pid}.log"
+    return joinPath(buildDir, name.view())
+}
+
+func isProcessAlive(pid: i32): bool {
+    if pid <= 0 { return false }
+    if csignal.kill(pid, 0) == 0 { return true }
+    return errno! != ESRCH!
+}
+
+func readAllFd(fd: i32): String {
+    var out = String("")
+    var buf: [char, 4096] = []
+    while true {
+        var n = unistd.read(fd, buf !: ^void, 4096)
+        if n < 0 {
+            if (errno! == EINTR!) { continue }
+            break
+        }
+        if n == 0 { break }
+        out.append(buf !: ^const char, <u64>n)
+    }
+    return &&out
+}
+
+func writeAllFd(fd: i32, data: strview): bool {
+    var ptr = data.data() !: ^const u8
+    var rem = data.size()
+    while rem > 0 {
+        var n = unistd.write(fd, ptr !: ^const void, rem)
+        if n < 0 {
+            if (errno! == EINTR!) { continue }
+            return false
+        }
+        ptr = ptr + n
+        rem -= <u64>n
+    }
+    return true
+}
+
+func parseTrackerEntries(content: strview, out: &Vector[TrackedProcess]): bool {
+    var pos = 0.u64
+    var firstLine = true
+    while pos < content.size() {
+        var end = pos
+        while end < content.size() && content.[end] != '\n' {
+            end += 1
+        }
+        var line = content.substr(pos, <i64>(end - pos)).trim()
+        pos = end < content.size() ? end + 1 : end
+        if firstLine {
+            firstLine = false
+            if line != TRACKER_MAGIC { return false }
+            continue
+        }
+        if line.empty() { continue }
+        var sp = -1.i64
+        var j = 0.u64
+        while j < line.size() {
+            if line.[j] == ' ' || line.[j] == '\t' { sp = <i64>j; break }
+            j += 1
+        }
+        var pidStr = sp >= 0 ? line.substr(0, sp) : line
+        var pid = parsePositiveI32(pidStr)
+        if pid <= 0 { continue }
+        var cap = false
+        if sp >= 0 {
+            var rest = line.substr(<u64>(sp + 1)).trim()
+            cap = rest == "1".s
+        }
+        if out.size() < MAX_ASYNC_PROCESSES {
+            out.push(TrackedProcess{pid: pid, captured: cap})
+        }
+    }
+    return !firstLine
+}
+
+pub func asyncTrackerLoad(trackerFile: strview, out: &Vector[TrackedProcess]): bool {
+    var pathStr = String(trackerFile)
+    var fd = fcntl.open(pathStr.str() !: ^const char, O_RDONLY!, 0)
+    if fd < 0 { return false }
+    var content = readAllFd(fd)
+    unistd.close(fd)
+    return parseTrackerEntries(content.view(), out)
+}
+
+pub func asyncTrackerAdd(trackerFile: strview, pid: i32, captured: bool): bool {
+    var pathStr = String(trackerFile)
+    var fd = fcntl.open(pathStr.str() !: ^const char, O_RDWR!, 0)
+    if fd < 0 { return false }
+    flock(fd, LOCK_EX!)
+    var content = readAllFd(fd)
+    var entries = Vector[TrackedProcess]()
+    if !parseTrackerEntries(content.view(), &entries) {
+        flock(fd, LOCK_UN!)
+        unistd.close(fd)
+        return false
+    }
+    if entries.size() >= MAX_ASYNC_PROCESSES {
+        flock(fd, LOCK_UN!)
+        unistd.close(fd)
+        return false
+    }
+    var capBit = captured ? 1 : 0
+    var line = f"{pid} {capBit}\n"
+    var ok = writeAllFd(fd, line.view())
+    flock(fd, LOCK_UN!)
+    unistd.close(fd)
+    return ok
+}
+
+pub func asyncTrackerRemove(trackerFile: strview, pid: i32): bool {
+    var pathStr = String(trackerFile)
+    var fd = fcntl.open(pathStr.str() !: ^const char, O_RDWR!, 0)
+    if fd < 0 { return false }
+    flock(fd, LOCK_EX!)
+    var content = readAllFd(fd)
+    var entries = Vector[TrackedProcess]()
+    if !parseTrackerEntries(content.view(), &entries) {
+        flock(fd, LOCK_UN!)
+        unistd.close(fd)
+        return false
+    }
+    var rebuilt = String(TRACKER_MAGIC)
+    rebuilt << "\n"
+    for (const e, _: entries) {
+        if e.pid != pid {
+            var capBit = e.captured ? 1 : 0
+            rebuilt << e.pid << " " << capBit << "\n"
+        }
+    }
+    unistd.lseek(fd, 0, SEEK_SET!)
+    unistd.ftruncate(fd, 0)
+    var ok = writeAllFd(fd, rebuilt.view())
+    flock(fd, LOCK_UN!)
+    unistd.close(fd)
+    return ok
+}
+
+func stopTrackedEntries(entries: &const Vector[TrackedProcess], buildDir: strview): void {
+    if entries.empty() { return }
+    // Send SIGTERM to every tracked process and its process group
+    for (const e, _: entries) {
+        if e.pid > 0 && isProcessAlive(e.pid) {
+            csignal.kill(-e.pid, SIGTERM!)
+            csignal.kill(e.pid, SIGTERM!)
+        }
+    }
+    // Wait up to 2 seconds (20 x 100ms) for graceful shutdown
+    var attempt = 0.i32
+    while attempt < 20 {
+        var anyAlive = false
+        for (const e, _: entries) {
+            if e.pid > 0 {
+                syswait.waitpid(e.pid, null, WNOHANG!)
+                if isProcessAlive(e.pid) {
+                    anyAlive = true
+                }
+            }
+        }
+        if !anyAlive { break }
+        unistd.usleep(100000)
+        attempt += 1
+    }
+    // Force kill any survivors and remove captured log files
+    for (const e, _: entries) {
+        if e.pid > 0 {
+            if isProcessAlive(e.pid) {
+                csignal.kill(-e.pid, SIGKILL!)
+                csignal.kill(e.pid, SIGKILL!)
+            }
+            syswait.waitpid(e.pid, null, WNOHANG!)
+            if e.captured && !buildDir.empty() {
+                var lp = asyncLogPath(buildDir, e.pid)
+                unistd.unlink(lp.str() !: ^const char)
+            }
+        }
+    }
+}
+
+// Cleans up tracker files left behind by dead parent `cxy package run` processes.
+pub func asyncTrackerCleanupStale(buildDir: strview): void {
+    if buildDir.empty() { return }
+    var dirStr = String(buildDir)
+    var dp = dirent.opendir(dirStr.str() !: ^const char)
+    if dp == null { return }
+
+    var myPid = unistd.getpid()
+    var staleFiles = Vector[String]()
+    while true {
+        var ent = dirent.readdir(dp)
+        if ent == null { break }
+        var name = strview(ent.d_name !: string)
+        if name.startswith(TRACKER_PREFIX) {
+            var pidStr = name.substr(TRACKER_PREFIX.size())
+            var ownerPid = parsePositiveI32(pidStr)
+            if ownerPid > 0 && ownerPid != myPid && !isProcessAlive(ownerPid) {
+                staleFiles.push(joinPath(buildDir, name))
+            }
+        }
+    }
+    dirent.closedir(dp)
+
+    for (const sf, _: staleFiles) {
+        var entries = Vector[TrackedProcess]()
+        if asyncTrackerLoad(sf.view(), &entries) {
+            stopTrackedEntries(&entries, buildDir)
+        }
+        unistd.unlink(sf.str() !: ^const char)
+    }
+}
+
+pub struct AsyncTracker {
+    trackerFile: String = String("")
+    buildDir: String = String("")
+    active: bool = false
+
+    func init(buildDir: strview): bool {
+        if buildDir.empty() { return false }
+        mkdirp(buildDir)
+        asyncTrackerCleanupStale(buildDir)
+
+        var myPid = unistd.getpid()
+        var fname = f".async-cmds.{myPid}"
+        var path = joinPath(buildDir, fname.view())
+        var fd = fcntl.open(path.str() !: ^const char, O_CREAT! | O_WRONLY! | O_TRUNC!, 0o600)
+        if fd < 0 { return false }
+        var header = f"{TRACKER_MAGIC}\n"
+        var ok = writeAllFd(fd, header.view())
+        unistd.close(fd)
+        if !ok {
+            unistd.unlink(path.str() !: ^const char)
+            return false
+        }
+
+        setenv("CXY_ASYNC_TRACKER", path.str(), true) catch {
+            unistd.unlink(path.str() !: ^const char)
+            return false
+        }
+        this.trackerFile = &&path
+        this.buildDir = String(buildDir)
+        this.active = true
+        return true
+    }
+
+    func cleanup(): void {
+        if !active { return }
+        var entries = Vector[TrackedProcess]()
+        if asyncTrackerLoad(trackerFile.view(), &entries) {
+            stopTrackedEntries(&entries, buildDir.view())
+        }
+        unistd.unlink(trackerFile.str() !: ^const char)
+        unsetenv("CXY_ASYNC_TRACKER") catch discard
+        active = false
+    }
+}
+
+// ====================================================================== CLI commands
+
+pub func asyncCmdStart(cmd: strview, capture: bool, quiet: bool): i32 {
+    if cmd.empty() {
+        stderr << "error: async-cmd-start requires a command to execute\n"
+        return 1
+    }
+    var trackerEnv = getenv("CXY_ASYNC_TRACKER", "") catch "".s
+    if trackerEnv.empty() {
+        stderr << "error: async-cmd-start can only be used inside a 'cxy package run' script (CXY_ASYNC_TRACKER is not set)\n"
+        return 1
+    }
+
+    var trackerPath = String(trackerEnv)
+    var buildDir = asyncTrackerDir(trackerPath.view())
+    var cmdOwned = String(cmd)
+
+    var pid = unistd.fork()
+    if pid < 0 {
+        stderr << "error: failed to fork background process\n"
+        return 1
+    }
+
+    if pid == 0 {
+        // Child: new process group and session so stop/cleanup kills all descendants
+        unistd.setpgid(0, 0)
+        unistd.setsid()
+
+        var devNullIn = fcntl.open("/dev/null" !: ^const char, O_RDONLY!, 0)
+        if devNullIn >= 0 {
+            unistd.dup2(devNullIn, 0)
+            if devNullIn > 2 { unistd.close(devNullIn) }
+        }
+
+        var outFd = -1.i32
+        if capture {
+            var myPid = unistd.getpid()
+            var logPath = asyncLogPath(buildDir.view(), myPid)
+            outFd = fcntl.open(logPath.str() !: ^const char, O_CREAT! | O_WRONLY! | O_TRUNC!, 0o644)
+        } else {
+            outFd = fcntl.open("/dev/null" !: ^const char, O_WRONLY!, 0)
+        }
+        if outFd >= 0 {
+            unistd.dup2(outFd, 1)
+            unistd.dup2(outFd, 2)
+            if outFd > 2 { unistd.close(outFd) }
+        }
+
+        var argv: [^char, 4] = [
+            "sh" !: ^char,
+            "-c" !: ^char,
+            cmdOwned.str() !: ^char,
+            null
+        ]
+        unistd.execvp("sh" !: ^const char, argv)
+        unistd._exit(127)
+    }
+
+    // Parent: register in tracker, record last PID, print PID
+    if !asyncTrackerAdd(trackerPath.view(), pid, capture) {
+        stderr << "error: failed to record background process " << pid << " in tracker '" << trackerPath << "'\n"
+        csignal.kill(-pid, SIGTERM!)
+        csignal.kill(pid, SIGTERM!)
+        return 1
+    }
+
+    var lastPidPath = joinPath(buildDir.view(), ".async-last-pid".s)
+    var lpFd = fcntl.open(lastPidPath.str() !: ^const char, O_CREAT! | O_WRONLY! | O_TRUNC!, 0o644)
+    if lpFd >= 0 {
+        var pidLine = f"{pid}\n"
+        writeAllFd(lpFd, pidLine.view())
+        unistd.close(lpFd)
+    }
+
+    println(pid)
+    if capture && !quiet {
+        var lp = asyncLogPath(buildDir.view(), pid)
+        stderr << "Logs: " << lp << "\n"
+    }
+    return 0
+}
+
+pub func asyncCmdStatus(pidArg: strview): i32 {
+    var pid = parsePositiveI32(pidArg)
+    if pid <= 0 {
+        stderr << "error: invalid PID '" << pidArg << "'\n"
+        return 1
+    }
+    if csignal.kill(pid, 0) == 0 {
+        println("running")
+        return 0
+    }
+    if (errno! == ESRCH!) {
+        println("stopped")
+        return 1
+    }
+    stderr << "error: cannot query PID " << pid << "\n"
+    return 1
+}
+
+pub func asyncCmdStop(pidArg: strview, quiet: bool): i32 {
+    var pid = parsePositiveI32(pidArg)
+    if pid <= 0 {
+        stderr << "error: invalid PID '" << pidArg << "'\n"
+        return 1
+    }
+    var trackerEnv = getenv("CXY_ASYNC_TRACKER", "") catch "".s
+    var trackerPath = String(trackerEnv)
+
+    if !isProcessAlive(pid) {
+        if !trackerPath.empty() {
+            asyncTrackerRemove(trackerPath.view(), pid)
+        }
+        if !quiet {
+            stderr << "Process " << pid << " is already stopped\n"
+        }
+        return 0
+    }
+
+    csignal.kill(-pid, SIGTERM!)
+    csignal.kill(pid, SIGTERM!)
+
+    var attempt = 0.i32
+    while attempt < 20 {
+        syswait.waitpid(pid, null, WNOHANG!)
+        if !isProcessAlive(pid) { break }
+        unistd.usleep(100000)
+        attempt += 1
+    }
+
+    if isProcessAlive(pid) {
+        csignal.kill(-pid, SIGKILL!)
+        csignal.kill(pid, SIGKILL!)
+        syswait.waitpid(pid, null, WNOHANG!)
+    }
+
+    if !trackerPath.empty() {
+        asyncTrackerRemove(trackerPath.view(), pid)
+    }
+    return 0
+}
+
+pub func asyncCmdLogs(pidArg: strview, follow: bool): i32 {
+    var pid = parsePositiveI32(pidArg)
+    if pid <= 0 {
+        stderr << "error: invalid PID '" << pidArg << "'\n"
+        return 1
+    }
+
+    var trackerEnv = getenv("CXY_ASYNC_TRACKER", "") catch "".s
+    var buildDir = trackerEnv.empty()
+        ? String(".cxy/build")
+        : asyncTrackerDir(trackerEnv)
+    var logPath = asyncLogPath(buildDir.view(), pid)
+
+    var fd = fcntl.open(logPath.str() !: ^const char, O_RDONLY!, 0)
+    if fd < 0 {
+        stderr << "error: log file not found for PID " << pid << " ('" << logPath << "')\n"
+        return 1
+    }
+
+    var buf: [char, 4096] = []
+    while true {
+        var n = unistd.read(fd, buf !: ^void, 4096)
+        if n > 0 {
+            var chunk = String(buf !: ^const char, <u64>n)
+            writeAllFd(1, chunk.view())
+            continue
+        }
+        if n < 0 {
+            if (errno! == EINTR!) { continue }
+            break
+        }
+        if !follow { break }
+        if !isProcessAlive(pid) {
+            // Final drain after process exit
+            while true {
+                var dn = unistd.read(fd, buf !: ^void, 4096)
+                if dn <= 0 { break }
+                var chunk = String(buf !: ^const char, <u64>dn)
+                writeAllFd(1, chunk.view())
+            }
+            break
+        }
+        unistd.usleep(100000)
+    }
+
+    unistd.close(fd)
+    return 0
+}
+
+// ====================================================================== Unit tests
+
+test "AsyncTracker lifecycle and entry management" {
+    var pid = unistd.getpid()
+    var tmpDir = f"/tmp/cxy-utils-async-test-{pid}"
+    var tracker = AsyncTracker{}
+    ok!(tracker.init(tmpDir.view()))
+    ok!(tracker.active)
+
+    ok!(asyncTrackerAdd(tracker.trackerFile.view(), 999991, true))
+    ok!(asyncTrackerAdd(tracker.trackerFile.view(), 999992, false))
+
+    var loaded = Vector[TrackedProcess]()
+    ok!(asyncTrackerLoad(tracker.trackerFile.view(), &loaded))
+    ok!(loaded.size() == 2)
+    ok!(loaded.[0].pid == 999991 && loaded.[0].captured)
+    ok!(loaded.[1].pid == 999992 && !loaded.[1].captured)
+
+    ok!(asyncTrackerRemove(tracker.trackerFile.view(), 999991))
+    var after = Vector[TrackedProcess]()
+    ok!(asyncTrackerLoad(tracker.trackerFile.view(), &after))
+    ok!(after.size() == 1 && after.[0].pid == 999992)
+
+    tracker.cleanup()
+    ok!(!tracker.active)
+    unistd.rmdir(tmpDir.str() !: ^const char)
+}
+
+test "asyncCmdStart, status, logs, stop end-to-end" {
+    var pid = unistd.getpid()
+    var tmpDir = f"/tmp/cxy-utils-async-e2e-{pid}"
+    var tracker = AsyncTracker{}
+    ok!(tracker.init(tmpDir.view()))
+
+    ok!(asyncCmdStart("echo hello-async && sleep 30".s, true, true) == 0)
+
+    var entries = Vector[TrackedProcess]()
+    ok!(asyncTrackerLoad(tracker.trackerFile.view(), &entries))
+    ok!(entries.size() == 1)
+    var childPid = entries.[0].pid
+    ok!(childPid > 0)
+
+    var pidStr = f"{childPid}"
+    ok!(asyncCmdStatus(pidStr.view()) == 0)
+
+    // Give the child a moment to write output before stopping
+    unistd.usleep(150000)
+    ok!(asyncCmdStop(pidStr.view(), true) == 0)
+    ok!(asyncCmdStatus(pidStr.view()) == 1)
+
+    tracker.cleanup()
+    var lp = joinPath(tmpDir.view(), ".async-last-pid".s)
+    unistd.unlink(lp.str() !: ^const char)
+    var logp = asyncLogPath(tmpDir.view(), childPid)
+    unistd.unlink(logp.str() !: ^const char)
+    unistd.rmdir(tmpDir.str() !: ^const char)
+}

@@ -1,0 +1,1006 @@
+module utils_mem_report
+
+// Text/JSON report rendering and `cxy utils mem analyze` command driver.
+
+import "unistd.h" as unistd
+import "sys/socket.h" as csocket
+import "sys/un.h" as cun
+import "sys/wait.h" as syswait
+import { Vector } from "stdlib/vector.cxy"
+import { Value } from "stdlib/value.cxy"
+import { parse as parseJson } from "stdlib/json.cxy"
+import { monotonicMs } from "./wait_lock.cxy"
+import { MemClientOptions, memResolveSocket, memRequest } from "./mem_client.cxy"
+import {
+    MemCount, MemTypeStat, MemSiteStat, MemNode, MemRoot, MemCycle,
+    MemDangling, MemSnapshot, memSnapshotParse, memParseDuration,
+    jU64, jString
+} from "./mem_snapshot.cxy"
+import {
+    MEM_MAX_FINDINGS, MEM_MAX_SAMPLES, MEM_RULE_COUNT,
+    MemSeverity, MemRule, MemVerdict, MemHeldBy,
+    MemEvidence, MemRetention, MemFinding, MemShape, MemConfig, MemReport,
+    memDefaultConfig, memAnalyze, memRefreshVerdict, memReached,
+    memParseSeverity, memFormatBytes, formatFixed1,
+    memRuleId, memRuleFromIndex, memSeverityName, memVerdictName, memVerdictId,
+    memShapeFromPath, memGroupShapes, memPickSamples, memApplySuspect
+} from "./mem_rules.cxy"
+
+pub const EXIT_UNREACHABLE = 2.i32
+pub const EXIT_FAIL_ON = 3.i32
+
+const SUSPECT_PATH_BUDGET = 10.u32
+const SUSPECT_SAMPLES_MAX = 8.u32
+const SUSPECT_LIST_LIMIT = 3000.u32
+
+// ====================================================================== Text report
+
+func verdictTitle(v: MemVerdict): strview {
+    switch (v) {
+        case MemVerdict.Ok => return "OK".s
+        case MemVerdict.NotEnough => return "NOT ENOUGH ACTIVITY".s
+        case MemVerdict.Watch => return "WATCH".s
+        case MemVerdict.Likely => return "LIKELY PROBLEM".s
+        case MemVerdict.Definite => return "DEFINITE PROBLEM".s
+    }
+    return "OK".s
+}
+
+func severityLabel(s: MemSeverity): strview {
+    switch (s) {
+        case MemSeverity.Info => return "[info]    ".s
+        case MemSeverity.Watch => return "[watch]   ".s
+        case MemSeverity.Likely => return "[likely]  ".s
+        case MemSeverity.Definite => return "[definite]".s
+    }
+    return "[info]    ".s
+}
+
+func quietPhrase(rule: MemRule): strview {
+    switch (rule) {
+        case MemRule.G1 => return "no allocation site keeps what it makes".s
+        case MemRule.G3 => return "no type made and never freed".s
+        case MemRule.C1 => return "no new leaked cycles".s
+        case MemRule.D1 => return "no dangling borrows".s
+        case MemRule.Z1 => return "no growing zombies".s
+        case MemRule.K1 => return "no root holding most of what was made".s
+        case MemRule.X1 => return "no large number of new objects held from outside the heap".s
+        case MemRule.B1 => return "no buffer allocated again and again".s
+        case MemRule.H1 => return "no object with a growing reference count".s
+        case MemRule.M1 => return "process memory grew with the traced heap".s
+        default => return "".s
+    }
+}
+
+func formatSignedBytes(val: i64): String {
+    var mag = val < 0 ? <u64>(-val) : <u64>val
+    var b = memFormatBytes(mag)
+    return val < 0 ? f"-{b}" : f"+{b}"
+}
+
+func formatSignedI64(val: i64): String {
+    return val < 0 ? f"{val}" : f"+{val}"
+}
+
+func formatSignedF1(val: f64): String {
+    var s = formatFixed1(val)
+    return val < 0.0 ? &&s : f"+{s}"
+}
+
+func formatWindow(seconds: f64): String {
+    if seconds <= 0.0 { return String("<1s") }
+    if seconds < 60.0 {
+        var whole = <u64>(seconds + 0.5)
+        return f"{whole}s"
+    }
+    var secs = <u64>seconds
+    var mins = secs / 60
+    var rem = secs % 60
+    if rem < 10 {
+        return f"{mins}m0{rem}s"
+    }
+    return f"{mins}m{rem}s"
+}
+
+func heldByToken(h: MemHeldBy): strview {
+    switch (h) {
+        case MemHeldBy.Global => return "global".s
+        case MemHeldBy.Outside => return "outside".s
+        case MemHeldBy.Cycle => return "cycle".s
+        default => return "none".s
+    }
+}
+
+func describeRetention(r: &const MemRetention): String {
+    var chain = String("")
+    for (const step, i: r.steps) {
+        if i > 0 { chain << " -> " }
+        chain << step.view()
+    }
+    if r.heldBy == MemHeldBy.Cycle {
+        return String("nothing outside a cycle")
+    }
+    if r.heldBy == MemHeldBy.Outside && chain.empty() {
+        return String("held from outside the heap")
+    }
+    if r.heldBy == MemHeldBy.Outside {
+        return f"{chain} (held from outside the heap)"
+    }
+    return &&chain
+}
+
+func hasFindingFor(report: &const MemReport, rule: MemRule): bool {
+    for (const f, _: report.findings) {
+        if f.rule == rule { return true }
+    }
+    return false
+}
+
+pub func memReportText(
+    report: &const MemReport,
+    last: &const MemSnapshot,
+    minActivity: u64,
+    os: &OutputStream
+): void {
+    var head = f"verdict: {verdictTitle(report.verdict)}"
+    var win = formatWindow(report.windowSeconds)
+    os << head
+    var pad = head.size() < 40 ? 40 - head.size() : 1.u64
+    var pi = 0.u64
+    while pi < pad { os << " "; pi += 1 }
+    os << " window: " << win << ", " << report.samples
+    os << (report.samples == 1 ? " sample\n\n" : " samples\n\n")
+
+    var live = memFormatBytes(last.objects.bytes)
+    var buffers = memFormatBytes(last.buffers.bytes)
+    var deltaBytesStr = formatSignedBytes(report.deltaBytes)
+    var deltaObjsStr = formatSignedI64(report.deltaObjects)
+
+    os << "memory       live " << live << " in " << last.objects.count
+    os << (last.objects.count == 1 ? " object" : " objects")
+    os << " (" << deltaObjsStr << " objects since the baseline)\n"
+    os << "             buffers " << buffers << "   zombies " << last.zombies.count
+    if last.rssBytes > 0 {
+        var rss = memFormatBytes(last.rssBytes)
+        os << "   process " << rss
+    }
+    os << "\n"
+
+    if report.windowSeconds > 0.0 {
+        var perSec = formatSignedBytes(<i64>report.bytesPerSecond)
+        var objPerSec = formatSignedF1(report.objectsPerSecond)
+        os << "growth       " << deltaBytesStr << " (objects and buffers), "
+           << objPerSec << " objects/s, " << perSec << "/s\n"
+    }
+    os << "\n"
+
+    for (const f, _: report.findings) {
+        os << severityLabel(f.severity) << " " << memRuleId(f.rule) << " " << f.title << "\n"
+        if f.rule == MemRule.C1 && !f.subject.empty() {
+            os << "    at: " << f.subject << "\n"
+        }
+        if f.retention.present {
+            var chain = describeRetention(&f.retention)
+            os << "    held by: " << chain << " (" << f.retention.covered << " of "
+               << f.retention.sampled
+               << (f.retention.sampled == 1 ? " sampled object)\n" : " sampled objects)\n")
+            if !f.retention.note.empty() {
+                os << "    " << f.retention.note << "\n"
+            }
+        }
+        if !f.fix.empty() {
+            os << "    fix: " << f.fix << "\n"
+        }
+        if !f.see.empty() {
+            os << "    see: " << f.see << "\n"
+        }
+        os << "\n"
+    }
+
+    var quiet = String("")
+    var ri = 0.i32
+    while ri < MEM_RULE_COUNT {
+        var r = memRuleFromIndex(ri)
+        var phrase = quietPhrase(r)
+        if !phrase.empty() && ((report.ran & (1.u32 << <u32>ri)) != 0) && !hasFindingFor(report, r) {
+            if !quiet.empty() { quiet << ", " }
+            quiet << phrase
+        }
+        ri += 1
+    }
+    if !quiet.empty() {
+        var lead = "ok:".s
+        if !report.enoughActivity {
+            lead = report.findings.empty()
+                ? "nothing found, but too little happened to rely on it:".s
+                : "nothing else found, but too little happened to rely on it:".s
+        }
+        os << lead << " " << quiet << "\n"
+    }
+
+    var notChecked = String("")
+    ri = 0
+    while ri < MEM_RULE_COUNT {
+        var r = memRuleFromIndex(ri)
+        if !quietPhrase(r).empty() && ((report.ran & (1.u32 << <u32>ri)) == 0) {
+            if !notChecked.empty() { notChecked << ", " }
+            notChecked << memRuleId(r)
+        }
+        ri += 1
+    }
+    if !notChecked.empty() {
+        os << "not checked: " << notChecked << "\n"
+    }
+
+    if !report.enoughActivity {
+        os << "note: fewer than " << minActivity
+           << " objects were allocated since the baseline. Run the workload, then run analyze again.\n"
+    }
+    if report.approximate {
+        os << "note: approximate, a thread did not reach a safepoint in time.\n"
+    }
+}
+
+// ====================================================================== JSON report (version 1)
+
+func writeJsonStr(os: &OutputStream, s: strview): void {
+    os << '"'
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c == '"' { os << "\\\"" }
+        else if c == '\\' { os << "\\\\" }
+        else if c == '\n' { os << "\\n" }
+        else if c == '\r' { os << "\\r" }
+        else if c == '\t' { os << "\\t" }
+        else { os << c }
+        i += 1
+    }
+    os << '"'
+}
+
+func writeJsonOptStr(os: &OutputStream, s: strview): void {
+    if s.empty() {
+        os << "null"
+    } else {
+        writeJsonStr(os, s)
+    }
+}
+
+func writeJsonNum(os: &OutputStream, v: f64): void {
+    var iv = <i64>v
+    if <f64>iv == v && v > -9007199254740992.0 && v < 9007199254740992.0 {
+        os << iv
+    } else {
+        os << v
+    }
+}
+
+func writeCountJson(os: &OutputStream, c: &const MemCount): void {
+    os << "{\"count\":" << c.count << ",\"bytes\":" << c.bytes << "}"
+}
+
+func writeFindingJson(os: &OutputStream, f: &const MemFinding): void {
+    os << "{\"id\":"
+    writeJsonStr(os, memRuleId(f.rule))
+    os << ",\"severity\":"
+    writeJsonStr(os, memSeverityName(f.severity))
+    os << ",\"subject\":"
+    writeJsonStr(os, f.subject.view())
+    os << ",\"title\":"
+    writeJsonStr(os, f.title.view())
+    os << ",\"fix\":"
+    writeJsonOptStr(os, f.fix.view())
+    os << ",\"evidence\":{"
+    for (const ev, i: f.evidence) {
+        if i > 0 { os << "," }
+        writeJsonStr(os, ev.key.view())
+        os << ":"
+        writeJsonNum(os, ev.value)
+    }
+    os << "},\"suggest\":["
+    if !f.see.empty() {
+        writeJsonStr(os, f.see.view())
+    }
+    os << "],\"type\":"
+    writeJsonOptStr(os, f.typeName.view())
+    os << ",\"retention\":"
+    if f.retention.present {
+        var r = &f.retention
+        os << "{\"heldBy\":"
+        writeJsonStr(os, heldByToken(r.heldBy))
+        os << ",\"sampled\":" << r.sampled
+        os << ",\"covered\":" << r.covered
+        os << ",\"shape\":["
+        for (const st, si: r.steps) {
+            if si > 0 { os << "," }
+            writeJsonStr(os, st.view())
+        }
+        os << "],\"note\":"
+        writeJsonOptStr(os, r.note.view())
+        os << ",\"ptr\":"
+        writeJsonOptStr(os, r.ptr.view())
+        os << "}"
+    } else {
+        os << "null"
+    }
+    os << "}"
+}
+
+pub func memReportJson(
+    report: &const MemReport,
+    last: &const MemSnapshot,
+    os: &OutputStream
+): void {
+    os << "{\"version\":1,\"program\":{\"pid\":"
+    if last.pid != 0 { os << last.pid } else { os << "null" }
+    os << "},\"window\":{\"seconds\":"
+    writeJsonNum(os, report.windowSeconds)
+    os << ",\"samples\":" << report.samples << ",\"baseline\":true}"
+    os << ",\"approximate\":" << (report.approximate ? "true" : "false")
+    os << ",\"enoughActivity\":" << (report.enoughActivity ? "true" : "false")
+    os << ",\"plateau\":" << (report.plateau ? "true" : "false")
+    os << ",\"verdict\":"
+    writeJsonStr(os, memVerdictId(report.verdict))
+
+    os << ",\"totals\":{\"objects\":{\"count\":" << last.objects.count
+       << ",\"bytes\":" << last.objects.bytes
+       << ",\"deltaCount\":" << report.deltaObjects << "},\"buffers\":"
+    writeCountJson(os, &last.buffers)
+    os << ",\"zombies\":"
+    writeCountJson(os, &last.zombies)
+    os << ",\"rssBytes\":"
+    if last.rssBytes > 0 { os << last.rssBytes } else { os << "null" }
+    os << ",\"deltaBytes\":" << report.deltaBytes << "}"
+
+    os << ",\"rates\":{\"objectsPerSecond\":"
+    writeJsonNum(os, report.objectsPerSecond)
+    os << ",\"bytesPerSecond\":"
+    writeJsonNum(os, report.bytesPerSecond)
+    os << "}"
+
+    os << ",\"findings\":["
+    for (const f, i: report.findings) {
+        if i > 0 { os << "," }
+        writeFindingJson(os, &f)
+    }
+    os << "]"
+
+    os << ",\"checked\":["
+    var firstChecked = true
+    var ri = 0.i32
+    while ri < MEM_RULE_COUNT {
+        var r = memRuleFromIndex(ri)
+        if (report.ran & (1.u32 << <u32>ri)) != 0 && !hasFindingFor(report, r) {
+            if !firstChecked { os << "," }
+            firstChecked = false
+            writeJsonStr(os, memRuleId(r))
+        }
+        ri += 1
+    }
+    os << "],\"notChecked\":["
+    var firstNot = true
+    ri = 0
+    while ri < MEM_RULE_COUNT {
+        var r = memRuleFromIndex(ri)
+        if (report.ran & (1.u32 << <u32>ri)) == 0 {
+            if !firstNot { os << "," }
+            firstNot = false
+            writeJsonStr(os, memRuleId(r))
+        }
+        ri += 1
+    }
+    os << "],\"suspects\":["
+    var firstSus = true
+    for (const f, _: report.findings) {
+        if !f.retention.present { continue }
+        if !firstSus { os << "," }
+        firstSus = false
+        os << "{\"ptr\":"
+        writeJsonOptStr(os, f.retention.ptr.view())
+        os << ",\"type\":"
+        writeJsonOptStr(os, f.typeName.view())
+        os << ",\"site\":{\"file\":"
+        writeJsonStr(os, f.file.view())
+        os << ",\"line\":" << f.line << "}}"
+    }
+    os << "]}\n"
+}
+
+// ====================================================================== Analyze driver
+
+pub struct MemAnalyzeOptions {
+    client = MemClientOptions{}
+    failOn: String = String("")
+    reset: bool = false
+    json: bool = false
+    watch: String = String("")
+    samples: i64 = 3
+    suspects: i64 = 3
+    noGraph: bool = false
+}
+
+struct AnalyzeTarget {
+    sockPath: String = String("")
+    timeoutMs: i64 = 30000
+    json: bool = false
+    noGraph: bool = false
+    suspects: u32 = 3
+}
+
+func stripTrailingNewlines(s: strview): strview {
+    var end = s.size()
+    while end > 0 && (s.[end - 1] == '\n' || s.[end - 1] == '\r') {
+        end -= 1
+    }
+    return s.substr(0, <i64>end)
+}
+
+func targetRequest(t: &const AnalyzeTarget, line: strview, replyOut: &String, errOut: &String): bool {
+    var raw = String("")
+    if !memRequest(t.sockPath.view(), line, t.timeoutMs, &raw, errOut) {
+        return false
+    }
+    if raw.empty() {
+        errOut.clear()
+        errOut << "the program answered nothing"
+        return false
+    }
+    replyOut.clear()
+    replyOut << stripTrailingNewlines(raw.view())
+    return true
+}
+
+func fetchSnapshot(t: &const AnalyzeTarget, out: &MemSnapshot, errOut: &String): bool {
+    var reply = String("")
+    var cmd = t.noGraph ? "snapshot nograph json".s : "snapshot json".s
+    if !targetRequest(t, cmd, &reply, errOut) { return false }
+    return memSnapshotParse(reply.view(), out, errOut)
+}
+
+func fetchBaseline(t: &const AnalyzeTarget, out: &MemSnapshot, errOut: &String): bool {
+    var reply = String("")
+    if !targetRequest(t, "baseline json".s, &reply, errOut) { return false }
+    return memSnapshotParse(reply.view(), out, errOut)
+}
+
+func markNow(t: &const AnalyzeTarget): u64? {
+    var reply = String("")
+    var err = String("")
+    if !targetRequest(t, "mark json".s, &reply, &err) {
+        stderr << "error: " << err << "\n"
+        return null
+    }
+    var doc = parseJson[Value](reply.view()) catch {
+        stderr << "error: the program does not understand `mark json`, was it built with the current cxy and --memory-trace?\n"
+        return null
+    }
+    var opt = doc.get(String("mark"))
+    if !opt {
+        stderr << "error: the program does not understand `mark json`, was it built with the current cxy and --memory-trace?\n"
+        return null
+    }
+    var iv = opt&.getInt()
+    if iv {
+        return *iv > 0 ? <u64>(*iv) : 0.u64
+    }
+    var fv = opt&.getFloat()
+    if fv {
+        return *fv > 0.0 ? <u64>(*fv) : 0.u64
+    }
+    stderr << "error: the program does not understand `mark json`, was it built with the current cxy and --memory-trace?\n"
+    return null
+}
+
+func takeBaseline(t: &const AnalyzeTarget): i32 {
+    var markOpt = markNow(t)
+    if !markOpt { return EXIT_UNREACHABLE }
+    var mark = *markOpt
+    if t.json {
+        stdout << "{\"version\":1,\"baseline\":{\"taken\":true,\"mark\":" << mark << "}}\n"
+    } else {
+        stdout << "baseline taken (mark " << mark
+               << "). Run the workload, then run `cxy utils mem analyze` again.\n"
+    }
+    return 0
+}
+
+// Returns 1 if `exists: true`, 0 if `exists: false`, -1 if not a valid baseline reply.
+func baselineExists(reply: strview): i32 {
+    var doc = parseJson[Value](reply) catch { return -1 }
+    if !doc.isObject() { return -1 }
+    var opt = doc.get(String("exists"))
+    if !opt { return -1 }
+    var bv = opt&.getBool()
+    if !bv { return -1 }
+    return (*bv) ? 1 : 0
+}
+
+func investigateSite(
+    t: &const AnalyzeTarget,
+    finding: &MemFinding,
+    allocations: &const Vector[Value],
+    sampleBudget: u32
+): void {
+    var matches = Vector[i32]()
+    for (const entry, i: allocations) {
+        if !entry.isObject() { continue }
+        var kind = jString(&entry, "kind".s)
+        var file = jString(&entry, "file".s)
+        var line = jU64(&entry, "line".s)
+        if kind.view() == "object".s && file.view() == finding.file.view() && line == finding.line {
+            matches.push(<i32>i)
+        }
+    }
+    if matches.empty() { return }
+
+    var wanted = sampleBudget < SUSPECT_SAMPLES_MAX ? sampleBudget : SUSPECT_SAMPLES_MAX
+    var picked = Vector[u32]()
+    var n = memPickSamples(<u32>matches.size(), wanted, &picked)
+
+    var shapes = Vector[MemShape]()
+    var ptrs = Vector[String]()
+    var pi = 0.u32
+    while pi < n {
+        var entry = &allocations.[matches.[<i32>picked.[<i32>pi]]]
+        var ptr = jString(entry, "ptr".s)
+        if ptr.empty() { pi += 1; continue }
+        var q = f"path {ptr} json"
+        var reply = String("")
+        var err = String("")
+        if targetRequest(t, q.view(), &reply, &err) {
+            var sh = MemShape{}
+            if memShapeFromPath(reply.view(), &sh) {
+                shapes.push(&&sh)
+                ptrs.push(&&ptr)
+            }
+        }
+        pi += 1
+    }
+
+    if !shapes.empty() {
+        var grp = memGroupShapes(&shapes)
+        var best = grp.0
+        var covered = grp.1
+        var firstMatch = &allocations.[matches.[0]]
+        var typ = jString(firstMatch, "type".s)
+        memApplySuspect(
+            finding,
+            typ.view(),
+            ptrs.[<i32>best].view(),
+            &shapes.[<i32>best],
+            <u32>shapes.size(),
+            covered
+        )
+    }
+}
+
+func investigate(t: &const AnalyzeTarget, report: &MemReport): void {
+    var targets = Vector[i32]()
+    for (const f, i: report.findings) {
+        if <u32>targets.size() >= t.suspects { break }
+        if f.rule == MemRule.G1 && !f.file.empty() {
+            targets.push(<i32>i)
+        }
+    }
+    if targets.empty() { return }
+
+    var q = f"difflist {SUSPECT_LIST_LIMIT} json"
+    var listReply = String("")
+    var err = String("")
+    if !targetRequest(t, q.view(), &listReply, &err) { return }
+    var doc = parseJson[Value](listReply.view()) catch { return }
+    if !doc.isObject() { return }
+    var allocOpt = doc.get(String("allocations"))
+    if !allocOpt || !allocOpt&.isArray() { return }
+    var allocs = allocOpt&.getArray()
+    if allocs == null { return }
+
+    var perSite = SUSPECT_PATH_BUDGET / <u32>targets.size()
+    if perSite == 0 { perSite = 1 }
+    for (const idx, _: targets) {
+        investigateSite(t, &report.findings.[idx], allocs, perSite)
+    }
+    memRefreshVerdict(report)
+}
+
+func emitReport(
+    t: &const AnalyzeTarget,
+    baseline: ^const MemSnapshot,
+    samples: &const Vector[MemSnapshot],
+    useFailOn: bool,
+    failOn: MemSeverity
+): i32 {
+    var cfg = memDefaultConfig()
+    var result = MemReport{}
+    memAnalyze(baseline, samples, &cfg, &result)
+    if !t.noGraph && t.suspects > 0 {
+        investigate(t, &result)
+    }
+    var last = &samples.[<i32>(samples.size() - 1)]
+    if t.json {
+        memReportJson(&result, last, &stdout)
+    } else {
+        memReportText(&result, last, cfg.minActivity, &stdout)
+    }
+    if useFailOn && memReached(&result, failOn) {
+        return EXIT_FAIL_ON
+    }
+    return 0
+}
+
+func sleepMillis(ms: u64): void {
+    var rem = ms
+    while rem > 0 {
+        var chunk = rem > 500 ? 500.u64 : rem
+        unistd.usleep(<u32>(chunk * 1000))
+        rem -= chunk
+    }
+}
+
+func runWatch(
+    t: &const AnalyzeTarget,
+    totalMs: u64,
+    sampleCount: u32,
+    useFailOn: bool,
+    failOn: MemSeverity
+): i32 {
+    var intervalMs = totalMs / <u64>sampleCount
+    if intervalMs == 0 { intervalMs = 1 }
+    var markOpt = markNow(t)
+    if !markOpt { return EXIT_UNREACHABLE }
+
+    stderr << "watching for " << (intervalMs * <u64>sampleCount) << " ms: "
+           << sampleCount << (sampleCount == 1 ? " snapshot" : " snapshots")
+           << ", one every " << intervalMs << " ms\n"
+
+    var err = String("")
+    var baseline = MemSnapshot{}
+    if !fetchBaseline(t, &baseline, &err) {
+        stderr << "error: " << err << "\n"
+        return EXIT_UNREACHABLE
+    }
+
+    var taken = Vector[MemSnapshot]()
+    var start = monotonicMs()
+    var i = 0.u32
+    while i < sampleCount {
+        var targetTime = start + <i64>(<u64>(i + 1) * intervalMs)
+        var now = monotonicMs()
+        if now < targetTime {
+            sleepMillis(<u64>(targetTime - now))
+        }
+        var snap = MemSnapshot{}
+        if !fetchSnapshot(t, &snap, &err) {
+            stderr << "error: " << err << "\n"
+            return EXIT_UNREACHABLE
+        }
+        taken.push(&&snap)
+        i += 1
+    }
+
+    return emitReport(t, ptrof baseline, &taken, useFailOn, failOn)
+}
+
+pub func memAnalyzeCommand(opts: &const MemAnalyzeOptions): i32 {
+    var failOn = MemSeverity.Info
+    var useFailOn = false
+    if !opts.failOn.empty() {
+        var parsedSev = memParseSeverity(opts.failOn.view())
+        if !parsedSev {
+            stderr << "error: invalid --fail-on '" << opts.failOn
+                   << "', use info, watch, likely or definite\n"
+            return 1
+        }
+        failOn = *parsedSev
+        useFailOn = true
+    }
+
+    var watching = !opts.watch.empty()
+    var watchMs = 0.u64
+    if watching {
+        var parsedMs = memParseDuration(opts.watch.view())
+        if !parsedMs {
+            stderr << "error: invalid --watch '" << opts.watch
+                   << "', use a duration such as 30s, 2m or 500ms\n"
+            return 1
+        }
+        watchMs = *parsedMs
+        if opts.samples < 1 || opts.samples > <i64>MEM_MAX_SAMPLES {
+            stderr << "error: --samples must be between 1 and 32\n"
+            return 1
+        }
+        if opts.reset {
+            stderr << "error: --watch always takes a new baseline, drop --reset\n"
+            return 1
+        }
+    }
+
+    var sockPath = String("")
+    if !memResolveSocket(&opts.client, &sockPath) {
+        return EXIT_UNREACHABLE
+    }
+
+    var sus = opts.suspects < 0 ? 0.u32 : (opts.suspects > 20 ? 20.u32 : <u32>opts.suspects)
+    var target = AnalyzeTarget{
+        sockPath: &&sockPath,
+        timeoutMs: opts.client.timeoutMs,
+        json: opts.json,
+        noGraph: opts.noGraph,
+        suspects: sus
+    }
+
+    if watching {
+        return runWatch(&target, watchMs, <u32>opts.samples, useFailOn, failOn)
+    }
+    if opts.reset {
+        return takeBaseline(&target)
+    }
+
+    var baselineReply = String("")
+    var err = String("")
+    if !targetRequest(&target, "baseline json".s, &baselineReply, &err) {
+        stderr << "error: " << err << "\n"
+        return EXIT_UNREACHABLE
+    }
+
+    var exists = baselineExists(baselineReply.view())
+    if exists < 0 {
+        stderr << "error: the program does not understand `baseline json`, was it built with the current cxy and --memory-trace?\n"
+        return 1
+    }
+    if exists == 0 {
+        return takeBaseline(&target)
+    }
+
+    var baseline = MemSnapshot{}
+    if !memSnapshotParse(baselineReply.view(), &baseline, &err) {
+        stderr << "error: " << err << "\n"
+        return 1
+    }
+    var snapshot = MemSnapshot{}
+    if !fetchSnapshot(&target, &snapshot, &err) {
+        stderr << "error: " << err << "\n"
+        return 1
+    }
+
+    var samples = Vector[MemSnapshot]()
+    samples.push(&&snapshot)
+    return emitReport(&target, ptrof baseline, &samples, useFailOn, failOn)
+}
+
+// ====================================================================== Unit tests
+
+func makeBaseSnap(timeMs: u64, objs: u64, objBytes: u64, allocated: u64): MemSnapshot {
+    var s = MemSnapshot{
+        pid: 42,
+        timeMs: timeMs,
+        objects: MemCount{count: objs, bytes: objBytes},
+        objectsAllocated: allocated,
+        hasBaseline: true
+    }
+    return &&s
+}
+
+test "memAnalyze rules G1, G2, A1, G3, C1, D1, Z1, K1, X1, B1, H1, M1" {
+    var cfg = memDefaultConfig()
+
+    // 1. Clean baseline -> Ok verdict
+    {
+        var base = makeBaseSnap(1000, 100, 8000, 100)
+        var s1 = makeBaseSnap(2000, 100, 8000, 300)
+        var samples = Vector[MemSnapshot]()
+        samples.push(&&s1)
+        var rep = MemReport{}
+        memAnalyze(ptrof base, &samples, &cfg, &rep)
+        ok!(rep.verdict == MemVerdict.Ok)
+        ok!(rep.findings.empty())
+        ok!(rep.enoughActivity)
+    }
+
+    // 2. G1 + G2 (plateau) + A1 (in-flight young objects)
+    {
+        var base = makeBaseSnap(1000, 100, 8000, 100)
+        var s1 = makeBaseSnap(2000, 300, 24000, 300)
+        var s2 = makeBaseSnap(3000, 320, 25600, 400)
+        s2.sites.push(MemSiteStat{
+            file: String("app.cxy"), line: 42, column: 1,
+            allocs: 200, live: 195, fresh: 195, young: 150
+        })
+        var samples = Vector[MemSnapshot]()
+        samples.push(&&s1)
+        samples.push(&&s2)
+        var rep = MemReport{}
+        memAnalyze(ptrof base, &samples, &cfg, &rep)
+        ok!(rep.plateau)
+        ok!(hasFindingFor(&rep, MemRule.G1))
+        ok!(hasFindingFor(&rep, MemRule.G2))
+        ok!(hasFindingFor(&rep, MemRule.A1))
+    }
+
+    // 3. G1 growing -> Likely + G3 + B1 + Z1 + H1 + M1 + C1 + D1 + K1 + X1
+    {
+        var base = makeBaseSnap(1000, 100, 8000, 100)
+        base.rssBytes = 1000000
+        base.zombies = MemCount{count: 0, bytes: 0}
+        base.hasRefs = true
+        base.refCount = 100
+        base.totalRefs = 100
+        base.maxRefs = 5
+
+        var s1 = makeBaseSnap(2000, 250, 20000, 250)
+        s1.sites.push(MemSiteStat{file: String("leak.cxy"), line: 10, allocs: 150, fresh: 140})
+        s1.zombies = MemCount{count: 15, bytes: 480}
+
+        var s2 = makeBaseSnap(3000, 450, 36000, 500)
+        s2.rssBytes = 20000000
+        s2.zombies = MemCount{count: 35, bytes: 1120}
+        s2.hasRefs = true
+        s2.refCount = 450
+        s2.totalRefs = 900
+        s2.maxRefs = 150
+        s2.maxRefsType = String("Shared")
+        s2.maxRefsFile = String("shared.cxy")
+        s2.maxRefsLine = 77
+        s2.sites.push(MemSiteStat{
+            file: String("leak.cxy"), line: 10,
+            allocs: 300, fresh: 290, bufferAllocs: 500, freshBuffers: 2
+        })
+        s2.types.push(MemTypeStat{name: String("NeverFreed"), allocs: 200, frees: 0, live: 200, bytes: 16000})
+        s2.hasGraph = true
+        s2.freshBytes = 2000000
+        s2.externalFreshObjects = 150
+        s2.externalFreshRefs = 160
+        s2.roots.push(MemRoot{
+            node: MemNode{kind: String("global"), name: String("BIG_CACHE")},
+            exclusiveBytes: 1900000,
+            exclusiveFreshBytes: 1900000
+        })
+        var cyc = MemCycle{nodes: 2, bytes: 128, freshNodes: 2}
+        cyc.members.push(MemNode{typeName: String("Node"), file: String("cyc.cxy"), line: 9})
+        s2.cycles.push(&&cyc)
+        s2.hasDangling = true
+        s2.dangling.push(MemDangling{
+            ownerType: String("Borrow"), file: String("d.cxy"), line: 5,
+            dropFile: String("d.cxy"), dropLine: 8
+        })
+
+        var samples = Vector[MemSnapshot]()
+        samples.push(&&s1)
+        samples.push(&&s2)
+        var rep = MemReport{}
+        memAnalyze(ptrof base, &samples, &cfg, &rep)
+
+        ok!(hasFindingFor(&rep, MemRule.G1))
+        ok!(hasFindingFor(&rep, MemRule.G3))
+        ok!(hasFindingFor(&rep, MemRule.C1))
+        ok!(hasFindingFor(&rep, MemRule.D1))
+        ok!(hasFindingFor(&rep, MemRule.Z1))
+        ok!(hasFindingFor(&rep, MemRule.K1))
+        ok!(hasFindingFor(&rep, MemRule.X1))
+        ok!(hasFindingFor(&rep, MemRule.B1))
+        ok!(hasFindingFor(&rep, MemRule.H1))
+        ok!(hasFindingFor(&rep, MemRule.M1))
+        ok!(rep.verdict == MemVerdict.Definite)
+        ok!(memReached(&rep, MemSeverity.Definite))
+
+        // Verify both text and JSON rendering succeed and JSON is valid
+        var txt = String("")
+        memReportText(&rep, &samples.[1], cfg.minActivity, &txt)
+        ok!(txt.size() > 100)
+
+        var js = String("")
+        memReportJson(&rep, &samples.[1], &js)
+        var parsed = parseJson[Value](js.view()) catch Value()
+        ok!(parsed.isObject())
+        ok!(jU64(&parsed, "version".s) == 1)
+        var verdStr = jString(&parsed, "verdict".s)
+        ok!(verdStr.view() == "definite".s)
+    }
+}
+
+test "suspect shape extraction, grouping, and application" {
+    var s1 = MemShape{}
+    var p1 = "{\"found\":true,\"path\":[{\"kind\":\"global\",\"name\":\"CACHE\"},{\"kind\":\"object\",\"type\":\"Vector\"},{\"kind\":\"object\",\"type\":\"Item\"}]}".s
+    ok!(memShapeFromPath(p1, &s1))
+    ok!(s1.heldBy == MemHeldBy.Global)
+    ok!(s1.steps.size() == 2)
+    ok!(s1.steps.[0].view() == "global CACHE".s)
+    ok!(s1.steps.[1].view() == "Vector".s)
+
+    var s2 = MemShape{}
+    ok!(memShapeFromPath("{\"found\":false,\"path\":[]}".s, &s2))
+    ok!(s2.heldBy == MemHeldBy.Cycle)
+
+    var shapes = Vector[MemShape]()
+    shapes.push(&&s1)
+    var s1Copy = MemShape{}
+    ok!(memShapeFromPath(p1, &s1Copy))
+    shapes.push(&&s1Copy)
+    shapes.push(&&s2)
+    var grp = memGroupShapes(&shapes)
+    var best = grp.0
+    var covered = grp.1
+    ok!(covered == 2)
+    ok!(shapes.[<i32>best].heldBy == MemHeldBy.Global)
+
+    var f = MemFinding{
+        rule: MemRule.G1,
+        severity: MemSeverity.Watch,
+        title: String("Objects made at app.cxy:12 are not freed"),
+        see: String("cxy utils mem difflist 5")
+    }
+    memApplySuspect(&f, "Item".s, "0x1234".s, &shapes.[<i32>best], 3, 2)
+    ok!(f.title.view().startswith("`Item` objects ".s))
+    ok!(f.retention.present && f.retention.covered == 2)
+    ok!(f.see.view() == "cxy utils mem path 0x1234".s)
+}
+
+test "memAnalyzeCommand end-to-end against mock unix socket server" {
+    var myPid = unistd.getpid()
+    var sockPath = f"/tmp/cxy-mem-analyze-test-{myPid}.sock"
+    unistd.unlink(sockPath.str() !: ^const char)
+
+    var srv = csocket.socket(AF_UNIX!, SOCK_STREAM!, 0)
+    ok!(srv >= 0)
+    var addr = cun.sockaddr_un{}
+    #if (defined MACOS) {
+        addr.sun_family = <u8>AF_UNIX!
+    } else {
+        addr.sun_family = <u16>AF_UNIX!
+    }
+    memcpy(addr.sun_path !: ^void, sockPath.str() !: ^const void, sockPath.size() + 1)
+    ok!(csocket.bind(srv, (ptrof addr) !: ^const csocket.sockaddr, <u32>sizeof!(#cun.sockaddr_un)) == 0)
+    ok!(csocket.listen(srv, 8) == 0)
+
+    var child = unistd.fork()
+    ok!(child >= 0)
+    if child == 0 {
+        // Serve 4 connections: baseline(false)->mark->baseline(true)->snapshot(clean)
+        var step = 0.i32
+        while step < 4 {
+            var cli = csocket.accept(srv, null, null)
+            if cli < 0 { break }
+            var buf: [char, 256] = []
+            var n = unistd.read(cli, buf !: ^void, 255)
+            var req = n > 0 ? String(buf !: ^const char, <u64>n) : String("")
+            var resp = String("")
+            if req.view().startswith("baseline".s) && step == 0 {
+                resp = String("{\"exists\":false}\n")
+            } else if req.view().startswith("mark".s) {
+                resp = String("{\"mark\":7}\n")
+            } else if req.view().startswith("baseline".s) {
+                resp = String("{\"exists\":true,\"pid\":42,\"timeMs\":1000,\"objects\":{\"count\":10,\"bytes\":800},\"objectsAllocated\":10}\n")
+            } else {
+                resp = String("{\"pid\":42,\"timeMs\":2000,\"objects\":{\"count\":10,\"bytes\":800},\"objectsAllocated\":250,\"hasBaseline\":true}\n")
+            }
+            unistd.write(cli, resp.str() !: ^const void, resp.size())
+            unistd.close(cli)
+            step += 1
+        }
+        unistd.close(srv)
+        unistd._exit(0)
+    }
+
+    // Call 1: baseline doesn't exist -> calls mark json -> exits 0
+    var opts1 = MemAnalyzeOptions{
+        client: MemClientOptions{socketPath: String(sockPath.view()), timeoutMs: 5000},
+        json: true,
+        noGraph: true
+    }
+    ok!(memAnalyzeCommand(&opts1) == 0)
+
+    // Call 2: baseline exists -> fetches snapshot -> Ok -> exits 0 (even with --fail-on watch)
+    var opts2 = MemAnalyzeOptions{
+        client: MemClientOptions{socketPath: String(sockPath.view()), timeoutMs: 5000},
+        failOn: String("watch"),
+        json: true,
+        noGraph: true
+    }
+    ok!(memAnalyzeCommand(&opts2) == 0)
+
+    var status = 0.i32
+    syswait.waitpid(child, ptrof status, 0)
+    unistd.close(srv)
+    unistd.unlink(sockPath.str() !: ^const char)
+}

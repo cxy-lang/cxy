@@ -1,0 +1,344 @@
+module utils_mem_client
+
+// Unix domain socket client for querying a live `--memory-trace` process
+// (`/tmp/cxy-mem-<pid>.sock`).
+
+import "unistd.h" as unistd
+import "signal.h" as csignal
+import "errno.h" as cerrno
+import "dirent.h" as dirent
+import "poll.h" as cpoll
+import "sys/socket.h" as csocket
+import "sys/un.h" as cun
+import "sys/wait.h" as syswait
+import { Vector } from "stdlib/vector.cxy"
+import { getenv } from "stdlib/os.cxy"
+import { monotonicMs } from "./wait_lock.cxy"
+
+pub const MEM_SOCKET_DIR = "/tmp".s
+pub const MEM_SOCKET_PREFIX = "cxy-mem-".s
+pub const MEM_SOCKET_SUFFIX = ".sock".s
+pub const MEM_REQUEST_MAX = 255.u64
+
+pub struct MemClientOptions {
+    pid: i64 = 0
+    socketPath: String = String("")
+    timeoutMs: i64 = 30000
+}
+
+struct DiscoveredSocket {
+    pid: i32 = 0
+    path: String = String("")
+}
+
+func parsePositivePid(s: strview): i32 {
+    if s.empty() { return -1 }
+    var val = 0.i64
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c < '0' || c > '9' { return -1 }
+        val = val * 10 + <i64>(c - '0')
+        if val > 2147483647 { return -1 }
+        i += 1
+    }
+    return val > 0 ? <i32>val : -1
+}
+
+func isProcessAliveOrPerm(pid: i32): bool {
+    if pid <= 0 { return false }
+    if csignal.kill(pid, 0) == 0 { return true }
+    return errno! == EPERM!
+}
+
+func collectLiveSockets(out: &Vector[DiscoveredSocket]): void {
+    var dp = dirent.opendir("/tmp" !: ^const char)
+    if dp == null { return }
+    while out.size() < 32 {
+        var ent = dirent.readdir(dp)
+        if ent == null { break }
+        var name = strview(ent.d_name !: string)
+        if name.size() <= MEM_SOCKET_PREFIX.size() + MEM_SOCKET_SUFFIX.size() {
+            continue
+        }
+        if !name.startswith(MEM_SOCKET_PREFIX) || !name.endswith(MEM_SOCKET_SUFFIX) {
+            continue
+        }
+        var pidPart = name.substr(
+            MEM_SOCKET_PREFIX.size(),
+            <i64>(name.size() - MEM_SOCKET_PREFIX.size() - MEM_SOCKET_SUFFIX.size())
+        )
+        var pid = parsePositivePid(pidPart)
+        if pid <= 0 || !isProcessAliveOrPerm(pid) {
+            continue
+        }
+        var full = f"{MEM_SOCKET_DIR}/{name}"
+        if full.size() < 104 {
+            out.push(DiscoveredSocket{pid: pid, path: &&full})
+        }
+    }
+    dirent.closedir(dp)
+}
+
+func setStr(dst: &String, src: strview): void {
+    dst.clear()
+    dst << src
+}
+
+// Resolves `--socket`, `$CXY_MEM_SOCKET`, `--pid`, then the sole live traced process.
+pub func memResolveSocket(opts: &const MemClientOptions, outPath: &String): bool {
+    if !opts.socketPath.empty() {
+        setStr(outPath, opts.socketPath.view())
+        return true
+    }
+
+    var envSock = getenv("CXY_MEM_SOCKET", "") catch "".s
+    if !envSock.empty() && envSock != "0".s && envSock != "1".s {
+        setStr(outPath, envSock)
+        return true
+    }
+
+    if opts.pid > 0 {
+        var p = f"{MEM_SOCKET_DIR}/{MEM_SOCKET_PREFIX}{opts.pid}{MEM_SOCKET_SUFFIX}"
+        setStr(outPath, p.view())
+        return true
+    }
+
+    var found = Vector[DiscoveredSocket]()
+    collectLiveSockets(&found)
+    if found.empty() {
+        stderr << "error: no traced process found, run a program built with memory tracing or pass --pid/--socket\n"
+        return false
+    }
+    if found.size() > 1 {
+        stderr << "multiple traced processes found, pass --pid:\n"
+        for (const s, _: found) {
+            stderr << "  pid " << s.pid << "  " << s.path << "\n"
+        }
+        stderr << "error: ambiguous traced process\n"
+        return false
+    }
+    setStr(outPath, found.[0].path.view())
+    return true
+}
+
+func connectUnixSocket(path: strview, errOut: &String): i32 {
+    var addr = cun.sockaddr_un{}
+    var maxPath = sizeof!(addr.sun_path)
+    if path.size() >= maxPath {
+        var msg = f"socket path too long: '{path}'"
+        setStr(errOut, msg.view())
+        return -1
+    }
+    #if (defined MACOS) {
+        addr.sun_family = <u8>AF_UNIX!
+    } else {
+        addr.sun_family = <u16>AF_UNIX!
+    }
+    var ownedPath = String(path)
+    memcpy(addr.sun_path !: ^void, ownedPath.str() !: ^const void, path.size() + 1)
+
+    var fd = csocket.socket(AF_UNIX!, SOCK_STREAM!, 0)
+    if fd < 0 {
+        var msg = f"cannot create unix socket: {strerr()}"
+        setStr(errOut, msg.view())
+        return -1
+    }
+    #if (defined MACOS) {
+        var one = 1.i32
+        csocket.setsockopt(fd, SOL_SOCKET!, SO_NOSIGPIPE!, (ptrof one) !: ^const void, <u32>sizeof!(#i32))
+    }
+    if csocket.connect(fd, (ptrof addr) !: ^const csocket.sockaddr, <u32>sizeof!(#cun.sockaddr_un)) < 0 {
+        var msg = f"cannot connect to '{path}': {strerr()}"
+        setStr(errOut, msg.view())
+        unistd.close(fd)
+        return -1
+    }
+    return fd
+}
+
+func sendAllSocket(fd: i32, data: strview): bool {
+    var ptr = data.data() !: ^const u8
+    var rem = data.size()
+    while rem > 0 {
+        var n = 0.i64
+        #if (defined MACOS) {
+            n = <i64>unistd.write(fd, ptr !: ^const void, rem)
+        } else {
+            n = <i64>csocket.send(fd, ptr !: ^const void, rem, MSG_NOSIGNAL!)
+        }
+        if (n < 0 && errno! == EINTR!) { continue }
+        if n <= 0 { return false }
+        ptr = ptr + n
+        rem -= <u64>n
+    }
+    return true
+}
+
+// Sends one request line to `socketPath` and collects the full response into `replyOut`.
+pub func memRequest(
+    socketPath: strview,
+    requestLine: strview,
+    timeoutMs: i64,
+    replyOut: &String,
+    errOut: &String
+): bool {
+    replyOut.clear()
+    errOut.clear()
+
+    var fd = connectUnixSocket(socketPath, errOut)
+    if fd < 0 { return false }
+
+    var line = String("")
+    var maxLen = MEM_REQUEST_MAX - 1
+    if requestLine.size() > maxLen {
+        line << requestLine.substr(0, <i64>maxLen)
+    } else {
+        line << requestLine
+    }
+    line << "\n"
+
+    if !sendAllSocket(fd, line.view()) {
+        unistd.close(fd)
+        setStr(errOut, "failed to send the query".s)
+        return false
+    }
+
+    var effectiveTimeout = timeoutMs > 0 ? timeoutMs : 30000.i64
+    var deadline = monotonicMs() + effectiveTimeout
+    var buf: [char, 4096] = []
+    var ok = true
+    while true {
+        var left = deadline - monotonicMs()
+        if left <= 0 {
+            setStr(errOut, "timed out waiting for the traced process".s)
+            ok = false
+            break
+        }
+        var pfd = cpoll.pollfd{fd: fd, events: <i16>POLLIN!, revents: 0}
+        var waitMs = left > 1000000 ? 1000000.i32 : <i32>left
+        var rc = cpoll.poll(ptrof pfd, 1, waitMs)
+        if (rc < 0 && errno! == EINTR!) { continue }
+        if rc < 0 {
+            var msg = f"waiting for the traced process failed: {strerr()}"
+            setStr(errOut, msg.view())
+            ok = false
+            break
+        }
+        if rc == 0 { continue }
+
+        var n = unistd.read(fd, buf !: ^void, 4096)
+        if (n < 0 && errno! == EINTR!) { continue }
+        if n <= 0 { break }
+        replyOut.append(buf !: ^const char, <u64>n)
+    }
+
+    unistd.close(fd)
+    return ok
+}
+
+func containsSubstr(hay: strview, needle: strview): bool {
+    if needle.empty() { return true }
+    if hay.size() < needle.size() { return false }
+    var i = 0.u64
+    while i + needle.size() <= hay.size() {
+        if hay.substr(i, <i64>needle.size()) == needle {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func isHelpRequest(req: strview): bool {
+    var isHelp = req == "help".s || req.startswith("help ".s)
+    return isHelp && !containsSubstr(req, "json".s)
+}
+
+func printClientHelp(): void {
+    stdout << "client commands (`cxy utils mem --help` lists the options):\n"
+    stdout << "  analyze              first call takes a baseline, later calls say whether the memory\n"
+    stdout << "                       looks normal (--json for scripts, --fail-on for CI)\n"
+    stdout << "  analyze --watch 30s  take a baseline, watch for 30s, then report\n"
+}
+
+pub func memRawCommand(opts: &const MemClientOptions, queryArgs: &const Vector[strview]): i32 {
+    var req = String("")
+    for (const a, i: queryArgs) {
+        if i > 0 { req << " " }
+        req << a
+        if req.size() >= MEM_REQUEST_MAX {
+            stderr << "error: query too long\n"
+            return 1
+        }
+    }
+    if req.empty() {
+        req = String("help")
+    }
+
+    var sockPath = String("")
+    if !memResolveSocket(opts, &sockPath) {
+        return 1
+    }
+
+    var reply = String("")
+    var err = String("")
+    if !memRequest(sockPath.view(), req.view(), opts.timeoutMs, &reply, &err) {
+        stderr << "error: " << err << "\n"
+        return 1
+    }
+
+    stdout << reply
+    if isHelpRequest(req.view()) {
+        printClientHelp()
+    }
+    return 0
+}
+
+// ====================================================================== Unit tests
+
+test "memRequest talks to a unix domain socket server" {
+    var myPid = unistd.getpid()
+    var sockPath = f"/tmp/cxy-mem-test-{myPid}.sock"
+    unistd.unlink(sockPath.str() !: ^const char)
+
+    var srv = csocket.socket(AF_UNIX!, SOCK_STREAM!, 0)
+    ok!(srv >= 0)
+    var addr = cun.sockaddr_un{}
+    #if (defined MACOS) {
+        addr.sun_family = <u8>AF_UNIX!
+    } else {
+        addr.sun_family = <u16>AF_UNIX!
+    }
+    memcpy(addr.sun_path !: ^void, sockPath.str() !: ^const void, sockPath.size() + 1)
+    ok!(csocket.bind(srv, (ptrof addr) !: ^const csocket.sockaddr, <u32>sizeof!(#cun.sockaddr_un)) == 0)
+    ok!(csocket.listen(srv, 4) == 0)
+
+    var child = unistd.fork()
+    ok!(child >= 0)
+    if child == 0 {
+        var client = csocket.accept(srv, null, null)
+        if client >= 0 {
+            var buf: [char, 256] = []
+            var n = unistd.read(client, buf !: ^void, 255)
+            if n > 0 {
+                var resp = String("pong: ")
+                resp.append(buf !: ^const char, <u64>n)
+                unistd.write(client, resp.str() !: ^const void, resp.size())
+            }
+            unistd.close(client)
+        }
+        unistd.close(srv)
+        unistd._exit(0)
+    }
+
+    var reply = String("")
+    var err = String("")
+    ok!(memRequest(sockPath.view(), "summary json".s, 5000, &reply, &err))
+    ok!(reply.view() == "pong: summary json\n".s)
+
+    var status = 0.i32
+    syswait.waitpid(child, ptrof status, 0)
+    unistd.close(srv)
+    unistd.unlink(sockPath.str() !: ^const char)
+}

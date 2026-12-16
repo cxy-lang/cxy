@@ -1,0 +1,440 @@
+module utils_wait_lock
+
+// Utility subcommands: `wait-for`, `wait-for-port`, `find-free-port`,
+// `env-check`, and `lock`.
+
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+import "errno.h" as cerrno
+import "sys/file.h" as sysfile
+import "sys/socket.h" as csocket
+import "netinet/in.h" as inet
+import "sys/wait.h" as syswait
+import { Vector } from "stdlib/vector.cxy"
+import { getenv } from "stdlib/os.cxy"
+import { htonl, htons } from "stdlib/endian.cxy"
+
+extern func flock(fd: i32, operation: i32): i32
+
+const INADDR_LOOPBACK_U32 = 0x7f000001.u32
+
+pub func monotonicMs(): i64 {
+    return <i64>timestamp()
+}
+
+func sleepMs(ms: i64): void {
+    if ms <= 0 { return }
+    var rem = ms
+    while rem > 0 {
+        var chunk = rem > 500 ? 500.i64 : rem
+        unistd.usleep(<u32>(chunk * 1000))
+        rem -= chunk
+    }
+}
+
+func runShellSilent(cmd: strview): i32 {
+    var owned = String(cmd)
+    var pid = unistd.fork()
+    if pid < 0 { return -1 }
+    if pid == 0 {
+        var devNull = fcntl.open("/dev/null" !: ^const char, O_WRONLY!, 0)
+        if devNull >= 0 {
+            unistd.dup2(devNull, 1)
+            unistd.dup2(devNull, 2)
+            if devNull > 2 { unistd.close(devNull) }
+        }
+        var argv: [^char, 4] = [
+            "sh" !: ^char,
+            "-c" !: ^char,
+            owned.str() !: ^char,
+            null
+        ]
+        unistd.execvp("sh" !: ^const char, argv)
+        unistd._exit(127)
+    }
+    var status = 0.i32
+    while true {
+        var r = syswait.waitpid(pid, ptrof status, 0)
+        if (r < 0 && errno! == EINTR!) { continue }
+        break
+    }
+    if (status & 0x7f) == 0 {
+        return (status >> 8) & 0xff
+    }
+    return 1
+}
+
+func makeLoopbackAddr(port: u16): inet.sockaddr_in {
+    var addr = inet.sockaddr_in{}
+    #if (defined MACOS) {
+        addr.sin_family = <u8>AF_INET!
+    } else {
+        addr.sin_family = <u16>AF_INET!
+    }
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK_U32)
+    addr.sin_port = htons(port)
+    return addr
+}
+
+func tryConnectPort(port: u16): bool {
+    var fd = csocket.socket(AF_INET!, SOCK_STREAM!, 0)
+    if fd < 0 { return false }
+    var addr = makeLoopbackAddr(port)
+    var rc = csocket.connect(fd, (ptrof addr) !: ^const csocket.sockaddr, <u32>sizeof!(#inet.sockaddr_in))
+    unistd.close(fd)
+    return rc == 0
+}
+
+pub func tryBindPort(port: u16): bool {
+    var fd = csocket.socket(AF_INET!, SOCK_STREAM!, 0)
+    if fd < 0 { return false }
+    var one = 1.i32
+    csocket.setsockopt(fd, SOL_SOCKET!, SO_REUSEADDR!, (ptrof one) !: ^const void, <u32>sizeof!(#i32))
+    var addr = makeLoopbackAddr(port)
+    var rc = csocket.bind(fd, (ptrof addr) !: ^const csocket.sockaddr, <u32>sizeof!(#inet.sockaddr_in))
+    unistd.close(fd)
+    return rc == 0
+}
+
+func parsePort(s: strview): i32 {
+    var trimmed = s.trim()
+    if trimmed.empty() { return -1 }
+    var val = 0.i64
+    var i = 0.u64
+    while i < trimmed.size() {
+        var c = trimmed.[i]
+        if c < '0' || c > '9' { return -1 }
+        val = val * 10 + <i64>(c - '0')
+        if val > 65535 { return -1 }
+        i += 1
+    }
+    return val >= 1 && val <= 65535 ? <i32>val : -1
+}
+
+func isTtyStderr(): bool {
+    return unistd.isatty(2) != 0
+}
+
+// ====================================================================== wait-for
+
+pub func waitForCmd(cmd: strview, timeoutMs: i64, periodMs: i64, quiet: bool): i32 {
+    if cmd.empty() {
+        stderr << "error: wait-for requires a command\n"
+        return 1
+    }
+    var effectiveTimeout = timeoutMs < 0 ? 30000.i64 : timeoutMs
+    var effectivePeriod = periodMs <= 0 ? 500.i64 : periodMs
+    var start = monotonicMs()
+    var tty = !quiet && isTtyStderr()
+    var frames = ["⠋".s, "⠙".s, "⠹".s, "⠸".s, "⠼".s, "⠴".s, "⠦".s, "⠧".s, "⠇".s, "⠏".s]
+    var tick = 0.u64
+
+    while true {
+        if runShellSilent(cmd) == 0 {
+            if tty {
+                stderr << "\r\033[K✔ Ready: " << cmd << "\n"
+            } else if !quiet {
+                stderr << "Ready: " << cmd << "\n"
+            }
+            return 0
+        }
+        var elapsed = monotonicMs() - start
+        if elapsed >= effectiveTimeout {
+            if tty {
+                stderr << "\r\033[K✘ Timed out after " << effectiveTimeout << "ms waiting for: " << cmd << "\n"
+            } else {
+                stderr << "error: timed out after " << effectiveTimeout << "ms waiting for: " << cmd << "\n"
+            }
+            return 1
+        }
+        if tty {
+            var frame = frames.[tick % 10]
+            stderr << "\r\033[K" << frame << " Waiting for: " << cmd
+            tick += 1
+        }
+        var rem = effectiveTimeout - elapsed
+        sleepMs(rem < effectivePeriod ? rem : effectivePeriod)
+    }
+    return 1
+}
+
+// ====================================================================== wait-for-port
+
+pub func waitForPortCmd(portArg: strview, timeoutMs: i64, periodMs: i64, quiet: bool): i32 {
+    var port = parsePort(portArg)
+    if port < 0 {
+        stderr << "error: invalid port '" << portArg << "' (must be 1..65535)\n"
+        return 1
+    }
+    var effectiveTimeout = timeoutMs < 0 ? 30000.i64 : timeoutMs
+    var effectivePeriod = periodMs <= 0 ? 500.i64 : periodMs
+    var start = monotonicMs()
+    var tty = !quiet && isTtyStderr()
+    var frames = ["⠋".s, "⠙".s, "⠹".s, "⠸".s, "⠼".s, "⠴".s, "⠦".s, "⠧".s, "⠇".s, "⠏".s]
+    var tick = 0.u64
+
+    while true {
+        if tryConnectPort(<u16>port) {
+            if tty {
+                stderr << "\r\033[K✔ Port " << port << " is ready\n"
+            } else if !quiet {
+                stderr << "Port " << port << " is ready\n"
+            }
+            return 0
+        }
+        var elapsed = monotonicMs() - start
+        if elapsed >= effectiveTimeout {
+            if tty {
+                stderr << "\r\033[K✘ Timed out after " << effectiveTimeout << "ms waiting for port " << port << "\n"
+            } else {
+                stderr << "error: timed out after " << effectiveTimeout << "ms waiting for port " << port << "\n"
+            }
+            return 1
+        }
+        if tty {
+            var frame = frames.[tick % 10]
+            stderr << "\r\033[K" << frame << " Waiting for port " << port << "..."
+            tick += 1
+        }
+        var rem = effectiveTimeout - elapsed
+        sleepMs(rem < effectivePeriod ? rem : effectivePeriod)
+    }
+    return 1
+}
+
+// ====================================================================== find-free-port
+
+pub func findFreePortInRange(rangeStart: i64, rangeEnd: i64): i32 {
+    if rangeStart < 1 || rangeEnd > 65535 || rangeStart > rangeEnd {
+        return -1
+    }
+    var p = rangeStart
+    while p <= rangeEnd {
+        if tryBindPort(<u16>p) {
+            return <i32>p
+        }
+        p += 1
+    }
+    return -1
+}
+
+pub func findFreePortCmd(rangeStart: i64, rangeEnd: i64): i32 {
+    if rangeStart < 1 || rangeEnd > 65535 || rangeStart > rangeEnd {
+        stderr << "error: invalid port range " << rangeStart << ".." << rangeEnd << " (must be within 1..65535)\n"
+        return 1
+    }
+    var port = findFreePortInRange(rangeStart, rangeEnd)
+    if port < 0 {
+        stderr << "error: no free port found in range " << rangeStart << ".." << rangeEnd << "\n"
+        return 1
+    }
+    println(port)
+    return 0
+}
+
+// ====================================================================== env-check
+
+pub func envCheckCmd(vars: &const Vector[strview], quiet: bool): i32 {
+    if vars.empty() {
+        stderr << "error: env-check requires at least one environment variable name\n"
+        return 1
+    }
+    var missing = 0.i32
+    for (const v, _: vars) {
+        var nameStr = String(v)
+        var val = getenv(nameStr.str(), "") catch "".s
+        if val.empty() {
+            stderr << "error: required environment variable '" << v << "' is not set or empty\n"
+            missing += 1
+        } else if !quiet {
+            println(" ✔ ", v, "=", val)
+        }
+    }
+    return missing == 0 ? 0 : 1
+}
+
+// ====================================================================== lock
+
+func lockFilePath(name: strview): String {
+    var tmpEnv = getenv("TMPDIR", "") catch "".s
+    var base = tmpEnv.empty() ? "/tmp".s : tmpEnv
+    while base.size() > 1 && base.[base.size() - 1] == '/' {
+        base = base.substr(0, <i64>(base.size() - 1))
+    }
+    var sanitized = String("")
+    var i = 0.u64
+    while i < name.size() {
+        var c = name.[i]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+            sanitized << c
+        } else {
+            sanitized << '_'
+        }
+        i += 1
+    }
+    return f"{base}/.cxy-lock-{sanitized}.lock"
+}
+
+func readHolderPid(fd: i32): String {
+    unistd.lseek(fd, 0, SEEK_SET!)
+    var buf: [char, 64] = []
+    var n = unistd.read(fd, buf !: ^void, 63)
+    if n <= 0 { return String("") }
+    var raw = String(buf !: ^const char, <u64>n)
+    return String(raw.view().trim())
+}
+
+pub func lockCmd(name: strview, cmd: strview, timeoutMs: i64, quiet: bool): i32 {
+    if name.empty() {
+        stderr << "error: lock requires a lock name\n"
+        return 1
+    }
+    if cmd.empty() {
+        stderr << "error: lock requires a command to execute\n"
+        return 1
+    }
+
+    var path = lockFilePath(name)
+    var fd = fcntl.open(path.str() !: ^const char, O_CREAT! | O_RDWR!, 0o600)
+    if fd < 0 {
+        stderr << "error: failed to open lock file '" << path << "'\n"
+        return 1
+    }
+
+    var effectiveTimeout = timeoutMs < 0 ? 30000.i64 : timeoutMs
+    var start = monotonicMs()
+    var acquired = false
+    while true {
+        if flock(fd, LOCK_EX! | LOCK_NB!) == 0 {
+            acquired = true
+            break
+        }
+        if (errno! != EWOULDBLOCK! && errno! != EAGAIN! && errno! != EINTR!) {
+            stderr << "error: flock failed on '" << path << "'\n"
+            unistd.close(fd)
+            return 1
+        }
+        var elapsed = monotonicMs() - start
+        if effectiveTimeout == 0 || elapsed >= effectiveTimeout {
+            var holder = readHolderPid(fd)
+            if !holder.empty() {
+                stderr << "error: timed out waiting for lock '" << name << "' (held by PID " << holder << ")\n"
+            } else {
+                stderr << "error: timed out waiting for lock '" << name << "'\n"
+            }
+            unistd.close(fd)
+            return 1
+        }
+        var rem = effectiveTimeout - elapsed
+        sleepMs(rem < 100 ? rem : 100.i64)
+    }
+
+    if !acquired {
+        unistd.close(fd)
+        return 1
+    }
+
+    // Record our PID in the lock file
+    unistd.lseek(fd, 0, SEEK_SET!)
+    unistd.ftruncate(fd, 0)
+    var myPid = unistd.getpid()
+    var pidLine = f"{myPid}\n"
+    unistd.write(fd, pidLine.str() !: ^const void, pidLine.size())
+
+    var cmdOwned = String(cmd)
+    var child = unistd.fork()
+    if child < 0 {
+        stderr << "error: failed to fork command under lock '" << name << "'\n"
+        flock(fd, LOCK_UN!)
+        unistd.close(fd)
+        return 1
+    }
+    if child == 0 {
+        // Close lock fd in child so grandchildren don't hold the lock past exit
+        unistd.close(fd)
+        var argv: [^char, 4] = [
+            "sh" !: ^char,
+            "-c" !: ^char,
+            cmdOwned.str() !: ^char,
+            null
+        ]
+        unistd.execvp("/bin/sh" !: ^const char, argv)
+        unistd._exit(127)
+    }
+
+    var status = 0.i32
+    while true {
+        var r = syswait.waitpid(child, ptrof status, 0)
+        if (r < 0 && errno! == EINTR!) { continue }
+        break
+    }
+
+    flock(fd, LOCK_UN!)
+    unistd.close(fd)
+
+    if (status & 0x7f) == 0 {
+        return (status >> 8) & 0xff
+    }
+    if !quiet {
+        stderr << "error: locked command terminated by signal " << (status & 0x7f) << "\n"
+    }
+    return 128 + (status & 0x7f)
+}
+
+// ====================================================================== Unit tests
+
+test "findFreePortInRange finds a bindable port" {
+    var port = findFreePortInRange(38000, 39000)
+    ok!(port >= 38000 && port <= 39000)
+    ok!(findFreePortInRange(9000, 8000) == -1)
+    ok!(findFreePortInRange(0, 100) == -1)
+}
+
+test "waitForCmd succeeds immediately on true and times out on false" {
+    ok!(waitForCmd("true".s, 2000, 50, true) == 0)
+    ok!(waitForCmd("false".s, 150, 50, true) == 1)
+}
+
+test "waitForPortCmd connects to a bound listening TCP socket" {
+    var port = findFreePortInRange(39000, 40000)
+    ok!(port > 0)
+    var srv = csocket.socket(AF_INET!, SOCK_STREAM!, 0)
+    ok!(srv >= 0)
+    var one = 1.i32
+    csocket.setsockopt(srv, SOL_SOCKET!, SO_REUSEADDR!, (ptrof one) !: ^const void, <u32>sizeof!(#i32))
+    var addr = makeLoopbackAddr(<u16>port)
+    ok!(csocket.bind(srv, (ptrof addr) !: ^const csocket.sockaddr, <u32>sizeof!(#inet.sockaddr_in)) == 0)
+    ok!(csocket.listen(srv, 4) == 0)
+
+    var portStr = f"{port}"
+    ok!(waitForPortCmd(portStr.view(), 2000, 50, true) == 0)
+    unistd.close(srv)
+}
+
+test "envCheckCmd checks set and missing environment variables" {
+    var okVars = Vector[strview]()
+    okVars.push("PATH".s)
+    ok!(envCheckCmd(&okVars, true) == 0)
+
+    var badVars = Vector[strview]()
+    badVars.push("CXY_DEFINITELY_UNSET_ENV_VAR_987654".s)
+    ok!(envCheckCmd(&badVars, true) == 1)
+}
+
+test "lockCmd runs command and enforces mutual exclusion" {
+    var pid = unistd.getpid()
+    var lockName = f"cxy-test-lock-{pid}"
+    ok!(lockCmd(lockName.view(), "exit 0".s, 1000, true) == 0)
+    ok!(lockCmd(lockName.view(), "exit 7".s, 1000, true) == 7)
+
+    // Hold lock from parent and verify immediate timeout fails
+    var path = lockFilePath(lockName.view())
+    var fd = fcntl.open(path.str() !: ^const char, O_CREAT! | O_RDWR!, 0o600)
+    ok!(fd >= 0)
+    ok!(flock(fd, LOCK_EX! | LOCK_NB!) == 0)
+    ok!(lockCmd(lockName.view(), "true".s, 0, true) == 1)
+    flock(fd, LOCK_UN!)
+    unistd.close(fd)
+    unistd.unlink(path.str() !: ^const char)
+}

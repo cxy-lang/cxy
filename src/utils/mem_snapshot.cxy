@@ -1,0 +1,484 @@
+module utils_mem_snapshot
+
+// Snapshot JSON parser (`snapshot json` and `baseline json` replies from the
+// `--memory-trace` server) and duration parser for `cxy utils mem analyze`.
+
+import { Vector } from "stdlib/vector.cxy"
+import { Value } from "stdlib/value.cxy"
+import { parse as parseJson } from "stdlib/json.cxy"
+
+pub struct MemCount {
+    count: u64 = 0
+    bytes: u64 = 0
+}
+
+pub struct MemTypeStat {
+    name: String = String("")
+    allocs: u64 = 0
+    frees: u64 = 0
+    live: u64 = 0
+    bytes: u64 = 0
+}
+
+pub struct MemSiteStat {
+    file: String = String("")
+    function: String = String("")
+    line: u64 = 0
+    column: u64 = 0
+    allocs: u64 = 0
+    bytes: u64 = 0
+    live: u64 = 0
+    liveBytes: u64 = 0
+    fresh: u64 = 0
+    bufferAllocs: u64 = 0
+    liveBuffers: u64 = 0
+    freshBuffers: u64 = 0
+    young: u64 = 0
+}
+
+pub struct MemNode {
+    kind: String = String("")
+    name: String = String("")
+    typeName: String = String("")
+    file: String = String("")
+    line: u64 = 0
+    size: u64 = 0
+    refs: u64 = 0
+    gen: u64 = 0
+}
+
+pub struct MemRoot {
+    node = MemNode{}
+    exclusiveBytes: u64 = 0
+    exclusiveObjects: u64 = 0
+    reachBytes: u64 = 0
+    reachObjects: u64 = 0
+    exclusiveFreshBytes: u64 = 0
+}
+
+pub struct MemCycle {
+    nodes: u64 = 0
+    bytes: u64 = 0
+    freshNodes: u64 = 0
+    members = Vector[MemNode]()
+}
+
+pub struct MemDangling {
+    ownerType: String = String("")
+    file: String = String("")
+    dropFile: String = String("")
+    line: u64 = 0
+    dropLine: u64 = 0
+}
+
+pub struct MemSnapshot {
+    pid: u64 = 0
+    tick: u64 = 0
+    timeMs: u64 = 0
+    mark: u64 = 0
+    objects = MemCount{}
+    buffers = MemCount{}
+    zombies = MemCount{}
+    objectsAllocated: u64 = 0
+    rssBytes: u64 = 0
+    hasRefs: bool = false
+    refCount: u64 = 0
+    maxRefs: u64 = 0
+    totalRefs: u64 = 0
+    maxRefsType: String = String("")
+    maxRefsFile: String = String("")
+    maxRefsLine: u64 = 0
+    types = Vector[MemTypeStat]()
+    sites = Vector[MemSiteStat]()
+    hasBaseline: bool = false
+    approximate: u32 = 0
+
+    // Populated in `snapshot` replies (not in `baseline`)
+    hasGraph: bool = false
+    graphNodes: u64 = 0
+    graphEdges: u64 = 0
+    externalObjects: u64 = 0
+    externalRefs: u64 = 0
+    externalFreshObjects: u64 = 0
+    externalFreshRefs: u64 = 0
+    freshObjects: u64 = 0
+    freshBytes: u64 = 0
+    roots = Vector[MemRoot]()
+    cycles = Vector[MemCycle]()
+    cycleTotal: u64 = 0
+    cycleBytes: u64 = 0
+
+    hasDangling: bool = false
+    dangling = Vector[MemDangling]()
+    danglingTotal: u64 = 0
+}
+
+// ====================================================================== Value helpers
+
+pub func jU64(obj: &const Value, key: strview): u64 {
+    var opt = obj.get(String(key))
+    if !opt { return 0 }
+    var iv = opt&.getInt()
+    if iv {
+        return *iv > 0 ? <u64>(*iv) : 0.u64
+    }
+    var fv = opt&.getFloat()
+    if fv {
+        return *fv > 0.0 ? <u64>(*fv) : 0.u64
+    }
+    return 0
+}
+
+pub func jString(obj: &const Value, key: strview): String {
+    var opt = obj.get(String(key))
+    if !opt { return String("") }
+    var s = opt&.getString()
+    if s { return String(s&.view()) }
+    return String("")
+}
+
+pub func jHasString(obj: &const Value, key: strview): bool {
+    var opt = obj.get(String(key))
+    if !opt { return false }
+    var s = opt&.getString()
+    return !!s
+}
+
+pub func jBool(obj: &const Value, key: strview): bool {
+    var opt = obj.get(String(key))
+    if !opt { return false }
+    var bv = opt&.getBool()
+    if bv { return *bv }
+    return false
+}
+
+pub func jIsFalse(obj: &const Value, key: strview): bool {
+    var opt = obj.get(String(key))
+    if !opt { return false }
+    var bv = opt&.getBool()
+    if bv { return !(*bv) }
+    return false
+}
+
+func parseCount(obj: &const Value, key: strview): MemCount {
+    var opt = obj.get(String(key))
+    if !opt || !opt&.isObject() { return MemCount{} }
+    return MemCount{
+        count: jU64(&(*opt), "count".s),
+        bytes: jU64(&(*opt), "bytes".s)
+    }
+}
+
+func parseNode(obj: &const Value): MemNode {
+    if !obj.isObject() { return MemNode{} }
+    return MemNode{
+        kind: jString(obj, "kind".s),
+        name: jString(obj, "name".s),
+        typeName: jString(obj, "type".s),
+        file: jString(obj, "file".s),
+        line: jU64(obj, "line".s),
+        size: jU64(obj, "size".s),
+        refs: jU64(obj, "refs".s),
+        gen: jU64(obj, "gen".s)
+    }
+}
+
+func parseTypes(obj: &const Value, out: &MemSnapshot): void {
+    var opt = obj.get(String("types"))
+    if !opt || !opt&.isArray() { return }
+    var arr = opt&.getArray()
+    if arr == null { return }
+    for (const item, _: arr) {
+        if !item.isObject() { continue }
+        out.types.push(MemTypeStat{
+            name: jString(&item, "name".s),
+            allocs: jU64(&item, "allocs".s),
+            frees: jU64(&item, "frees".s),
+            live: jU64(&item, "live".s),
+            bytes: jU64(&item, "bytes".s)
+        })
+    }
+}
+
+func parseSites(obj: &const Value, out: &MemSnapshot): void {
+    var opt = obj.get(String("sites"))
+    if !opt || !opt&.isArray() { return }
+    var arr = opt&.getArray()
+    if arr == null { return }
+    for (const item, _: arr) {
+        if !item.isObject() { continue }
+        out.sites.push(MemSiteStat{
+            file: jString(&item, "file".s),
+            function: jString(&item, "function".s),
+            line: jU64(&item, "line".s),
+            column: jU64(&item, "column".s),
+            allocs: jU64(&item, "allocs".s),
+            bytes: jU64(&item, "bytes".s),
+            live: jU64(&item, "live".s),
+            liveBytes: jU64(&item, "liveBytes".s),
+            fresh: jU64(&item, "aliveSinceMark".s),
+            bufferAllocs: jU64(&item, "bufferAllocs".s),
+            liveBuffers: jU64(&item, "liveBuffers".s),
+            freshBuffers: jU64(&item, "freshBuffers".s),
+            young: jU64(&item, "young".s)
+        })
+    }
+}
+
+func parseRoots(retainedObj: &const Value, out: &MemSnapshot): void {
+    var opt = retainedObj.get(String("roots"))
+    if !opt || !opt&.isArray() { return }
+    var arr = opt&.getArray()
+    if arr == null { return }
+    for (const item, _: arr) {
+        if !item.isObject() { continue }
+        var nodeOpt = item.get(String("node"))
+        var nd = nodeOpt ? parseNode(&(*nodeOpt)) : MemNode{}
+        out.roots.push(MemRoot{
+            node: &&nd,
+            exclusiveBytes: jU64(&item, "exclusiveBytes".s),
+            exclusiveObjects: jU64(&item, "exclusiveObjects".s),
+            reachBytes: jU64(&item, "reachBytes".s),
+            reachObjects: jU64(&item, "reachObjects".s),
+            exclusiveFreshBytes: jU64(&item, "exclusiveFreshBytes".s)
+        })
+    }
+}
+
+func parseCycles(cyclesObj: &const Value, out: &MemSnapshot): void {
+    if !cyclesObj.isObject() { return }
+    out.cycleTotal = jU64(cyclesObj, "total".s)
+    out.cycleBytes = jU64(cyclesObj, "bytes".s)
+    var opt = cyclesObj.get(String("cycles"))
+    if !opt || !opt&.isArray() { return }
+    var arr = opt&.getArray()
+    if arr == null { return }
+    for (const item, _: arr) {
+        if !item.isObject() { continue }
+        var cyc = MemCycle{
+            nodes: jU64(&item, "nodes".s),
+            bytes: jU64(&item, "bytes".s),
+            freshNodes: jU64(&item, "freshNodes".s)
+        }
+        var memOpt = item.get(String("members"))
+        if memOpt && memOpt&.isArray() {
+            var marr = memOpt&.getArray()
+            if marr != null {
+                for (const m, _: marr) {
+                    cyc.members.push(parseNode(&m))
+                }
+            }
+        }
+        out.cycles.push(&&cyc)
+    }
+}
+
+func parseGraph(doc: &const Value, out: &MemSnapshot): void {
+    var opt = doc.get(String("graph"))
+    if !opt || !opt&.isObject() { return }
+    if opt&.get(String("error")) { return }
+
+    out.hasGraph = true
+    out.graphNodes = jU64(&(*opt), "nodes".s)
+    out.graphEdges = jU64(&(*opt), "edges".s)
+
+    var extOpt = opt&.get(String("external"))
+    if extOpt && extOpt&.isObject() {
+        out.externalObjects = jU64(&(*extOpt), "objects".s)
+        out.externalRefs = jU64(&(*extOpt), "refs".s)
+        out.externalFreshObjects = jU64(&(*extOpt), "freshObjects".s)
+        out.externalFreshRefs = jU64(&(*extOpt), "freshRefs".s)
+    }
+
+    var freshOpt = opt&.get(String("fresh"))
+    if freshOpt && freshOpt&.isObject() {
+        out.freshObjects = jU64(&(*freshOpt), "objects".s)
+        out.freshBytes = jU64(&(*freshOpt), "bytes".s)
+    }
+
+    var retOpt = opt&.get(String("retained"))
+    if retOpt && retOpt&.isObject() {
+        parseRoots(&(*retOpt), out)
+    }
+    var cycOpt = opt&.get(String("cycles"))
+    if cycOpt && cycOpt&.isObject() {
+        parseCycles(&(*cycOpt), out)
+    }
+}
+
+func parseDangling(doc: &const Value, out: &MemSnapshot): void {
+    var opt = doc.get(String("dangling"))
+    if !opt || !opt&.isObject() { return }
+    if opt&.get(String("error")) { return }
+
+    out.hasDangling = true
+    out.danglingTotal = jU64(&(*opt), "total".s)
+
+    var arrOpt = opt&.get(String("dangling"))
+    if !arrOpt || !arrOpt&.isArray() { return }
+    var arr = arrOpt&.getArray()
+    if arr == null { return }
+    for (const item, _: arr) {
+        if !item.isObject() { continue }
+        var d = MemDangling{
+            ownerType: jString(&item, "ownerType".s),
+            file: jString(&item, "file".s),
+            line: jU64(&item, "line".s)
+        }
+        var evOpt = item.get(String("events"))
+        if evOpt && evOpt&.isArray() {
+            var evArr = evOpt&.getArray()
+            if evArr != null {
+                for (const ev, _: evArr) {
+                    if !ev.isObject() { continue }
+                    var op = jString(&ev, "op".s)
+                    if op.view() == "drop".s {
+                        d.dropFile = jString(&ev, "file".s)
+                        d.dropLine = jU64(&ev, "line".s)
+                    }
+                }
+            }
+        }
+        out.dangling.push(&&d)
+    }
+}
+
+pub func memSnapshotParse(jsonText: strview, out: &MemSnapshot, errOut: &String): bool {
+    errOut.clear()
+    if jsonText.empty() {
+        errOut << "empty reply"
+        return false
+    }
+    var doc = parseJson[Value](jsonText) catch {
+        errOut << "the reply is not JSON"
+        return false
+    }
+    if !doc.isObject() {
+        errOut << "the reply is not a JSON object"
+        return false
+    }
+    if jHasString(&doc, "error".s) {
+        var msg = jString(&doc, "error".s)
+        errOut << "the program answered an error: " << msg.view()
+        return false
+    }
+    if jIsFalse(&doc, "exists".s) {
+        errOut << "there is no baseline, run `mark` first"
+        return false
+    }
+
+    out.pid = jU64(&doc, "pid".s)
+    out.tick = jU64(&doc, "tick".s)
+    out.timeMs = jU64(&doc, "timeMs".s)
+    out.mark = jU64(&doc, "mark".s)
+    out.objects = parseCount(&doc, "objects".s)
+    out.buffers = parseCount(&doc, "buffers".s)
+    out.zombies = parseCount(&doc, "zombies".s)
+    out.objectsAllocated = jU64(&doc, "objectsAllocated".s)
+    out.approximate = <u32>jU64(&doc, "approximate".s)
+    out.rssBytes = jU64(&doc, "rssBytes".s)
+
+    var refsOpt = doc.get(String("refs"))
+    if refsOpt && refsOpt&.isObject() {
+        out.hasRefs = true
+        out.refCount = jU64(&(*refsOpt), "count".s)
+        out.maxRefs = jU64(&(*refsOpt), "maxRefs".s)
+        out.totalRefs = jU64(&(*refsOpt), "totalRefs".s)
+        out.maxRefsType = jString(&(*refsOpt), "maxType".s)
+        out.maxRefsFile = jString(&(*refsOpt), "maxFile".s)
+        out.maxRefsLine = jU64(&(*refsOpt), "maxLine".s)
+    }
+
+    out.hasBaseline = jBool(&doc, "hasBaseline".s)
+    parseTypes(&doc, out)
+    parseSites(&doc, out)
+    parseGraph(&doc, out)
+    parseDangling(&doc, out)
+    return true
+}
+
+// ====================================================================== Duration parser
+
+// Parses `<number>[ms|s|m|h]` (default seconds) up to 7 days into milliseconds.
+pub func memParseDuration(text: strview): u64? {
+    if text.empty() { return null }
+    var c0 = text.[0]
+    if c0 < '0' || c0 > '9' { return null }
+
+    var i = 0.u64
+    var intPart = 0.0.f64
+    while i < text.size() && text.[i] >= '0' && text.[i] <= '9' {
+        intPart = intPart * 10.0 + <f64>(text.[i] - '0')
+        i += 1
+    }
+    var val = intPart
+    if i < text.size() && text.[i] == '.' {
+        i += 1
+        var frac = 0.1.f64
+        while i < text.size() && text.[i] >= '0' && text.[i] <= '9' {
+            val += <f64>(text.[i] - '0') * frac
+            frac *= 0.1
+            i += 1
+        }
+    }
+    if !(val > 0.0) { return null }
+
+    var unit = text.substr(i)
+    var scale = 0.0.f64
+    if unit.empty() || unit == "s".s {
+        scale = 1000.0
+    } else if unit == "ms".s {
+        scale = 1.0
+    } else if unit == "m".s {
+        scale = 60.0 * 1000.0
+    } else if unit == "h".s {
+        scale = 60.0 * 60.0 * 1000.0
+    } else {
+        return null
+    }
+
+    var total = val * scale
+    if total < 1.0 || total > 7.0 * 24.0 * 60.0 * 60.0 * 1000.0 {
+        return null
+    }
+    return <u64>(total + 0.5)
+}
+
+// ====================================================================== Unit tests
+
+test "memParseDuration handles ms, s, m, h, floats, and rejects invalid inputs" {
+    var d1 = memParseDuration("30s".s)
+    ok!(d1 && *d1 == 30000)
+    var d2 = memParseDuration("500ms".s)
+    ok!(d2 && *d2 == 500)
+    var d3 = memParseDuration("2m".s)
+    ok!(d3 && *d3 == 120000)
+    var d4 = memParseDuration("1.5h".s)
+    ok!(d4 && *d4 == 5400000)
+    var d5 = memParseDuration("10".s)
+    ok!(d5 && *d5 == 10000)
+    ok!(!memParseDuration("".s))
+    ok!(!memParseDuration("0s".s))
+    ok!(!memParseDuration("-5s".s))
+    ok!(!memParseDuration("10d".s))
+    ok!(!memParseDuration("999h".s))
+}
+
+test "memSnapshotParse parses full snapshot JSON and handles errors" {
+    var snap = MemSnapshot{}
+    var err = String("")
+
+    ok!(!memSnapshotParse("".s, &snap, &err))
+    ok!(!memSnapshotParse("{\"exists\":false}".s, &snap, &err))
+    ok!(!memSnapshotParse("{\"error\":\"boom\"}".s, &snap, &err))
+
+    var json = "{\"pid\":1234,\"tick\":50,\"timeMs\":5000,\"mark\":10,\"objects\":{\"count\":200,\"bytes\":16000},\"buffers\":{\"count\":10,\"bytes\":4096},\"zombies\":{\"count\":2,\"bytes\":64},\"objectsAllocated\":500,\"rssBytes\":1048576,\"hasBaseline\":true,\"refs\":{\"count\":200,\"maxRefs\":40,\"totalRefs\":400,\"maxType\":\"Node\",\"maxFile\":\"app.cxy\",\"maxLine\":12},\"types\":[{\"name\":\"Node\",\"allocs\":300,\"frees\":100,\"live\":200,\"bytes\":16000}],\"sites\":[{\"file\":\"app.cxy\",\"function\":\"main\",\"line\":12,\"column\":4,\"allocs\":300,\"bytes\":24000,\"live\":200,\"liveBytes\":16000,\"aliveSinceMark\":180,\"bufferAllocs\":5,\"liveBuffers\":1,\"freshBuffers\":1,\"young\":10}],\"graph\":{\"nodes\":200,\"edges\":50,\"external\":{\"objects\":5,\"refs\":5,\"freshObjects\":2,\"freshRefs\":2},\"fresh\":{\"objects\":180,\"bytes\":14400},\"retained\":{\"roots\":[{\"node\":{\"kind\":\"global\",\"name\":\"CACHE\"},\"exclusiveBytes\":10000,\"exclusiveFreshBytes\":9000}]},\"cycles\":{\"total\":1,\"bytes\":128,\"cycles\":[{\"nodes\":2,\"bytes\":128,\"freshNodes\":2,\"members\":[{\"type\":\"Node\",\"file\":\"a.cxy\",\"line\":10}]}]}},\"dangling\":{\"total\":1,\"dangling\":[{\"ownerType\":\"Ref\",\"file\":\"b.cxy\",\"line\":20,\"events\":[{\"op\":\"drop\",\"file\":\"c.cxy\",\"line\":30}]}]}}".s
+    ok!(memSnapshotParse(json, &snap, &err))
+    ok!(snap.pid == 1234)
+    ok!(snap.objects.count == 200 && snap.objects.bytes == 16000)
+    ok!(snap.hasRefs && snap.maxRefs == 40 && snap.maxRefsType.view() == "Node".s)
+    ok!(snap.types.size() == 1 && snap.types.[0].name.view() == "Node".s)
+    ok!(snap.sites.size() == 1 && snap.sites.[0].fresh == 180)
+    ok!(snap.hasGraph && snap.roots.size() == 1 && snap.cycles.size() == 1)
+    ok!(snap.hasDangling && snap.dangling.size() == 1 && snap.dangling.[0].dropLine == 30)
+}
