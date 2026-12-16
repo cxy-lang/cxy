@@ -1,0 +1,656 @@
+module trace_runner
+
+// Pure-Cxy memory-trace test harness (replaces Stage 0's `tests/trace/run.sh`).
+// Builds a test program with `--memory-trace`, optionally drives it over stdin
+// + Unix domain query socket using a companion `.cmds` script, runs
+// `cxy utils mem` queries, and normalizes unstable fields (addresses, PIDs,
+// timings, stack frames, temp paths) for deterministic snapshot comparison.
+
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+import "errno.h" as cerrno
+import "signal.h" as csignal
+import "dirent.h" as dirent
+import "poll.h" as cpoll
+import "sys/wait.h" as syswait
+import "sys/stat.h" as cstat
+import { Vector } from "stdlib/vector.cxy"
+
+extern func signal(sig: i32, handler: ^void): ^void
+import { readAll, setenv } from "stdlib/os.cxy"
+import { Regex, Options } from "stdlib/regex.cxy"
+import { joinPath } from "../src/engine/vfs.cxy"
+import { fileExists, dirExists, mkdirp } from "../src/package/glob.cxy"
+
+pub struct TraceEnvPair {
+    key: String = String("")
+    value: String = String("")
+}
+
+pub struct TraceRunResult {
+    exitCode: i32 = 0
+    output: String = String("")
+}
+
+// ====================================================================== Helpers
+
+func isWs(c: char): bool {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func splitWs(s: strview): Vector[String] {
+    var out = Vector[String]()
+    var i = 0.u64
+    while i < s.size() {
+        while i < s.size() && isWs(s.[i]) { i += 1 }
+        if i >= s.size() { break }
+        var start = i
+        while i < s.size() && !isWs(s.[i]) { i += 1 }
+        out.push(String(s.substr(start, <i64>(i - start))))
+    }
+    return &&out
+}
+
+func stripTrailingCr(s: strview): strview {
+    if !s.empty() && s.[s.size() - 1] == '\r' {
+        return s.substr(0, <i64>(s.size() - 1))
+    }
+    return s
+}
+
+func replaceLiteralAll(src: strview, needle: strview, repl: strview): String {
+    if needle.empty() || src.size() < needle.size() {
+        return String(src)
+    }
+    var out = String("")
+    var i = 0.u64
+    while i < src.size() {
+        if i + needle.size() <= src.size() && src.substr(i, <i64>needle.size()) == needle {
+            out << repl
+            i += needle.size()
+        } else {
+            out << src.[i]
+            i += 1
+        }
+    }
+    return &&out
+}
+
+func removeTree(path: strview): void {
+    var pStr = String(path)
+    var dp = dirent.opendir(pStr.str() !: ^const char)
+    if dp == null {
+        unistd.unlink(pStr.str() !: ^const char)
+        return
+    }
+    var children = Vector[String]()
+    while true {
+        var ent = dirent.readdir(dp)
+        if ent == null { break }
+        var nm = strview(ent.d_name !: string)
+        if nm == ".".s || nm == "..".s { continue }
+        children.push(joinPath(path, nm))
+    }
+    dirent.closedir(dp)
+    for (const ch, _: children) {
+        if dirExists(ch.view()) {
+            removeTree(ch.view())
+        } else {
+            unistd.unlink(ch.str() !: ^const char)
+        }
+    }
+    unistd.rmdir(pStr.str() !: ^const char)
+}
+
+func socketExists(path: strview): bool {
+    var pStr = String(path)
+    return unistd.access(pStr.str() !: ^const char, 0) == 0
+}
+
+func setNonBlocking(fd: i32): void {
+    var flags = fcntl.fcntl(fd, F_GETFL!, 0)
+    if flags >= 0 {
+        fcntl.fcntl(fd, F_SETFL!, flags | O_NONBLOCK!)
+    }
+}
+
+func writeByteIgnorePipe(fd: i32, b: u8): void {
+    var tmp = b
+    unistd.write(fd, (ptrof tmp) !: ^const void, 1)
+}
+
+func runSubprocessCapture(
+    argv: &const Vector[String],
+    env: &const Vector[TraceEnvPair],
+    stdinDevNull: bool = false
+): TraceRunResult {
+    var res = TraceRunResult{}
+    var pfd: [i32, 2] = [-1, -1]
+    if unistd.pipe(pfd) != 0 {
+        res.exitCode = 127
+        res.output = String("trace-runner: pipe() failed\n")
+        return &&res
+    }
+
+    var pid = unistd.fork()
+    if pid < 0 {
+        unistd.close(pfd.[0])
+        unistd.close(pfd.[1])
+        res.exitCode = 127
+        res.output = String("trace-runner: fork() failed\n")
+        return &&res
+    }
+
+    if pid == 0 {
+        unistd.close(pfd.[0])
+        if stdinDevNull {
+            var dn = fcntl.open("/dev/null" !: ^const char, O_RDONLY!, 0)
+            if dn >= 0 {
+                unistd.dup2(dn, 0)
+                if dn > 2 { unistd.close(dn) }
+            }
+        }
+        unistd.dup2(pfd.[1], 1)
+        unistd.dup2(pfd.[1], 2)
+        if pfd.[1] > 2 { unistd.close(pfd.[1]) }
+
+        for (const ep, _: env) {
+            setenv(ep.key.str(), ep.value.str(), true) catch discard
+        }
+
+        var cArgv = Vector[^char]()
+        for (const a, _: argv) {
+            cArgv.push(a.str() !: ^char)
+        }
+        cArgv.push(null)
+        unistd.execvp(argv.[0].str() !: ^const char, cArgv.data() !: ^const ^char)
+        unistd._exit(127)
+    }
+
+    unistd.close(pfd.[1])
+    var buf: [char, 4096] = []
+    while true {
+        var n = unistd.read(pfd.[0], buf !: ^void, 4096)
+        if n > 0 {
+            res.output.append(buf !: ^const char, <u64>n)
+        } else if (n < 0 && errno! == EINTR!) {
+            continue
+        } else {
+            break
+        }
+    }
+    unistd.close(pfd.[0])
+
+    var status = 0.i32
+    while true {
+        var wr = syswait.waitpid(pid, ptrof status, 0)
+        if (wr < 0 && errno! == EINTR!) { continue }
+        break
+    }
+    if (status & 0x7f) == 0 {
+        res.exitCode = (status >> 8) & 0xff
+    } else {
+        res.exitCode = 128 + (status & 0x7f)
+    }
+    return &&res
+}
+
+// ====================================================================== Normalization
+
+func regexReplaceAll(text: strview, pattern: strview, repl: strview): String {
+    var rx = Regex.compile(pattern, Options.None) catch {
+        return String(text)
+    }
+    return rx.replaceAll(text, repl)
+}
+
+func isStackFrameLine(line: strview): bool {
+    var i = 0.u64
+    while i < line.size() && line.[i] == ' ' { i += 1 }
+    if i == 0 || i >= line.size() || line.[i] != '#' { return false }
+    i += 1
+    var digits = 0.u64
+    while i < line.size() && line.[i] >= '0' && line.[i] <= '9' {
+        digits += 1
+        i += 1
+    }
+    return digits > 0 && i < line.size() && line.[i] == ' '
+}
+
+func containsSubstr(hay: strview, needle: strview): bool {
+    if needle.empty() { return true }
+    if hay.size() < needle.size() { return false }
+    var i = 0.u64
+    while i + needle.size() <= hay.size() {
+        if hay.substr(i, <i64>needle.size()) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+pub func maskTraceNumbers(text: strview): String {
+    var s1 = regexReplaceAll(text, "0x[0-9a-fA-F]+".s, "PTR".s)
+    return regexReplaceAll(s1.view(), "[0-9]+(\\.[0-9]+)?".s, "N".s)
+}
+
+pub func normalizeTraceOutput(raw: strview, rootDir: strview): String {
+    // 1. Line-level filtering (drop stack frame lines & "Allocation callstack:" header)
+    var filtered = String("")
+    var i = 0.u64
+    while i < raw.size() {
+        var start = i
+        while i < raw.size() && raw.[i] != '\n' { i += 1 }
+        var line = stripTrailingCr(raw.substr(start, <i64>(i - start)))
+        var hasNl = i < raw.size() && raw.[i] == '\n'
+        if hasNl { i += 1 }
+        if isStackFrameLine(line) || containsSubstr(line, "Allocation callstack:".s) {
+            continue
+        }
+        filtered << line
+        if hasNl { filtered << "\n" }
+    }
+
+    // 2. Path & unstable field substitutions matching Stage 0 trace/run.sh
+    var s = replaceLiteralAll(filtered.view(), rootDir, "<ROOT>".s)
+    s = regexReplaceAll(s.view(), "/tmp/cxy-trace\\.[A-Za-z0-9_.-]+".s, "<TMP>".s)
+    s = regexReplaceAll(s.view(), "0x[0-9a-fA-F]+".s, "PTR".s)
+    s = regexReplaceAll(s.view(), "\"timeMs\":[0-9]+".s, "\"timeMs\":TIME".s)
+    s = regexReplaceAll(s.view(), "window: ([0-9]+m[0-9]+s|[0-9.]+s|<1s)".s, "window: TIME".s)
+    s = regexReplaceAll(s.view(), ", [-+][0-9.]+ objects/s, [-+][0-9.]+ [A-Z]+/s".s, ", RATES".s)
+    s = regexReplaceAll(s.view(), "\"seconds\":[-0-9.eE+]+".s, "\"seconds\":N".s)
+    s = regexReplaceAll(s.view(), "\"objectsPerSecond\":[-0-9.eE+]+".s, "\"objectsPerSecond\":N".s)
+    s = regexReplaceAll(s.view(), "\"bytesPerSecond\":[-0-9.eE+]+".s, "\"bytesPerSecond\":N".s)
+    s = regexReplaceAll(s.view(), "\"pid\":[0-9]+".s, "\"pid\":PID".s)
+    s = regexReplaceAll(s.view(), "\"rssBytes\":[0-9]+".s, "\"rssBytes\":N".s)
+    s = regexReplaceAll(s.view(), "process ([0-9.]+|N) [KMG]?B".s, "process SIZE".s)
+    return &&s
+}
+
+// ====================================================================== Interactive trace driver
+
+func countReadyLines(text: strview): i32 {
+    var count = 0.i32
+    var i = 0.u64
+    while i < text.size() {
+        var start = i
+        while i < text.size() && text.[i] != '\n' { i += 1 }
+        var line = stripTrailingCr(text.substr(start, <i64>(i - start)))
+        if i < text.size() && text.[i] == '\n' { i += 1 }
+        if line == "READY".s { count += 1 }
+    }
+    return count
+}
+
+func drainNonBlocking(fd: i32, accum: &String): bool {
+    var buf: [char, 4096] = []
+    var eof = false
+    while true {
+        var n = unistd.read(fd, buf !: ^void, 4096)
+        if n > 0 {
+            accum.append(buf !: ^const char, <u64>n)
+        } else if n == 0 {
+            eof = true
+            break
+        } else {
+            if (errno! == EINTR!) { continue }
+            break
+        }
+    }
+    return eof
+}
+
+func waitForReadyCount(outFd: i32, accum: &String, target: i32, timeoutMs: u64): bool {
+    var deadline = timestamp() + timeoutMs
+    while true {
+        var eof = drainNonBlocking(outFd, accum)
+        if countReadyLines(accum.view()) >= target { return true }
+        if eof { return false }
+        var now = timestamp()
+        if now >= deadline { return false }
+        var rem = deadline - now
+        var waitMs = rem > 50 ? 50.i32 : <i32>rem
+        var pfd = cpoll.pollfd{fd: outFd, events: <i16>POLLIN!, revents: 0}
+        cpoll.poll(ptrof pfd, 1, waitMs)
+    }
+}
+
+func waitForSocketFile(sockPath: strview, outFd: i32, accum: &String, timeoutMs: u64): bool {
+    var deadline = timestamp() + timeoutMs
+    while true {
+        drainNonBlocking(outFd, accum)
+        if socketExists(sockPath) { return true }
+        var now = timestamp()
+        if now >= deadline { return false }
+        var pfd = cpoll.pollfd{fd: outFd, events: <i16>POLLIN!, revents: 0}
+        cpoll.poll(ptrof pfd, 1, 15)
+    }
+}
+
+func parseUintStr(s: strview): i32 {
+    if s.empty() { return -1 }
+    var v = 0.i32
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c < '0' || c > '9' { return -1 }
+        v = v * 10 + <i32>(c - '0')
+        i += 1
+    }
+    return v
+}
+
+// Expands `<live:N>` placeholders to the Nth live allocation pointer from `list 1000 nosym`.
+func expandLivePlaceholders(
+    cxyBin: strview,
+    sockPath: strview,
+    line: strview,
+    baseEnv: &const Vector[TraceEnvPair]
+): String {
+    if !containsSubstr(line, "<live:".s) {
+        return String(line)
+    }
+
+    // Fetch live list once per query line
+    var listArgv = Vector[String]()
+    listArgv.push(String(cxyBin))
+    listArgv.push(String("utils"))
+    listArgv.push(String("mem"))
+    listArgv.push(String("--socket"))
+    listArgv.push(String(sockPath))
+    listArgv.push(String("list"))
+    listArgv.push(String("1000"))
+    listArgv.push(String("nosym"))
+    var listRes = runSubprocessCapture(&listArgv, baseEnv, true)
+
+    var addrs = Vector[String]()
+    var txt = listRes.output.view()
+    var li = 0.u64
+    while li < txt.size() {
+        var ls = li
+        while li < txt.size() && txt.[li] != '\n' { li += 1 }
+        var l = stripTrailingCr(txt.substr(ls, <i64>(li - ls)))
+        if li < txt.size() && txt.[li] == '\n' { li += 1 }
+        if l.startswith("ptr=0x".s) {
+            var end = 6.u64
+            while end < l.size() {
+                var c = l.[end]
+                var isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+                if !isHex { break }
+                end += 1
+            }
+            addrs.push(String(l.substr(4, <i64>(end - 4))))
+        }
+    }
+
+    var out = String("")
+    var i = 0.u64
+    while i < line.size() {
+        if i + 6 <= line.size() && line.substr(i, 6) == "<live:".s {
+            var close = i + 6
+            while close < line.size() && line.[close] != '>' { close += 1 }
+            if close < line.size() && line.[close] == '>' {
+                var n = parseUintStr(line.substr(i + 6, <i64>(close - (i + 6))))
+                if n >= 1 && <u64>(n - 1) < addrs.size() {
+                    out << addrs.[n - 1].view()
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        out << line.[i]
+        i += 1
+    }
+    return &&out
+}
+
+func appendFilteredProgramOutput(dst: &String, raw: strview, stripReady: bool): void {
+    dst << "$ program output\n"
+    var i = 0.u64
+    while i < raw.size() {
+        var start = i
+        while i < raw.size() && raw.[i] != '\n' { i += 1 }
+        var line = stripTrailingCr(raw.substr(start, <i64>(i - start)))
+        var hasNl = i < raw.size() && raw.[i] == '\n'
+        if hasNl { i += 1 }
+        if stripReady && line == "READY".s { continue }
+        if line.startswith("[cxy-mem] query socket".s) { continue }
+        dst << line
+        if hasNl { dst << "\n" }
+    }
+}
+
+// ====================================================================== Entry point
+
+pub func runTraceTest(
+    srcPath: strview,
+    testDir: strview,
+    stem: strview,
+    taskIdx: i32,
+    cxyBin: strview,
+    stdlibDir: strview,
+    rootDir: strview,
+    baseEnv: &const Vector[TraceEnvPair]
+): TraceRunResult {
+    var outRes = TraceRunResult{}
+    signal(SIGPIPE!, <u64>1 !: ^void)
+    var myPid = unistd.getpid()
+    var workDir = f"/tmp/cxy-trace.{myPid}_{taskIdx}"
+    mkdirp(workDir.view())
+
+    var binPath = joinPath(workDir.view(), "prog".s)
+    var sockPath = joinPath(workDir.view(), "mem.sock".s)
+    var cmdsName = f"{stem}.cmds"
+    var cmdsPath = joinPath(testDir, cmdsName.view())
+
+    // 1. Build target with --memory-trace
+    var buildArgv = Vector[String]()
+    buildArgv.push(String(cxyBin))
+    buildArgv.push(String("build"))
+    buildArgv.push(String("--memory-trace"))
+    buildArgv.push(String("--no-color"))
+    buildArgv.push(String("--no-progress"))
+    buildArgv.push(String("--dump-stats"))
+    buildArgv.push(String("NONE"))
+    if !stdlibDir.empty() {
+        buildArgv.push(String("--stdlib"))
+        buildArgv.push(String(stdlibDir))
+    }
+    buildArgv.push(String("-o"))
+    buildArgv.push(String(binPath.view()))
+    buildArgv.push(String(srcPath))
+
+    var buildRes = runSubprocessCapture(&buildArgv, baseEnv, true)
+    if buildRes.exitCode != 0 || !fileExists(binPath.view()) {
+        outRes.exitCode = buildRes.exitCode != 0 ? buildRes.exitCode : 1
+        outRes.output = f"FAILED: build of {stem}\n{buildRes.output}"
+        removeTree(workDir.view())
+        return &&outRes
+    }
+
+    var resultTxt = String("")
+
+    if !fileExists(cmdsPath.view()) {
+        // Non-interactive trace test: run to completion and snapshot exit report
+        var runArgv = Vector[String]()
+        runArgv.push(String(binPath.view()))
+        var runEnv = Vector[TraceEnvPair]()
+        for (const ep, _: baseEnv) {
+            runEnv.push(TraceEnvPair{key: String(ep.key.view()), value: String(ep.value.view())})
+        }
+        runEnv.push(TraceEnvPair{key: String("CXY_MEM_SOCKET"), value: String("0")})
+        var runRes = runSubprocessCapture(&runArgv, &runEnv, true)
+        appendFilteredProgramOutput(&resultTxt, runRes.output.view(), false)
+        outRes.exitCode = 0
+        outRes.output = normalizeTraceOutput(resultTxt.view(), rootDir)
+        removeTree(workDir.view())
+        return &&outRes
+    }
+
+    // Interactive trace test: spawn child with stdin/stdout pipes + trace socket
+    var cmdsRaw = readAll(cmdsPath.str()) catch {
+        outRes.exitCode = 1
+        outRes.output = f"FAILED: cannot read {cmdsPath}\n"
+        removeTree(workDir.view())
+        return &&outRes
+    }
+
+    var inPipe: [i32, 2] = [-1, -1]
+    var outPipe: [i32, 2] = [-1, -1]
+    if unistd.pipe(inPipe) != 0 || unistd.pipe(outPipe) != 0 {
+        if inPipe.[0] >= 0 { unistd.close(inPipe.[0]) }
+        if inPipe.[1] >= 0 { unistd.close(inPipe.[1]) }
+        if outPipe.[0] >= 0 { unistd.close(outPipe.[0]) }
+        if outPipe.[1] >= 0 { unistd.close(outPipe.[1]) }
+        outRes.exitCode = 1
+        outRes.output = String("FAILED: pipe() error\n")
+        removeTree(workDir.view())
+        return &&outRes
+    }
+
+    var childPid = unistd.fork()
+    if childPid < 0 {
+        unistd.close(inPipe.[0]); unistd.close(inPipe.[1])
+        unistd.close(outPipe.[0]); unistd.close(outPipe.[1])
+        outRes.exitCode = 1
+        outRes.output = String("FAILED: fork() error\n")
+        removeTree(workDir.view())
+        return &&outRes
+    }
+
+    if childPid == 0 {
+        unistd.close(inPipe.[1])
+        unistd.close(outPipe.[0])
+        unistd.dup2(inPipe.[0], 0)
+        unistd.dup2(outPipe.[1], 1)
+        unistd.dup2(outPipe.[1], 2)
+        if inPipe.[0] > 2 { unistd.close(inPipe.[0]) }
+        if outPipe.[1] > 2 { unistd.close(outPipe.[1]) }
+
+        for (const ep, _: baseEnv) {
+            setenv(ep.key.str(), ep.value.str(), true) catch discard
+        }
+        setenv("CXY_MEM_SOCKET", sockPath.str(), true) catch discard
+
+        var argv: [^char, 2] = [binPath.str() !: ^char, null]
+        unistd.execv(binPath.str() !: ^const char, argv !: ^const ^char)
+        unistd._exit(127)
+    }
+
+    unistd.close(inPipe.[0])
+    unistd.close(outPipe.[1])
+    setNonBlocking(outPipe.[0])
+
+    var childOut = String("")
+    var failed = false
+    var failMsg = String("")
+
+    if !waitForReadyCount(outPipe.[0], &childOut, 1, 30000) {
+        failed = true
+        failMsg = f"timed out waiting for READY\n{childOut}"
+    } else if !waitForSocketFile(sockPath.view(), outPipe.[0], &childOut, 30000) {
+        failed = true
+        failMsg = f"timed out waiting for query socket {sockPath}\n{childOut}"
+    }
+
+    if !failed {
+        var phase = 1.i32
+        var maskNext = false
+        var cmdsView = cmdsRaw.view()
+        var ci = 0.u64
+        while ci < cmdsView.size() {
+            var ls = ci
+            while ci < cmdsView.size() && cmdsView.[ci] != '\n' { ci += 1 }
+            var line = stripTrailingCr(cmdsView.substr(ls, <i64>(ci - ls)))
+            if ci < cmdsView.size() && cmdsView.[ci] == '\n' { ci += 1 }
+
+            if line.empty() || line.[0] == '#' { continue }
+
+            if line == "@mask".s {
+                maskNext = true
+                continue
+            }
+            if line == "@release".s {
+                resultTxt << "@release\n"
+                writeByteIgnorePipe(inPipe.[1], 'x'`u8)
+                continue
+            }
+            if line == "@next".s {
+                resultTxt << "@next\n"
+                phase += 1
+                writeByteIgnorePipe(inPipe.[1], 'x'`u8)
+                if !waitForReadyCount(outPipe.[0], &childOut, phase, 30000) {
+                    failed = true
+                    failMsg = f"timed out waiting for READY #{phase}\n{childOut}"
+                    break
+                }
+                continue
+            }
+
+            resultTxt << "$ " << line << "\n"
+            var expanded = expandLivePlaceholders(cxyBin, sockPath.view(), line, baseEnv)
+            var toks = splitWs(expanded.view())
+            var qArgv = Vector[String]()
+            qArgv.push(String(cxyBin))
+            qArgv.push(String("utils"))
+            qArgv.push(String("mem"))
+            qArgv.push(String("--socket"))
+            qArgv.push(String(sockPath.view()))
+            for (const t, _: toks) { qArgv.push(String(t.view())) }
+            qArgv.push(String("nosym"))
+
+            var qRes = runSubprocessCapture(&qArgv, baseEnv, true)
+            if maskNext {
+                resultTxt << maskTraceNumbers(qRes.output.view())
+                maskNext = false
+            } else {
+                resultTxt << qRes.output
+            }
+            if qRes.exitCode != 0 {
+                resultTxt << "[exit " << qRes.exitCode << "]\n"
+            }
+        }
+    }
+
+    // Release child and wait for exit
+    if !failed {
+        writeByteIgnorePipe(inPipe.[1], 'x'`u8)
+    } else {
+        csignal.kill(childPid, SIGTERM!)
+    }
+    unistd.close(inPipe.[1])
+
+    // Drain remaining child output until EOF (bounded by 30s)
+    var drainDeadline = timestamp() + 30000
+    while true {
+        var eof = drainNonBlocking(outPipe.[0], &childOut)
+        if eof { break }
+        var now = timestamp()
+        if now >= drainDeadline {
+            csignal.kill(childPid, SIGKILL!)
+            break
+        }
+        var pfd = cpoll.pollfd{fd: outPipe.[0], events: <i16>POLLIN!, revents: 0}
+        cpoll.poll(ptrof pfd, 1, 50)
+    }
+    unistd.close(outPipe.[0])
+
+    var st = 0.i32
+    while true {
+        var wr = syswait.waitpid(childPid, ptrof st, 0)
+        if (wr < 0 && errno! == EINTR!) { continue }
+        break
+    }
+
+    if failed {
+        outRes.exitCode = 1
+        outRes.output = &&failMsg
+        removeTree(workDir.view())
+        return &&outRes
+    }
+
+    appendFilteredProgramOutput(&resultTxt, childOut.view(), true)
+    outRes.exitCode = 0
+    outRes.output = normalizeTraceOutput(resultTxt.view(), rootDir)
+    removeTree(workDir.view())
+    return &&outRes
+}
