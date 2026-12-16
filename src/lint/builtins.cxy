@@ -18,7 +18,8 @@ import { SyntaxKind, isTrivia, isNode } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     ImportDecl, FuncDecl, StructDecl, ClassDecl, InterfaceDecl,
-    EnumDecl, ExceptionDecl, TypeAlias, VarDecl, BinaryExpr
+    EnumDecl, ExceptionDecl, TypeAlias, VarDecl, BinaryExpr,
+    CatchExpr
 } from "@cxy-core/src/syntax/ast.cxy"
 import {
     LintSeverity, LintDiagnostic, BuiltinRulesConfig
@@ -636,6 +637,367 @@ func checkRequirePubDoc(
     }
 }
 
+// ====================================================================== Control-flow & style CST rules
+
+func subtreeContainsKind(tree: SyntaxTree, idx: u32, want: SyntaxKind): bool {
+    var end = tree.element(idx).subtreeEnd
+    var i = idx
+    while i < end {
+        if tree.kind(i) == want { return true }
+        i += 1
+    }
+    return false
+}
+
+func spanContainsComment(tree: SyntaxTree, fromIdx: u32, toIdx: u32): bool {
+    var i = fromIdx
+    while i <= toIdx && i < tree.size() {
+        var k = tree.kind(i)
+        if k == SyntaxKind.LineComment || k == SyntaxKind.BlockComment {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func firstNonTriviaTokenKind(tree: SyntaxTree, idx: u32): SyntaxKind {
+    var end = tree.element(idx).subtreeEnd
+    var i = idx
+    while i < end {
+        var k = tree.kind(i)
+        if !isNode(k) && !isTrivia(k) && k != SyntaxKind.Eof {
+            return k
+        }
+        i += 1
+    }
+    return SyntaxKind.Eof
+}
+
+func isSafeToStripParens(tree: SyntaxTree, li: &const LineIndex, lpIdx: u32, rpIdx: u32, checkStruct: bool): bool {
+    var lpSp = tree.span(lpIdx)
+    var rpSp = tree.span(rpIdx)
+    if li.lineCol(lpSp.start).line != li.lineCol(rpSp.end).line {
+        return false
+    }
+    if spanContainsComment(tree, lpIdx, rpIdx) {
+        return false
+    }
+    var i = lpIdx + 1
+    while i < rpIdx {
+        var k = tree.kind(i)
+        if checkStruct && k == SyntaxKind.StructExpr { return false }
+        if k == SyntaxKind.AssignExpr { return false }
+        i += 1
+    }
+    return true
+}
+
+func trimmedRangeBetween(tree: SyntaxTree, lpIdx: u32, rpIdx: u32): (u32, u32) {
+    var first = NO_ELEMENT
+    var last = NO_ELEMENT
+    var c = tree.nextSibling(lpIdx)
+    while c != NO_ELEMENT && c != rpIdx {
+        var k = tree.kind(c)
+        if !isTrivia(k) && k != SyntaxKind.Eof {
+            if first == NO_ELEMENT { first = c }
+            last = c
+        }
+        c = tree.nextSibling(c)
+    }
+    if first == NO_ELEMENT || last == NO_ELEMENT { return (0.u32, 0.u32) }
+    var s1 = trimmedNodeSpan(tree, first)
+    var s2 = trimmedNodeSpan(tree, last)
+    return (s1.0, s2.1)
+}
+
+func checkUnnecessaryControlParens(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var src = tree.text()
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        var k = tree.kind(i)
+        if k == SyntaxKind.IfStmt || k == SyntaxKind.WhileStmt {
+            var kwLabel = k == SyntaxKind.IfStmt ? "if".s : "while".s
+            var kwSeen = false
+            var condIdx = NO_ELEMENT
+            var lpIdx = NO_ELEMENT
+            var rpIdx = NO_ELEMENT
+            var bodyIdx = NO_ELEMENT
+            var hasSemiBody = false
+            var c = tree.firstChild(i)
+            while c != NO_ELEMENT {
+                var ck = tree.kind(c)
+                if !isTrivia(ck) && ck != SyntaxKind.Eof {
+                    if !kwSeen && (ck == SyntaxKind.KwIf || ck == SyntaxKind.KwWhile) {
+                        kwSeen = true
+                    } else if kwSeen && bodyIdx == NO_ELEMENT && !hasSemiBody {
+                        if ck == SyntaxKind.LParen && lpIdx == NO_ELEMENT && condIdx == NO_ELEMENT {
+                            lpIdx = c
+                        } else if ck == SyntaxKind.RParen && lpIdx != NO_ELEMENT && rpIdx == NO_ELEMENT {
+                            rpIdx = c
+                        } else if lpIdx != NO_ELEMENT && rpIdx == NO_ELEMENT {
+                            if condIdx == NO_ELEMENT { condIdx = c }
+                        } else if condIdx == NO_ELEMENT && lpIdx == NO_ELEMENT {
+                            condIdx = c
+                        } else if ck == SyntaxKind.Semicolon {
+                            hasSemiBody = true
+                        } else {
+                            bodyIdx = c
+                        }
+                    }
+                }
+                c = tree.nextSibling(c)
+            }
+            // Cxy requires parentheses when the body of `if`/`while` is not a `{ ... }` block
+            var bodyAllowsNoParens = (bodyIdx != NO_ELEMENT && tree.kind(bodyIdx) == SyntaxKind.BlockStmt) ||
+                                     (k == SyntaxKind.WhileStmt && hasSemiBody)
+            if bodyAllowsNoParens {
+                if lpIdx != NO_ELEMENT && rpIdx != NO_ELEMENT {
+                    if isSafeToStripParens(tree, li, lpIdx, rpIdx, true) {
+                        var innerSp = trimmedRangeBetween(tree, lpIdx, rpIdx)
+                        if innerSp.1 > innerSp.0 {
+                            var lpSp = tree.span(lpIdx)
+                            var rpSp = tree.span(rpIdx)
+                            var innerTxt = src.substr(<u64>innerSp.0, <i64>(innerSp.1 - innerSp.0))
+                            emitDiag(
+                                out, filePath, li, lpSp.start, rpSp.end,
+                                "unnecessary-control-parens".s, sev,
+                                f"unnecessary parentheses around `{kwLabel}` condition; write `{kwLabel} {innerTxt}`",
+                                true, lpSp.start, rpSp.end, String(innerTxt)
+                            )
+                        }
+                    }
+                } else if condIdx != NO_ELEMENT && tree.kind(condIdx) == SyntaxKind.ParenExpr {
+                    var pLp = NO_ELEMENT
+                    var pRp = NO_ELEMENT
+                    var pc = tree.firstChild(condIdx)
+                    while pc != NO_ELEMENT {
+                        var pk = tree.kind(pc)
+                        if pk == SyntaxKind.LParen && pLp == NO_ELEMENT { pLp = pc }
+                        if pk == SyntaxKind.RParen { pRp = pc }
+                        pc = tree.nextSibling(pc)
+                    }
+                    if pLp != NO_ELEMENT && pRp != NO_ELEMENT &&
+                       isSafeToStripParens(tree, li, pLp, pRp, true) {
+                        var innerSp = trimmedRangeBetween(tree, pLp, pRp)
+                        if innerSp.1 > innerSp.0 {
+                            var sp = trimmedNodeSpan(tree, condIdx)
+                            var innerTxt = src.substr(<u64>innerSp.0, <i64>(innerSp.1 - innerSp.0))
+                            emitDiag(
+                                out, filePath, li, sp.0, sp.1,
+                                "unnecessary-control-parens".s, sev,
+                                f"unnecessary parentheses around `{kwLabel}` condition; write `{kwLabel} {innerTxt}`",
+                                true, sp.0, sp.1, String(innerTxt)
+                            )
+                        }
+                    }
+                }
+            }
+        } else if k == SyntaxKind.SwitchStmt || k == SyntaxKind.MatchStmt {
+            var kwLabel = k == SyntaxKind.SwitchStmt ? "switch".s : "match".s
+            var lpIdx = NO_ELEMENT
+            var rpIdx = NO_ELEMENT
+            var c = tree.firstChild(i)
+            while c != NO_ELEMENT {
+                var ck = tree.kind(c)
+                if ck == SyntaxKind.LBrace { break }
+                if ck == SyntaxKind.LParen && lpIdx == NO_ELEMENT { lpIdx = c }
+                if ck == SyntaxKind.RParen && lpIdx != NO_ELEMENT { rpIdx = c; break }
+                c = tree.nextSibling(c)
+            }
+            if lpIdx != NO_ELEMENT && rpIdx != NO_ELEMENT &&
+               isSafeToStripParens(tree, li, lpIdx, rpIdx, k == SyntaxKind.SwitchStmt) {
+                var innerSp = trimmedRangeBetween(tree, lpIdx, rpIdx)
+                if innerSp.1 > innerSp.0 {
+                    var lpSp = tree.span(lpIdx)
+                    var rpSp = tree.span(rpIdx)
+                    var innerTxt = src.substr(<u64>innerSp.0, <i64>(innerSp.1 - innerSp.0))
+                    emitDiag(
+                        out, filePath, li, lpSp.start, rpSp.end,
+                        "unnecessary-control-parens".s, sev,
+                        f"unnecessary parentheses around `{kwLabel}` expression; write `{kwLabel} {innerTxt}`",
+                        true, lpSp.start, rpSp.end, String(innerTxt)
+                    )
+                }
+            }
+        } else if k == SyntaxKind.ForStmt {
+            var lpIdx = NO_ELEMENT
+            var rpIdx = NO_ELEMENT
+            var hasBlock = false
+            var c = tree.firstChild(i)
+            while c != NO_ELEMENT {
+                var ck = tree.kind(c)
+                if ck == SyntaxKind.LParen && lpIdx == NO_ELEMENT { lpIdx = c }
+                else if ck == SyntaxKind.RParen && lpIdx != NO_ELEMENT && rpIdx == NO_ELEMENT { rpIdx = c }
+                else if ck == SyntaxKind.BlockStmt { hasBlock = true }
+                c = tree.nextSibling(c)
+            }
+            if hasBlock && lpIdx != NO_ELEMENT && rpIdx != NO_ELEMENT &&
+               isSafeToStripParens(tree, li, lpIdx, rpIdx, true) {
+                var innerSp = trimmedRangeBetween(tree, lpIdx, rpIdx)
+                if innerSp.1 > innerSp.0 {
+                    var lpSp = tree.span(lpIdx)
+                    var rpSp = tree.span(rpIdx)
+                    var innerTxt = src.substr(<u64>innerSp.0, <i64>(innerSp.1 - innerSp.0))
+                    emitDiag(
+                        out, filePath, li, lpSp.start, rpSp.end,
+                        "unnecessary-control-parens".s, sev,
+                        f"unnecessary parentheses around `for` header; write `for {innerTxt}`",
+                        true, lpSp.start, rpSp.end, String(innerTxt)
+                    )
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+func checkRedundantCaseKeyword(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        var k = tree.kind(i)
+        if k == SyntaxKind.SwitchStmt || k == SyntaxKind.MatchStmt {
+            var prevEndedUnbraced = false
+            var c = tree.firstChild(i)
+            while c != NO_ELEMENT {
+                if tree.kind(c) == SyntaxKind.CaseClause {
+                    var kwCaseIdx = NO_ELEMENT
+                    var nextAfterCase = NO_ELEMENT
+                    var seenArrow = false
+                    var bodyIdx = NO_ELEMENT
+                    var cc = tree.firstChild(c)
+                    while cc != NO_ELEMENT {
+                        var ck = tree.kind(cc)
+                        if !isTrivia(ck) && ck != SyntaxKind.Eof {
+                            if ck == SyntaxKind.KwCase && kwCaseIdx == NO_ELEMENT {
+                                kwCaseIdx = cc
+                            } else if kwCaseIdx != NO_ELEMENT && nextAfterCase == NO_ELEMENT {
+                                nextAfterCase = cc
+                            }
+                            if ck == SyntaxKind.FatArrow {
+                                seenArrow = true
+                            } else if seenArrow && bodyIdx == NO_ELEMENT {
+                                bodyIdx = cc
+                            }
+                        }
+                        cc = tree.nextSibling(cc)
+                    }
+
+                    if kwCaseIdx != NO_ELEMENT && nextAfterCase != NO_ELEMENT {
+                        var kwSp = tree.span(kwCaseIdx)
+                        var nextSp = trimmedNodeSpan(tree, nextAfterCase)
+                        var leadK = firstNonTriviaTokenKind(tree, nextAfterCase)
+                        // If the previous case ended with an unbraced expression/return and the
+                        // next case starts with `.` (shorthand enum), `(`, `[`, etc., removing
+                        // `case` would parse as a continuation of the previous statement.
+                        var safeFix = !(prevEndedUnbraced &&
+                            (leadK == SyntaxKind.Dot || leadK == SyntaxKind.LParen ||
+                             leadK == SyntaxKind.LBracket || leadK == SyntaxKind.Plus ||
+                             leadK == SyntaxKind.Minus || leadK == SyntaxKind.Mult))
+                        emitDiag(
+                            out, filePath, li, kwSp.start, kwSp.end,
+                            "redundant-case-keyword".s, sev,
+                            String("omit redundant `case` keyword in `switch`/`match` branch"),
+                            safeFix, kwSp.start, nextSp.0, String("")
+                        )
+                    }
+
+                    if seenArrow {
+                        prevEndedUnbraced = bodyIdx != NO_ELEMENT && tree.kind(bodyIdx) != SyntaxKind.BlockStmt
+                    }
+                }
+                c = tree.nextSibling(c)
+            }
+        }
+        i += 1
+    }
+}
+
+func checkNoCatchReformatReraise(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.CatchExpr {
+            var ceOpt = CatchExpr.cast(tree, i)
+            if ceOpt && (*ceOpt).handler() {
+                var h = *(*ceOpt).handler()
+                if h.kind() == SyntaxKind.BlockStmt {
+                    var bindName = (*ceOpt).binding() ? (*(*ceOpt).binding()).text() : "".s
+                    var blkIdx = h.rawIndex()
+                    var end = tree.element(blkIdx).subtreeEnd
+                    var hasRecovery = false
+                    var badRaiseIdx = NO_ELEMENT
+                    var j = blkIdx + 1
+                    while j < end {
+                        var jk = tree.kind(j)
+                        // Don't descend into nested closures, functions, or nested catches
+                        if jk == SyntaxKind.ClosureExpr || jk == SyntaxKind.FuncDecl || jk == SyntaxKind.CatchExpr {
+                            j = tree.element(j).subtreeEnd
+                            continue
+                        }
+                        if jk == SyntaxKind.ReturnStmt || jk == SyntaxKind.YieldStmt {
+                            hasRecovery = true
+                        } else if jk == SyntaxKind.RaiseStmt && badRaiseIdx == NO_ELEMENT {
+                            // Find expression child of `raise <expr>` (bare `raise` has no expr child)
+                            var raiseExpr = NO_ELEMENT
+                            var rc = tree.firstChild(j)
+                            while rc != NO_ELEMENT {
+                                var rck = tree.kind(rc)
+                                if !isTrivia(rck) && rck != SyntaxKind.KwRaise &&
+                                   rck != SyntaxKind.Semicolon && rck != SyntaxKind.Eof {
+                                    raiseExpr = rc
+                                    break
+                                }
+                                rc = tree.nextSibling(rc)
+                            }
+                            if raiseExpr != NO_ELEMENT {
+                                var reSp = trimmedNodeSpan(tree, raiseExpr)
+                                var reTxt = reSp.1 > reSp.0
+                                    ? tree.text().substr(<u64>reSp.0, <i64>(reSp.1 - reSp.0))
+                                    : "".s
+                                // Ignore `raise e` when re-raising the caught binding directly
+                                if bindName.empty() || reTxt != bindName {
+                                    badRaiseIdx = j
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                    if badRaiseIdx != NO_ELEMENT && !hasRecovery {
+                        var sp = trimmedNodeSpan(tree, badRaiseIdx)
+                        emitDiag(
+                            out, filePath, li, sp.0, sp.1,
+                            "no-catch-reformat-reraise".s, sev,
+                            String("avoid catching an exception only to construct and re-raise a new exception; let it propagate or use bare `raise` to preserve error origin")
+                        )
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
 // ====================================================================== Entry point
 
 pub func runBuiltinCstRules(
@@ -665,5 +1027,14 @@ pub func runBuiltinCstRules(
     }
     if cfg.requirePubDoc != LintSeverity.Off {
         checkRequirePubDoc(tree, filePath, li, cfg.requirePubDoc, out)
+    }
+    if cfg.unnecessaryControlParens != LintSeverity.Off {
+        checkUnnecessaryControlParens(tree, filePath, li, cfg.unnecessaryControlParens, out)
+    }
+    if cfg.redundantCaseKeyword != LintSeverity.Off {
+        checkRedundantCaseKeyword(tree, filePath, li, cfg.redundantCaseKeyword, out)
+    }
+    if cfg.noCatchReformatReraise != LintSeverity.Off {
+        checkNoCatchReformatReraise(tree, filePath, li, cfg.noCatchReformatReraise, out)
     }
 }

@@ -141,8 +141,13 @@ Patterns are valid Cxy snippets extended with metavariables:
 | `max-params` | `off` (opt-in) | CST | Function declares more than `max` parameters (default 7) |
 | `naming-convention` | `off` (opt-in) | CST | Enforce regex conventions on `files`, `types`, `funcs`, `consts` |
 | `require-pub-doc` | `off` (opt-in) | CST | Public top-level declarations must have a `///` doc comment |
-| `prefer-optional-borrow` | `warn` | Semantic | `(*x).m` on an `Optional`/`Ptr` type with `&.` → fix `x&.m` |
-| `redundant-ptr-deref` | `warn` | Semantic | `(*x).m` on a raw pointer `^T` → fix `x.m` |
+| `unnecessary-control-parens` | `off` (`strict`: `warn`) | CST | Unnecessary outer parens on braced `if`/`while`/`for`/`switch`/`match` headers (auto-fixable) |
+| `redundant-case-keyword` | `off` (`strict`: `warn`) | CST | Redundant `case` keyword in `switch`/`match` branches (auto-fixable) |
+| `no-catch-reformat-reraise` | `warn` | CST | Catch block that constructs and re-raises a new exception instead of letting the error propagate or using bare `raise` |
+| `prefer-optional-borrow` | `off` (`strict`: `warn`) | Semantic | `(*x).m` on an `Optional`/`Ptr` type with `&.` → fix `x&.m` |
+| `redundant-ptr-deref` | `off` (`strict`: `warn`) | Semantic | `(*x).m` on a raw pointer `^T` → fix `x.m` |
+| `prefer-enum-shorthand` | `off` (`strict`: `warn`) | Semantic | `Enum.Variant` inside an enum `switch` case → fix `.Variant` |
+| `avoid-temp-string-stream` | `off` (`strict`: `warn`) | Semantic | `os << f"..."` (auto-fixable to `os << ...`) or `os << localHelper(...)` allocating a temporary `String` just to stream into `<<` |
 
 ### 2.5 Inline Suppressions & Auto-Fix
 

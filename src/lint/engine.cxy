@@ -17,10 +17,10 @@ import { absolute as pathAbsolute } from "stdlib/path.cxy"
 import { Regex, Options } from "stdlib/regex.cxy"
 import { LineIndex } from "@cxy-core/src/base/text.cxy"
 import { Interner } from "@cxy-core/src/base/interner.cxy"
-import { SyntaxKind, mangleOpName } from "@cxy-core/src/syntax/kinds.cxy"
+import { SyntaxKind, isTrivia, mangleOpName } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
-import { ImportDecl } from "@cxy-core/src/syntax/ast.cxy"
+import { ImportDecl, BinaryExpr, CallExpr, Expr } from "@cxy-core/src/syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { Durability } from "../engine/query.cxy"
 import { CompilerDb } from "../engine/db.cxy"
@@ -146,6 +146,7 @@ struct SemanticFileCtx {
     db: CompilerDb = null
     fileId: FileId = NO_FILE
     exprTypes = HashMap[u32, TypeId]()
+    resolutions = HashMap[u32, DefId]()
 }
 
 func buildSemanticCtx(db: CompilerDb, filePath: strview, sourceText: strview): SemanticFileCtx {
@@ -159,7 +160,7 @@ func buildSemanticCtx(db: CompilerDb, filePath: strview, sourceText: strview): S
     @unused var _u1 = _sc
     @unused var _u2 = _sg
 
-    // Collect resolved expression types across all functions/methods/tests/globals in this file
+    // Collect resolved expression types and symbol resolutions across all bodies in this file
     for (const entry, _: it.items) {
         if entry.kind == DefKind.Func || entry.kind == DefKind.Test || entry.kind == DefKind.Var {
             var br = db.body(entry.defId) catch null
@@ -167,6 +168,11 @@ func buildSemanticCtx(db: CompilerDb, filePath: strview, sourceText: strview): S
                 for (const k, ty: br.exprTypes) {
                     if ty != NO_TYPE {
                         ctx.exprTypes.insert(k, ty)
+                    }
+                }
+                for (const k, d: br.resolutions) {
+                    if d != NO_DEF {
+                        ctx.resolutions.insert(k, d)
                     }
                 }
             }
@@ -681,6 +687,374 @@ func writeFileAtomic(path: strview, content: strview): bool {
     return true
 }
 
+// ====================================================================== Built-in semantic rules
+
+func emitSemDiag(
+    out: &Vector[LintDiagnostic],
+    filePath: strview,
+    li: &const LineIndex,
+    start: u32,
+    end: u32,
+    ruleId: strview,
+    sev: LintSeverity,
+    msg: String,
+    hasFix: bool = false,
+    fixStart: u32 = 0,
+    fixEnd: u32 = 0,
+    fixText: String = String("")
+): void {
+    var rc1 = li.lineCol(start)
+    var rc2 = li.lineCol(end > start ? end : start)
+    out.push(LintDiagnostic{
+        file: String(filePath),
+        start: start,
+        end: end,
+        line: rc1.line,
+        col: rc1.col,
+        endLine: rc2.line,
+        endCol: rc2.col,
+        ruleId: String(ruleId),
+        severity: sev,
+        message: &&msg,
+        hasFix: hasFix,
+        fixStart: fixStart,
+        fixEnd: fixEnd,
+        fixText: &&fixText
+    })
+}
+
+func checkEnumCasePattern(
+    tree: SyntaxTree,
+    patIdx: u32,
+    enumName: strview,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var k = tree.kind(patIdx)
+    if k == SyntaxKind.PathExpr {
+        var segs = Vector[u32]()
+        var c = tree.firstChild(patIdx)
+        while c != NO_ELEMENT {
+            if tree.kind(c) == SyntaxKind.PathSegment {
+                segs.push(c)
+            }
+            c = tree.nextSibling(c)
+        }
+        if segs.size() == 2 {
+            var s0 = trimmedNodeSpan(tree, segs.[0])
+            var s1 = trimmedNodeSpan(tree, segs.[1])
+            var src = tree.text()
+            var baseTxt = s0.1 > s0.0 ? src.substr(<u64>s0.0, <i64>(s0.1 - s0.0)) : "".s
+            var memTxt = s1.1 > s1.0 ? src.substr(<u64>s1.0, <i64>(s1.1 - s1.0)) : "".s
+            if baseTxt == enumName && !memTxt.empty() {
+                var fullSp = trimmedNodeSpan(tree, patIdx)
+                emitSemDiag(
+                    out, filePath, li, fullSp.0, fullSp.1,
+                    "prefer-enum-shorthand".s, sev,
+                    f"use enum shorthand `.{memTxt}` instead of `{enumName}.{memTxt}` in `switch` case",
+                    true, fullSp.0, fullSp.1, f".{memTxt}"
+                )
+            }
+        }
+    } else if k == SyntaxKind.BinaryExpr {
+        var bxOpt = BinaryExpr.cast(tree, patIdx)
+        if bxOpt && (*bxOpt).op() && (*(*bxOpt).op()).kind() == SyntaxKind.DotDot {
+            if (*bxOpt).lhs() {
+                checkEnumCasePattern(tree, (*(*bxOpt).lhs()).rawIndex(), enumName, filePath, li, sev, out)
+            }
+            if (*bxOpt).rhs() {
+                checkEnumCasePattern(tree, (*(*bxOpt).rhs()).rawIndex(), enumName, filePath, li, sev, out)
+            }
+        }
+    }
+}
+
+func checkPreferEnumShorthand(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    sem: &const SemanticFileCtx,
+    out: &Vector[LintDiagnostic]
+): void {
+    if !sem.available || sem.db == null { return }
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.SwitchStmt {
+            var condIdx = NO_ELEMENT
+            var c = tree.firstChild(i)
+            while c != NO_ELEMENT {
+                var ck = tree.kind(c)
+                if ck == SyntaxKind.LBrace { break }
+                if !isTrivia(ck) && ck != SyntaxKind.KwSwitch &&
+                   ck != SyntaxKind.LParen && ck != SyntaxKind.RParen && ck != SyntaxKind.Eof {
+                    condIdx = c
+                    break
+                }
+                c = tree.nextSibling(c)
+            }
+            if condIdx != NO_ELEMENT {
+                var condTy = lookupCapturedType(sem, tree, condIdx)
+                if condTy != NO_TYPE && condTy != sem.db.types.tError {
+                    var baseTy = sem.db.types.stripRef(condTy)
+                    var td = sem.db.types.get(baseTy)
+                    if td.kind == TypeKind.Nominal {
+                        var inf = sem.db.defs.info(td.defId)
+                        if inf && (*inf).kind == DefKind.Enum {
+                            var enumName = sem.db.names.lookup((*inf).name)
+                            var cc = tree.firstChild(i)
+                            while cc != NO_ELEMENT {
+                                if tree.kind(cc) == SyntaxKind.CaseClause {
+                                    var p = tree.firstChild(cc)
+                                    while p != NO_ELEMENT {
+                                        var pk = tree.kind(p)
+                                        if pk == SyntaxKind.FatArrow { break }
+                                        if pk == SyntaxKind.PathExpr || pk == SyntaxKind.BinaryExpr {
+                                            checkEnumCasePattern(tree, p, enumName, filePath, li, sev, out)
+                                        }
+                                        p = tree.nextSibling(p)
+                                    }
+                                }
+                                cc = tree.nextSibling(cc)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+func isOutputStreamLike(db: CompilerDb, ty: TypeId): bool {
+    if ty == NO_TYPE || ty == db.types.tError { return false }
+    var base = db.types.stripRef(ty)
+    var td = db.types.get(base)
+    if td.kind != TypeKind.Nominal { return false }
+
+    var curDef = td.defId
+    var depth = 0.i32
+    while curDef != NO_DEF && depth < 16 {
+        var inf = db.defs.info(curDef)
+        if !inf { break }
+        var nm = db.names.lookup((*inf).name)
+        if nm == "OutputStream".s || nm == "String".s || nm == "StringStream".s {
+            return true
+        }
+        var sigs = db.signatures((*inf).file) catch null
+        if sigs != null {
+            var tdi = sigs.typeDefs.[curDef]
+            if tdi {
+                for (const ifaceTy, _: (*tdi).interfaces) {
+                    var id = db.types.get(db.types.stripRef(ifaceTy))
+                    if id.kind == TypeKind.Nominal {
+                        var iInf = db.defs.info(id.defId)
+                        if iInf && db.names.lookup((*iInf).name) == "OutputStream".s {
+                            return true
+                        }
+                    }
+                }
+                if (*tdi).baseType != NO_TYPE {
+                    var bd = db.types.get(db.types.stripRef((*tdi).baseType))
+                    if bd.kind == TypeKind.Nominal {
+                        curDef = bd.defId
+                        depth += 1
+                        continue
+                    }
+                }
+            }
+        }
+        break
+    }
+    return false
+}
+
+func isStringClassType(db: CompilerDb, ty: TypeId): bool {
+    if ty == NO_TYPE || ty == db.types.tError { return false }
+    var base = db.types.stripRef(ty)
+    var td = db.types.get(base)
+    if td.kind != TypeKind.Nominal { return false }
+    var inf = db.defs.info(td.defId)
+    return inf && db.names.lookup((*inf).name) == "String".s
+}
+
+func exprNeedsParensInShl(tree: SyntaxTree, idx: u32): bool {
+    var k = tree.kind(idx)
+    if k == SyntaxKind.TernaryExpr || k == SyntaxKind.AssignExpr || k == SyntaxKind.CatchExpr {
+        return true
+    }
+    if k == SyntaxKind.BinaryExpr {
+        var bxOpt = BinaryExpr.cast(tree, idx)
+        if bxOpt && (*bxOpt).op() {
+            var ok = (*(*bxOpt).op()).kind()
+            if ok == SyntaxKind.Equal || ok == SyntaxKind.NotEqual ||
+               ok == SyntaxKind.Less || ok == SyntaxKind.LessEqual ||
+               ok == SyntaxKind.Greater || ok == SyntaxKind.GreaterEqual ||
+               ok == SyntaxKind.BAnd || ok == SyntaxKind.BXor || ok == SyntaxKind.BOr ||
+               ok == SyntaxKind.LAnd || ok == SyntaxKind.LOr || ok == SyntaxKind.Coalesce ||
+               ok == SyntaxKind.Shl || ok == SyntaxKind.Shr {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func formatFStringAsStreamChain(tree: SyntaxTree, fstrIdx: u32): String {
+    var src = tree.text()
+    var parts = Vector[String]()
+    var c = tree.firstChild(fstrIdx)
+    while c != NO_ELEMENT {
+        var ck = tree.kind(c)
+        if ck == SyntaxKind.FStringText {
+            var raw = tree.textOf(c)
+            if !raw.empty() {
+                var lit = String("\"")
+                lit << raw
+                lit << "\""
+                parts.push(&&lit)
+            }
+        } else if Expr.canCast(ck) {
+            var sp = trimmedNodeSpan(tree, c)
+            var subTxt = sp.1 > sp.0 ? src.substr(<u64>sp.0, <i64>(sp.1 - sp.0)) : "".s
+            if !subTxt.empty() {
+                if exprNeedsParensInShl(tree, c) {
+                    var p = String("(")
+                    p << subTxt
+                    p << ")"
+                    parts.push(&&p)
+                } else {
+                    parts.push(String(subTxt))
+                }
+            }
+        }
+        c = tree.nextSibling(c)
+    }
+    if parts.empty() { return String("\"\"") }
+    var out = String("")
+    var i = 0.u64
+    while i < parts.size() {
+        if i > 0 { out << " << " }
+        out << parts.[<i32>i].view()
+        i += 1
+    }
+    return &&out
+}
+
+func findLocalFuncDeclByName(tree: SyntaxTree, fnName: strview): u32 {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.FuncDecl && declNameText(tree, i) == fnName {
+            return i
+        }
+        i += 1
+    }
+    return NO_ELEMENT
+}
+
+func funcBodyBuildsString(tree: SyntaxTree, funcIdx: u32): bool {
+    var end = tree.element(funcIdx).subtreeEnd
+    var i = funcIdx + 1
+    while i < end {
+        var k = tree.kind(i)
+        if k == SyntaxKind.FStringExpr { return true }
+        if k == SyntaxKind.BinaryExpr {
+            var bxOpt = BinaryExpr.cast(tree, i)
+            if bxOpt && (*bxOpt).op() && (*(*bxOpt).op()).kind() == SyntaxKind.Shl {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+func checkAvoidTempStringStream(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    sem: &const SemanticFileCtx,
+    out: &Vector[LintDiagnostic]
+): void {
+    if !sem.available || sem.db == null { return }
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.BinaryExpr {
+            var bxOpt = BinaryExpr.cast(tree, i)
+            if bxOpt && (*bxOpt).op() && (*(*bxOpt).op()).kind() == SyntaxKind.Shl &&
+               (*bxOpt).lhs() && (*bxOpt).rhs() {
+                var lhsIdx = (*(*bxOpt).lhs()).rawIndex()
+                var rhsIdx = (*(*bxOpt).rhs()).rawIndex()
+                var lhsTy = lookupCapturedType(sem, tree, lhsIdx)
+                if !isOutputStreamLike(sem.db, lhsTy) {
+                    i += 1
+                    continue
+                }
+                var rk = tree.kind(rhsIdx)
+                if rk == SyntaxKind.FStringExpr {
+                    var sp = trimmedNodeSpan(tree, rhsIdx)
+                    var chain = formatFStringAsStreamChain(tree, rhsIdx)
+                    emitSemDiag(
+                        out, filePath, li, sp.0, sp.1,
+                        "avoid-temp-string-stream".s, sev,
+                        String("avoid allocating a temporary `String` via `f\"...\"` inside `<<`; stream parts directly with `<<`"),
+                        true, sp.0, sp.1, &&chain
+                    )
+                } else if rk == SyntaxKind.CallExpr {
+                    var rhsTy = lookupCapturedType(sem, tree, rhsIdx)
+                    if isStringClassType(sem.db, rhsTy) {
+                        var calleeDefOpt = sem.resolutions.[rhsIdx]
+                        if !calleeDefOpt {
+                            var ceOpt = CallExpr.cast(tree, rhsIdx)
+                            if ceOpt && (*ceOpt).callee() {
+                                calleeDefOpt = sem.resolutions.[(*(*ceOpt).callee()).rawIndex()]
+                            }
+                        }
+                        if calleeDefOpt {
+                            var inf = sem.db.defs.info(*calleeDefOpt)
+                            if inf && (*inf).kind == DefKind.Func && (*inf).file == sem.fileId {
+                                var fnName = sem.db.names.lookup((*inf).name)
+                                var declIdx = findLocalFuncDeclByName(tree, fnName)
+                                if declIdx != NO_ELEMENT && funcBodyBuildsString(tree, declIdx) {
+                                    var sp = trimmedNodeSpan(tree, rhsIdx)
+                                    emitSemDiag(
+                                        out, filePath, li, sp.0, sp.1,
+                                        "avoid-temp-string-stream".s, sev,
+                                        f"avoid allocating a temporary `String` via `{fnName}(...)` just to stream into `<<`; have `{fnName}` take `os: &OutputStream` as its first parameter"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+func runBuiltinSemanticRules(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    cfg: &const LintConfig,
+    sem: &const SemanticFileCtx,
+    out: &Vector[LintDiagnostic]
+): void {
+    if cfg.builtin.preferEnumShorthand != LintSeverity.Off {
+        checkPreferEnumShorthand(tree, filePath, li, cfg.builtin.preferEnumShorthand, sem, out)
+    }
+    if cfg.builtin.avoidTempStringStream != LintSeverity.Off {
+        checkAvoidTempStringStream(tree, filePath, li, cfg.builtin.avoidTempStringStream, sem, out)
+    }
+}
+
 // ====================================================================== Single-file & multi-file API
 
 func cloneDiag(d: &const LintDiagnostic): LintDiagnostic {
@@ -725,6 +1099,7 @@ pub func lintSourceText(
     var sem = SemanticFileCtx{}
     if needSem && db != null {
         sem = buildSemanticCtx(db, filePath, sourceText)
+        runBuiltinSemanticRules(tree, filePath, &li, cfg, &sem, &rawDiags)
     }
 
     // Evaluate each active declarative rule against matching nodes

@@ -84,6 +84,7 @@ pub class BodyResult {
     exprTypes = HashMap[u32, TypeId]();
     resolutions = HashMap[u32, DefId]();
     callTypeArgs = HashMap[u32, Vector[TypeId]]();
+    streamSinkCalls = HashMap[u32, bool]();
     instantiations = Vector[InstantiationReq]();
     diags = Diagnostics();
     inferredRet: TypeId = NO_TYPE;
@@ -118,6 +119,16 @@ pub class BodyResult {
         if !args.empty() {
             callTypeArgs.insert(astIdx, &&args)
         }
+    }
+
+    func setStreamSinkCall(astIdx: u32): void {
+        if !recording { return }
+        streamSinkCalls.insert(astIdx, true)
+    }
+
+    const func isStreamSinkCall(astIdx: u32): bool {
+        var f = streamSinkCalls.[astIdx]
+        return f && *f
     }
 
     const func callTypeArgsOf(astIdx: u32): Vector[TypeId]? {
@@ -3481,12 +3492,23 @@ pub class BodyChecker[E] {
             }
             case SyntaxKind.FStringExpr => {
                 var fs = *expr.to[FStringExpr]()
+                var sc = _scope.get(symName(Sym.String))
+                var strTy = sc ? _types.nominal((*sc).defId) : _types.tString
+                var hasThrows = false
                 for (const sub, _: fs.exprs()) {
+                    if sub.kind() == SyntaxKind.CallExpr && sc {
+                        var sr = tryCheckStreamSinkCall(*sub.to[CallExpr](), strTy)
+                        if sr.0 {
+                            if sr.1 { hasThrows = true }
+                            continue
+                        }
+                    }
                     checkExpr(sub, NO_TYPE)
                 }
-                var sc = _scope.get(symName(Sym.String))
-                if sc { return _types.nominal((*sc).defId) }
-                return _types.tString
+                if hasThrows {
+                    return _types.result(strTy)
+                }
+                return strTy
             }
             case SyntaxKind.CastExpr => return checkCastExpr(*expr.to[CastExpr]())
             case SyntaxKind.PathExpr => return checkPathExpr(*expr.to[PathExpr](), expected)
@@ -4653,6 +4675,19 @@ pub class BodyChecker[E] {
                 checkExpr(*b.rhs(), lhsTy)
             }
             return _types.tBool
+        }
+        // Stream-sink desugaring: `os << fn(args...)` -> `fn(&os, args...)` when `os` is
+        // an `OutputStream` (e.g. `String`, `&OutputStream`) and `fn` has a `(&OutputStream, args...): void/!void`
+        // signature (and does not already match as a normal non-void call).
+        if op == SyntaxKind.Shl && b.rhs() && (*b.rhs()).kind() == SyntaxKind.CallExpr {
+            var lStreamBase = _types.stripRef(resolveNarrowed(lhsTy))
+            if isOutputStreamType(lStreamBase) {
+                var sinkRes = tryCheckStreamSinkCall(*(*b.rhs()).to[CallExpr](), lStreamBase)
+                if sinkRes.0 {
+                    var chainTy = _types.reference(lStreamBase, false)
+                    return sinkRes.1 ? _types.result(chainTy) : chainTy
+                }
+            }
         }
         var rhsTy = b.rhs() ? unwrapResultIfThrowing(checkExpr(*b.rhs(), lhsTy)) : _types.tError
 
@@ -6781,6 +6816,313 @@ pub class BodyChecker[E] {
             if impMut { return impMut }
         }
         return matchOverloadPass(candidates, ownerArgs, argTypes, true, requireConst, false)
+    }
+
+    // ---- Stream-sink call resolution: `os << fn(args...)` -> `fn(&os, args...)`
+
+    - func isOutputStreamType(ty: TypeId): bool {
+        var base = _types.stripRef(resolveNarrowed(ty))
+        if base == NO_TYPE || base == _types.tError || base == _types.tAuto { return false }
+        var d = _types.get(base)
+        if d.kind != TypeKind.Nominal { return false }
+        var osSc = _scope.get(symName(Sym.OutputStream))
+        if !osSc || (*osSc).defId == NO_DEF { return false }
+        return d.defId == (*osSc).defId || isNominalSubtype(d.defId, (*osSc).defId)
+    }
+
+    - func isVoidReturnSig(fnDef: DefId, fs: &const FuncSig, ownerDef: DefId, ownerArgs: &const Vector[TypeId]): bool {
+        var retTy = fs.retType
+        if ownerDef != NO_DEF && !ownerArgs.empty() {
+            retTy = _types.substitute(retTy, ownerDef, ownerArgs)
+        }
+        if retTy == _types.tVoid { return true }
+        if retTy == NO_TYPE || retTy == _types.tAuto {
+            var inf = _env.getInferredRet(fnDef)
+            return inf == _types.tVoid
+        }
+        return false
+    }
+
+    - func firstParamAcceptsStream(p0Ty: TypeId, streamRefTy: TypeId): bool {
+        var p0d = _types.get(p0Ty)
+        if p0d.kind != TypeKind.Reference || p0d.flag { return false }
+        if !isOutputStreamType(p0d.inner) { return false }
+        return isAssignable(p0Ty, streamRefTy)
+    }
+
+    - func matchStreamSinkCandidates(
+        candidates: &const Vector[(DefId, DefKind, DefId)],
+        ownerArgs: &const Vector[TypeId],
+        explicitArgTypes: &const Vector[TypeId],
+        streamRefTy: TypeId,
+        requireConst: bool = false
+    ): (DefId, FuncSig, Vector[TypeId])? {
+        // Backwards compatibility: if a normal non-void overload already matches `explicitArgTypes`,
+        // keep normal `os << fn(args...)` behavior.
+        var normalMatch = matchOverload(candidates, ownerArgs, explicitArgTypes, requireConst)
+        if normalMatch && !isVoidReturnSig((*normalMatch).0, &(*normalMatch).1, (*normalMatch).0, ownerArgs) {
+            return null
+        }
+
+        // Filter candidates to those taking `(&OutputStream / &StreamType, ...)` and returning `void`/`!void`
+        var sinkCands = Vector[(DefId, DefKind, DefId)]()
+        for (const cand, _: candidates) {
+            var fsOpt = lookupFuncSig(cand.0)
+            if !fsOpt { continue }
+            var fs = *fsOpt
+            if fs.params.empty() || fs.params.[0].isVariadic { continue }
+            var p0Ty = _types.substitute(fs.params.[0].typeId, cand.2, ownerArgs)
+            if !firstParamAcceptsStream(p0Ty, streamRefTy) { continue }
+            if !isVoidReturnSig(cand.0, &fs, cand.2, ownerArgs) { continue }
+            sinkCands.push(@copy cand)
+        }
+        if sinkCands.empty() { return null }
+
+        var sinkArgTypes = Vector[TypeId]()
+        sinkArgTypes.push(streamRefTy)
+        for (const t, _: explicitArgTypes) { sinkArgTypes.push(t) }
+        return matchOverload(&sinkCands, ownerArgs, &sinkArgTypes, requireConst)
+    }
+
+    // Attempts to check `ce` as a stream-sink call `callee(&stream, explicitArgs...)`.
+    // Returns `(matched, isThrows)`. Never emits diagnostics or mutates side tables if `matched == false`.
+    - func tryCheckStreamSinkCall(ce: CallExpr, streamBaseTy: TypeId): (bool, bool) {
+        if !ce.callee() { return (false, false) }
+        var callee = *ce.callee()
+        var streamRefTy = _types.reference(streamBaseTy, false)
+
+        // Phase 1: Speculative probe (no diagnostics, no side-table writes)
+        var savedSpec = _speculativeDepth
+        var savedRec = _out.recording
+        _speculativeDepth += 1
+        _out.recording = false
+
+        _lastRecvType = NO_TYPE
+        _lastMemberName = 0
+        _out.lastResolution = NO_DEF
+        var savedDirect = _inDirectCallee
+        _inDirectCallee = true
+        var probeCalleeTy = checkExpr(callee, NO_TYPE)
+        _inDirectCallee = savedDirect
+        var probeRecvTy = _lastRecvType
+        var probeMemName = _lastMemberName
+        var probeCalleeDef = _out.lastResolution
+
+        var probeArgTypes = Vector[TypeId]()
+        if ce.args() {
+            for (const a, _: (*ce.args()).args()) {
+                probeArgTypes.push(unwrapResultIfThrowing(checkExpr(a, NO_TYPE)))
+            }
+        }
+
+        var probeMatched = false
+        var probeIsIndirect = false
+        if probeCalleeTy != _types.tError && probeCalleeTy != _types.tAuto {
+            var pcd = _types.get(_types.stripRef(resolveNarrowed(probeCalleeTy)))
+            if pcd.kind == TypeKind.Func {
+                if probeRecvTy != NO_TYPE && probeMemName != 0 {
+                    var rd = _types.get(_types.stripRef(probeRecvTy))
+                    if rd.kind == TypeKind.Nominal {
+                        var cands = findAllMembersInHierarchy(rd.defId, probeMemName)
+                        if matchStreamSinkCandidates(&cands, &rd.elems, &probeArgTypes, streamRefTy, false) {
+                            probeMatched = true
+                        }
+                    }
+                } else if probeCalleeDef != NO_DEF {
+                    var cInfo = _defs.info(probeCalleeDef)
+                    var cands = Vector[(DefId, DefKind, DefId)]()
+                    if cInfo && (*cInfo).kind == DefKind.Func && (*cInfo).parent == NO_DEF {
+                        var topFuncs = _env.getTopFuncs((*cInfo).file, (*cInfo).name) catch Vector[DefId]()
+                        for (const fDef, _: topFuncs) { cands.push((fDef, DefKind.Func, NO_DEF)) }
+                    }
+                    if cands.empty() { cands.push((probeCalleeDef, DefKind.Func, NO_DEF)) }
+                    var emptyOwner = Vector[TypeId]()
+                    if matchStreamSinkCandidates(&cands, &emptyOwner, &probeArgTypes, streamRefTy, false) {
+                        probeMatched = true
+                    }
+                } else {
+                    // Indirect closure / function-pointer value
+                    if pcd.inner == _types.tVoid && pcd.elems.size() == probeArgTypes.size() + 1 &&
+                       firstParamAcceptsStream(pcd.elems.[0], streamRefTy) {
+                        var okAll = true
+                        var ai = 0.u64
+                        while ai < probeArgTypes.size() {
+                            if !isAssignable(pcd.elems.[<i32>(ai + 1)], probeArgTypes.[<i32>ai]) {
+                                okAll = false
+                                break
+                            }
+                            ai += 1
+                        }
+                        if okAll {
+                            probeMatched = true
+                            probeIsIndirect = true
+                        }
+                    }
+                }
+            }
+        }
+
+        _speculativeDepth = savedSpec
+        _out.recording = savedRec
+        if !probeMatched { return (false, false) }
+
+        // Phase 2: Commit with full recording & checks
+        _lastRecvType = NO_TYPE
+        _lastMemberName = 0
+        _out.lastResolution = NO_DEF
+        var savedDirect2 = _inDirectCallee
+        _inDirectCallee = true
+        var calleeTy = checkExpr(callee, NO_TYPE)
+        _inDirectCallee = savedDirect2
+        var savedRecvTy = _lastRecvType
+        var savedMemName = _lastMemberName
+        var calleeDef = _out.recording
+            ? (_out.resolutionOf(callee.rawIndex()) ?? _out.lastResolution)
+            : _out.lastResolution
+
+        var argTypes = Vector[TypeId]()
+        var argNodes = Vector[Expr]()
+        if ce.args() {
+            for (const a, _: (*ce.args()).args()) {
+                argNodes.push(a)
+                argTypes.push(unwrapResultIfThrowing(checkExpr(a, NO_TYPE)))
+            }
+        }
+
+        if probeIsIndirect {
+            var icd = _types.get(_types.stripRef(resolveNarrowed(calleeTy)))
+            var isThr = icd.flag
+            _out.setStreamSinkCall(ce.rawIndex())
+            _out.setExprType(ce.rawIndex(), isThr ? _types.result(_types.tVoid) : _types.tVoid)
+            return (true, isThr)
+        }
+
+        // Determine receiver constness for method calls
+        var isRecvConst = false
+        if savedRecvTy != NO_TYPE && savedMemName != 0 {
+            if callee.kind() == SyntaxKind.MemberExpr {
+                var me = *callee.to[MemberExpr]()
+                if me.base() { isRecvConst = isCallReceiverConst(*me.base()) }
+            } else if callee.kind() == SyntaxKind.PathExpr {
+                var pe = *callee.to[PathExpr]()
+                var segs = pe.segments()
+                if segs.size() >= 2 { isRecvConst = isPathPrefixConst(pe, segs.size() - 1) }
+                else { isRecvConst = _curFuncIsConst }
+            }
+        }
+
+        var matchedDef = NO_DEF
+        var matchedFs = FuncSig{}
+        var matchedOwnerDef = NO_DEF
+        var matchedOwnerArgs = Vector[TypeId]()
+        var matchedSubParams = Vector[TypeId]()
+
+        if savedRecvTy != NO_TYPE && savedMemName != 0 {
+            var rd = _types.get(_types.stripRef(savedRecvTy))
+            if rd.kind == TypeKind.Nominal {
+                var cands = findAllMembersInHierarchy(rd.defId, savedMemName)
+                var m = matchStreamSinkCandidates(&cands, &rd.elems, &argTypes, streamRefTy, isRecvConst)
+                if !m && isRecvConst && _speculativeDepth == 0 {
+                    var mutM = matchStreamSinkCandidates(&cands, &rd.elems, &argTypes, streamRefTy, false)
+                    if mutM && (*mutM).1.isMethod && !(*mutM).1.isConst {
+                        _out.diags.error(
+                            callee.span(),
+                            f"cannot call non-const method '{_names.lookup(savedMemName)}' on a const receiver"
+                        )
+                        return (true, false)
+                    }
+                }
+                if m {
+                    matchedDef = (*m).0
+                    matchedFs = (*m).1
+                    matchedOwnerDef = rd.defId
+                    matchedOwnerArgs = cloneTypeIds(&rd.elems)
+                    matchedSubParams = (*m).2
+                }
+            }
+        } else if calleeDef != NO_DEF {
+            var cInfo = _defs.info(calleeDef)
+            var cands = Vector[(DefId, DefKind, DefId)]()
+            if cInfo && (*cInfo).kind == DefKind.Func && (*cInfo).parent == NO_DEF {
+                var topFuncs = _env.getTopFuncs((*cInfo).file, (*cInfo).name) catch Vector[DefId]()
+                for (const fDef, _: topFuncs) { cands.push((fDef, DefKind.Func, NO_DEF)) }
+            }
+            if cands.empty() { cands.push((calleeDef, DefKind.Func, NO_DEF)) }
+            var emptyOwner = Vector[TypeId]()
+            var m = matchStreamSinkCandidates(&cands, &emptyOwner, &argTypes, streamRefTy, false)
+            if m {
+                matchedDef = (*m).0
+                matchedFs = (*m).1
+                matchedSubParams = (*m).2
+            }
+        }
+
+        if matchedDef == NO_DEF { return (false, false) }
+
+        _out.setResolution(ce.rawIndex(), matchedDef)
+        _out.setStreamSinkCall(ce.rawIndex())
+        warnIfDeprecated(callee.span(), matchedDef, DefKind.Func)
+
+        if matchedFs.isPrivate && matchedOwnerDef != NO_DEF && _speculativeDepth == 0 {
+            var mInfo = _defs.info(matchedDef)
+            var mOwner = mInfo ? (*mInfo).parent : matchedOwnerDef
+            if !canAccessPrivateMember(mOwner) {
+                var oInfo = _defs.info(mOwner)
+                var ownerNm = oInfo ? _names.lookup((*oInfo).name) : "".s
+                _out.diags.error(callee.span(), f"cannot access private member '{_names.lookup(matchedFs.name)}' of '{ownerNm}'")
+            }
+        }
+
+        // Generic function parameter inference (including implicit arg 0 = streamRefTy)
+        if !matchedFs.genericParams.empty() {
+            var inferred = Vector[TypeId]()
+            var g = 0.u64
+            while g < matchedFs.genericParams.size() { inferred.push(NO_TYPE); g += 1 }
+            var expArgs = Vector[TypeId]()
+            if callee.kind() == SyntaxKind.PathExpr {
+                var pSegs = (*callee.to[PathExpr]()).segments()
+                if !pSegs.empty() { expArgs = resolveSegmentArgs(pSegs.[<i32>(pSegs.size() - 1)]) }
+            } else if callee.kind() == SyntaxKind.MemberExpr {
+                var me = *callee.to[MemberExpr]()
+                if me.member() {
+                    var mSegs = (*me.member()).segments()
+                    if !mSegs.empty() { expArgs = resolveSegmentArgs(mSegs.[<i32>(mSegs.size() - 1)]) }
+                }
+            }
+            var ei = 0.u64
+            while ei < expArgs.size() && ei < inferred.size() {
+                inferred.[<i32>ei] = expArgs.[<i32>ei]
+                ei += 1
+            }
+            var sinkArgs = Vector[TypeId]()
+            sinkArgs.push(streamRefTy)
+            for (const t, _: argTypes) { sinkArgs.push(t) }
+            var k = 0.u64
+            while k < matchedSubParams.size() && k < sinkArgs.size() {
+                unifyTypeVar(matchedDef, matchedSubParams.[<i32>k], sinkArgs.[<i32>k], &inferred)
+                k += 1
+            }
+            var di = 0.u64
+            while di < inferred.size() && di < matchedFs.genericParams.size() {
+                if inferred.[<i32>di] == NO_TYPE && matchedFs.genericParams.[<i32>di].defaultType != NO_TYPE {
+                    inferred.[<i32>di] = _types.substitute(matchedFs.genericParams.[<i32>di].defaultType, matchedDef, &inferred)
+                }
+                di += 1
+            }
+            _out.setCallTypeArgs(ce.rawIndex(), cloneTypeIds(&inferred))
+            if areAllConcrete(&inferred) && _speculativeDepth == 0 {
+                _out.instantiations.push(InstantiationReq{
+                    defId: matchedDef,
+                    ownerTypeArgs: cloneTypeIds(&matchedOwnerArgs),
+                    typeArgs: cloneTypeIds(&inferred),
+                    variadicTypes: Vector[TypeId](),
+                    callSpan: ce.span()
+                })
+            }
+        }
+
+        _out.setExprType(ce.rawIndex(), matchedFs.isThrows ? _types.result(_types.tVoid) : _types.tVoid)
+        return (true, matchedFs.isThrows)
     }
 
     - func checkCallExpr(ce: CallExpr, expected: TypeId): TypeId {
