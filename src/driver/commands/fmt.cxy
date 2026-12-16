@@ -1,0 +1,182 @@
+module driver_cmd_fmt
+
+// `cxy fmt` detached CLI command (`docs/lint-fmt.md` §3.4).
+
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+import { Vector } from "stdlib/vector.cxy"
+import { readAll } from "stdlib/os.cxy"
+import { absolute as pathAbsolute } from "stdlib/path.cxy"
+import { Command, Flag, PositionalArg } from "stdlib/args.cxy"
+import { collectScanFiles } from "../../ai/scan.cxy"
+import { relativeToRoot, matchesAnyGlob } from "../../lint/config.cxy"
+import { loadFmtConfig } from "../../fmt/config.cxy"
+import { formatSource } from "../../fmt/formatter.cxy"
+
+func readAllStdin(): String {
+    var out = String("")
+    var buf: [char, 4096] = []
+    while true {
+        var n = unistd.read(0, buf !: ^void, 4096)
+        if n > 0 {
+            out.append(buf !: ^const char, <u64>n)
+        } else {
+            break
+        }
+    }
+    return &&out
+}
+
+func writeFileAll(path: strview, content: strview): bool {
+    var pStr = String(path)
+    var fd = fcntl.open(pStr.str() !: ^const char, O_WRONLY! | O_CREAT! | O_TRUNC!, 0o644)
+    if fd < 0 { return false }
+    var off = 0.u64
+    while off < content.size() {
+        var n = unistd.write(fd, (content.data() + off) !: ^const void, content.size() - off)
+        if n <= 0 { unistd.close(fd); return false }
+        off += <u64>n
+    }
+    unistd.close(fd)
+    return true
+}
+
+func splitFmtLines(s: strview): Vector[strview] {
+    var out = Vector[strview]()
+    var i = 0.u64
+    while i < s.size() {
+        var start = i
+        while i < s.size() && s.[i] != '\n' { i += 1 }
+        out.push(s.substr(start, <i64>(i - start)))
+        if i < s.size() && s.[i] == '\n' { i += 1 }
+    }
+    return &&out
+}
+
+func printSimpleDiff(os: &OutputStream, path: strview, before: strview, after: strview, color: bool): void {
+    var red = color ? "\033[31m".s : "".s
+    var grn = color ? "\033[32m".s : "".s
+    var rst = color ? "\033[0m".s : "".s
+    var a = splitFmtLines(before)
+    var b = splitFmtLines(after)
+    os << red << "--- " << path << rst << "\n"
+    os << grn << "+++ " << path << " (formatted)" << rst << "\n"
+    var maxN = a.size() > b.size() ? a.size() : b.size()
+    var i = 0.u64
+    while i < maxN {
+        var hasA = i < a.size()
+        var hasB = i < b.size()
+        if hasA && hasB && a.[<i32>i] == b.[<i32>i] {
+            i += 1
+            continue
+        }
+        if hasA { os << red << "-" << a.[<i32>i] << rst << "\n" }
+        if hasB { os << grn << "+" << b.[<i32>i] << rst << "\n" }
+        i += 1
+    }
+}
+
+pub func registerFmtCommand(root: &Command): void {
+    var cmd = Command("fmt", "Format Cxy source files using lossless CST Wadler-Lindig layout")
+    root.addDetachedCommand(@copy cmd) catch discard
+
+    var fCfg = Flag("config", 'c', "Path to .cxy.yaml config file (auto-discovered if omitted)", "".s)
+    cmd.addFlag(&&fCfg) catch discard
+    var fCheck = Flag("check", "Check formatting without writing files (exit 1 if changes needed)", false)
+    cmd.addFlag(&&fCheck) catch discard
+    var fDiff = Flag("diff", "Print diff for files that would change without modifying them", false)
+    cmd.addFlag(&&fDiff) catch discard
+    var fStdin = Flag("stdin", "Read Cxy source from stdin and write formatted code to stdout", false)
+    cmd.addFlag(&&fStdin) catch discard
+    var fWidth = Flag("max-width", "Override maximum line width", 0.i64)
+    cmd.addFlag(&&fWidth) catch discard
+    var fIndent = Flag("indent", "Override indentation width in spaces", 0.i64)
+    cmd.addFlag(&&fIndent) catch discard
+    var fNoColor = Flag("no-color", "Disable ANSI color output", false)
+    cmd.addFlag(&&fNoColor) catch discard
+
+    cmd.addArg(PositionalArg("paths", "Files or directories to format (default: current directory)", false, true)) catch discard
+    cmd.setAction((c: &Command): i32 => {
+        var configFlag = c.flagValues.getString("config".s)
+        var checkMode = c.flagValues.getBool("check".s)
+        var diffMode = c.flagValues.getBool("diff".s)
+        var stdinMode = c.flagValues.getBool("stdin".s)
+        var maxW = c.flagValues.getInt("max-width".s)
+        var indW = c.flagValues.getInt("indent".s)
+        var noColor = c.flagValues.getBool("no-color".s)
+
+        var startPath = c.args.empty() ? ".".s : @copy c.args.[0]
+        var cfg = loadFmtConfig(configFlag, startPath) catch {
+            stderr << "cxy fmt: failed to load config: " << ex!.what() << "\n"
+            return 2
+        }
+        if maxW >= 20 && maxW <= 400 { cfg.maxWidth = <u32>maxW }
+        if indW >= 1 && indW <= 16 { cfg.indentWidth = <u32>indW }
+
+        if stdinMode {
+            var src = readAllStdin()
+            var res = formatSource(src.view(), &cfg)
+            if !res.ok {
+                stderr << "cxy fmt: " << res.errorMsg << "\n"
+                return 1
+            }
+            if checkMode {
+                return res.changed ? 1 : 0
+            }
+            stdout << res.formatted
+            return 0
+        }
+
+        var inputs = Vector[String]()
+        for (const a, _: c.args) { inputs.push(String(a)) }
+        if inputs.empty() { inputs.push(String(".")) }
+
+        var files = Vector[String]()
+        collectScanFiles(&inputs, &files)
+
+        var useColor = !noColor && unistd.isatty(1) != 0
+        var unformatted = 0.u64
+        var formattedCount = 0.u64
+        var errCount = 0.u64
+
+        for (const fPath, _: files) {
+            var absF = pathAbsolute(String(fPath.view())) catch String(fPath.view())
+            var rel = relativeToRoot(absF.view(), cfg.rootDir.view())
+            if matchesAnyGlob(rel, &cfg.exclude) { continue }
+
+            var srcOpt: String? = readAll(absF.str()) catch null
+            if !srcOpt { continue }
+            var src = *srcOpt
+            var res = formatSource(src.view(), &cfg)
+            if !res.ok {
+                stderr << "cxy fmt: " << rel << ": " << res.errorMsg << "\n"
+                errCount += 1
+                continue
+            }
+            if !res.changed { continue }
+
+            unformatted += 1
+            if diffMode {
+                printSimpleDiff(&stdout, rel, src.view(), res.formatted.view(), useColor)
+            } else if checkMode {
+                stdout << rel << "\n"
+            } else {
+                if !writeFileAll(absF.view(), res.formatted.view()) {
+                    stderr << "cxy fmt: failed to write " << rel << "\n"
+                    errCount += 1
+                } else {
+                    formattedCount += 1
+                }
+            }
+        }
+
+        if errCount > 0 { return 1 }
+        if checkMode || diffMode {
+            return unformatted > 0 ? 1 : 0
+        }
+        if formattedCount > 0 {
+            stdout << "Formatted " << formattedCount << " file(s).\n"
+        }
+        return 0
+    })
+}

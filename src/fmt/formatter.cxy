@@ -1,0 +1,1355 @@
+module fmt_formatter
+
+// Lossless CST Wadler-Lindig formatter for Cxy (`docs/lint-fmt.md` §3).
+// Walks `@cxy-core`'s lossless `SyntaxTree`, builds a Doc IR via `DocArena`,
+// preserves all comments, doc comments, blank lines, and `// cxy-fmt: off/on`
+// verbatim regions, and verifies token-level parse safety.
+
+import { Vector } from "stdlib/vector.cxy"
+import { Interner } from "@cxy-core/src/base/interner.cxy"
+import { SyntaxKind, isTrivia, isNode, isKeyword } from "@cxy-core/src/syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
+import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
+import { ImportDecl } from "@cxy-core/src/syntax/ast.cxy"
+import {
+    FmtConfig, SemicolonStyle, ControlParensStyle, TrailingCommaStyle,
+    BraceStyle, ImportSortStyle
+} from "./config.cxy"
+import { DocId, DOC_EMPTY, DocArena, renderDoc } from "./doc.cxy"
+
+pub struct FormatResult {
+    ok: bool = true
+    changed: bool = false
+    formatted: String = String("")
+    errorMsg: String = String("")
+}
+
+// ====================================================================== Helpers
+
+func countNewlines(s: strview): u32 {
+    var n = 0.u32
+    var i = 0.u64
+    while i < s.size() {
+        if s.[i] == '\n' { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+func isFmtOffComment(txt: strview): bool {
+    if txt.size() < 2 { return false }
+    var body = txt.substr(2).trim()
+    return body == "cxy-fmt: off".s || body == "cxy-fmt:off".s
+}
+
+func isFmtOnComment(txt: strview): bool {
+    if txt.size() < 2 { return false }
+    var body = txt.substr(2).trim()
+    return body == "cxy-fmt: on".s || body == "cxy-fmt:on".s
+}
+
+func isDocComment(k: SyntaxKind, txt: strview): bool {
+    return (k == SyntaxKind.LineComment && txt.startswith("///".s)) ||
+           (k == SyntaxKind.BlockComment && txt.startswith("/**".s))
+}
+
+func isBinaryOpKind(k: SyntaxKind): bool {
+    return k == SyntaxKind.Assign || k == SyntaxKind.Equal || k == SyntaxKind.NotEqual ||
+           k == SyntaxKind.Less || k == SyntaxKind.LessEqual || k == SyntaxKind.Greater ||
+           k == SyntaxKind.GreaterEqual || k == SyntaxKind.Plus || k == SyntaxKind.Minus ||
+           k == SyntaxKind.Mult || k == SyntaxKind.Div || k == SyntaxKind.Mod ||
+           k == SyntaxKind.BAnd || k == SyntaxKind.BOr || k == SyntaxKind.BXor ||
+           k == SyntaxKind.LAnd || k == SyntaxKind.LOr || k == SyntaxKind.Shl ||
+           k == SyntaxKind.Shr || k == SyntaxKind.Coalesce || k == SyntaxKind.BangColon ||
+           k == SyntaxKind.PlusEqual || k == SyntaxKind.MinusEqual || k == SyntaxKind.MultEqual ||
+           k == SyntaxKind.DivEqual || k == SyntaxKind.ModEqual || k == SyntaxKind.BAndEqual ||
+           k == SyntaxKind.BOrEqual || k == SyntaxKind.BXorEqual || k == SyntaxKind.ShlEqual ||
+           k == SyntaxKind.ShrEqual || k == SyntaxKind.FatArrow || k == SyntaxKind.ThinArrow ||
+           k == SyntaxKind.KwAs || k == SyntaxKind.KwIs || k == SyntaxKind.KwIn
+}
+
+func needsSpaceBetweenTokens(prevK: SyntaxKind, nextK: SyntaxKind): bool {
+    if prevK == SyntaxKind.LParen || prevK == SyntaxKind.LBracket ||
+       prevK == SyntaxKind.Dot || prevK == SyntaxKind.OptionalDot ||
+       prevK == SyntaxKind.DColon || prevK == SyntaxKind.DotLBracket ||
+       prevK == SyntaxKind.BAndDot || prevK == SyntaxKind.At ||
+       prevK == SyntaxKind.Hash || prevK == SyntaxKind.Substitute ||
+       prevK == SyntaxKind.Quote || prevK == SyntaxKind.DotDot {
+        return false
+    }
+    if nextK == SyntaxKind.RParen || nextK == SyntaxKind.RBracket ||
+       nextK == SyntaxKind.Comma || nextK == SyntaxKind.Semicolon ||
+       nextK == SyntaxKind.Dot || nextK == SyntaxKind.OptionalDot ||
+       nextK == SyntaxKind.DColon || nextK == SyntaxKind.DotLBracket ||
+       nextK == SyntaxKind.BAndDot || nextK == SyntaxKind.Colon ||
+       nextK == SyntaxKind.Question || nextK == SyntaxKind.Quote ||
+       nextK == SyntaxKind.DotDot || nextK == SyntaxKind.PlusPlus ||
+       nextK == SyntaxKind.MinusMinus {
+        return false
+    }
+    if nextK == SyntaxKind.LParen {
+        // Space after control keywords (`if (`, `while (`, `for (`, `switch (`, `match (`), not after identifiers
+        return prevK == SyntaxKind.KwIf || prevK == SyntaxKind.KwWhile ||
+               prevK == SyntaxKind.KwFor || prevK == SyntaxKind.KwSwitch ||
+               prevK == SyntaxKind.KwMatch || prevK == SyntaxKind.KwCatch ||
+               prevK == SyntaxKind.KwReturn || prevK == SyntaxKind.KwYield ||
+               isBinaryOpKind(prevK) || prevK == SyntaxKind.Comma || prevK == SyntaxKind.Colon
+    }
+    if nextK == SyntaxKind.LBracket {
+        return isBinaryOpKind(prevK) || prevK == SyntaxKind.Comma || prevK == SyntaxKind.Colon ||
+               prevK == SyntaxKind.KwReturn || prevK == SyntaxKind.KwYield
+    }
+    if prevK == SyntaxKind.Colon || prevK == SyntaxKind.Comma || prevK == SyntaxKind.Semicolon {
+        return true
+    }
+    if isBinaryOpKind(prevK) || isBinaryOpKind(nextK) {
+        return true
+    }
+    if nextK == SyntaxKind.LBrace || prevK == SyntaxKind.RBrace {
+        return true
+    }
+    if isKeyword(prevK) || isKeyword(nextK) {
+        if prevK == SyntaxKind.KwThis && (nextK == SyntaxKind.Dot || nextK == SyntaxKind.LParen) {
+            return false
+        }
+        return true
+    }
+    return prevK == SyntaxKind.Ident && nextK == SyntaxKind.Ident
+}
+
+func isRawSubtreeKind(k: SyntaxKind): bool {
+    return k == SyntaxKind.AsmStmt || k == SyntaxKind.FStringExpr ||
+           k == SyntaxKind.Literal || k == SyntaxKind.MacroSdlStmt ||
+           k == SyntaxKind.CCodeDecl || k == SyntaxKind.DefineDecl ||
+           k == SyntaxKind.MacroDecl
+}
+
+func subtreeContainsComments(tree: SyntaxTree, idx: u32): bool {
+    var end = tree.element(idx).subtreeEnd
+    var i = idx
+    while i < end {
+        var k = tree.kind(i)
+        if k == SyntaxKind.LineComment || k == SyntaxKind.BlockComment {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func importSortGroup(pathText: strview): i32 {
+    // Strip quotes
+    var p = pathText
+    if p.size() >= 2 && p.[0] == '"' && p.[p.size() - 1] == '"' {
+        p = p.substr(1, <i64>(p.size() - 2))
+    }
+    if p.startswith("./".s) || p.startswith("../".s) { return 3 }
+    if p.startswith("@".s) { return 2 }
+    if p.startswith("stdlib/".s) { return 1 }
+    return 0 // C headers (`"unistd.h"`, `"sys/wait.h"`, etc.)
+}
+
+func strviewLess(a: strview, b: strview): bool {
+    var n = a.size() < b.size() ? a.size() : b.size()
+    var i = 0.u64
+    while i < n {
+        if a.[i] != b.[i] { return a.[i] < b.[i] }
+        i += 1
+    }
+    return a.size() < b.size()
+}
+
+// ====================================================================== CST Formatter
+
+struct ChildEntry {
+    idx: u32 = NO_ELEMENT
+    leadingBlank: bool = false
+    leadingComments = Vector[u32]()
+    trailingComment: u32 = NO_ELEMENT
+}
+
+class CstFormatter {
+    _tree: SyntaxTree;
+    _cfg: &const FmtConfig;
+    _doc = DocArena();
+    _fmtOff: bool = false;
+
+    func `init`(tree: SyntaxTree, cfg: &const FmtConfig) {
+        _tree = tree
+        _cfg = cfg
+    }
+
+    // Collects all direct children of `parent` grouped into significant items with
+    // attached leading comments, leading blank-line flags, trailing same-line comments,
+    // and any dangling comments at the end of `parent`.
+    @private
+    func partitionChildren(parent: u32, danglingOut: &Vector[u32]): Vector[ChildEntry] {
+        var entries = Vector[ChildEntry]()
+        var pendingComments = Vector[u32]()
+        var pendingBlank = false
+        var newlinesSinceLast = 0.u32
+
+        var c = _tree.firstChild(parent)
+        while c != NO_ELEMENT {
+            var k = _tree.kind(c)
+            if k == SyntaxKind.Eof {
+                c = _tree.nextSibling(c)
+                continue
+            }
+            if k == SyntaxKind.Whitespace {
+                var nls = countNewlines(_tree.textOf(c))
+                newlinesSinceLast += nls
+                if nls >= 2 && pendingComments.empty() {
+                    pendingBlank = true
+                }
+                c = _tree.nextSibling(c)
+                continue
+            }
+            if k == SyntaxKind.LineComment || k == SyntaxKind.BlockComment {
+                if !entries.empty() && newlinesSinceLast == 0 &&
+                   entries.[<i32>(entries.size() - 1)].trailingComment == NO_ELEMENT &&
+                   pendingComments.empty() {
+                    entries.[<i32>(entries.size() - 1)].trailingComment = c
+                } else {
+                    pendingComments.push(c)
+                }
+                c = _tree.nextSibling(c)
+                continue
+            }
+
+            var ce = ChildEntry{idx: c, leadingBlank: pendingBlank}
+            for (const cm, _: pendingComments) { ce.leadingComments.push(cm) }
+            entries.push(&&ce)
+            pendingComments.clear()
+            pendingBlank = false
+            newlinesSinceLast = 0
+            c = _tree.nextSibling(c)
+        }
+
+        for (const cm, _: pendingComments) {
+            danglingOut.push(cm)
+        }
+        return &&entries
+    }
+
+    // Collects leading/trailing trivia tokens that the CST parser attached *inside*
+    // a node's own children, returning (leadingComments, trailingComment, innerNodes).
+    @private
+    func stripOwnTrivia(
+        nodeIdx: u32,
+        leadOut: &Vector[u32],
+        trailOut: &Vector[u32]
+    ): Vector[u32] {
+        var inner = Vector[u32]()
+        var seenSig = false
+        var c = _tree.firstChild(nodeIdx)
+        while c != NO_ELEMENT {
+            var k = _tree.kind(c)
+            if k == SyntaxKind.Eof { c = _tree.nextSibling(c); continue }
+            if isTrivia(k) {
+                if k == SyntaxKind.LineComment || k == SyntaxKind.BlockComment {
+                    if !seenSig { leadOut.push(c) }
+                    else { trailOut.push(c) }
+                }
+                c = _tree.nextSibling(c)
+                continue
+            }
+            seenSig = true
+            // Flush any mid-node comments collected in trailOut? Keep only genuinely trailing ones
+            trailOut.clear()
+            inner.push(c)
+            c = _tree.nextSibling(c)
+        }
+        return &&inner
+    }
+
+    @private
+    func emitCommentLine(cmIdx: u32): DocId {
+        var txt = _tree.textOf(cmIdx)
+        if isFmtOffComment(txt) { _fmtOff = true }
+        else if isFmtOnComment(txt) { _fmtOff = false }
+        return _doc.text(txt.trimRight())
+    }
+
+    @private
+    func emitLeadingComments(parts: &Vector[DocId], comments: &const Vector[u32], nextIdx: u32): void {
+        var ci = 0.u64
+        while ci < comments.size() {
+            var cm = comments.[<i32>ci]
+            parts.push(emitCommentLine(cm))
+            parts.push(_doc.hardLine())
+            // Preserve a single blank line between a regular comment and the next comment/item
+            // if the source had one (never after a `///` doc comment).
+            var k = _tree.kind(cm)
+            var txt = _tree.textOf(cm)
+            if !isDocComment(k, txt) {
+                var nxt = _tree.nextSibling(cm)
+                if nxt != NO_ELEMENT && _tree.kind(nxt) == SyntaxKind.Whitespace &&
+                   countNewlines(_tree.textOf(nxt)) >= 2 {
+                    parts.push(_doc.hardLine())
+                }
+            }
+            ci += 1
+        }
+        @unused var _n = nextIdx
+    }
+
+    // Trims leading/trailing whitespace from a node's exact source text (for verbatim regions).
+    @private
+    func verbatimNodeDoc(idx: u32): DocId {
+        var end = _tree.element(idx).subtreeEnd
+        var first = NO_ELEMENT
+        var last = NO_ELEMENT
+        var i = idx
+        while i < end {
+            if _tree.isToken(i) && _tree.kind(i) != SyntaxKind.Whitespace && _tree.kind(i) != SyntaxKind.Eof {
+                if first == NO_ELEMENT { first = i }
+                last = i
+            }
+            i += 1
+        }
+        if first == NO_ELEMENT { return DOC_EMPTY }
+        var s = _tree.span(first).start
+        var e = _tree.span(last).end
+        return _doc.text(_tree.text().substr(<u64>s, <i64>(e - s)))
+    }
+
+    // ---- Top-level SourceFile
+
+    func formatFile(): String {
+        var rootDoc = formatSourceFile(_tree.root())
+        return renderDoc(&_doc, rootDoc, _cfg.maxWidth, _cfg.indentWidth, _cfg.useTabs)
+    }
+
+    @private
+    func isTopLevelBlockItem(k: SyntaxKind): bool {
+        return k == SyntaxKind.FuncDecl || k == SyntaxKind.StructDecl ||
+               k == SyntaxKind.ClassDecl || k == SyntaxKind.InterfaceDecl ||
+               k == SyntaxKind.EnumDecl || k == SyntaxKind.ExceptionDecl ||
+               k == SyntaxKind.TestDecl || k == SyntaxKind.MacroDecl ||
+               k == SyntaxKind.ComptimeIf || k == SyntaxKind.ComptimeFor ||
+               k == SyntaxKind.ComptimeBlock
+    }
+
+    @private
+    func isPlainImport(idx: u32): bool {
+        if _tree.kind(idx) != SyntaxKind.ImportDecl { return false }
+        var imp = ImportDecl.cast(_tree, idx)
+        if !imp || !(*imp).path() { return false }
+        return !subtreeContainsComments(_tree, idx)
+    }
+
+    @private
+    func formatImportRun(parts: &Vector[DocId], run: &Vector[u32]): void {
+        if run.empty() { return }
+        // Sort by (group, pathText)
+        var i = 1.u64
+        while i < run.size() {
+            var j = i
+            while j > 0 {
+                var aIdx: u32 = run.[<i32>(j - 1)]
+                var bIdx: u32 = run.[<i32>j]
+                var aImp = *ImportDecl.cast(_tree, aIdx)
+                var bImp = *ImportDecl.cast(_tree, bIdx)
+                var aPath = (*aImp.path()).text()
+                var bPath = (*bImp.path()).text()
+                var aGrp = importSortGroup(aPath)
+                var bGrp = importSortGroup(bPath)
+                var swap = (bGrp < aGrp) || (bGrp == aGrp && strviewLess(bPath, aPath))
+                if !swap { break }
+                run.[<i32>(j - 1)] = bIdx
+                run.[<i32>j] = aIdx
+                j -= 1
+            }
+            i += 1
+        }
+
+        var prevGrp = -1.i32
+        var ri = 0.u64
+        while ri < run.size() {
+            var idx = run.[<i32>ri]
+            var imp = *ImportDecl.cast(_tree, idx)
+            var grp = importSortGroup((*imp.path()).text())
+            if ri > 0 {
+                parts.push(_doc.hardLine())
+                if prevGrp >= 0 && grp != prevGrp {
+                    parts.push(_doc.hardLine())
+                }
+            }
+            parts.push(formatNode(idx))
+            prevGrp = grp
+            ri += 1
+        }
+        run.clear()
+    }
+
+    @private
+    func formatSourceFile(root: u32): DocId {
+        var dangling = Vector[u32]()
+        var entries = partitionChildren(root, &dangling)
+        var parts = Vector[DocId]()
+        var prevKind = SyntaxKind.Eof
+        var importRun = Vector[u32]()
+
+        var ei = 0.u64
+        while ei < entries.size() {
+            var ent = &entries.[<i32>ei]
+            var k = _tree.kind(ent.idx)
+
+            // Collect plain import runs when `sort_imports: grouped` is active
+            if _cfg.sortImports == ImportSortStyle.Grouped && !_fmtOff &&
+               isPlainImport(ent.idx) && ent.leadingComments.empty() && ent.trailingComment == NO_ELEMENT {
+                if importRun.empty() && !parts.empty() {
+                    parts.push(_doc.hardLine())
+                    parts.push(_doc.hardLine())
+                }
+                importRun.push(ent.idx)
+                prevKind = k
+                ei += 1
+                continue
+            }
+            if !importRun.empty() {
+                formatImportRun(&parts, &importRun)
+                prevKind = SyntaxKind.ImportDecl
+            }
+
+            if !parts.empty() {
+                parts.push(_doc.hardLine())
+                var wantBlank = ent.leadingBlank
+                if !wantBlank && _cfg.blankLinesBetweenItems > 0 {
+                    if prevKind == SyntaxKind.ModuleDecl ||
+                       (prevKind == SyntaxKind.ImportDecl && k != SyntaxKind.ImportDecl) ||
+                       isTopLevelBlockItem(prevKind) || isTopLevelBlockItem(k) {
+                        wantBlank = true
+                    }
+                }
+                if wantBlank {
+                    var b = 0.u32
+                    var nBlank = _cfg.blankLinesBetweenItems > 0 ? _cfg.blankLinesBetweenItems : 1.u32
+                    while b < nBlank {
+                        parts.push(_doc.hardLine())
+                        b += 1
+                    }
+                }
+            }
+
+            emitLeadingComments(&parts, &ent.leadingComments, ent.idx)
+            parts.push(_fmtOff ? verbatimNodeDoc(ent.idx) : formatNode(ent.idx))
+            if ent.trailingComment != NO_ELEMENT {
+                parts.push(_doc.text("  ".s))
+                parts.push(emitCommentLine(ent.trailingComment))
+            }
+            prevKind = k
+            ei += 1
+        }
+
+        if !importRun.empty() {
+            formatImportRun(&parts, &importRun)
+        }
+        if !dangling.empty() {
+            if !parts.empty() { parts.push(_doc.hardLine()) }
+            var di = 0.u64
+            while di < dangling.size() {
+                if di > 0 { parts.push(_doc.hardLine()) }
+                parts.push(emitCommentLine(dangling.[<i32>di]))
+                di += 1
+            }
+        }
+        return _doc.concat(&parts)
+    }
+
+    // ---- Main CST node dispatch
+
+    @private
+    func formatNode(idx: u32): DocId {
+        if idx == NO_ELEMENT { return DOC_EMPTY }
+        if _fmtOff { return verbatimNodeDoc(idx) }
+        var k = _tree.kind(idx)
+        if !isNode(k) {
+            return _doc.text(_tree.textOf(idx))
+        }
+        if isRawSubtreeKind(k) {
+            return verbatimNodeDoc(idx)
+        }
+
+        switch (k) {
+            case SyntaxKind.BlockStmt => return formatBlock(idx, true)
+            case SyntaxKind.MemberList => return formatBlock(idx, false)
+            case SyntaxKind.ExprStmt => return formatExprStmt(idx)
+            case SyntaxKind.IfStmt => return formatIfStmt(idx)
+            case SyntaxKind.WhileStmt => return formatWhileOrFor(idx, true)
+            case SyntaxKind.ForStmt => return formatWhileOrFor(idx, false)
+            case SyntaxKind.SwitchStmt, SyntaxKind.MatchStmt => return formatSwitchOrMatch(idx)
+            case SyntaxKind.CaseClause => return formatCaseClause(idx)
+            case SyntaxKind.ImportDecl => return formatImportDecl(idx)
+            case SyntaxKind.ImportEntityList => return formatDelimitedList(idx, SyntaxKind.LBrace, SyntaxKind.RBrace, true)
+            case SyntaxKind.ArgList => return formatDelimitedList(idx, SyntaxKind.LParen, SyntaxKind.RParen, false)
+            case SyntaxKind.ParamList => return formatDelimitedList(idx, SyntaxKind.LParen, SyntaxKind.RParen, false)
+            case SyntaxKind.TupleExpr, SyntaxKind.TupleType => return formatDelimitedList(idx, SyntaxKind.LParen, SyntaxKind.RParen, false)
+            case SyntaxKind.ArrayExpr => return formatDelimitedList(idx, SyntaxKind.LBracket, SyntaxKind.RBracket, false)
+            case SyntaxKind.StructExpr => return formatStructExpr(idx)
+            case SyntaxKind.BinaryExpr, SyntaxKind.AssignExpr => return formatBinaryExpr(idx)
+            case SyntaxKind.VarDecl => return formatVarDecl(idx)
+            case SyntaxKind.FuncDecl, SyntaxKind.StructDecl, SyntaxKind.ClassDecl,
+                 SyntaxKind.InterfaceDecl, SyntaxKind.EnumDecl, SyntaxKind.ExceptionDecl,
+                 SyntaxKind.TypeAlias, SyntaxKind.TestDecl, SyntaxKind.FieldDecl => return formatDeclWithOwnLeadingComments(idx)
+            ... => return formatGenericNode(idx)
+        }
+    }
+
+    // ---- Braced blocks (`BlockStmt` & `MemberList`)
+
+    @private
+    func formatBlock(idx: u32, isStmtBlock: bool): DocId {
+        var dangling = Vector[u32]()
+        var all = partitionChildren(idx, &dangling)
+
+        // Separate `{`, inner items, `}`
+        var inner = Vector[ChildEntry]()
+        var trailingAfterClose = NO_ELEMENT
+        var i = 0.u64
+        while i < all.size() {
+            var ek = _tree.kind(all.[<i32>i].idx)
+            if ek == SyntaxKind.LBrace {
+                // Keep any trailing comment on `{` line
+                if all.[<i32>i].trailingComment != NO_ELEMENT {
+                    // Preserve as first leading comment of body
+                    var tc = all.[<i32>i].trailingComment
+                    var ce = ChildEntry{idx: NO_ELEMENT}
+                    ce.leadingComments.push(tc)
+                    inner.push(&&ce)
+                }
+                i += 1
+                continue
+            }
+            if ek == SyntaxKind.RBrace {
+                // Any comments attached right before `}` become dangling comments inside the block
+                for (const cm, _: all.[<i32>i].leadingComments) {
+                    dangling.push(cm)
+                }
+                trailingAfterClose = all.[<i32>i].trailingComment
+                i += 1
+                continue
+            }
+            if ek == SyntaxKind.Comma && !isStmtBlock {
+                // Attach enum option separator comma directly to preceding entry instead of new line
+                if !inner.empty() && inner.[<i32>(inner.size() - 1)].idx != NO_ELEMENT {
+                    if all.[<i32>i].trailingComment != NO_ELEMENT &&
+                       inner.[<i32>(inner.size() - 1)].trailingComment == NO_ELEMENT {
+                        inner.[<i32>(inner.size() - 1)].trailingComment = all.[<i32>i].trailingComment
+                    }
+                }
+                i += 1
+                continue
+            }
+            var copyE = ChildEntry{
+                idx: all.[<i32>i].idx,
+                leadingBlank: all.[<i32>i].leadingBlank,
+                trailingComment: all.[<i32>i].trailingComment
+            }
+            for (const cm, _: all.[<i32>i].leadingComments) { copyE.leadingComments.push(cm) }
+            inner.push(&&copyE)
+            i += 1
+        }
+
+        // Empty block `{}`
+        if inner.empty() && dangling.empty() {
+            var res = _doc.text("{}".s)
+            if trailingAfterClose != NO_ELEMENT {
+                res = _doc.concat3(res, _doc.text("  ".s), emitCommentLine(trailingAfterClose))
+            }
+            return res
+        }
+
+        // Single-line compact stmt block? Only if original source was single-line, <= 1 tiny stmt, no comments
+        if isStmtBlock && inner.size() == 1 && dangling.empty() &&
+           inner.[0].idx != NO_ELEMENT && inner.[0].leadingComments.empty() &&
+           inner.[0].trailingComment == NO_ELEMENT &&
+           countNewlines(_tree.textOf(idx)) == 0 &&
+           _tree.kind(inner.[0].idx) != SyntaxKind.BlockStmt {
+            var sDoc = formatNode(inner.[0].idx)
+            var v = Vector[DocId]()
+            v.push(_doc.text("{".s))
+            v.push(_doc.indent(_doc.concat2(_doc.line(), sDoc)))
+            v.push(_doc.line())
+            v.push(_doc.text("}".s))
+            if trailingAfterClose != NO_ELEMENT {
+                v.push(_doc.text("  ".s))
+                v.push(emitCommentLine(trailingAfterClose))
+            }
+            return _doc.group(_doc.concat(&v))
+        }
+
+        var bodyParts = Vector[DocId]()
+        var ii = 0.u64
+        while ii < inner.size() {
+            var item = &inner.[<i32>ii]
+            if item.idx == NO_ELEMENT {
+                // Inline comment right after `{`
+                for (const cm, _: item.leadingComments) {
+                    bodyParts.push(_doc.hardLine())
+                    bodyParts.push(emitCommentLine(cm))
+                }
+                ii += 1
+                continue
+            }
+            bodyParts.push(_doc.hardLine())
+            if ii > 0 && item.leadingBlank {
+                bodyParts.push(_doc.hardLine())
+            }
+            emitLeadingComments(&bodyParts, &item.leadingComments, item.idx)
+            bodyParts.push(_fmtOff ? verbatimNodeDoc(item.idx) : formatNode(item.idx))
+            if !isStmtBlock && _tree.kind(item.idx) == SyntaxKind.EnumOption && ii + 1 < inner.size() {
+                bodyParts.push(_doc.text(",".s))
+            }
+            if item.trailingComment != NO_ELEMENT {
+                bodyParts.push(_doc.text("  ".s))
+                bodyParts.push(emitCommentLine(item.trailingComment))
+            }
+            ii += 1
+        }
+        for (const cm, _: dangling) {
+            bodyParts.push(_doc.hardLine())
+            bodyParts.push(emitCommentLine(cm))
+        }
+
+        var out = Vector[DocId]()
+        out.push(_doc.text("{".s))
+        out.push(_doc.indent(_doc.concat(&bodyParts)))
+        out.push(_doc.hardLine())
+        out.push(_doc.text("}".s))
+        if trailingAfterClose != NO_ELEMENT {
+            out.push(_doc.text("  ".s))
+            out.push(emitCommentLine(trailingAfterClose))
+        }
+        return _doc.concat(&out)
+    }
+
+    // ---- Semicolon-aware statement formatting
+
+    @private
+    func formatExprStmt(idx: u32): DocId {
+        var lead = Vector[u32]()
+        var trail = Vector[u32]()
+        var ch = stripOwnTrivia(idx, &lead, &trail)
+        var parts = Vector[DocId]()
+        emitLeadingComments(&parts, &lead, idx)
+
+        var hasSemi = false
+        for (const c, _: ch) {
+            if _tree.kind(c) == SyntaxKind.Semicolon {
+                hasSemi = true
+                continue
+            }
+            parts.push(formatNode(c))
+        }
+        if _cfg.semicolons == SemicolonStyle.Always ||
+           (_cfg.semicolons == SemicolonStyle.Preserve && hasSemi) {
+            parts.push(_doc.text(";".s))
+        }
+        for (const cm, _: trail) {
+            parts.push(_doc.text("  ".s))
+            parts.push(emitCommentLine(cm))
+        }
+        return _doc.concat(&parts)
+    }
+
+    @private
+    func formatVarDecl(idx: u32): DocId {
+        var lead = Vector[u32]()
+        var trail = Vector[u32]()
+        var ch = stripOwnTrivia(idx, &lead, &trail)
+        var parts = Vector[DocId]()
+        emitLeadingComments(&parts, &lead, idx)
+
+        var hasSemi = false
+        var prevK = SyntaxKind.Eof
+        for (const c, _: ch) {
+            var ck = _tree.kind(c)
+            if ck == SyntaxKind.Semicolon {
+                hasSemi = true
+                continue
+            }
+            if prevK != SyntaxKind.Eof {
+                if ck == SyntaxKind.Assign || prevK == SyntaxKind.Assign ||
+                   prevK == SyntaxKind.Colon || prevK == SyntaxKind.KwVar ||
+                   prevK == SyntaxKind.KwConst || prevK == SyntaxKind.KwPub ||
+                   prevK == SyntaxKind.AttributeList || prevK == SyntaxKind.KwExtern {
+                    parts.push(_doc.text(" ".s))
+                } else if ck != SyntaxKind.Colon && ck != SyntaxKind.Comma {
+                    parts.push(_doc.text(" ".s))
+                }
+            }
+            parts.push(formatNode(c))
+            prevK = ck
+        }
+        if _cfg.semicolons == SemicolonStyle.Always ||
+           (_cfg.semicolons == SemicolonStyle.Preserve && hasSemi) {
+            parts.push(_doc.text(";".s))
+        }
+        for (const cm, _: trail) {
+            parts.push(_doc.text("  ".s))
+            parts.push(emitCommentLine(cm))
+        }
+        return _doc.concat(&parts)
+    }
+
+    // ---- Control flow (`if`, `while`, `for`, `switch`, `match`)
+
+    @private
+    func formatControlCond(condIdx: u32): DocId {
+        var isParen = _tree.kind(condIdx) == SyntaxKind.ParenExpr
+        if _cfg.controlParens == ControlParensStyle.Omit && isParen {
+            // Strip outer `( ... )` unless inner is a multi-expression or contains comments
+            var inner = Vector[u32]()
+            var c = _tree.firstChild(condIdx)
+            while c != NO_ELEMENT {
+                var k = _tree.kind(c)
+                if !isTrivia(k) && k != SyntaxKind.LParen && k != SyntaxKind.RParen && k != SyntaxKind.Eof {
+                    inner.push(c)
+                }
+                c = _tree.nextSibling(c)
+            }
+            if inner.size() == 1 {
+                return formatNode(inner.[0])
+            }
+        } else if _cfg.controlParens == ControlParensStyle.Always && !isParen {
+            return _doc.concat3(_doc.text("(".s), formatNode(condIdx), _doc.text(")".s))
+        }
+        return formatNode(condIdx)
+    }
+
+    @private
+    func bracePrefix(): DocId {
+        return _cfg.braceStyle == BraceStyle.NextLine ? _doc.hardLine() : _doc.text(" ".s)
+    }
+
+    @private
+    func formatIfStmt(idx: u32): DocId {
+        var lead = Vector[u32]()
+        var trail = Vector[u32]()
+        var ch = stripOwnTrivia(idx, &lead, &trail)
+        var parts = Vector[DocId]()
+        emitLeadingComments(&parts, &lead, idx)
+
+        var seenCond = false
+        var seenElse = false
+        var i = 0.u64
+        while i < ch.size() {
+            var c = ch.[<i32>i]
+            var ck = _tree.kind(c)
+            if ck == SyntaxKind.KwIf {
+                parts.push(_doc.text("if ".s))
+            } else if ck == SyntaxKind.KwElse {
+                seenElse = true
+                if _cfg.braceStyle == BraceStyle.NextLine {
+                    parts.push(_doc.hardLine())
+                    parts.push(_doc.text("else".s))
+                } else {
+                    parts.push(_doc.text(" else".s))
+                }
+            } else if !seenCond && !seenElse {
+                seenCond = true
+                parts.push(formatControlCond(c))
+            } else if ck == SyntaxKind.BlockStmt {
+                parts.push(bracePrefix())
+                parts.push(formatBlock(c, true))
+            } else if seenElse && ck == SyntaxKind.IfStmt {
+                parts.push(_doc.text(" ".s))
+                parts.push(formatIfStmt(c))
+            } else {
+                // Single-statement branch without braces
+                parts.push(_doc.indent(_doc.concat2(_doc.hardLine(), formatNode(c))))
+            }
+            i += 1
+        }
+        for (const cm, _: trail) {
+            parts.push(_doc.text("  ".s))
+            parts.push(emitCommentLine(cm))
+        }
+        return _doc.concat(&parts)
+    }
+
+    @private
+    func formatWhileOrFor(idx: u32, isWhile: bool): DocId {
+        var lead = Vector[u32]()
+        var trail = Vector[u32]()
+        var ch = stripOwnTrivia(idx, &lead, &trail)
+        var parts = Vector[DocId]()
+        emitLeadingComments(&parts, &lead, idx)
+
+        var prevK = SyntaxKind.Eof
+        for (const c, _: ch) {
+            var ck = _tree.kind(c)
+            if ck == SyntaxKind.BlockStmt {
+                parts.push(bracePrefix())
+                parts.push(formatBlock(c, true))
+            } else if isWhile && prevK == SyntaxKind.KwWhile && ck != SyntaxKind.BlockStmt {
+                parts.push(_doc.text(" ".s))
+                parts.push(formatControlCond(c))
+            } else {
+                if prevK != SyntaxKind.Eof && ck != SyntaxKind.RParen && ck != SyntaxKind.Colon && ck != SyntaxKind.Comma {
+                    if prevK != SyntaxKind.LParen {
+                        parts.push(_doc.text(" ".s))
+                    }
+                }
+                parts.push(formatNode(c))
+            }
+            prevK = ck
+        }
+        for (const cm, _: trail) {
+            parts.push(_doc.text("  ".s))
+            parts.push(emitCommentLine(cm))
+        }
+        return _doc.concat(&parts)
+    }
+
+    @private
+    func formatSwitchOrMatch(idx: u32): DocId {
+        var lead = Vector[u32]()
+        var trail = Vector[u32]()
+        var ch = stripOwnTrivia(idx, &lead, &trail)
+        var parts = Vector[DocId]()
+        emitLeadingComments(&parts, &lead, idx)
+
+        var inBody = false
+        var bodyParts = Vector[DocId]()
+        var prevK = SyntaxKind.Eof
+        for (const c, _: ch) {
+            var ck = _tree.kind(c)
+            if ck == SyntaxKind.LBrace {
+                inBody = true
+                parts.push(bracePrefix())
+                parts.push(_doc.text("{".s))
+            } else if ck == SyntaxKind.RBrace {
+                inBody = false
+                parts.push(_doc.indent(_doc.concat(&bodyParts)))
+                parts.push(_doc.hardLine())
+                parts.push(_doc.text("}".s))
+            } else if inBody {
+                bodyParts.push(_doc.hardLine())
+                bodyParts.push(formatNode(c))
+            } else {
+                if prevK != SyntaxKind.Eof && ck != SyntaxKind.RParen && prevK != SyntaxKind.LParen {
+                    parts.push(_doc.text(" ".s))
+                }
+                parts.push(formatNode(c))
+            }
+            prevK = ck
+        }
+        return _doc.concat(&parts)
+    }
+
+    @private
+    func formatCaseClause(idx: u32): DocId {
+        var lead = Vector[u32]()
+        var trail = Vector[u32]()
+        var ch = stripOwnTrivia(idx, &lead, &trail)
+        var parts = Vector[DocId]()
+        emitLeadingComments(&parts, &lead, idx)
+
+        var prevK = SyntaxKind.Eof
+        for (const c, _: ch) {
+            var ck = _tree.kind(c)
+            if ck == SyntaxKind.FatArrow {
+                parts.push(_doc.text(" => ".s))
+            } else if ck == SyntaxKind.Comma {
+                parts.push(_doc.text(", ".s))
+            } else if ck == SyntaxKind.BlockStmt {
+                parts.push(formatBlock(c, true))
+            } else {
+                if prevK != SyntaxKind.Eof && prevK != SyntaxKind.FatArrow && prevK != SyntaxKind.Comma {
+                    parts.push(_doc.text(" ".s))
+                }
+                parts.push(formatNode(c))
+            }
+            prevK = ck
+        }
+        return _doc.concat(&parts)
+    }
+
+    // ---- Imports & comma-separated delimited lists (Wadler-Lindig wrapping)
+
+    @private
+    func formatImportDecl(idx: u32): DocId {
+        var lead = Vector[u32]()
+        var trail = Vector[u32]()
+        var ch = stripOwnTrivia(idx, &lead, &trail)
+        var parts = Vector[DocId]()
+        emitLeadingComments(&parts, &lead, idx)
+
+        var prevK = SyntaxKind.Eof
+        for (const c, _: ch) {
+            var ck = _tree.kind(c)
+            if ck == SyntaxKind.Semicolon { continue }
+            if prevK != SyntaxKind.Eof {
+                parts.push(_doc.text(" ".s))
+            }
+            parts.push(formatNode(c))
+            prevK = ck
+        }
+        return _doc.concat(&parts)
+    }
+
+    @private
+    func formatDelimitedList(
+        idx: u32,
+        openK: SyntaxKind,
+        closeK: SyntaxKind,
+        padSpacesWhenFlat: bool
+    ): DocId {
+        var dangling = Vector[u32]()
+        var all = partitionChildren(idx, &dangling)
+
+        var openTxt = openK == SyntaxKind.LBrace ? "{".s : (openK == SyntaxKind.LBracket ? "[".s : "(".s)
+        var closeTxt = closeK == SyntaxKind.RBrace ? "}".s : (closeK == SyntaxKind.RBracket ? "]".s : ")".s)
+
+        var items = Vector[ChildEntry]()
+        var hadTrailingComma = false
+        var lastWasComma = false
+        for (const ent, _: all) {
+            var ek = _tree.kind(ent.idx)
+            if ek == openK { continue }
+            if ek == closeK {
+                hadTrailingComma = lastWasComma
+                for (const cm, _: ent.leadingComments) { dangling.push(cm) }
+                continue
+            }
+            if ek == SyntaxKind.Comma {
+                lastWasComma = true
+                if !items.empty() && ent.trailingComment != NO_ELEMENT &&
+                   items.[<i32>(items.size() - 1)].trailingComment == NO_ELEMENT {
+                    items.[<i32>(items.size() - 1)].trailingComment = ent.trailingComment
+                }
+                continue
+            }
+            lastWasComma = false
+            var ce = ChildEntry{
+                idx: ent.idx,
+                leadingBlank: ent.leadingBlank,
+                trailingComment: ent.trailingComment
+            }
+            for (const cm, _: ent.leadingComments) { ce.leadingComments.push(cm) }
+            items.push(&&ce)
+        }
+
+        if items.empty() && dangling.empty() {
+            return _doc.concat2(_doc.text(openTxt), _doc.text(closeTxt))
+        }
+
+        var inner = Vector[DocId]()
+        inner.push(padSpacesWhenFlat ? _doc.line() : _doc.softLine())
+        var ii = 0.u64
+        while ii < items.size() {
+            var it = &items.[<i32>ii]
+            if ii > 0 {
+                inner.push(_doc.text(",".s))
+                inner.push(_doc.line())
+            }
+            emitLeadingComments(&inner, &it.leadingComments, it.idx)
+            inner.push(formatNode(it.idx))
+            if it.trailingComment != NO_ELEMENT {
+                inner.push(_doc.text("  ".s))
+                inner.push(emitCommentLine(it.trailingComment))
+                inner.push(_doc.hardLine())
+            }
+            ii += 1
+        }
+        // Trailing comma policy
+        var wantTrailing = _cfg.trailingCommas == TrailingCommaStyle.Multiline ||
+                           (_cfg.trailingCommas == TrailingCommaStyle.Preserve && hadTrailingComma)
+        if wantTrailing {
+            inner.push(_doc.ifBreak(_doc.text(",".s), DOC_EMPTY))
+        }
+        for (const cm, _: dangling) {
+            inner.push(_doc.hardLine())
+            inner.push(emitCommentLine(cm))
+        }
+
+        var out = Vector[DocId]()
+        out.push(_doc.text(openTxt))
+        out.push(_doc.indent(_doc.concat(&inner)))
+        out.push(padSpacesWhenFlat ? _doc.line() : _doc.softLine())
+        out.push(_doc.text(closeTxt))
+        return _doc.group(_doc.concat(&out))
+    }
+
+    @private
+    func formatStructExpr(idx: u32): DocId {
+        // `<Path> { field: val, ... }`
+        var dangling = Vector[u32]()
+        var all = partitionChildren(idx, &dangling)
+        var headParts = Vector[DocId]()
+        var fields = Vector[ChildEntry]()
+        var inBraces = false
+        var hadTrailingComma = false
+        var lastWasComma = false
+        for (const ent, _: all) {
+            var ek = _tree.kind(ent.idx)
+            if !inBraces {
+                if ek == SyntaxKind.LBrace {
+                    inBraces = true
+                } else {
+                    headParts.push(formatNode(ent.idx))
+                }
+                continue
+            }
+            if ek == SyntaxKind.RBrace {
+                hadTrailingComma = lastWasComma
+                for (const cm, _: ent.leadingComments) { dangling.push(cm) }
+                continue
+            }
+            if ek == SyntaxKind.Comma {
+                lastWasComma = true
+                continue
+            }
+            lastWasComma = false
+            var ce = ChildEntry{
+                idx: ent.idx,
+                leadingBlank: ent.leadingBlank,
+                trailingComment: ent.trailingComment
+            }
+            for (const cm, _: ent.leadingComments) { ce.leadingComments.push(cm) }
+            fields.push(&&ce)
+        }
+
+        if fields.empty() && dangling.empty() {
+            headParts.push(_doc.text("{}".s))
+            return _doc.concat(&headParts)
+        }
+
+        var inner = Vector[DocId]()
+        inner.push(_doc.softLine())
+        var fi = 0.u64
+        while fi < fields.size() {
+            var f = &fields.[<i32>fi]
+            if fi > 0 {
+                inner.push(_doc.text(",".s))
+                inner.push(_doc.line())
+            }
+            emitLeadingComments(&inner, &f.leadingComments, f.idx)
+            inner.push(formatNode(f.idx))
+            if f.trailingComment != NO_ELEMENT {
+                inner.push(_doc.text("  ".s))
+                inner.push(emitCommentLine(f.trailingComment))
+                inner.push(_doc.hardLine())
+            }
+            fi += 1
+        }
+        var wantTrailing = _cfg.trailingCommas == TrailingCommaStyle.Multiline ||
+                           (_cfg.trailingCommas == TrailingCommaStyle.Preserve && hadTrailingComma)
+        if wantTrailing {
+            inner.push(_doc.ifBreak(_doc.text(",".s), DOC_EMPTY))
+        }
+        for (const cm, _: dangling) {
+            inner.push(_doc.hardLine())
+            inner.push(emitCommentLine(cm))
+        }
+
+        headParts.push(_doc.text("{".s))
+        headParts.push(_doc.indent(_doc.concat(&inner)))
+        headParts.push(_doc.softLine())
+        headParts.push(_doc.text("}".s))
+        return _doc.group(_doc.concat(&headParts))
+    }
+
+    @private
+    func formatEnumDecl(idx: u32): DocId {
+        var dangling = Vector[u32]()
+        var all = partitionChildren(idx, &dangling)
+        var head = Vector[DocId]()
+        var opts = Vector[ChildEntry]()
+        var inBraces = false
+        var prevK = SyntaxKind.Eof
+        for (const ent, _: all) {
+            var ek = _tree.kind(ent.idx)
+            if !inBraces {
+                if ek == SyntaxKind.LBrace {
+                    inBraces = true
+                } else {
+                    emitLeadingComments(&head, &ent.leadingComments, ent.idx)
+                    if prevK != SyntaxKind.Eof {
+                        if ek == SyntaxKind.Colon { head.push(_doc.text(" ".s)) }
+                        else if prevK == SyntaxKind.AttributeList { head.push(_doc.hardLine()) }
+                        else { head.push(_doc.text(" ".s)) }
+                    }
+                    head.push(formatNode(ent.idx))
+                    prevK = ek
+                }
+                continue
+            }
+            if ek == SyntaxKind.RBrace {
+                for (const cm, _: ent.leadingComments) { dangling.push(cm) }
+                continue
+            }
+            if ek == SyntaxKind.Comma { continue }
+            var ce = ChildEntry{
+                idx: ent.idx,
+                leadingBlank: ent.leadingBlank,
+                trailingComment: ent.trailingComment
+            }
+            for (const cm, _: ent.leadingComments) { ce.leadingComments.push(cm) }
+            opts.push(&&ce)
+        }
+        if opts.empty() && dangling.empty() {
+            head.push(bracePrefix())
+            head.push(_doc.text("{}".s))
+            return _doc.concat(&head)
+        }
+        var body = Vector[DocId]()
+        var oi = 0.u64
+        while oi < opts.size() {
+            var o = &opts.[<i32>oi]
+            body.push(_doc.hardLine())
+            if oi > 0 && o.leadingBlank { body.push(_doc.hardLine()) }
+            emitLeadingComments(&body, &o.leadingComments, o.idx)
+            body.push(formatNode(o.idx))
+            if oi + 1 < opts.size() { body.push(_doc.text(",".s)) }
+            if o.trailingComment != NO_ELEMENT {
+                body.push(_doc.text("  ".s))
+                body.push(emitCommentLine(o.trailingComment))
+            }
+            oi += 1
+        }
+        for (const cm, _: dangling) {
+            body.push(_doc.hardLine())
+            body.push(emitCommentLine(cm))
+        }
+        head.push(bracePrefix())
+        head.push(_doc.text("{".s))
+        head.push(_doc.indent(_doc.concat(&body)))
+        head.push(_doc.hardLine())
+        head.push(_doc.text("}".s))
+        return _doc.concat(&head)
+    }
+
+    @private
+    func formatBinaryExpr(idx: u32): DocId {
+        var lead = Vector[u32]()
+        var trail = Vector[u32]()
+        var ch = stripOwnTrivia(idx, &lead, &trail)
+        var parts = Vector[DocId]()
+        emitLeadingComments(&parts, &lead, idx)
+
+        if ch.size() == 3 {
+            var lDoc = formatNode(ch.[0])
+            var opDoc = formatNode(ch.[1])
+            var rDoc = formatNode(ch.[2])
+            var opK = _tree.kind(ch.[1])
+            parts.push(lDoc)
+            parts.push(_doc.text(" ".s))
+            parts.push(opDoc)
+            if opK == SyntaxKind.LAnd || opK == SyntaxKind.LOr {
+                parts.push(_doc.indent(_doc.concat2(_doc.line(), rDoc)))
+            } else {
+                parts.push(_doc.text(" ".s))
+                parts.push(rDoc)
+            }
+            return _doc.group(_doc.concat(&parts))
+        }
+        return formatGenericNode(idx)
+    }
+
+    @private
+    func formatDeclWithOwnLeadingComments(idx: u32): DocId {
+        var lead = Vector[u32]()
+        var trail = Vector[u32]()
+        var ch = stripOwnTrivia(idx, &lead, &trail)
+        var parts = Vector[DocId]()
+        emitLeadingComments(&parts, &lead, idx)
+
+        var k = _tree.kind(idx)
+        var isField = k == SyntaxKind.FieldDecl
+        var prevK = SyntaxKind.Eof
+        var hasSemi = false
+        for (const c, _: ch) {
+            var ck = _tree.kind(c)
+            if ck == SyntaxKind.Semicolon {
+                hasSemi = true
+                if isField && _cfg.semicolons != SemicolonStyle.Omit {
+                    parts.push(_doc.text(";".s))
+                }
+                continue
+            }
+            if ck == SyntaxKind.BlockStmt || ck == SyntaxKind.MemberList {
+                parts.push(bracePrefix())
+                parts.push(formatBlock(c, ck == SyntaxKind.BlockStmt))
+                prevK = ck
+                continue
+            }
+            if prevK != SyntaxKind.Eof {
+                if prevK == SyntaxKind.AttributeList {
+                    parts.push(_doc.hardLine())
+                } else if prevK == SyntaxKind.Colon {
+                    parts.push(_doc.text(" ".s))
+                } else if ck == SyntaxKind.ParamList || ck == SyntaxKind.GenericParamList ||
+                          ck == SyntaxKind.RetType || ck == SyntaxKind.Colon {
+                    if ck == SyntaxKind.Colon && (k == SyntaxKind.StructDecl || k == SyntaxKind.ClassDecl || k == SyntaxKind.InterfaceDecl) {
+                        parts.push(_doc.text(" ".s))
+                    }
+                } else if prevK == SyntaxKind.Minus && isField {
+                    // `- field: T` private field marker
+                    parts.push(_doc.text(" ".s))
+                } else if ck == SyntaxKind.FatArrow {
+                    parts.push(_doc.text(" ".s))
+                } else if prevK == SyntaxKind.FatArrow {
+                    parts.push(_doc.text(" ".s))
+                } else if ck == SyntaxKind.Assign || prevK == SyntaxKind.Assign ||
+                          prevK == SyntaxKind.Colon || prevK == SyntaxKind.Comma {
+                    parts.push(_doc.text(" ".s))
+                } else if ck != SyntaxKind.Comma {
+                    parts.push(_doc.text(" ".s))
+                }
+            }
+            parts.push(formatNode(c))
+            prevK = ck
+        }
+        if !isField && (_cfg.semicolons == SemicolonStyle.Always ||
+                        (_cfg.semicolons == SemicolonStyle.Preserve && hasSemi)) {
+            if prevK != SyntaxKind.BlockStmt && prevK != SyntaxKind.MemberList {
+                parts.push(_doc.text(";".s))
+            }
+        }
+        for (const cm, _: trail) {
+            parts.push(_doc.text("  ".s))
+            parts.push(emitCommentLine(cm))
+        }
+        return _doc.concat(&parts)
+    }
+
+    // ---- Generic lossless CST node formatter (handles all remaining expressions/types/items)
+
+    @private
+    func formatGenericNode(idx: u32): DocId {
+        var lead = Vector[u32]()
+        var trail = Vector[u32]()
+        var ch = stripOwnTrivia(idx, &lead, &trail)
+        var parts = Vector[DocId]()
+        emitLeadingComments(&parts, &lead, idx)
+
+        var k = _tree.kind(idx)
+        var isSemiStmt = k == SyntaxKind.ReturnStmt || k == SyntaxKind.RaiseStmt ||
+                         k == SyntaxKind.YieldStmt || k == SyntaxKind.BreakStmt ||
+                         k == SyntaxKind.ContinueStmt || k == SyntaxKind.DeferStmt
+        var hasSemi = false
+        var prevTokK = SyntaxKind.Eof
+        for (const c, _: ch) {
+            var ck = _tree.kind(c)
+            if isSemiStmt && ck == SyntaxKind.Semicolon {
+                hasSemi = true
+                continue
+            }
+            // Find first non-trivia token kind of child `c` for spacing decision
+            var firstK = firstTokenKindOf(c)
+            var lastK = lastTokenKindOf(c)
+
+            if prevTokK != SyntaxKind.Eof && firstK != SyntaxKind.Eof {
+                var sp = needsSpaceBetweenTokens(prevTokK, firstK)
+                // Special cases for Cxy syntax:
+                if k == SyntaxKind.PrefixExpr {
+                    // `!x`, `*p`, `&x`, `&&x`, `~x`, `-x` have no space unless keyword (`ptrof x`, `delete x`, `await x`)
+                    sp = isKeyword(prevTokK)
+                } else if k == SyntaxKind.PostfixExpr {
+                    sp = false
+                } else if k == SyntaxKind.PointerType {
+                    sp = prevTokK == SyntaxKind.KwConst
+                } else if k == SyntaxKind.ReferenceType {
+                    sp = prevTokK == SyntaxKind.KwConst
+                } else if k == SyntaxKind.OptionalType || k == SyntaxKind.ResultType {
+                    sp = false
+                } else if k == SyntaxKind.PathSegment || k == SyntaxKind.PathExpr || k == SyntaxKind.PathType {
+                    sp = false
+                } else if k == SyntaxKind.CastExpr && (firstK == SyntaxKind.Less || prevTokK == SyntaxKind.Greater) {
+                    // `<T>expr` has no space after `>`
+                    sp = false
+                } else if k == SyntaxKind.Attribute {
+                    sp = false
+                } else if k == SyntaxKind.FieldInit {
+                    sp = prevTokK == SyntaxKind.Colon
+                } else if k == SyntaxKind.RetType {
+                    sp = prevTokK == SyntaxKind.Colon
+                } else if k == SyntaxKind.Param {
+                    sp = prevTokK == SyntaxKind.Colon || prevTokK == SyntaxKind.Assign || firstK == SyntaxKind.Assign ||
+                         prevTokK == SyntaxKind.KwConst
+                } else if k == SyntaxKind.TernaryExpr {
+                    sp = firstK == SyntaxKind.Question || prevTokK == SyntaxKind.Question ||
+                         firstK == SyntaxKind.Colon || prevTokK == SyntaxKind.Colon
+                }
+                if sp { parts.push(_doc.text(" ".s)) }
+            }
+
+            if ck == SyntaxKind.BlockStmt {
+                parts.push(formatBlock(c, true))
+            } else {
+                parts.push(formatNode(c))
+            }
+            if lastK != SyntaxKind.Eof { prevTokK = lastK }
+        }
+        if isSemiStmt && (_cfg.semicolons == SemicolonStyle.Always ||
+                          (_cfg.semicolons == SemicolonStyle.Preserve && hasSemi)) {
+            parts.push(_doc.text(";".s))
+        }
+        for (const cm, _: trail) {
+            parts.push(_doc.text("  ".s))
+            parts.push(emitCommentLine(cm))
+        }
+        return _doc.concat(&parts)
+    }
+
+    @private
+    func firstTokenKindOf(idx: u32): SyntaxKind {
+        var end = _tree.element(idx).subtreeEnd
+        var i = idx
+        while i < end {
+            var k = _tree.kind(i)
+            if !isNode(k) && !isTrivia(k) && k != SyntaxKind.Eof { return k }
+            i += 1
+        }
+        return SyntaxKind.Eof
+    }
+
+    @private
+    func lastTokenKindOf(idx: u32): SyntaxKind {
+        var end = _tree.element(idx).subtreeEnd
+        var last = SyntaxKind.Eof
+        var i = idx
+        while i < end {
+            var k = _tree.kind(i)
+            if !isNode(k) && !isTrivia(k) && k != SyntaxKind.Eof { last = k }
+            i += 1
+        }
+        return last
+    }
+}
+
+// ====================================================================== Public API & Safety Check
+
+// Verifies that formatting produced parse-error-free Cxy code.
+pub func formatSource(src: strview, cfg: &const FmtConfig): FormatResult {
+    var res = FormatResult{}
+    var names = Interner()
+    var tree = parseSource(String(src), names)
+    if tree.diagnostics().hasErrors() {
+        res.ok = false
+        res.errorMsg = String("file has syntax errors; skipping formatting")
+        res.formatted = String(src)
+        return &&res
+    }
+
+    var fmter = CstFormatter(tree, cfg)
+    var out = fmter.formatFile()
+
+    // Safety check: re-parse formatted output to guarantee valid syntax
+    var checkTree = parseSource(String(out.view()), names)
+    if checkTree.diagnostics().hasErrors() {
+        res.ok = false
+        res.errorMsg = f"internal formatter safety check failed: formatted output did not parse cleanly\n{out}"
+        res.formatted = String(src)
+        return &&res
+    }
+
+    res.ok = true
+    res.changed = out.view() != src
+    res.formatted = &&out
+    return &&res
+}

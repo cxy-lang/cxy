@@ -1,0 +1,594 @@
+module lint_pattern
+
+// Structural CST pattern compiler & matcher for `cxy lint`.
+// Parses Cxy pattern snippets containing `$NAME` (single-node wildcard) and
+// `$$$NAME` (variadic sibling wildcard) using `@cxy-core`'s real parser, then
+// matches them structurally against any file's lossless `SyntaxTree`.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Interner } from "@cxy-core/src/base/interner.cxy"
+import { SyntaxKind, isTrivia, isNode } from "@cxy-core/src/syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
+import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
+
+const MV_ONE_PREFIX = "__cxy_mv_one_".s
+const MV_MANY_PREFIX = "__cxy_mv_many_".s
+
+// ====================================================================== SyntaxKind lookup
+
+func buildSyntaxKindMapImpl[E](): HashMap[strview, E] {
+    var m = HashMap[strview, E]()
+    #for (const V: E.members) {
+        m.insert(strview(#{V.name}), E.#{mk_ident!(V.name)})
+    }
+    return &&m
+}
+
+pub func buildSyntaxKindMap(): HashMap[strview, SyntaxKind] => buildSyntaxKindMapImpl[SyntaxKind]()
+
+pub func lookupSyntaxKind(kindMap: &const HashMap[strview, SyntaxKind], name: strview): SyntaxKind? {
+    if name.empty() { return null }
+    var found = kindMap.[name]
+    if found { return *found }
+    return null
+}
+
+// ====================================================================== Compiled pattern
+
+pub struct CompiledPattern {
+    valid: bool = false
+    tree: SyntaxTree = null
+    rootElem: u32 = NO_ELEMENT
+    rootKind: SyntaxKind = SyntaxKind.ErrorNode
+    errorMsg: String = String("")
+}
+
+pub struct VarCapture {
+    name: String = String("")
+    elemIdx: u32 = NO_ELEMENT
+    start: u32 = 0
+    end: u32 = 0
+    isMany: bool = false
+}
+
+pub struct PatternMatch {
+    rootIdx: u32 = NO_ELEMENT
+    captures = Vector[VarCapture]()
+}
+
+// ====================================================================== Pattern rewriting & parsing
+
+func isMvStartChar(c: char): bool {
+    return (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isMvContChar(c: char): bool {
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// Rewrites `$NAME` -> `__cxy_mv_one_NAME` and `$$$NAME` -> `__cxy_mv_many_NAME`
+// outside string/char literals so `@cxy-core`'s real parser parses the pattern natively.
+pub func rewritePatternMetavars(src: strview): String {
+    var out = String("")
+    var anonCount = 0.u32
+    var i = 0.u64
+    var inStr = false
+    var inChar = false
+    while i < src.size() {
+        var c = src.[i]
+        if inStr {
+            out << c
+            if c == '\\' && i + 1 < src.size() {
+                i += 1
+                out << src.[i]
+            } else if c == '"' {
+                inStr = false
+            }
+            i += 1
+            continue
+        }
+        if inChar {
+            out << c
+            if c == '\\' && i + 1 < src.size() {
+                i += 1
+                out << src.[i]
+            } else if c == '\'' {
+                inChar = false
+            }
+            i += 1
+            continue
+        }
+        if c == '"' { inStr = true; out << c; i += 1; continue }
+        if c == '\'' { inChar = true; out << c; i += 1; continue }
+
+        if c == '$' {
+            if i + 3 < src.size() && src.[i + 1] == '$' && src.[i + 2] == '$' && isMvStartChar(src.[i + 3]) {
+                var j = i + 3
+                while j < src.size() && isMvContChar(src.[j]) { j += 1 }
+                var nm = src.substr(i + 3, <i64>(j - (i + 3)))
+                if nm == "_".s {
+                    out << MV_MANY_PREFIX << "ANY_" << anonCount
+                    anonCount += 1
+                } else {
+                    out << MV_MANY_PREFIX << nm
+                }
+                i = j
+                continue
+            }
+            if i + 1 < src.size() && isMvStartChar(src.[i + 1]) {
+                var j = i + 1
+                while j < src.size() && isMvContChar(src.[j]) { j += 1 }
+                var nm = src.substr(i + 1, <i64>(j - (i + 1)))
+                if nm == "_".s {
+                    out << MV_ONE_PREFIX << "ANY_" << anonCount
+                    anonCount += 1
+                } else {
+                    out << MV_ONE_PREFIX << nm
+                }
+                i = j
+                continue
+            }
+        }
+        out << c
+        i += 1
+    }
+    return &&out
+}
+
+func firstNonTriviaChild(tree: SyntaxTree, parent: u32): u32 {
+    var c = tree.firstChild(parent)
+    while c != NO_ELEMENT {
+        var k = tree.kind(c)
+        if !isTrivia(k) && k != SyntaxKind.Eof {
+            return c
+        }
+        c = tree.nextSibling(c)
+    }
+    return NO_ELEMENT
+}
+
+func collectNonTriviaChildren(tree: SyntaxTree, parent: u32): Vector[u32] {
+    var out = Vector[u32]()
+    var c = tree.firstChild(parent)
+    while c != NO_ELEMENT {
+        var k = tree.kind(c)
+        if !isTrivia(k) && k != SyntaxKind.Eof {
+            out.push(c)
+        }
+        c = tree.nextSibling(c)
+    }
+    return &&out
+}
+
+func isMetavarIdentText(txt: strview): (i32, strview) {
+    // Returns (0=none, 1=single, 2=many; metavar name or "" if anonymous)
+    if txt.startswith(MV_ONE_PREFIX) {
+        var nm = txt.substr(MV_ONE_PREFIX.size())
+        if nm.startswith("ANY_".s) { return (1.i32, "".s) }
+        return (1.i32, nm)
+    }
+    if txt.startswith(MV_MANY_PREFIX) {
+        var nm = txt.substr(MV_MANY_PREFIX.size())
+        if nm.startswith("ANY_".s) { return (2.i32, "".s) }
+        return (2.i32, nm)
+    }
+    return (0.i32, "".s)
+}
+
+// Checks if CST element `idx` is a single metavar placeholder (either an `Ident`
+// token or a 1-segment `PathExpr` / `PathType` / `ExprStmt` wrapping it).
+func asMetavarNode(tree: SyntaxTree, idx: u32): (i32, strview) {
+    var k = tree.kind(idx)
+    if k == SyntaxKind.Ident {
+        return isMetavarIdentText(tree.textOf(idx))
+    }
+    if k == SyntaxKind.PathExpr || k == SyntaxKind.PathType {
+        var ch = collectNonTriviaChildren(tree, idx)
+        if ch.size() == 1 && tree.kind(ch.[0]) == SyntaxKind.PathSegment {
+            var segCh = collectNonTriviaChildren(tree, ch.[0])
+            if segCh.size() == 1 && tree.kind(segCh.[0]) == SyntaxKind.Ident {
+                return isMetavarIdentText(tree.textOf(segCh.[0]))
+            }
+        }
+    }
+    if k == SyntaxKind.ExprStmt {
+        var ch = collectNonTriviaChildren(tree, idx)
+        if ch.size() == 1 {
+            return asMetavarNode(tree, ch.[0])
+        }
+    }
+    return (0.i32, "".s)
+}
+
+// Extracts the single statement or expression inside `func __cxy_pat() { <pat> }`.
+func extractWrappedBodyNode(tree: SyntaxTree): u32 {
+    var root = tree.root()
+    var fn = tree.childOfKind(root, SyntaxKind.FuncDecl)
+    if fn == NO_ELEMENT { return NO_ELEMENT }
+    var blk = tree.childOfKind(fn, SyntaxKind.BlockStmt)
+    if blk == NO_ELEMENT { return NO_ELEMENT }
+    var ch = collectNonTriviaChildren(tree, blk)
+    // Expect: `{`, <target>, `}` (or `{`, <exprStmt>, `;`, `}`)
+    var inner = Vector[u32]()
+    for (const c, _: ch) {
+        var k = tree.kind(c)
+        if k == SyntaxKind.LBrace || k == SyntaxKind.RBrace || k == SyntaxKind.Semicolon {
+            continue
+        }
+        inner.push(c)
+    }
+    if inner.size() != 1 { return NO_ELEMENT }
+    var target = inner.[0]
+    if tree.kind(target) == SyntaxKind.ExprStmt {
+        var eCh = collectNonTriviaChildren(tree, target)
+        if !eCh.empty() {
+            return eCh.[0]
+        }
+    }
+    return target
+}
+
+// Compiles a YAML `pattern:` string into a CST pattern.
+pub func compilePattern(patternSrc: strview, names: Interner): CompiledPattern {
+    var cp = CompiledPattern{}
+    var rewritten = rewritePatternMetavars(patternSrc)
+
+    // 1. Try as expression / statement inside a dummy function body
+    var fnWrapped = String("func __cxy_pat() {\n")
+    fnWrapped << rewritten.view() << "\n}\n"
+    var t1 = parseSource(&&fnWrapped, names)
+    if !t1.diagnostics().hasErrors() {
+        var node = extractWrappedBodyNode(t1)
+        if node != NO_ELEMENT {
+            cp.valid = true
+            cp.tree = t1
+            cp.rootElem = node
+            cp.rootKind = t1.kind(node)
+            return &&cp
+        }
+    }
+
+    // 2. Try as top-level item (e.g. `pub func $F($$$ARGS) { $$$BODY }`, `import ...`)
+    var t2 = parseSource(String(rewritten.view()), names)
+    if !t2.diagnostics().hasErrors() {
+        var item = firstNonTriviaChild(t2, t2.root())
+        if item != NO_ELEMENT {
+            cp.valid = true
+            cp.tree = t2
+            cp.rootElem = item
+            cp.rootKind = t2.kind(item)
+            return &&cp
+        }
+    }
+
+    // 3. Try as type (e.g. `^$T`, `$T?`)
+    var tyWrapped = f"type __cxy_pat = {rewritten}\n"
+    var t3 = parseSource(&&tyWrapped, names)
+    if !t3.diagnostics().hasErrors() {
+        var ta = t3.childOfKind(t3.root(), SyntaxKind.TypeAlias)
+        if ta != NO_ELEMENT {
+            var taCh = collectNonTriviaChildren(t3, ta)
+            var seenEq = false
+            for (const c, _: taCh) {
+                if seenEq && t3.kind(c) != SyntaxKind.Semicolon {
+                    cp.valid = true
+                    cp.tree = t3
+                    cp.rootElem = c
+                    cp.rootKind = t3.kind(c)
+                    return &&cp
+                }
+                if t3.kind(c) == SyntaxKind.Assign { seenEq = true }
+            }
+        }
+    }
+
+    cp.valid = false
+    cp.errorMsg = f"invalid Cxy pattern: '{patternSrc}'"
+    return &&cp
+}
+
+// ====================================================================== Structural CST matching
+
+// Compares two CST subtrees in `tree` by their non-trivia token sequence.
+pub func subtreesTokenEqual(tree: SyntaxTree, a: u32, b: u32): bool {
+    var aEnd = tree.element(a).subtreeEnd
+    var bEnd = tree.element(b).subtreeEnd
+    var ai = a
+    var bi = b
+    while true {
+        while ai < aEnd && (!tree.isToken(ai) || isTrivia(tree.kind(ai))) { ai += 1 }
+        while bi < bEnd && (!tree.isToken(bi) || isTrivia(tree.kind(bi))) { bi += 1 }
+        var aDone = ai >= aEnd
+        var bDone = bi >= bEnd
+        if aDone && bDone { return true }
+        if aDone || bDone { return false }
+        if tree.kind(ai) != tree.kind(bi) { return false }
+        if tree.textOf(ai) != tree.textOf(bi) { return false }
+        ai += 1
+        bi += 1
+    }
+}
+
+func findCaptureIdx(captures: &const Vector[VarCapture], name: strview): i32 {
+    var i = 0.u64
+    while i < captures.size() {
+        if captures.[<i32>i].name.view() == name {
+            return <i32>i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Trims leading/trailing trivia tokens from a CST node's span.
+pub func trimmedNodeSpan(tree: SyntaxTree, idx: u32): (u32, u32) {
+    var end = tree.element(idx).subtreeEnd
+    var firstTok = NO_ELEMENT
+    var lastTok = NO_ELEMENT
+    var i = idx
+    while i < end {
+        if tree.isToken(i) && !isTrivia(tree.kind(i)) && tree.kind(i) != SyntaxKind.Eof {
+            if firstTok == NO_ELEMENT { firstTok = i }
+            lastTok = i
+        }
+        i += 1
+    }
+    if firstTok == NO_ELEMENT {
+        var sp = tree.span(idx)
+        return (sp.start, sp.end)
+    }
+    return (tree.span(firstTok).start, tree.span(lastTok).end)
+}
+
+func bindSingleVar(
+    tree: SyntaxTree,
+    targetIdx: u32,
+    name: strview,
+    captures: &Vector[VarCapture]
+): bool {
+    if name.empty() { return true }
+    var existing = findCaptureIdx(captures, name)
+    if existing >= 0 {
+        return subtreesTokenEqual(tree, captures.[existing].elemIdx, targetIdx)
+    }
+    var sp = trimmedNodeSpan(tree, targetIdx)
+    captures.push(VarCapture{
+        name: String(name),
+        elemIdx: targetIdx,
+        start: sp.0,
+        end: sp.1,
+        isMany: false
+    })
+    return true
+}
+
+func isSeparatorToken(k: SyntaxKind): bool {
+    return k == SyntaxKind.Comma || k == SyntaxKind.Semicolon
+}
+
+// Matches a list of pattern children (possibly containing a `$$$NAME` wildcard)
+// against a list of target children.
+func matchChildrenList(
+    tree: SyntaxTree,
+    tCh: &const Vector[u32],
+    pTree: SyntaxTree,
+    pCh: &const Vector[u32],
+    captures: &Vector[VarCapture]
+): bool {
+    // Check if `pCh` contains a variadic metavar `$$$NAME`
+    var manyIdx = -1.i32
+    var manyName = "".s
+    var pi = 0.u64
+    while pi < pCh.size() {
+        var mv = asMetavarNode(pTree, pCh.[<i32>pi])
+        if mv.0 == 2 {
+            manyIdx = <i32>pi
+            manyName = mv.1
+            break
+        }
+        pi += 1
+    }
+
+    if manyIdx < 0 {
+        // Exact child-for-child match (ignoring optional trailing semicolons in statements)
+        if tCh.size() != pCh.size() { return false }
+        var i = 0.u64
+        while i < pCh.size() {
+            if !matchNodes(tree, tCh.[<i32>i], pTree, pCh.[<i32>i], captures) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+
+    // Prefix before `$$$NAME`
+    var preCount = <u64>manyIdx
+    // Suffix after `$$$NAME`
+    var sufStart = <u64>manyIdx + 1
+    var sufCount = pCh.size() - sufStart
+
+    // Skip optional separator right before/after `$$$NAME` in pattern when matching 0 items
+    if tCh.size() < preCount + sufCount {
+        // Handle `foo(a, $$$REST)` matching `foo(a)` where `,` preceded `$$$REST`
+        if preCount > 0 && isSeparatorToken(pTree.kind(pCh.[<i32>(preCount - 1)])) &&
+           tCh.size() == preCount - 1 + sufCount {
+            var i = 0.u64
+            while i < preCount - 1 {
+                if !matchNodes(tree, tCh.[<i32>i], pTree, pCh.[<i32>i], captures) { return false }
+                i += 1
+            }
+            var j = 0.u64
+            while j < sufCount {
+                if !matchNodes(tree, tCh.[<i32>(preCount - 1 + j)], pTree, pCh.[<i32>(sufStart + j)], captures) { return false }
+                j += 1
+            }
+            if !manyName.empty() && findCaptureIdx(captures, manyName) < 0 {
+                captures.push(VarCapture{name: String(manyName), elemIdx: NO_ELEMENT, start: 0, end: 0, isMany: true})
+            }
+            return true
+        }
+        return false
+    }
+
+    var i = 0.u64
+    while i < preCount {
+        if !matchNodes(tree, tCh.[<i32>i], pTree, pCh.[<i32>i], captures) { return false }
+        i += 1
+    }
+    var tSufStart = tCh.size() - sufCount
+    var j = 0.u64
+    while j < sufCount {
+        if !matchNodes(tree, tCh.[<i32>(tSufStart + j)], pTree, pCh.[<i32>(sufStart + j)], captures) { return false }
+        j += 1
+    }
+
+    if !manyName.empty() && findCaptureIdx(captures, manyName) < 0 {
+        if preCount < tSufStart {
+            var firstSp = trimmedNodeSpan(tree, tCh.[<i32>preCount])
+            var lastSp = trimmedNodeSpan(tree, tCh.[<i32>(tSufStart - 1)])
+            captures.push(VarCapture{
+                name: String(manyName),
+                elemIdx: tCh.[<i32>preCount],
+                start: firstSp.0,
+                end: lastSp.1,
+                isMany: true
+            })
+        } else {
+            captures.push(VarCapture{
+                name: String(manyName),
+                elemIdx: NO_ELEMENT,
+                start: 0,
+                end: 0,
+                isMany: true
+            })
+        }
+    }
+    return true
+}
+
+func matchNodes(
+    tree: SyntaxTree,
+    tIdx: u32,
+    pTree: SyntaxTree,
+    pIdx: u32,
+    captures: &Vector[VarCapture]
+): bool {
+    var mv = asMetavarNode(pTree, pIdx)
+    if mv.0 == 1 {
+        // Single-node wildcard matches any expression, type, or identifier token
+        return bindSingleVar(tree, tIdx, mv.1, captures)
+    }
+
+    var tk = tree.kind(tIdx)
+    var pk = pTree.kind(pIdx)
+
+    // Bridge `PathExpr(PathSegment($V), '.', PathSegment(m))` <-> `MemberExpr(<expr>, '.', m)`
+    // so patterns like `$V.size()` match both `bag.size()` (`PathExpr`) and `getBag().size()` (`MemberExpr`).
+    if pk == SyntaxKind.PathExpr && tk == SyntaxKind.MemberExpr {
+        var pCh = collectNonTriviaChildren(pTree, pIdx)
+        var tCh = collectNonTriviaChildren(tree, tIdx)
+        if pCh.size() == 3 && tCh.size() == 3 &&
+           pTree.kind(pCh.[1]) == SyntaxKind.Dot && tree.kind(tCh.[1]) == SyntaxKind.Dot &&
+           pTree.kind(pCh.[0]) == SyntaxKind.PathSegment && pTree.kind(pCh.[2]) == SyntaxKind.PathSegment {
+            var seg0Ch = collectNonTriviaChildren(pTree, pCh.[0])
+            var seg2Ch = collectNonTriviaChildren(pTree, pCh.[2])
+            if seg0Ch.size() == 1 && seg2Ch.size() == 1 {
+                var mv0 = asMetavarNode(pTree, seg0Ch.[0])
+                if mv0.0 == 1 && bindSingleVar(tree, tCh.[0], mv0.1, captures) {
+                    return matchNodes(tree, tCh.[2], pTree, seg2Ch.[0], captures)
+                }
+            }
+        }
+        return false
+    }
+
+    if tk != pk { return false }
+
+    if !isNode(pk) {
+        return tree.textOf(tIdx) == pTree.textOf(pIdx)
+    }
+
+    var tCh = collectNonTriviaChildren(tree, tIdx)
+    var pCh = collectNonTriviaChildren(pTree, pIdx)
+    return matchChildrenList(tree, &tCh, pTree, &pCh, captures)
+}
+
+// Attempts to match compiled pattern `pat` rooted at element `elemIdx` in `tree`.
+pub func matchPatternAt(
+    tree: SyntaxTree,
+    elemIdx: u32,
+    pat: &const CompiledPattern
+): PatternMatch? {
+    if !pat.valid || pat.tree == null || pat.rootElem == NO_ELEMENT {
+        return null
+    }
+    var pmv = asMetavarNode(pat.tree, pat.rootElem)
+    if pmv.0 == 0 && tree.kind(elemIdx) != pat.rootKind &&
+       !(pat.rootKind == SyntaxKind.PathExpr && tree.kind(elemIdx) == SyntaxKind.MemberExpr) {
+        return null
+    }
+    var caps = Vector[VarCapture]()
+    if !matchNodes(tree, elemIdx, pat.tree, pat.rootElem, &caps) {
+        return null
+    }
+    return PatternMatch{rootIdx: elemIdx, captures: &&caps}
+}
+
+// ====================================================================== Template interpolation
+
+// Interpolates `$VAR` and `$$$VAR` placeholders in `message` or `fix` templates
+// using the matched source text of captured metavariables.
+pub func interpolateTemplate(
+    tmpl: strview,
+    tree: SyntaxTree,
+    captures: &const Vector[VarCapture],
+    declName: strview = "".s
+): String {
+    var out = String("")
+    var src = tree.text()
+    var i = 0.u64
+    while i < tmpl.size() {
+        if tmpl.[i] == '$' {
+            // `$$$NAME`
+            if i + 3 < tmpl.size() && tmpl.[i + 1] == '$' && tmpl.[i + 2] == '$' && isMvStartChar(tmpl.[i + 3]) {
+                var j = i + 3
+                while j < tmpl.size() && isMvContChar(tmpl.[j]) { j += 1 }
+                var nm = tmpl.substr(i + 3, <i64>(j - (i + 3)))
+                var ci = findCaptureIdx(captures, nm)
+                if ci >= 0 {
+                    var c = &captures.[ci]
+                    if c.end > c.start {
+                        out << src.substr(<u64>c.start, <i64>(c.end - c.start))
+                    }
+                    i = j
+                    continue
+                }
+            }
+            // `$NAME`
+            if i + 1 < tmpl.size() && isMvStartChar(tmpl.[i + 1]) {
+                var j = i + 1
+                while j < tmpl.size() && isMvContChar(tmpl.[j]) { j += 1 }
+                var nm = tmpl.substr(i + 1, <i64>(j - (i + 1)))
+                var ci = findCaptureIdx(captures, nm)
+                if ci >= 0 {
+                    var c = &captures.[ci]
+                    if c.end > c.start {
+                        out << src.substr(<u64>c.start, <i64>(c.end - c.start))
+                    }
+                    i = j
+                    continue
+                }
+                if nm == "NAME".s && !declName.empty() {
+                    out << declName
+                    i = j
+                    continue
+                }
+            }
+        }
+        out << tmpl.[i]
+        i += 1
+    }
+    return &&out
+}

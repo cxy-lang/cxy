@@ -1,0 +1,211 @@
+module lint_spec
+
+// Unit & integration tests for `cxy lint` (YAML config, CST `$metavar` patterns,
+// semantic type predicates, built-in rules, inline suppressions, and `--fix`).
+
+import { Vector } from "stdlib/vector.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import {
+    LintSeverity, LintConfig, mergeYamlIntoLintConfig, applyPreset,
+    configNeedsSemantics
+} from "./config.cxy"
+import {
+    lintSourceText, applyNonOverlappingEdits, renderLintJson, LintRunSummary
+} from "./engine.cxy"
+
+test "YAML CST patterns match single, variadic, repeated metavars, and auto-fix" {
+    var yaml = """
+lint:
+  extends: [none]
+  rules:
+    - id: no-println
+      severity: error
+      message: "Avoid println(`$$$ARGS`) in production code"
+      pattern: "println($$$ARGS)"
+      not-inside: TestDecl
+    - id: eq-self
+      severity: warn
+      message: "Self comparison on `$X`"
+      pattern: "$X == $X"
+    - id: use-view
+      severity: warn
+      message: "Use `$S.view()`"
+      pattern: "$S.__str()"
+      fix: "$S.view()"
+"""
+    var cfg = LintConfig{}
+    applyPreset(&cfg, "none".s)
+    mergeYamlIntoLintConfig(&cfg, yaml, ".".s)
+    ok!(!configNeedsSemantics(&cfg))
+
+    var src = """
+func demo(a: i32, s: String): bool {
+    println("hi", a)
+    var v = s.__str()
+    return a == a
+}
+test "allowed in test" {
+    println("ok")
+}
+"""
+    var diags = lintSourceText(src, "/ws/demo.cxy".s, "demo.cxy".s, &cfg)
+    ok!(diags.size() == 3)
+    ok!(diags.[0].ruleId.view() == "no-println".s)
+    ok!(diags.[0].severity == LintSeverity.Error)
+    ok!(diags.[0].message.view().contains("\"hi\", a".s))
+
+    ok!(diags.[1].ruleId.view() == "use-view".s)
+    ok!(diags.[1].hasFix)
+    ok!(diags.[1].fixText.view() == "s.view()".s)
+
+    ok!(diags.[2].ruleId.view() == "eq-self".s)
+    ok!(diags.[2].message.view().contains("`a`".s))
+
+    var fixed = applyNonOverlappingEdits(src, &diags)
+    ok!(fixed.1 == 1)
+    ok!(fixed.0.view().contains("var v = s.view()".s))
+    ok!(!fixed.0.view().contains(".__str()".s))
+}
+
+test "Type-aware YAML rules distinguish Optional (*x).m -> x&.m from Pointer (*p).m -> p.m" {
+    var yaml = """
+lint:
+  extends: [none]
+  builtin:
+    prefer-optional-borrow: warn
+    redundant-ptr-deref: warn
+  rules:
+    - id: prefer-empty-vec
+      severity: info
+      message: "Use `$V.empty()` instead of `$V.size() == 0`"
+      pattern: "$V.size() == 0"
+      where:
+        V: { has-member: "empty" }
+      fix: "$V.empty()"
+"""
+    var cfg = LintConfig{}
+    applyPreset(&cfg, "none".s)
+    mergeYamlIntoLintConfig(&cfg, yaml, ".".s)
+    ok!(configNeedsSemantics(&cfg))
+
+    var src = """
+struct Box {
+    val: i32 = 0
+}
+struct Bag {
+    n: i32 = 0
+    const func size(): i32 => n
+    const func empty(): bool => n == 0
+}
+func inspect(opt: Box?, ptr: ^Box, bag: &const Bag): i32 {
+    if bag.size() == 0 {
+        return 0
+    }
+    var a = (*opt).val
+    var b = (*ptr).val
+    return a + b
+}
+"""
+    var db = CompilerDb()
+    var diags = lintSourceText(src, "/ws/type_lint.cxy".s, "type_lint.cxy".s, &cfg, db, true)
+    ok!(diags.size() == 3)
+
+    ok!(diags.[0].ruleId.view() == "prefer-empty-vec".s)
+    ok!(diags.[0].hasFix)
+    ok!(diags.[0].fixText.view() == "bag.empty()".s)
+
+    ok!(diags.[1].ruleId.view() == "prefer-optional-borrow".s)
+    ok!(diags.[1].hasFix)
+    ok!(diags.[1].fixText.view() == "opt&.val".s)
+
+    ok!(diags.[2].ruleId.view() == "redundant-ptr-deref".s)
+    ok!(diags.[2].hasFix)
+    ok!(diags.[2].fixText.view() == "ptr.val".s)
+
+    var fixed = applyNonOverlappingEdits(src, &diags)
+    ok!(fixed.1 == 3)
+    ok!(fixed.0.view().contains("if bag.empty()".s))
+    ok!(fixed.0.view().contains("var a = opt&.val".s))
+    ok!(fixed.0.view().contains("var b = ptr.val".s))
+}
+
+test "Built-in CST rules, architectural import rule, and inline suppressions" {
+    var yaml = """
+lint:
+  extends: [recommended]
+  builtin:
+    max-params: { severity: warn, max: 2 }
+    require-pub-doc: warn
+    naming-convention:
+      severity: warn
+      types: "^[A-Z][A-Za-z0-9]*$"
+  rules:
+    - id: no-ir-import-in-syntax
+      severity: error
+      message: "Syntax layer cannot import IR"
+      include: ["src/syntax/**"]
+      kind: ImportDecl
+      where:
+        path: { matches: "ir/" }
+"""
+    var cfg = LintConfig{}
+    applyPreset(&cfg, "none".s)
+    mergeYamlIntoLintConfig(&cfg, yaml, ".".s)
+
+    var src = """
+import { UnusedOne } from "./ir/lower.cxy"
+
+struct bad_type { x: i32 }
+
+pub func undocumented(a: i32, b: i32, c: i32): i32 {
+    if a == a {
+    }
+    // cxy-lint: ignore empty-block
+    if b > 0 {
+    }
+    if c > 0 {
+        return 1
+    } else {
+        return 2
+    }
+}
+"""
+    var diags = lintSourceText(src, "/ws/src/syntax/sample.cxy".s, "src/syntax/sample.cxy".s, &cfg)
+
+    var sawUnused = false
+    var sawLayer = false
+    var sawNaming = false
+    var sawPubDoc = false
+    var sawMaxParams = false
+    var sawSelfCmp = false
+    var emptyCount = 0.i32
+    var sawRedundantElse = false
+
+    for (const d, _: diags) {
+        var id = d.ruleId.view()
+        if id == "unused-import".s { sawUnused = true }
+        else if id == "no-ir-import-in-syntax".s { sawLayer = true }
+        else if id == "naming-convention".s { sawNaming = true }
+        else if id == "require-pub-doc".s { sawPubDoc = true }
+        else if id == "max-params".s { sawMaxParams = true }
+        else if id == "self-comparison".s { sawSelfCmp = true }
+        else if id == "empty-block".s { emptyCount += 1 }
+        else if id == "redundant-else-return".s { sawRedundantElse = true }
+    }
+
+    ok!(sawUnused)
+    ok!(sawLayer)
+    ok!(sawNaming)
+    ok!(sawPubDoc)
+    ok!(sawMaxParams)
+    ok!(sawSelfCmp)
+    ok!(emptyCount == 1) // second empty block suppressed by `// cxy-lint: ignore empty-block`
+    ok!(sawRedundantElse)
+
+    // Verify JSON rendering produces valid structured output
+    var sum = LintRunSummary{filesLinted: 1, errors: 1, warnings: 6, infos: 1}
+    var jsonOut = String("")
+    renderLintJson(&jsonOut, &sum, "/ws".s)
+    ok!(jsonOut.view().contains("\"files\":1".s))
+    ok!(jsonOut.view().contains("\"errors\":1".s))
+}

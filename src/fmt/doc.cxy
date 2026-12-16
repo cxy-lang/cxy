@@ -1,0 +1,341 @@
+module fmt_doc
+
+// Wadler-Lindig Doc IR & linear-time pretty-printer (`docs/lint-fmt.md` §3.1).
+// Arena-backed (`Vector[DocNode]` + flat child index pool) for fast, leak-free
+// formatting with zero recursive heap allocation.
+
+import { Vector } from "stdlib/vector.cxy"
+
+pub type DocId = u32
+pub const DOC_EMPTY: DocId = 0.u32
+
+pub enum DocTag : u8 {
+    Empty = 0,
+    Text = 1,        // zero-copy strview slice of source or constant
+    Owned = 2,       // owned String in arena._owned[idx]
+    Line = 3,        // " " when flat, "\n" + indent when broken
+    SoftLine = 4,    // "" when flat, "\n" + indent when broken
+    HardLine = 5,    // always "\n" + indent (forces enclosing Group to break)
+    LiteralLine = 6, // always "\n" with zero indent (forces enclosing Group to break)
+    Indent = 7,      // increase indent by 1 level for child `a`
+    Group = 8,       // try flat; break if > maxWidth or contains HardLine/LiteralLine
+    IfBreak = 9,     // `a` when broken, `b` when flat
+    Concat = 10      // children slice `_children[a .. a + b]`
+}
+
+pub struct DocNode {
+    tag: DocTag = DocTag.Empty
+    text: strview = "".s
+    a: u32 = 0
+    b: u32 = 0
+}
+
+pub class DocArena {
+    _nodes = Vector[DocNode]();
+    _children = Vector[DocId]();
+    _owned = Vector[String]();
+
+    func `init`() {
+        _nodes.push(DocNode{tag: DocTag.Empty}) // id 0 == DOC_EMPTY
+    }
+
+    func empty(): DocId => DOC_EMPTY
+
+    func text(s: strview): DocId {
+        if s.empty() { return DOC_EMPTY }
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.Text, text: s})
+        return id
+    }
+
+    func owned(s: String): DocId {
+        if s.empty() { return DOC_EMPTY }
+        var oIdx = <u32>_owned.size()
+        _owned.push(&&s)
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.Owned, a: oIdx})
+        return id
+    }
+
+    func line(): DocId {
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.Line})
+        return id
+    }
+
+    func softLine(): DocId {
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.SoftLine})
+        return id
+    }
+
+    func hardLine(): DocId {
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.HardLine})
+        return id
+    }
+
+    func literalLine(): DocId {
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.LiteralLine})
+        return id
+    }
+
+    func indent(inner: DocId): DocId {
+        if inner == DOC_EMPTY { return DOC_EMPTY }
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.Indent, a: inner})
+        return id
+    }
+
+    func group(inner: DocId): DocId {
+        if inner == DOC_EMPTY { return DOC_EMPTY }
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.Group, a: inner})
+        return id
+    }
+
+    func ifBreak(broken: DocId, flat: DocId = DOC_EMPTY): DocId {
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.IfBreak, a: broken, b: flat})
+        return id
+    }
+
+    func concat(parts: &const Vector[DocId]): DocId {
+        if parts.empty() { return DOC_EMPTY }
+        if parts.size() == 1 { return parts.[0] }
+        var start = <u32>_children.size()
+        var cnt = 0.u32
+        for (const p, _: parts) {
+            if p != DOC_EMPTY {
+                _children.push(p)
+                cnt += 1
+            }
+        }
+        if cnt == 0 { return DOC_EMPTY }
+        if cnt == 1 { return _children.[<i32>start] }
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.Concat, a: start, b: cnt})
+        return id
+    }
+
+    func concat2(d1: DocId, d2: DocId): DocId {
+        if d1 == DOC_EMPTY { return d2 }
+        if d2 == DOC_EMPTY { return d1 }
+        var start = <u32>_children.size()
+        _children.push(d1)
+        _children.push(d2)
+        var id = <DocId>_nodes.size()
+        _nodes.push(DocNode{tag: DocTag.Concat, a: start, b: 2})
+        return id
+    }
+
+    func concat3(d1: DocId, d2: DocId, d3: DocId): DocId {
+        var v = Vector[DocId]()
+        v.push(d1); v.push(d2); v.push(d3)
+        return concat(&v)
+    }
+
+    const func nodeText(n: &const DocNode): strview {
+        if n.tag == DocTag.Text { return n.text }
+        if n.tag == DocTag.Owned { return _owned.[<i32>n.a].view() }
+        return "".s
+    }
+}
+
+// ====================================================================== Wadler-Lindig renderer
+
+struct RenderCmd {
+    indent: u32 = 0
+    flat: bool = false
+    doc: DocId = DOC_EMPTY
+}
+
+func fitsInWidth(
+    arena: &const DocArena,
+    maxRem: i64,
+    firstCmd: RenderCmd,
+    restStack: &const Vector[RenderCmd]
+): bool {
+    var rem = maxRem
+    var probe = Vector[RenderCmd]()
+    probe.push(firstCmd)
+    var restTop = <i64>restStack.size() - 1
+
+    while rem >= 0 {
+        var cmd = RenderCmd{}
+        if !probe.empty() {
+            cmd = probe.pop()
+        } else if restTop >= 0 {
+            cmd = @copy restStack.[<i32>restTop]
+            restTop -= 1
+        } else {
+            return true
+        }
+
+        var n = &arena._nodes.[<i32>cmd.doc]
+        switch (n.tag) {
+            case DocTag.Empty => {}
+            case DocTag.Text, DocTag.Owned => {
+                var txt = arena.nodeText(n)
+                rem -= <i64>txt.size()
+            }
+            case DocTag.Line => {
+                if cmd.flat { rem -= 1 } else { return true }
+            }
+            case DocTag.SoftLine => {
+                if !cmd.flat { return true }
+            }
+            case DocTag.HardLine, DocTag.LiteralLine => {
+                if cmd.flat { return false }
+                return true
+            }
+            case DocTag.Indent => {
+                probe.push(RenderCmd{indent: cmd.indent + 1, flat: cmd.flat, doc: n.a})
+            }
+            case DocTag.Group => {
+                probe.push(RenderCmd{indent: cmd.indent, flat: true, doc: n.a})
+            }
+            case DocTag.IfBreak => {
+                var target = cmd.flat ? n.b : n.a
+                if target != DOC_EMPTY {
+                    probe.push(RenderCmd{indent: cmd.indent, flat: cmd.flat, doc: target})
+                }
+            }
+            case DocTag.Concat => {
+                var k = <i64>n.b - 1
+                while k >= 0 {
+                    var cid = arena._children.[<i32>(n.a + <u32>k)]
+                    probe.push(RenderCmd{indent: cmd.indent, flat: cmd.flat, doc: cid})
+                    k -= 1
+                }
+            }
+        }
+    }
+    return false
+}
+
+func appendIndent(out: &String, level: u32, indentWidth: u32, useTabs: bool): u32 {
+    if useTabs {
+        var i = 0.u32
+        while i < level { out << '\t'; i += 1 }
+        return level * indentWidth
+    }
+    var spaces = level * indentWidth
+    var i = 0.u32
+    while i < spaces { out << ' '; i += 1 }
+    return spaces
+}
+
+func trimTrailingSpacesOnCurrentLine(out: &String): void {
+    var sz = out.size()
+    while sz > 0 {
+        var c = out.[<u32>(sz - 1)]
+        if c == ' ' || c == '\t' {
+            sz -= 1
+        } else {
+            break
+        }
+    }
+    if sz < out.size() {
+        out.resize(sz)
+    }
+}
+
+pub func renderDoc(
+    arena: &const DocArena,
+    root: DocId,
+    maxWidth: u32 = 100,
+    indentWidth: u32 = 4,
+    useTabs: bool = false
+): String {
+    var out = String("")
+    var col = 0.u32
+    var stack = Vector[RenderCmd]()
+    stack.push(RenderCmd{indent: 0, flat: false, doc: root})
+
+    while !stack.empty() {
+        var cmd = stack.pop()
+
+        var n = &arena._nodes.[<i32>cmd.doc]
+        switch (n.tag) {
+            case DocTag.Empty => {}
+            case DocTag.Text, DocTag.Owned => {
+                var txt = arena.nodeText(n)
+                out << txt
+                // Track column after any embedded newlines (e.g. verbatim multiline strings)
+                var lastNl = -1.i64
+                var ti = 0.u64
+                while ti < txt.size() {
+                    if txt.[ti] == '\n' { lastNl = <i64>ti }
+                    ti += 1
+                }
+                if lastNl >= 0 {
+                    col = <u32>(txt.size() - <u64>(lastNl + 1))
+                } else {
+                    col += <u32>txt.size()
+                }
+            }
+            case DocTag.Line => {
+                if cmd.flat {
+                    out << ' '
+                    col += 1
+                } else {
+                    trimTrailingSpacesOnCurrentLine(&out)
+                    out << '\n'
+                    col = appendIndent(&out, cmd.indent, indentWidth, useTabs)
+                }
+            }
+            case DocTag.SoftLine => {
+                if !cmd.flat {
+                    trimTrailingSpacesOnCurrentLine(&out)
+                    out << '\n'
+                    col = appendIndent(&out, cmd.indent, indentWidth, useTabs)
+                }
+            }
+            case DocTag.HardLine => {
+                trimTrailingSpacesOnCurrentLine(&out)
+                out << '\n'
+                col = appendIndent(&out, cmd.indent, indentWidth, useTabs)
+            }
+            case DocTag.LiteralLine => {
+                trimTrailingSpacesOnCurrentLine(&out)
+                out << '\n'
+                col = 0
+            }
+            case DocTag.Indent => {
+                stack.push(RenderCmd{indent: cmd.indent + 1, flat: cmd.flat, doc: n.a})
+            }
+            case DocTag.Group => {
+                var rem = <i64>maxWidth - <i64>col
+                var flatCmd = RenderCmd{indent: cmd.indent, flat: true, doc: n.a}
+                if fitsInWidth(arena, rem, flatCmd, &stack) {
+                    stack.push(flatCmd)
+                } else {
+                    stack.push(RenderCmd{indent: cmd.indent, flat: false, doc: n.a})
+                }
+            }
+            case DocTag.IfBreak => {
+                var target = cmd.flat ? n.b : n.a
+                if target != DOC_EMPTY {
+                    stack.push(RenderCmd{indent: cmd.indent, flat: cmd.flat, doc: target})
+                }
+            }
+            case DocTag.Concat => {
+                var k = <i64>n.b - 1
+                while k >= 0 {
+                    var cid = arena._children.[<i32>(n.a + <u32>k)]
+                    stack.push(RenderCmd{indent: cmd.indent, flat: cmd.flat, doc: cid})
+                    k -= 1
+                }
+            }
+        }
+    }
+
+    trimTrailingSpacesOnCurrentLine(&out)
+    // Ensure single trailing newline for non-empty files
+    if !out.empty() && out.[<u32>(out.size() - 1)] != '\n' {
+        out << '\n'
+    }
+    return &&out
+}

@@ -1,0 +1,669 @@
+module lint_builtins
+
+// Fast CST built-in lint rules (`docs/lint-fmt.md` §2.4):
+// - unused-import (with safe auto-fix)
+// - empty-block
+// - self-comparison
+// - redundant-else-return
+// - max-func-lines
+// - max-params
+// - naming-convention (files, types, funcs, consts)
+// - require-pub-doc
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashSet } from "stdlib/hash.cxy"
+import { Regex, Options } from "stdlib/regex.cxy"
+import { LineIndex } from "@cxy-core/src/base/text.cxy"
+import { SyntaxKind, isTrivia, isNode } from "@cxy-core/src/syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
+import {
+    ImportDecl, FuncDecl, StructDecl, ClassDecl, InterfaceDecl,
+    EnumDecl, ExceptionDecl, TypeAlias, VarDecl, BinaryExpr
+} from "@cxy-core/src/syntax/ast.cxy"
+import {
+    LintSeverity, LintDiagnostic, BuiltinRulesConfig
+} from "./config.cxy"
+import { subtreesTokenEqual, trimmedNodeSpan } from "./pattern.cxy"
+
+// ====================================================================== Shared CST helpers
+
+func emitDiag(
+    out: &Vector[LintDiagnostic],
+    filePath: strview,
+    li: &const LineIndex,
+    start: u32,
+    end: u32,
+    ruleId: strview,
+    sev: LintSeverity,
+    msg: String,
+    hasFix: bool = false,
+    fixStart: u32 = 0,
+    fixEnd: u32 = 0,
+    fixText: String = String("")
+): void {
+    var rc1 = li.lineCol(start)
+    var rc2 = li.lineCol(end > start ? end : start)
+    out.push(LintDiagnostic{
+        file: String(filePath),
+        start: start,
+        end: end,
+        line: rc1.line,
+        col: rc1.col,
+        endLine: rc2.line,
+        endCol: rc2.col,
+        ruleId: String(ruleId),
+        severity: sev,
+        message: &&msg,
+        hasFix: hasFix,
+        fixStart: fixStart,
+        fixEnd: fixEnd,
+        fixText: &&fixText
+    })
+}
+
+func regexMatches(pattern: strview, text: strview): bool {
+    if pattern.empty() { return true }
+    var rx = Regex.compile(pattern, Options.None) catch { return true }
+    return rx.isMatch(text)
+}
+
+func pathBasename(p: strview): strview {
+    var last = -1.i64
+    var i = 0.u64
+    while i < p.size() {
+        if p.[i] == '/' { last = <i64>i }
+        i += 1
+    }
+    if last < 0 { return p }
+    return p.substr(<u64>(last + 1))
+}
+
+// Checks whether a declaration node `declIdx` has a `///` doc comment immediately
+// attached before it (with no blank line separating the doc comment from the decl).
+pub func declHasDocComment(tree: SyntaxTree, declIdx: u32): bool {
+    var sp = trimmedNodeSpan(tree, declIdx)
+    var src = tree.text()
+    var pos = <i64>sp.0
+    // Walk backward across preceding whitespace/comments to find a `///` line
+    // Look at the leading trivia tokens inside `declIdx` or immediately before `declIdx`
+    var idx = <i64>declIdx
+    var sawNonTrivia = false
+    var nlCount = 0.i32
+
+    // First inspect leading trivia tokens that are children of `declIdx` itself
+    var c = tree.firstChild(declIdx)
+    var lastDoc = false
+    while c != NO_ELEMENT && isTrivia(tree.kind(c)) {
+        var k = tree.kind(c)
+        var t = tree.textOf(c)
+        if k == SyntaxKind.LineComment && t.startswith("///".s) {
+            lastDoc = true
+            nlCount = 0
+        } else if k == SyntaxKind.Whitespace {
+            var wi = 0.u64
+            while wi < t.size() {
+                if t.[wi] == '\n' { nlCount += 1 }
+                wi += 1
+            }
+            if nlCount > 1 { lastDoc = false }
+        } else if k == SyntaxKind.BlockComment {
+            if t.startswith("/**".s) { lastDoc = true; nlCount = 0 }
+        }
+        c = tree.nextSibling(c)
+    }
+    if lastDoc { return true }
+
+    // Also inspect sibling trivia right before `declIdx` in parent
+    if idx > 0 {
+        var scan = idx - 1
+        var nl = 0.i32
+        while scan >= 0 {
+            var k = tree.kind(<u32>scan)
+            if isNode(k) {
+                if tree.element(<u32>scan).subtreeEnd <= declIdx { break }
+                scan -= 1
+                continue
+            }
+            if k == SyntaxKind.Whitespace {
+                var t = tree.textOf(<u32>scan)
+                var wi = 0.u64
+                while wi < t.size() {
+                    if t.[wi] == '\n' { nl += 1 }
+                    wi += 1
+                }
+                if nl > 1 { return false }
+                scan -= 1
+                continue
+            }
+            if k == SyntaxKind.LineComment {
+                var t = tree.textOf(<u32>scan)
+                if t.startswith("///".s) { return true }
+                return false
+            }
+            if k == SyntaxKind.BlockComment {
+                var t = tree.textOf(<u32>scan)
+                if t.startswith("/**".s) { return true }
+                return false
+            }
+            break
+        }
+    }
+    @unused var _p = pos
+    @unused var _s = src
+    @unused var _sn = sawNonTrivia
+    return false
+}
+
+pub func declIsPub(tree: SyntaxTree, declIdx: u32): bool {
+    var c = tree.firstChild(declIdx)
+    while c != NO_ELEMENT {
+        var k = tree.kind(c)
+        if k == SyntaxKind.KwPub { return true }
+        if !isTrivia(k) && k != SyntaxKind.AttributeList { break }
+        c = tree.nextSibling(c)
+    }
+    return false
+}
+
+pub func declNameText(tree: SyntaxTree, declIdx: u32): strview {
+    var k = tree.kind(declIdx)
+    switch (k) {
+        case SyntaxKind.FuncDecl => {
+            var fn = FuncDecl.cast(tree, declIdx)
+            if fn && (*fn).name() { return (*(*fn).name()).text() }
+        }
+        case SyntaxKind.StructDecl => {
+            var sd = StructDecl.cast(tree, declIdx)
+            if sd && (*sd).name() { return (*(*sd).name()).text() }
+        }
+        case SyntaxKind.ClassDecl => {
+            var cd = ClassDecl.cast(tree, declIdx)
+            if cd && (*cd).name() { return (*(*cd).name()).text() }
+        }
+        case SyntaxKind.InterfaceDecl => {
+            var id = InterfaceDecl.cast(tree, declIdx)
+            if id && (*id).name() { return (*(*id).name()).text() }
+        }
+        case SyntaxKind.EnumDecl => {
+            var ed = EnumDecl.cast(tree, declIdx)
+            if ed && (*ed).name() { return (*(*ed).name()).text() }
+        }
+        case SyntaxKind.ExceptionDecl => {
+            var ex = ExceptionDecl.cast(tree, declIdx)
+            if ex && (*ex).name() { return (*(*ex).name()).text() }
+        }
+        case SyntaxKind.TypeAlias => {
+            var ta = TypeAlias.cast(tree, declIdx)
+            if ta && (*ta).name() { return (*(*ta).name()).text() }
+        }
+        case SyntaxKind.VarDecl => {
+            var vd = VarDecl.cast(tree, declIdx)
+            if vd {
+                var nmsOpt = (*vd).names()
+                if nmsOpt {
+                    var ids = (*nmsOpt).idents()
+                    if !ids.empty() { return ids.[0].text() }
+                }
+            }
+        }
+        ... => {}
+    }
+    return "".s
+}
+
+// ====================================================================== Built-in rule: unused-import
+
+func checkUnusedImports(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    // 1. Collect all `Ident` tokens occurring outside any `ImportDecl`
+    var usedIdents = HashSet[strview]()
+    var i = 0.u32
+    var n = tree.size()
+    while i < n {
+        var k = tree.kind(i)
+        if k == SyntaxKind.ImportDecl {
+            i = tree.element(i).subtreeEnd
+            continue
+        }
+        if k == SyntaxKind.Ident {
+            usedIdents.insert(tree.textOf(i))
+        }
+        i += 1
+    }
+
+    // 2. Inspect named imports (`import { A, B as C } from "..."`)
+    // Skip `pub import` (re-exports) and `import test` side-effect imports.
+    var src = tree.text()
+    i = 0
+    while i < n {
+        if tree.kind(i) != SyntaxKind.ImportDecl {
+            i += 1
+            continue
+        }
+        if declIsPub(tree, i) {
+            i = tree.element(i).subtreeEnd
+            continue
+        }
+        var impOpt = ImportDecl.cast(tree, i)
+        if !impOpt {
+            i = tree.element(i).subtreeEnd
+            continue
+        }
+        var imp = *impOpt
+        var entListOpt = imp.entities()
+        if !entListOpt {
+            i = tree.element(i).subtreeEnd
+            continue
+        }
+        var entities = (*entListOpt).entities()
+        if entities.empty() {
+            i = tree.element(i).subtreeEnd
+            continue
+        }
+
+        // Check how many entities are used vs unused
+        var unusedIdxs = Vector[i32]()
+        var ei = 0.i32
+        for (const ent, _: entities) {
+            var boundTok = ent.alias() ? ent.alias() : ent.name()
+            if boundTok {
+                var nm = (*boundTok).text()
+                if !nm.empty() && !nm.startswith("_".s) && !usedIdents.contains(nm) {
+                    unusedIdxs.push(ei)
+                }
+            }
+            ei += 1
+        }
+
+        if unusedIdxs.size() == entities.size() {
+            // Every imported entity is unused -> remove entire import statement line
+            var impSp = trimmedNodeSpan(tree, i)
+            var delStart = impSp.0
+            var delEnd = impSp.1
+            // Extend to consume trailing newline so auto-fix leaves no blank line
+            if <u64>delEnd < src.size() && src.[<u64>delEnd] == '\r' { delEnd += 1 }
+            if <u64>delEnd < src.size() && src.[<u64>delEnd] == '\n' { delEnd += 1 }
+            // Also consume leading spaces on that line
+            while delStart > 0 && (src.[<u64>(delStart - 1)] == ' ' || src.[<u64>(delStart - 1)] == '\t') {
+                delStart -= 1
+            }
+            for (const ui, uPos: unusedIdxs) {
+                var ent = entities.[ui]
+                var bTok = ent.alias() ? ent.alias() : ent.name()
+                var nm = bTok ? (*bTok).text() : "".s
+                var esp = trimmedNodeSpan(tree, ent.rawIndex())
+                // Attach whole-import removal fix to the first unused entity only
+                emitDiag(
+                    out, filePath, li, esp.0, esp.1,
+                    "unused-import".s, sev,
+                    f"unused import `{nm}`",
+                    uPos == 0, delStart, delEnd, String("")
+                )
+            }
+        } else {
+            for (const ui, _: unusedIdxs) {
+                var ent = entities.[ui]
+                var bTok = ent.alias() ? ent.alias() : ent.name()
+                var nm = bTok ? (*bTok).text() : "".s
+                var esp = trimmedNodeSpan(tree, ent.rawIndex())
+                emitDiag(
+                    out, filePath, li, esp.0, esp.1,
+                    "unused-import".s, sev,
+                    f"unused import `{nm}`"
+                )
+            }
+        }
+
+        i = tree.element(i).subtreeEnd
+    }
+}
+
+// ====================================================================== Built-in rule: empty-block
+
+func isEmptyBlockWithoutComments(tree: SyntaxTree, blkIdx: u32): bool {
+    if blkIdx == NO_ELEMENT || tree.kind(blkIdx) != SyntaxKind.BlockStmt { return false }
+    var c = tree.firstChild(blkIdx)
+    var sawLBrace = false
+    var sawRBrace = false
+    while c != NO_ELEMENT {
+        var k = tree.kind(c)
+        if k == SyntaxKind.LBrace { sawLBrace = true }
+        else if k == SyntaxKind.RBrace { sawRBrace = true }
+        else if k != SyntaxKind.Whitespace {
+            // Any comment or statement inside `{ ... }` makes it intentional / non-empty
+            return false
+        }
+        c = tree.nextSibling(c)
+    }
+    return sawLBrace && sawRBrace
+}
+
+func checkEmptyBlocks(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var i = 0.u32
+    var n = tree.size()
+    while i < n {
+        var k = tree.kind(i)
+        if k == SyntaxKind.BlockStmt {
+            var par = tree.parent(i)
+            if par != NO_ELEMENT {
+                var pk = tree.kind(par)
+                if (pk == SyntaxKind.IfStmt || pk == SyntaxKind.WhileStmt ||
+                    pk == SyntaxKind.ForStmt || pk == SyntaxKind.CatchExpr) &&
+                   isEmptyBlockWithoutComments(tree, i) {
+                    var sp = trimmedNodeSpan(tree, i)
+                    emitDiag(
+                        out, filePath, li, sp.0, sp.1,
+                        "empty-block".s, sev,
+                        String("empty block without comment; add a comment explaining why it is empty or remove it")
+                    )
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// ====================================================================== Built-in rule: self-comparison
+
+func isComparisonOp(k: SyntaxKind): bool {
+    return k == SyntaxKind.Equal || k == SyntaxKind.NotEqual ||
+           k == SyntaxKind.Less || k == SyntaxKind.LessEqual ||
+           k == SyntaxKind.Greater || k == SyntaxKind.GreaterEqual
+}
+
+func subtreeHasCall(tree: SyntaxTree, idx: u32): bool {
+    var end = tree.element(idx).subtreeEnd
+    var i = idx
+    while i < end {
+        var k = tree.kind(i)
+        if k == SyntaxKind.CallExpr || k == SyntaxKind.MacroCallExpr { return true }
+        i += 1
+    }
+    return false
+}
+
+func checkSelfComparison(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var i = 0.u32
+    var n = tree.size()
+    while i < n {
+        if tree.kind(i) == SyntaxKind.BinaryExpr {
+            var bOpt = BinaryExpr.cast(tree, i)
+            if bOpt {
+                var be = *bOpt
+                if be.op() && isComparisonOp((*be.op()).kind()) && be.lhs() && be.rhs() {
+                    var lIdx = (*be.lhs()).rawIndex()
+                    var rIdx = (*be.rhs()).rawIndex()
+                    // Ignore `x != x` / `x == x` on float NaN checks? Still flag unless it's a call;
+                    // also skip trivial literals like `0 == 0`
+                    if tree.kind(lIdx) != SyntaxKind.Literal &&
+                       !subtreeHasCall(tree, lIdx) &&
+                       subtreesTokenEqual(tree, lIdx, rIdx) {
+                        var sp = trimmedNodeSpan(tree, i)
+                        var opTxt = (*be.op()).text()
+                        var lSp = trimmedNodeSpan(tree, lIdx)
+                        var lTxt = tree.text().substr(<u64>lSp.0, <i64>(lSp.1 - lSp.0))
+                        emitDiag(
+                            out, filePath, li, sp.0, sp.1,
+                            "self-comparison".s, sev,
+                            f"comparing `{lTxt}` with itself (`{opTxt}`)"
+                        )
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// ====================================================================== Built-in rule: redundant-else-return
+
+func blockEndsWithTerminator(tree: SyntaxTree, blkIdx: u32): bool {
+    if blkIdx == NO_ELEMENT || tree.kind(blkIdx) != SyntaxKind.BlockStmt { return false }
+    var lastStmt = NO_ELEMENT
+    var c = tree.firstChild(blkIdx)
+    while c != NO_ELEMENT {
+        var k = tree.kind(c)
+        if isNode(k) { lastStmt = c }
+        c = tree.nextSibling(c)
+    }
+    if lastStmt == NO_ELEMENT { return false }
+    var lk = tree.kind(lastStmt)
+    return lk == SyntaxKind.ReturnStmt || lk == SyntaxKind.RaiseStmt ||
+           lk == SyntaxKind.BreakStmt || lk == SyntaxKind.ContinueStmt
+}
+
+func checkRedundantElseReturn(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var i = 0.u32
+    var n = tree.size()
+    while i < n {
+        if tree.kind(i) == SyntaxKind.IfStmt {
+            // Find `else` keyword child & then-block
+            var thenBlk = NO_ELEMENT
+            var elseTok = NO_ELEMENT
+            var elseBranch = NO_ELEMENT
+            var c = tree.firstChild(i)
+            var seenElse = false
+            while c != NO_ELEMENT {
+                var k = tree.kind(c)
+                if k == SyntaxKind.KwElse {
+                    seenElse = true
+                    elseTok = c
+                } else if !seenElse && k == SyntaxKind.BlockStmt {
+                    thenBlk = c
+                } else if seenElse && isNode(k) {
+                    elseBranch = c
+                }
+                c = tree.nextSibling(c)
+            }
+            // Only flag plain `else { ... }`, not `else if ...` chains
+            if elseTok != NO_ELEMENT && elseBranch != NO_ELEMENT &&
+               tree.kind(elseBranch) == SyntaxKind.BlockStmt &&
+               blockEndsWithTerminator(tree, thenBlk) {
+                var sp = tree.span(elseTok)
+                emitDiag(
+                    out, filePath, li, sp.start, sp.end,
+                    "redundant-else-return".s, sev,
+                    String("unnecessary `else` after early return/raise/break/continue")
+                )
+            }
+        }
+        i += 1
+    }
+}
+
+// ====================================================================== Built-in rules: metrics, naming, pub docs
+
+func checkFuncMetrics(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    cfg: &const BuiltinRulesConfig,
+    out: &Vector[LintDiagnostic]
+): void {
+    var i = 0.u32
+    var n = tree.size()
+    while i < n {
+        if tree.kind(i) == SyntaxKind.FuncDecl {
+            var fnOpt = FuncDecl.cast(tree, i)
+            if fnOpt {
+                var fn = *fnOpt
+                var nm = fn.name() ? (*fn.name()).text() : "<anon>".s
+                if cfg.maxFuncLinesSev != LintSeverity.Off && fn.bodyBlock() {
+                    var bsp = trimmedNodeSpan(tree, (*fn.bodyBlock()).rawIndex())
+                    var l1 = li.lineCol(bsp.0).line
+                    var l2 = li.lineCol(bsp.1).line
+                    var lines = l2 >= l1 ? <i64>(l2 - l1 + 1) : 1.i64
+                    if lines > cfg.maxFuncLines {
+                        var nsp = fn.name() ? (*fn.name()).span() : tree.span(i)
+                        emitDiag(
+                            out, filePath, li, nsp.start, nsp.end,
+                            "max-func-lines".s, cfg.maxFuncLinesSev,
+                            f"function `{nm}` is {lines} lines long (max {cfg.maxFuncLines})"
+                        )
+                    }
+                }
+                if cfg.maxParamsSev != LintSeverity.Off {
+                    var plOpt = fn.params()
+                    var pCount = plOpt ? <i64>(*plOpt).params().size() : 0.i64
+                    if pCount > cfg.maxParams {
+                        var nsp = fn.name() ? (*fn.name()).span() : tree.span(i)
+                        emitDiag(
+                            out, filePath, li, nsp.start, nsp.end,
+                            "max-params".s, cfg.maxParamsSev,
+                            f"function `{nm}` has {pCount} parameters (max {cfg.maxParams})"
+                        )
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+func checkNamingConvention(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    cfg: &const BuiltinRulesConfig,
+    out: &Vector[LintDiagnostic]
+): void {
+    var sev = cfg.naming.severity
+    if sev == LintSeverity.Off { return }
+
+    if !cfg.naming.files.empty() {
+        var base = pathBasename(filePath)
+        if !regexMatches(cfg.naming.files.view(), base) {
+            emitDiag(
+                out, filePath, li, 0, 0,
+                "naming-convention".s, sev,
+                f"file name `{base}` does not match `{cfg.naming.files}`"
+            )
+        }
+    }
+
+    var i = 0.u32
+    var n = tree.size()
+    while i < n {
+        var k = tree.kind(i)
+        if !cfg.naming.types.empty() &&
+           (k == SyntaxKind.StructDecl || k == SyntaxKind.ClassDecl ||
+            k == SyntaxKind.InterfaceDecl || k == SyntaxKind.EnumDecl ||
+            k == SyntaxKind.ExceptionDecl || k == SyntaxKind.TypeAlias) {
+            var nm = declNameText(tree, i)
+            if !nm.empty() && !regexMatches(cfg.naming.types.view(), nm) {
+                var sp = trimmedNodeSpan(tree, i)
+                emitDiag(
+                    out, filePath, li, sp.0, sp.1,
+                    "naming-convention".s, sev,
+                    f"type `{nm}` does not match `{cfg.naming.types}`"
+                )
+            }
+        } else if !cfg.naming.funcs.empty() && k == SyntaxKind.FuncDecl {
+            var nm = declNameText(tree, i)
+            if !nm.empty() && !nm.startswith("`".s) && !regexMatches(cfg.naming.funcs.view(), nm) {
+                var sp = trimmedNodeSpan(tree, i)
+                emitDiag(
+                    out, filePath, li, sp.0, sp.1,
+                    "naming-convention".s, sev,
+                    f"function `{nm}` does not match `{cfg.naming.funcs}`"
+                )
+            }
+        } else if !cfg.naming.consts.empty() && k == SyntaxKind.VarDecl && tree.parent(i) == tree.root() {
+            var vdOpt = VarDecl.cast(tree, i)
+            if vdOpt && (*vdOpt).isConst() {
+                var nm = declNameText(tree, i)
+                if !nm.empty() && !regexMatches(cfg.naming.consts.view(), nm) {
+                    var sp = trimmedNodeSpan(tree, i)
+                    emitDiag(
+                        out, filePath, li, sp.0, sp.1,
+                        "naming-convention".s, sev,
+                        f"constant `{nm}` does not match `{cfg.naming.consts}`"
+                    )
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+func checkRequirePubDoc(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var c = tree.firstChild(tree.root())
+    while c != NO_ELEMENT {
+        var k = tree.kind(c)
+        if (k == SyntaxKind.FuncDecl || k == SyntaxKind.StructDecl ||
+            k == SyntaxKind.ClassDecl || k == SyntaxKind.InterfaceDecl ||
+            k == SyntaxKind.EnumDecl || k == SyntaxKind.ExceptionDecl ||
+            k == SyntaxKind.TypeAlias) &&
+           declIsPub(tree, c) && !declHasDocComment(tree, c) {
+            var nm = declNameText(tree, c)
+            var sp = trimmedNodeSpan(tree, c)
+            emitDiag(
+                out, filePath, li, sp.0, sp.1,
+                "require-pub-doc".s, sev,
+                f"public declaration `{nm}` is missing a `///` doc comment"
+            )
+        }
+        c = tree.nextSibling(c)
+    }
+}
+
+// ====================================================================== Entry point
+
+pub func runBuiltinCstRules(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    cfg: &const BuiltinRulesConfig,
+    out: &Vector[LintDiagnostic]
+): void {
+    if cfg.unusedImport != LintSeverity.Off {
+        checkUnusedImports(tree, filePath, li, cfg.unusedImport, out)
+    }
+    if cfg.emptyBlock != LintSeverity.Off {
+        checkEmptyBlocks(tree, filePath, li, cfg.emptyBlock, out)
+    }
+    if cfg.selfComparison != LintSeverity.Off {
+        checkSelfComparison(tree, filePath, li, cfg.selfComparison, out)
+    }
+    if cfg.redundantElseReturn != LintSeverity.Off {
+        checkRedundantElseReturn(tree, filePath, li, cfg.redundantElseReturn, out)
+    }
+    if cfg.maxFuncLinesSev != LintSeverity.Off || cfg.maxParamsSev != LintSeverity.Off {
+        checkFuncMetrics(tree, filePath, li, cfg, out)
+    }
+    if cfg.naming.severity != LintSeverity.Off {
+        checkNamingConvention(tree, filePath, li, cfg, out)
+    }
+    if cfg.requirePubDoc != LintSeverity.Off {
+        checkRequirePubDoc(tree, filePath, li, cfg.requirePubDoc, out)
+    }
+}

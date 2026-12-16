@@ -54,6 +54,8 @@ for spec in \
     src/utils/mem-client.cxy \
     src/utils/mem-snapshot.cxy \
     src/utils/mem-report.cxy \
+    src/lint/lint.spec.cxy \
+    src/fmt/fmt.spec.cxy \
     tools/snap-test.cxy
 do
     echo "--- $spec ---"

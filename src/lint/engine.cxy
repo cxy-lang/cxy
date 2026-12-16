@@ -1,0 +1,896 @@
+module lint_engine
+
+// Core execution engine for `cxy lint` (`docs/lint-fmt.md` §2):
+// - Compiles declarative YAML rules (patterns, kind filters, regexes)
+// - Runs fast CST-only checks and lazily invokes `CompilerDb` only when an active
+//   rule uses semantic predicates (`type`, `type-kind`, `has-member`, `is-*`)
+// - Filters inline `// cxy-lint: ignore ...` suppressions
+// - Applies non-overlapping `--fix` edits cleanly
+// - Formats diagnostics as colored/plain text or JSON
+
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { readAll } from "stdlib/os.cxy"
+import { absolute as pathAbsolute } from "stdlib/path.cxy"
+import { Regex, Options } from "stdlib/regex.cxy"
+import { LineIndex } from "@cxy-core/src/base/text.cxy"
+import { Interner } from "@cxy-core/src/base/interner.cxy"
+import { SyntaxKind, mangleOpName } from "@cxy-core/src/syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
+import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
+import { ImportDecl } from "@cxy-core/src/syntax/ast.cxy"
+import { FileId, NO_FILE } from "../engine/vfs.cxy"
+import { Durability } from "../engine/query.cxy"
+import { CompilerDb } from "../engine/db.cxy"
+import { DefId, NO_DEF, DefKind } from "../sema/items.cxy"
+import { TypeId, NO_TYPE, TypeKind } from "../sema/types.cxy"
+import { emitJsonStr, collectScanFiles } from "../ai/scan.cxy"
+import {
+    LintSeverity, LintDiagnostic, VarPredicate, LintRule, LintConfig,
+    severityLabel, varPredNeedsSemantics, configNeedsSemantics,
+    relativeToRoot, matchesAnyGlob, appendBuiltinSemanticRules
+} from "./config.cxy"
+import {
+    CompiledPattern, VarCapture,
+    buildSyntaxKindMap, lookupSyntaxKind, compilePattern, matchPatternAt,
+    trimmedNodeSpan, interpolateTemplate
+} from "./pattern.cxy"
+import {
+    runBuiltinCstRules, declHasDocComment, declIsPub, declNameText
+} from "./builtins.cxy"
+
+pub struct LintRunSummary {
+    filesLinted: u64 = 0
+    errors: u64 = 0
+    warnings: u64 = 0
+    infos: u64 = 0
+    fixesApplied: u64 = 0
+    diagnostics = Vector[LintDiagnostic]()
+}
+
+// ====================================================================== Inline suppressions
+
+struct LineSuppression {
+    line: u32 = 0
+    allRules: bool = false
+    rules = Vector[String]()
+}
+
+struct FileSuppressions {
+    ignoreAllFile: bool = false
+    fileRules = Vector[String]()
+    lines = Vector[LineSuppression]()
+}
+
+func parseRuleIdList(rest: strview, out: &Vector[String]): void {
+    var i = 0.u64
+    while i < rest.size() {
+        while i < rest.size() && (rest.[i] == ' ' || rest.[i] == '\t' || rest.[i] == ',') {
+            i += 1
+        }
+        if i >= rest.size() { break }
+        var start = i
+        while i < rest.size() && rest.[i] != ' ' && rest.[i] != '\t' && rest.[i] != ',' && rest.[i] != '\r' && rest.[i] != '\n' {
+            i += 1
+        }
+        if i > start {
+            out.push(String(rest.substr(start, <i64>(i - start))))
+        }
+    }
+}
+
+func scanSuppressions(tree: SyntaxTree, li: &const LineIndex): FileSuppressions {
+    var sup = FileSuppressions{}
+    var src = tree.text()
+    var i = 0.u32
+    var n = tree.size()
+    while i < n {
+        if tree.kind(i) == SyntaxKind.LineComment {
+            var txt = tree.textOf(i)
+            var body = txt.size() >= 2 ? txt.substr(2).trim() : "".s
+            if body.startswith("cxy-lint:".s) {
+                var dir = body.substr(9).trim()
+                if dir.startswith("ignore-file".s) {
+                    var rest = dir.substr(11).trim()
+                    if rest.empty() {
+                        sup.ignoreAllFile = true
+                    } else {
+                        parseRuleIdList(rest, &sup.fileRules)
+                    }
+                } else if dir.startswith("ignore".s) {
+                    var rest = dir.substr(6).trim()
+                    var sp = tree.span(i)
+                    var rc = li.lineCol(sp.start)
+                    // Check if anything non-whitespace precedes this comment on the same line
+                    var lineOff = <i64>sp.start
+                    while lineOff > 0 && src.[<u64>(lineOff - 1)] != '\n' {
+                        lineOff -= 1
+                    }
+                    var prefix = src.substr(<u64>lineOff, <i64>(sp.start - <u32>lineOff)).trim()
+                    var targetLine = prefix.empty() ? rc.line + 1 : rc.line
+                    var ls = LineSuppression{line: targetLine, allRules: rest.empty()}
+                    if !rest.empty() {
+                        parseRuleIdList(rest, &ls.rules)
+                    }
+                    sup.lines.push(&&ls)
+                }
+            }
+        }
+        i += 1
+    }
+    return &&sup
+}
+
+func isSuppressed(sup: &const FileSuppressions, line: u32, ruleId: strview): bool {
+    if sup.ignoreAllFile { return true }
+    for (const fr, _: sup.fileRules) {
+        if fr.view() == ruleId { return true }
+    }
+    for (const ls, _: sup.lines) {
+        if ls.line == line {
+            if ls.allRules { return true }
+            for (const r, _: ls.rules) {
+                if r.view() == ruleId { return true }
+            }
+        }
+    }
+    return false
+}
+
+// ====================================================================== Semantic file context (lazy)
+
+struct SemanticFileCtx {
+    available: bool = false
+    db: CompilerDb = null
+    fileId: FileId = NO_FILE
+    exprTypes = HashMap[u32, TypeId]()
+}
+
+func buildSemanticCtx(db: CompilerDb, filePath: strview, sourceText: strview): SemanticFileCtx {
+    var ctx = SemanticFileCtx{db: db}
+    var fid = db.vfs.setFileText(db.rt, filePath, String(sourceText), Durability.High)
+    ctx.fileId = fid
+
+    var it = db.items(fid) catch { return &&ctx }
+    var _sc = db.scope(fid) catch { return &&ctx }
+    var _sg = db.signatures(fid) catch { return &&ctx }
+    @unused var _u1 = _sc
+    @unused var _u2 = _sg
+
+    // Collect resolved expression types across all functions/methods/tests/globals in this file
+    for (const entry, _: it.items) {
+        if entry.kind == DefKind.Func || entry.kind == DefKind.Test || entry.kind == DefKind.Var {
+            var br = db.body(entry.defId) catch null
+            if br != null {
+                for (const k, ty: br.exprTypes) {
+                    if ty != NO_TYPE {
+                        ctx.exprTypes.insert(k, ty)
+                    }
+                }
+            }
+        }
+    }
+    ctx.available = true
+    return &&ctx
+}
+
+func typeKindName(k: TypeKind): strview {
+    switch (k) {
+        case TypeKind.Error => return "Error".s
+        case TypeKind.Primitive => return "Primitive".s
+        case TypeKind.Pointer => return "Pointer".s
+        case TypeKind.Reference => return "Reference".s
+        case TypeKind.Optional => return "Optional".s
+        case TypeKind.Result => return "Result".s
+        case TypeKind.Slice => return "Slice".s
+        case TypeKind.Array => return "Array".s
+        case TypeKind.Tuple => return "Tuple".s
+        case TypeKind.Union => return "Union".s
+        case TypeKind.Weak => return "Weak".s
+        case TypeKind.Nominal => return "Nominal".s
+        case TypeKind.TypeVar => return "TypeVar".s
+        case TypeKind.Func => return "Func".s
+        case TypeKind.Iterator => return "Iterator".s
+        case TypeKind.Literal => return "Literal".s
+        case TypeKind.AnonStruct => return "AnonStruct".s
+    }
+    return "Error".s
+}
+
+func nominalHasMember(db: CompilerDb, defId: DefId, memberName: strview): bool {
+    var rawNm = db.names.intern(memberName)
+    var mangled = mangleOpName(memberName)
+    var mangledNm = !mangled.empty() ? db.names.intern(mangled) : 0.u32
+
+    var curDef = defId
+    var depth = 0.i32
+    while curDef != NO_DEF && depth < 16 {
+        var infoOpt = db.defs.info(curDef)
+        if !infoOpt { break }
+        var f = (*infoOpt).file
+        var sigs = db.signatures(f) catch null
+        if sigs != null {
+            var tdOpt = sigs.typeDefs.[curDef]
+            if tdOpt {
+                for (const fld, _: (*tdOpt).fields) {
+                    if fld.name == rawNm || (mangledNm != 0 && fld.name == mangledNm) {
+                        return true
+                    }
+                }
+                for (const mDef, _: (*tdOpt).methods) {
+                    var mFs = sigs.funcs.[mDef]
+                    if mFs {
+                        var mn = (*mFs).name
+                        if mn == rawNm || (mangledNm != 0 && mn == mangledNm) {
+                            return true
+                        }
+                    }
+                }
+                if (*tdOpt).baseType != NO_TYPE {
+                    var bd = db.types.get(db.types.stripRef((*tdOpt).baseType))
+                    if bd.kind == TypeKind.Nominal {
+                        curDef = bd.defId
+                        depth += 1
+                        continue
+                    }
+                }
+            }
+        }
+        break
+    }
+    return false
+}
+
+func typeHasMember(db: CompilerDb, ty: TypeId, memberName: strview): bool {
+    var base = db.types.stripRef(ty)
+    var d = db.types.get(base)
+    if d.kind == TypeKind.Optional {
+        // Built-in Optional operators
+        if memberName == "&.".s || memberName == "!!".s || memberName == "deref".s {
+            return true
+        }
+        return false
+    }
+    if d.kind == TypeKind.Nominal {
+        return nominalHasMember(db, d.defId, memberName)
+    }
+    return false
+}
+
+// Resolves a captured CST element's `TypeId`, walking down trivial wrappers
+// (e.g. `ParenExpr`) if needed.
+func lookupCapturedType(sem: &const SemanticFileCtx, tree: SyntaxTree, elemIdx: u32): TypeId {
+    if !sem.available || elemIdx == NO_ELEMENT { return NO_TYPE }
+    var direct = sem.exprTypes.[elemIdx]
+    if direct { return *direct }
+    // If elemIdx is an Ident inside a single-segment PathExpr, check parent
+    var par = tree.parent(elemIdx)
+    if par != NO_ELEMENT {
+        var pt = sem.exprTypes.[par]
+        if pt { return *pt }
+        var gpar = tree.parent(par)
+        if gpar != NO_ELEMENT {
+            var gpt = sem.exprTypes.[gpar]
+            if gpt { return *gpt }
+        }
+    }
+    return NO_TYPE
+}
+
+// ====================================================================== Rule compilation & matching
+
+struct PreparedRule {
+    rule: LintRule
+    hasKind: bool = false
+    kind: SyntaxKind = SyntaxKind.ErrorNode
+    hasPattern: bool = false
+    pattern = CompiledPattern{}
+    hasInside: bool = false
+    insideKind: SyntaxKind = SyntaxKind.ErrorNode
+    hasNotInside: bool = false
+    notInsideKind: SyntaxKind = SyntaxKind.ErrorNode
+    hasDesc: bool = false
+    descKind: SyntaxKind = SyntaxKind.ErrorNode
+    hasNotDesc: bool = false
+    notDescKind: SyntaxKind = SyntaxKind.ErrorNode
+}
+
+func regexTestStr(pat: strview, text: strview): bool {
+    if pat.empty() { return true }
+    var rx = Regex.compile(pat, Options.None) catch { return false }
+    return rx.isMatch(text)
+}
+
+func nodeHasAncestorKind(tree: SyntaxTree, idx: u32, want: SyntaxKind): bool {
+    var cur = tree.parent(idx)
+    while cur != NO_ELEMENT {
+        if tree.kind(cur) == want { return true }
+        cur = tree.parent(cur)
+    }
+    return false
+}
+
+func nodeHasDescendantKind(tree: SyntaxTree, idx: u32, want: SyntaxKind): bool {
+    var end = tree.element(idx).subtreeEnd
+    var i = idx + 1
+    while i < end {
+        if tree.kind(i) == want { return true }
+        i += 1
+    }
+    return false
+}
+
+func declHasAttribute(tree: SyntaxTree, idx: u32, attrName: strview): bool {
+    var alIdx = tree.childOfKind(idx, SyntaxKind.AttributeList)
+    if alIdx == NO_ELEMENT { return false }
+    var end = tree.element(alIdx).subtreeEnd
+    var i = alIdx
+    while i < end {
+        if tree.kind(i) == SyntaxKind.Attribute {
+            var c = tree.firstChild(i)
+            while c != NO_ELEMENT {
+                if tree.kind(c) == SyntaxKind.Ident {
+                    if tree.textOf(c) == attrName { return true }
+                    break
+                }
+                c = tree.nextSibling(c)
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+func importPathText(tree: SyntaxTree, idx: u32): strview {
+    if tree.kind(idx) != SyntaxKind.ImportDecl { return "".s }
+    var impOpt = ImportDecl.cast(tree, idx)
+    if impOpt && (*impOpt).path() {
+        return (*(*impOpt).path()).text()
+    }
+    return "".s
+}
+
+func evalVarPredicate(
+    vp: &const VarPredicate,
+    cap: &const VarCapture,
+    tree: SyntaxTree,
+    kindMap: &const HashMap[strview, SyntaxKind],
+    sem: &const SemanticFileCtx
+): bool {
+    var capTxt = cap.end > cap.start
+        ? tree.text().substr(<u64>cap.start, <i64>(cap.end - cap.start))
+        : "".s
+
+    if !vp.matches.empty() && !regexTestStr(vp.matches.view(), capTxt) { return false }
+    if !vp.notMatches.empty() && regexTestStr(vp.notMatches.view(), capTxt) { return false }
+
+    if !vp.kindName.empty() {
+        var wk = lookupSyntaxKind(kindMap, vp.kindName.view())
+        if !wk || cap.elemIdx == NO_ELEMENT || tree.kind(cap.elemIdx) != *wk {
+            return false
+        }
+    }
+
+    if !varPredNeedsSemantics(vp) { return true }
+    if !sem.available || sem.db == null { return false }
+
+    var rawTy = lookupCapturedType(sem, tree, cap.elemIdx)
+    if rawTy == NO_TYPE || rawTy == sem.db.types.tError { return false }
+
+    var stripTy = sem.db.types.stripRef(rawTy)
+    var td = sem.db.types.get(stripTy)
+
+    if vp.hasIsConst {
+        var rawTd = sem.db.types.get(rawTy)
+        var isC = ((rawTd.kind == TypeKind.Reference || rawTd.kind == TypeKind.Pointer) && rawTd.flag) ||
+                  ((td.kind == TypeKind.Reference || td.kind == TypeKind.Pointer) && td.flag)
+        if isC != vp.isConst { return false }
+    }
+    if vp.hasIsOptional {
+        if (td.kind == TypeKind.Optional) != vp.isOptional { return false }
+    }
+    if vp.hasIsPointer {
+        if (td.kind == TypeKind.Pointer) != vp.isPointer { return false }
+    }
+    if vp.hasIsClass {
+        var isCls = false
+        if td.kind == TypeKind.Nominal {
+            var inf = sem.db.defs.info(td.defId)
+            isCls = inf && (*inf).kind == DefKind.Class
+        }
+        if isCls != vp.isClass { return false }
+    }
+    if vp.hasIsStruct {
+        var isSt = false
+        if td.kind == TypeKind.Nominal {
+            var inf = sem.db.defs.info(td.defId)
+            isSt = inf && (*inf).kind == DefKind.Struct
+        }
+        if isSt != vp.isStruct { return false }
+    }
+    if !vp.typeKind.empty() {
+        if typeKindName(td.kind) != vp.typeKind.view() { return false }
+    }
+    if !vp.typeName.empty() {
+        var fmt = sem.db.types.format(stripTy, sem.db.names, sem.db.defs)
+        if fmt.view() != vp.typeName.view() && !regexTestStr(vp.typeName.view(), fmt.view()) {
+            return false
+        }
+    }
+    if !vp.hasMember.empty() {
+        if !typeHasMember(sem.db, rawTy, vp.hasMember.view()) { return false }
+    }
+    return true
+}
+
+func evalCustomRuleOnNode(
+    pr: &const PreparedRule,
+    tree: SyntaxTree,
+    idx: u32,
+    filePath: strview,
+    li: &const LineIndex,
+    kindMap: &const HashMap[strview, SyntaxKind],
+    sem: &const SemanticFileCtx,
+    out: &Vector[LintDiagnostic]
+): void {
+    var r = &pr.rule
+    if pr.hasKind && tree.kind(idx) != pr.kind { return }
+
+    var caps = Vector[VarCapture]()
+    if pr.hasPattern {
+        var mOpt = matchPatternAt(tree, idx, &pr.pattern)
+        if !mOpt { return }
+        caps = &&(*mOpt).captures
+    } else if !pr.hasKind {
+        // Rule must have at least a `kind:` or `pattern:` to match nodes
+        return
+    }
+
+    if pr.hasInside && !nodeHasAncestorKind(tree, idx, pr.insideKind) { return }
+    if pr.hasNotInside && nodeHasAncestorKind(tree, idx, pr.notInsideKind) { return }
+    if pr.hasDesc && !nodeHasDescendantKind(tree, idx, pr.descKind) { return }
+    if pr.hasNotDesc && nodeHasDescendantKind(tree, idx, pr.notDescKind) { return }
+
+    if !r.visibility.empty() {
+        var isP = declIsPub(tree, idx)
+        if r.visibility.view() == "pub".s && !isP { return }
+        if r.visibility.view() == "private".s && isP { return }
+    }
+    if r.hasDocSet {
+        if declHasDocComment(tree, idx) != r.hasDoc { return }
+    }
+    if !r.hasAttr.empty() && !declHasAttribute(tree, idx, r.hasAttr.view()) { return }
+    if !r.missingAttr.empty() && declHasAttribute(tree, idx, r.missingAttr.view()) { return }
+
+    var declNm = declNameText(tree, idx)
+    if !r.nameMatches.empty() && !regexTestStr(r.nameMatches.view(), declNm) { return }
+    if !r.nameNotMatches.empty() && regexTestStr(r.nameNotMatches.view(), declNm) { return }
+
+    if !r.pathMatches.empty() {
+        var pTxt = importPathText(tree, idx)
+        if pTxt.empty() || !regexTestStr(r.pathMatches.view(), pTxt) { return }
+    }
+
+    var sp = trimmedNodeSpan(tree, idx)
+    var nodeTxt = sp.1 > sp.0 ? tree.text().substr(<u64>sp.0, <i64>(sp.1 - sp.0)) : "".s
+    if !r.textMatches.empty() && !regexTestStr(r.textMatches.view(), nodeTxt) { return }
+    if !r.textNotMatches.empty() && regexTestStr(r.textNotMatches.view(), nodeTxt) { return }
+
+    // Evaluate all captured-variable predicates (`where: { X: ... }`)
+    for (const vp, _: r.varPreds) {
+        var foundCap = -1.i32
+        var ci = 0.u64
+        while ci < caps.size() {
+            if caps.[<i32>ci].name.view() == vp.varName.view() {
+                foundCap = <i32>ci
+                break
+            }
+            ci += 1
+        }
+        if foundCap < 0 { return }
+        if !evalVarPredicate(&vp, &caps.[foundCap], tree, kindMap, sem) {
+            return
+        }
+    }
+
+    var msg = !r.message.empty()
+        ? interpolateTemplate(r.message.view(), tree, &caps, declNm)
+        : f"lint rule `{r.id}` matched"
+    var fixText = r.hasFix ? interpolateTemplate(r.fix.view(), tree, &caps, declNm) : String("")
+    var rc1 = li.lineCol(sp.0)
+    var rc2 = li.lineCol(sp.1)
+
+    out.push(LintDiagnostic{
+        file: String(filePath),
+        start: sp.0,
+        end: sp.1,
+        line: rc1.line,
+        col: rc1.col,
+        endLine: rc2.line,
+        endCol: rc2.col,
+        ruleId: String(r.id.view()),
+        severity: r.severity,
+        message: &&msg,
+        hasFix: r.hasFix,
+        fixStart: sp.0,
+        fixEnd: sp.1,
+        fixText: &&fixText
+    })
+}
+
+func cloneRule(r: &const LintRule): LintRule {
+    var cr = LintRule{
+        id: String(r.id.view()),
+        severity: r.severity,
+        message: String(r.message.view()),
+        kindName: String(r.kindName.view()),
+        pattern: String(r.pattern.view()),
+        insideKind: String(r.insideKind.view()),
+        notInsideKind: String(r.notInsideKind.view()),
+        hasKind: String(r.hasKind.view()),
+        notHasKind: String(r.notHasKind.view()),
+        visibility: String(r.visibility.view()),
+        hasDocSet: r.hasDocSet,
+        hasDoc: r.hasDoc,
+        hasAttr: String(r.hasAttr.view()),
+        missingAttr: String(r.missingAttr.view()),
+        nameMatches: String(r.nameMatches.view()),
+        nameNotMatches: String(r.nameNotMatches.view()),
+        pathMatches: String(r.pathMatches.view()),
+        textMatches: String(r.textMatches.view()),
+        textNotMatches: String(r.textNotMatches.view()),
+        hasFix: r.hasFix,
+        fix: String(r.fix.view())
+    }
+    for (const inc, _: r.includeGlobs) { cr.includeGlobs.push(String(inc.view())) }
+    for (const exc, _: r.excludeGlobs) { cr.excludeGlobs.push(String(exc.view())) }
+    for (const vp, _: r.varPreds) {
+        cr.varPreds.push(VarPredicate{
+            varName: String(vp.varName.view()),
+            matches: String(vp.matches.view()),
+            notMatches: String(vp.notMatches.view()),
+            kindName: String(vp.kindName.view()),
+            typeName: String(vp.typeName.view()),
+            typeKind: String(vp.typeKind.view()),
+            hasMember: String(vp.hasMember.view()),
+            hasIsClass: vp.hasIsClass, isClass: vp.isClass,
+            hasIsStruct: vp.hasIsStruct, isStruct: vp.isStruct,
+            hasIsOptional: vp.hasIsOptional, isOptional: vp.isOptional,
+            hasIsPointer: vp.hasIsPointer, isPointer: vp.isPointer,
+            hasIsConst: vp.hasIsConst, isConst: vp.isConst
+        })
+    }
+    return &&cr
+}
+
+func prepareRules(
+    cfg: &LintConfig,
+    names: Interner,
+    kindMap: &const HashMap[strview, SyntaxKind]
+): Vector[PreparedRule] {
+    var allRules = Vector[LintRule]()
+    appendBuiltinSemanticRules(cfg, &allRules)
+    for (const r, _: cfg.rules) {
+        allRules.push(cloneRule(&r))
+    }
+
+    var out = Vector[PreparedRule]()
+    for (const r, _: allRules) {
+        if r.severity == LintSeverity.Off { continue }
+        var pr = PreparedRule{rule: cloneRule(&r)}
+        if !pr.rule.kindName.empty() {
+            var kOpt = lookupSyntaxKind(kindMap, pr.rule.kindName.view())
+            if kOpt { pr.hasKind = true; pr.kind = *kOpt }
+        }
+        if !pr.rule.pattern.empty() {
+            pr.pattern = compilePattern(pr.rule.pattern.view(), names)
+            if pr.pattern.valid {
+                pr.hasPattern = true
+            }
+        }
+        if !pr.rule.insideKind.empty() {
+            var kOpt = lookupSyntaxKind(kindMap, pr.rule.insideKind.view())
+            if kOpt { pr.hasInside = true; pr.insideKind = *kOpt }
+        }
+        if !pr.rule.notInsideKind.empty() {
+            var kOpt = lookupSyntaxKind(kindMap, pr.rule.notInsideKind.view())
+            if kOpt { pr.hasNotInside = true; pr.notInsideKind = *kOpt }
+        }
+        if !pr.rule.hasKind.empty() {
+            var kOpt = lookupSyntaxKind(kindMap, pr.rule.hasKind.view())
+            if kOpt { pr.hasDesc = true; pr.descKind = *kOpt }
+        }
+        if !pr.rule.notHasKind.empty() {
+            var kOpt = lookupSyntaxKind(kindMap, pr.rule.notHasKind.view())
+            if kOpt { pr.hasNotDesc = true; pr.notDescKind = *kOpt }
+        }
+        out.push(&&pr)
+    }
+    return &&out
+}
+
+// ====================================================================== Auto-fix applier
+
+struct TextEdit {
+    start: u32 = 0
+    end: u32 = 0
+    text: String = String("")
+}
+
+pub func applyNonOverlappingEdits(src: strview, diags: &const Vector[LintDiagnostic]): (String, u64) {
+    var edits = Vector[TextEdit]()
+    for (const d, _: diags) {
+        if d.hasFix && d.fixEnd <= <u32>src.size() && d.fixStart <= d.fixEnd {
+            edits.push(TextEdit{start: d.fixStart, end: d.fixEnd, text: String(d.fixText.view())})
+        }
+    }
+    if edits.empty() { return (String(src), 0.u64) }
+
+    // Sort ascending by `start`
+    var i = 1.u64
+    while i < edits.size() {
+        var j = i
+        while j > 0 && edits.[<i32>j].start < edits.[<i32>(j - 1)].start {
+            var tmp = TextEdit{
+                start: edits.[<i32>(j - 1)].start,
+                end: edits.[<i32>(j - 1)].end,
+                text: String(edits.[<i32>(j - 1)].text.view())
+            }
+            edits.[<i32>(j - 1)] = TextEdit{
+                start: edits.[<i32>j].start,
+                end: edits.[<i32>j].end,
+                text: String(edits.[<i32>j].text.view())
+            }
+            edits.[<i32>j] = &&tmp
+            j -= 1
+        }
+        i += 1
+    }
+
+    var out = String("")
+    var cursor = 0.u32
+    var applied = 0.u64
+    for (const e, _: edits) {
+        if e.start < cursor { continue } // skip overlapping edit
+        if e.start > cursor {
+            out << src.substr(<u64>cursor, <i64>(e.start - cursor))
+        }
+        out << e.text.view()
+        cursor = e.end
+        applied += 1
+    }
+    if <u64>cursor < src.size() {
+        out << src.substr(<u64>cursor)
+    }
+    return (&&out, applied)
+}
+
+func writeFileAtomic(path: strview, content: strview): bool {
+    var pStr = String(path)
+    var fd = fcntl.open(pStr.str() !: ^const char, O_WRONLY! | O_CREAT! | O_TRUNC!, 0o644)
+    if fd < 0 { return false }
+    var off = 0.u64
+    while off < content.size() {
+        var n = unistd.write(fd, (content.data() + off) !: ^const void, content.size() - off)
+        if n <= 0 { unistd.close(fd); return false }
+        off += <u64>n
+    }
+    unistd.close(fd)
+    return true
+}
+
+// ====================================================================== Single-file & multi-file API
+
+func cloneDiag(d: &const LintDiagnostic): LintDiagnostic {
+    return LintDiagnostic{
+        file: String(d.file.view()),
+        start: d.start,
+        end: d.end,
+        line: d.line,
+        col: d.col,
+        endLine: d.endLine,
+        endCol: d.endCol,
+        ruleId: String(d.ruleId.view()),
+        severity: d.severity,
+        message: String(d.message.view()),
+        hasFix: d.hasFix,
+        fixStart: d.fixStart,
+        fixEnd: d.fixEnd,
+        fixText: String(d.fixText.view())
+    }
+}
+
+pub func lintSourceText(
+    sourceText: strview,
+    filePath: strview,
+    relPath: strview,
+    cfg: &LintConfig,
+    db: CompilerDb = null,
+    forceTypeAware: bool = false
+): Vector[LintDiagnostic] {
+    var names = db != null ? db.names : Interner()
+    var kindMap = buildSyntaxKindMap()
+    var prepared = prepareRules(cfg, names, &kindMap)
+
+    var tree = parseSource(String(sourceText), names)
+    var li = LineIndex(tree.text())
+    var sups = scanSuppressions(tree, &li)
+
+    var rawDiags = Vector[LintDiagnostic]()
+    runBuiltinCstRules(tree, filePath, &li, &cfg.builtin, &rawDiags)
+
+    var needSem = forceTypeAware || configNeedsSemantics(cfg)
+    var sem = SemanticFileCtx{}
+    if needSem && db != null {
+        sem = buildSemanticCtx(db, filePath, sourceText)
+    }
+
+    // Evaluate each active declarative rule against matching nodes
+    for (const pr, _: prepared) {
+        if !pr.rule.includeGlobs.empty() && !matchesAnyGlob(relPath, &pr.rule.includeGlobs) { continue }
+        if !pr.rule.excludeGlobs.empty() && matchesAnyGlob(relPath, &pr.rule.excludeGlobs) { continue }
+
+        var idx = 0.u32
+        var n = tree.size()
+        while idx < n {
+            evalCustomRuleOnNode(&pr, tree, idx, filePath, &li, &kindMap, &sem, &rawDiags)
+            idx += 1
+        }
+    }
+
+    // Apply inline suppressions & sort by (start, ruleId)
+    var kept = Vector[LintDiagnostic]()
+    for (const d, _: rawDiags) {
+        if !isSuppressed(&sups, d.line, d.ruleId.view()) {
+            kept.push(cloneDiag(&d))
+        }
+    }
+
+    // Insertion sort by byte offset for deterministic output
+    var i = 1.u64
+    while i < kept.size() {
+        var j = i
+        while j > 0 && kept.[<i32>j].start < kept.[<i32>(j - 1)].start {
+            var tmp = cloneDiag(&kept.[<i32>(j - 1)])
+            kept.[<i32>(j - 1)] = cloneDiag(&kept.[<i32>j])
+            kept.[<i32>j] = &&tmp
+            j -= 1
+        }
+        i += 1
+    }
+    return &&kept
+}
+
+pub func runLint(
+    inputs: &const Vector[String],
+    cfg: &LintConfig,
+    applyFix: bool,
+    forceTypeAware: bool,
+    stdlibDir: strview,
+    packagesDir: strview
+): !LintRunSummary {
+    var files = Vector[String]()
+    collectScanFiles(inputs, &files)
+
+    var needSem = forceTypeAware || configNeedsSemantics(cfg)
+    var db: CompilerDb = null
+    if needSem {
+        db = CompilerDb()
+        var absStd = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
+        var absPkg = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
+        if !absStd.empty() { db.setStdlibDir(absStd.view()) }
+        if !absPkg.empty() { db.setPackagesDir(absPkg.view()) }
+    }
+
+    var summary = LintRunSummary{}
+    for (const fPath, _: files) {
+        var absF = pathAbsolute(String(fPath.view())) catch String(fPath.view())
+        var rel = relativeToRoot(absF.view(), cfg.rootDir.view())
+        if matchesAnyGlob(rel, &cfg.exclude) { continue }
+
+        var srcOpt: String? = readAll(absF.str()) catch null
+        if !srcOpt { continue }
+        var src = *srcOpt
+        summary.filesLinted += 1
+
+        var pass = 0.i32
+        var curSrc = &&src
+        var finalDiags = Vector[LintDiagnostic]()
+        while pass < (applyFix ? 3 : 1) {
+            finalDiags = lintSourceText(curSrc.view(), absF.view(), rel, cfg, db, forceTypeAware)
+            if !applyFix { break }
+            var res = applyNonOverlappingEdits(curSrc.view(), &finalDiags)
+            if res.1 == 0 { break }
+            summary.fixesApplied += res.1
+            curSrc = &&res.0
+            writeFileAtomic(absF.view(), curSrc.view())
+            pass += 1
+        }
+
+        for (const d, _: finalDiags) {
+            if d.severity == LintSeverity.Error { summary.errors += 1 }
+            else if d.severity == LintSeverity.Warn { summary.warnings += 1 }
+            else if d.severity == LintSeverity.Info { summary.infos += 1 }
+            summary.diagnostics.push(cloneDiag(&d))
+        }
+    }
+    return &&summary
+}
+
+// ====================================================================== Output rendering
+
+pub func renderLintText(
+    os: &OutputStream,
+    summary: &const LintRunSummary,
+    rootDir: strview,
+    color: bool
+): void {
+    var red = color ? "\033[1;31m".s : "".s
+    var yel = color ? "\033[1;33m".s : "".s
+    var cyn = color ? "\033[1;36m".s : "".s
+    var dim = color ? "\033[2m".s : "".s
+    var grn = color ? "\033[32m".s : "".s
+    var rst = color ? "\033[0m".s : "".s
+
+    for (const d, _: summary.diagnostics) {
+        var dispFile = relativeToRoot(d.file.view(), rootDir)
+        var sevCol = d.severity == LintSeverity.Error ? red : (d.severity == LintSeverity.Warn ? yel : cyn)
+        os << sevCol << severityLabel(d.severity) << rst
+           << "[" << d.ruleId << "]: " << d.message << "\n"
+        os << "  " << dim << "-->" << rst << " " << dispFile << ":" << d.line << ":" << d.col << "\n"
+        if d.hasFix {
+            os << "  " << grn << "fix:" << rst << " `" << d.fixText << "`\n"
+        }
+    }
+
+    if summary.fixesApplied > 0 {
+        os << "Applied " << summary.fixesApplied << " fix(es).\n"
+    }
+    if summary.diagnostics.empty() {
+        os << "Lint clean (" << summary.filesLinted << " file(s) checked).\n"
+    } else {
+        os << "Found " << summary.errors << " error(s), "
+           << summary.warnings << " warning(s), "
+           << summary.infos << " info(s) in " << summary.filesLinted << " file(s).\n"
+    }
+}
+
+pub func renderLintJson(
+    os: &OutputStream,
+    summary: &const LintRunSummary,
+    rootDir: strview
+): void {
+    os << "{\"files\":" << summary.filesLinted
+       << ",\"errors\":" << summary.errors
+       << ",\"warnings\":" << summary.warnings
+       << ",\"infos\":" << summary.infos
+       << ",\"fixesApplied\":" << summary.fixesApplied
+       << ",\"diagnostics\":["
+    var i = 0.u64
+    while i < summary.diagnostics.size() {
+        if i > 0 { os << "," }
+        var d = &summary.diagnostics.[<i32>i]
+        var dispFile = relativeToRoot(d.file.view(), rootDir)
+        os << "{\"file\":"
+        emitJsonStr(os, dispFile)
+        os << ",\"line\":" << d.line
+           << ",\"col\":" << d.col
+           << ",\"endLine\":" << d.endLine
+           << ",\"endCol\":" << d.endCol
+           << ",\"severity\":"
+        emitJsonStr(os, severityLabel(d.severity))
+        os << ",\"rule\":"
+        emitJsonStr(os, d.ruleId.view())
+        os << ",\"message\":"
+        emitJsonStr(os, d.message.view())
+        if d.hasFix {
+            os << ",\"fix\":"
+            emitJsonStr(os, d.fixText.view())
+        }
+        os << "}"
+        i += 1
+    }
+    os << "]}\n"
+}

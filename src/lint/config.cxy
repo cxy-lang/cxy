@@ -1,0 +1,629 @@
+module lint_config
+
+// YAML configuration & declarative rule loader for `cxy lint` (`docs/lint-fmt.md`).
+// Discovers `.cxy.yaml` upward from target/cwd, loads `extends:` presets and
+// external rule packs, and parses both `builtin:` settings and custom `rules:`.
+
+import { Vector } from "stdlib/vector.cxy"
+import { readAll } from "stdlib/os.cxy"
+import { absolute as pathAbsolute } from "stdlib/path.cxy"
+import { Value } from "stdlib/value.cxy"
+import { parse as parseYaml } from "stdlib/yaml.cxy"
+import { joinPath } from "../engine/vfs.cxy"
+import { fileExists, dirExists, getCwdString, matchGlobPattern } from "../package/glob.cxy"
+
+pub enum LintSeverity : u8 {
+    Off = 0,
+    Info = 1,
+    Warn = 2,
+    Error = 3
+}
+
+pub func parseSeverity(s: strview, defVal: LintSeverity = LintSeverity.Warn): LintSeverity {
+    if s == "off".s || s == "none".s || s == "false".s { return LintSeverity.Off }
+    if s == "info".s || s == "hint".s { return LintSeverity.Info }
+    if s == "warn".s || s == "warning".s { return LintSeverity.Warn }
+    if s == "error".s || s == "err".s { return LintSeverity.Error }
+    return defVal
+}
+
+pub func severityLabel(sev: LintSeverity): strview {
+    switch (sev) {
+        case LintSeverity.Off => return "off".s
+        case LintSeverity.Info => return "info".s
+        case LintSeverity.Warn => return "warn".s
+        case LintSeverity.Error => return "error".s
+    }
+    return "warn".s
+}
+
+pub struct LintDiagnostic {
+    file: String = String("")
+    start: u32 = 0
+    end: u32 = 0
+    line: u32 = 1
+    col: u32 = 1
+    endLine: u32 = 1
+    endCol: u32 = 1
+    ruleId: String = String("")
+    severity: LintSeverity = LintSeverity.Warn
+    message: String = String("")
+    hasFix: bool = false
+    fixStart: u32 = 0
+    fixEnd: u32 = 0
+    fixText: String = String("")
+}
+
+pub struct VarPredicate {
+    varName: String = String("")
+    matches: String = String("")
+    notMatches: String = String("")
+    kindName: String = String("")
+    // Semantic predicates (trigger lazy CompilerDb typecheck when present)
+    typeName: String = String("")
+    typeKind: String = String("")
+    hasMember: String = String("")
+    hasIsClass: bool = false
+    isClass: bool = false
+    hasIsStruct: bool = false
+    isStruct: bool = false
+    hasIsOptional: bool = false
+    isOptional: bool = false
+    hasIsPointer: bool = false
+    isPointer: bool = false
+    hasIsConst: bool = false
+    isConst: bool = false
+}
+
+pub func varPredNeedsSemantics(vp: &const VarPredicate): bool {
+    return !vp.typeName.empty() || !vp.typeKind.empty() || !vp.hasMember.empty() ||
+           vp.hasIsClass || vp.hasIsStruct || vp.hasIsOptional ||
+           vp.hasIsPointer || vp.hasIsConst
+}
+
+pub struct LintRule {
+    id: String = String("")
+    severity: LintSeverity = LintSeverity.Warn
+    message: String = String("")
+    includeGlobs = Vector[String]()
+    excludeGlobs = Vector[String]()
+    kindName: String = String("")
+    pattern: String = String("")
+    insideKind: String = String("")
+    notInsideKind: String = String("")
+    hasKind: String = String("")
+    notHasKind: String = String("")
+    // Node-level `where:` predicates
+    visibility: String = String("")   // "" | "pub" | "private"
+    hasDocSet: bool = false
+    hasDoc: bool = false
+    hasAttr: String = String("")
+    missingAttr: String = String("")
+    nameMatches: String = String("")
+    nameNotMatches: String = String("")
+    pathMatches: String = String("")
+    textMatches: String = String("")
+    textNotMatches: String = String("")
+    varPreds = Vector[VarPredicate]()
+    // Auto-fix template (empty = no auto-fix)
+    hasFix: bool = false
+    fix: String = String("")
+}
+
+pub func ruleNeedsSemantics(r: &const LintRule): bool {
+    if r.severity == LintSeverity.Off { return false }
+    for (const vp, _: r.varPreds) {
+        if varPredNeedsSemantics(&vp) { return true }
+    }
+    return false
+}
+
+pub struct NamingConfig {
+    severity: LintSeverity = LintSeverity.Off
+    files: String = String("")
+    types: String = String("")
+    funcs: String = String("")
+    consts: String = String("")
+}
+
+pub struct BuiltinRulesConfig {
+    unusedImport: LintSeverity = LintSeverity.Warn
+    emptyBlock: LintSeverity = LintSeverity.Warn
+    selfComparison: LintSeverity = LintSeverity.Warn
+    redundantElseReturn: LintSeverity = LintSeverity.Off
+    maxFuncLinesSev: LintSeverity = LintSeverity.Off
+    maxFuncLines: i64 = 120
+    maxParamsSev: LintSeverity = LintSeverity.Off
+    maxParams: i64 = 7
+    requirePubDoc: LintSeverity = LintSeverity.Off
+    naming = NamingConfig{}
+    // Semantic built-ins (expressed as declarative rules via pattern + semantic predicates)
+    preferOptionalBorrow: LintSeverity = LintSeverity.Off
+    redundantPtrDeref: LintSeverity = LintSeverity.Off
+}
+
+pub struct LintConfig {
+    rootDir: String = String("")
+    configPath: String = String("")
+    exclude = Vector[String]()
+    builtin = BuiltinRulesConfig{}
+    rules = Vector[LintRule]()
+}
+
+pub func configNeedsSemantics(cfg: &const LintConfig): bool {
+    if cfg.builtin.preferOptionalBorrow != LintSeverity.Off ||
+       cfg.builtin.redundantPtrDeref != LintSeverity.Off {
+        return true
+    }
+    for (const r, _: cfg.rules) {
+        if ruleNeedsSemantics(&r) { return true }
+    }
+    return false
+}
+
+// ====================================================================== Path & glob helpers
+
+func pathParent(p: strview): String {
+    var last = -1.i64
+    var i = 0.u64
+    while i < p.size() {
+        if p.[i] == '/' { last = <i64>i }
+        i += 1
+    }
+    if last <= 0 { return String("/") }
+    return String(p.substr(0, last))
+}
+
+// Walks upward from `startPath` looking for `.cxy.yaml`.
+pub func discoverConfigPath(startPath: strview): String {
+    var base = startPath.empty() ? getCwdString() : (pathAbsolute(String(startPath)) catch String(startPath))
+    var cur = dirExists(base.view()) ? String(base.view()) : pathParent(base.view())
+    var guard = 0.i32
+    while guard < 64 {
+        var cand = joinPath(cur.view(), ".cxy.yaml".s)
+        if fileExists(cand.view()) {
+            return &&cand
+        }
+        var next = pathParent(cur.view())
+        if next.view() == cur.view() { break }
+        cur = &&next
+        guard += 1
+    }
+    return String("")
+}
+
+pub func relativeToRoot(absPath: strview, rootDir: strview): strview {
+    if rootDir.empty() || !absPath.startswith(rootDir) { return absPath }
+    if absPath.size() == rootDir.size() { return "".s }
+    if absPath.[rootDir.size()] == '/' {
+        return absPath.substr(rootDir.size() + 1)
+    }
+    return absPath
+}
+
+pub func matchesAnyGlob(relPath: strview, globs: &const Vector[String]): bool {
+    for (const g, _: globs) {
+        if matchGlobPattern(g.view(), relPath) { return true }
+    }
+    return false
+}
+
+// ====================================================================== Presets
+
+pub func applyPreset(cfg: &LintConfig, preset: strview): void {
+    if preset == "none".s {
+        cfg.builtin.unusedImport = LintSeverity.Off
+        cfg.builtin.emptyBlock = LintSeverity.Off
+        cfg.builtin.selfComparison = LintSeverity.Off
+        cfg.builtin.redundantElseReturn = LintSeverity.Off
+        cfg.builtin.maxFuncLinesSev = LintSeverity.Off
+        cfg.builtin.maxParamsSev = LintSeverity.Off
+        cfg.builtin.requirePubDoc = LintSeverity.Off
+        cfg.builtin.naming.severity = LintSeverity.Off
+        cfg.builtin.preferOptionalBorrow = LintSeverity.Off
+        cfg.builtin.redundantPtrDeref = LintSeverity.Off
+        return
+    }
+    if preset == "minimal".s {
+        cfg.builtin.unusedImport = LintSeverity.Warn
+        cfg.builtin.selfComparison = LintSeverity.Warn
+        cfg.builtin.emptyBlock = LintSeverity.Off
+        cfg.builtin.redundantElseReturn = LintSeverity.Off
+        return
+    }
+    if preset == "recommended".s {
+        cfg.builtin.unusedImport = LintSeverity.Warn
+        cfg.builtin.emptyBlock = LintSeverity.Warn
+        cfg.builtin.selfComparison = LintSeverity.Warn
+        cfg.builtin.redundantElseReturn = LintSeverity.Info
+        return
+    }
+    if preset == "strict".s {
+        cfg.builtin.unusedImport = LintSeverity.Error
+        cfg.builtin.emptyBlock = LintSeverity.Warn
+        cfg.builtin.selfComparison = LintSeverity.Error
+        cfg.builtin.redundantElseReturn = LintSeverity.Warn
+        cfg.builtin.maxFuncLinesSev = LintSeverity.Warn
+        cfg.builtin.maxFuncLines = 120
+        cfg.builtin.maxParamsSev = LintSeverity.Warn
+        cfg.builtin.maxParams = 7
+        cfg.builtin.requirePubDoc = LintSeverity.Warn
+        cfg.builtin.preferOptionalBorrow = LintSeverity.Warn
+        cfg.builtin.redundantPtrDeref = LintSeverity.Warn
+        return
+    }
+}
+
+// Materializes declarative built-in semantic rules when enabled in `builtin:`.
+pub func appendBuiltinSemanticRules(cfg: &LintConfig, out: &Vector[LintRule]): void {
+    if cfg.builtin.preferOptionalBorrow != LintSeverity.Off {
+        var r = LintRule{
+            id: String("prefer-optional-borrow"),
+            severity: cfg.builtin.preferOptionalBorrow,
+            message: String("Use `$X&.$M` instead of `(*$X).$M` to borrow in place"),
+            pattern: String("(*$X).$M"),
+            hasFix: true,
+            fix: String("$X&.$M")
+        }
+        r.varPreds.push(VarPredicate{
+            varName: String("X"),
+            hasMember: String("&.")
+        })
+        out.push(&&r)
+    }
+    if cfg.builtin.redundantPtrDeref != LintSeverity.Off {
+        var r = LintRule{
+            id: String("redundant-ptr-deref"),
+            severity: cfg.builtin.redundantPtrDeref,
+            message: String("Pointer `$X` auto-derefs on member access; write `$X.$M`"),
+            pattern: String("(*$X).$M"),
+            hasFix: true,
+            fix: String("$X.$M")
+        }
+        r.varPreds.push(VarPredicate{
+            varName: String("X"),
+            typeKind: String("Pointer")
+        })
+        out.push(&&r)
+    }
+}
+
+// ====================================================================== YAML parsing helpers
+
+func yStr(obj: &const Value, key: strview, defVal: strview = "".s): String {
+    var opt = obj.get(String(key))
+    if !opt { return String(defVal) }
+    var s = opt&.getString()
+    if s { return String(s&.view()) }
+    var iv = opt&.getInt()
+    if iv { return f"{*iv}" }
+    var b = opt&.getBool()
+    if b { return String(*b ? "true" : "false") }
+    return String(defVal)
+}
+
+func yInt(obj: &const Value, key: strview, defVal: i64): i64 {
+    var opt = obj.get(String(key))
+    if !opt { return defVal }
+    var iv = opt&.getInt()
+    if iv { return *iv }
+    return defVal
+}
+
+func yBoolOpt(obj: &const Value, key: strview): (bool, bool) {
+    var opt = obj.get(String(key))
+    if !opt { return (false, false) }
+    var b = opt&.getBool()
+    if b { return (true, *b) }
+    return (false, false)
+}
+
+func yStrList(obj: &const Value, key: strview): Vector[String] {
+    var out = Vector[String]()
+    var opt = obj.get(String(key))
+    if !opt { return &&out }
+    if opt&.isArray() {
+        var arr = opt&.getArray()
+        if arr != null {
+            for (const item, _: arr) {
+                var s = item.getString()
+                if s { out.push(String(s&.view())) }
+            }
+        }
+    } else {
+        var s = opt&.getString()
+        if s { out.push(String(s&.view())) }
+    }
+    return &&out
+}
+
+func yRegexOrStr(val: &const Value): (String, String) {
+    // Returns (matches, notMatches)
+    var s = val.getString()
+    if s { return (String(s&.view()), String("")) }
+    if val.isObject() {
+        return (yStr(val, "matches".s), yStr(val, "not-matches".s))
+    }
+    return (String(""), String(""))
+}
+
+func parseVarPredicate(varName: strview, val: &const Value): VarPredicate {
+    var vp = VarPredicate{varName: String(varName)}
+    var s = val.getString()
+    if s {
+        vp.matches = String(s&.view())
+        return &&vp
+    }
+    if !val.isObject() { return &&vp }
+
+    vp.matches = yStr(val, "matches".s)
+    if vp.matches.empty() { vp.matches = yStr(val, "regex".s) }
+    vp.notMatches = yStr(val, "not-matches".s)
+    vp.kindName = yStr(val, "kind".s)
+    vp.typeName = yStr(val, "type".s)
+    vp.typeKind = yStr(val, "type-kind".s)
+    vp.hasMember = yStr(val, "has-member".s)
+
+    var ic = yBoolOpt(val, "is-class".s)
+    vp.hasIsClass = ic.0; vp.isClass = ic.1
+    var isS = yBoolOpt(val, "is-struct".s)
+    vp.hasIsStruct = isS.0; vp.isStruct = isS.1
+    var io = yBoolOpt(val, "is-optional".s)
+    vp.hasIsOptional = io.0; vp.isOptional = io.1
+    var ip = yBoolOpt(val, "is-pointer".s)
+    vp.hasIsPointer = ip.0; vp.isPointer = ip.1
+    var ik = yBoolOpt(val, "is-const".s)
+    vp.hasIsConst = ik.0; vp.isConst = ik.1
+    return &&vp
+}
+
+func isMetavarKey(k: strview): bool {
+    if k.empty() { return false }
+    var c0 = k.[0]
+    return c0 >= 'A' && c0 <= 'Z'
+}
+
+func parseRuleObj(obj: &const Value): LintRule? {
+    if !obj.isObject() { return null }
+    var id = yStr(obj, "id".s)
+    if id.empty() { return null }
+
+    var sevStr = yStr(obj, "severity".s, "warn".s)
+    var r = LintRule{
+        id: &&id,
+        severity: parseSeverity(sevStr.view(), LintSeverity.Warn),
+        message: yStr(obj, "message".s),
+        includeGlobs: yStrList(obj, "include".s),
+        excludeGlobs: yStrList(obj, "exclude".s),
+        kindName: yStr(obj, "kind".s),
+        pattern: yStr(obj, "pattern".s),
+        insideKind: yStr(obj, "inside".s),
+        notInsideKind: yStr(obj, "not-inside".s),
+        hasKind: yStr(obj, "has".s),
+        notHasKind: yStr(obj, "not-has".s)
+    }
+
+    var fixOpt = obj.get(String("fix"))
+    if fixOpt {
+        var fs = fixOpt&.getString()
+        if fs {
+            r.hasFix = true
+            r.fix = String(fs&.view())
+        }
+    }
+
+    var whereOpt = obj.get(String("where"))
+    if whereOpt && whereOpt&.isObject() {
+        var wMap = whereOpt&.getObject()
+        if wMap != null {
+            for (const k, v: wMap) {
+                var kv = k.view()
+                if kv == "visibility".s {
+                    r.visibility = yStr(&v, "".s)
+                    var vs = v.getString()
+                    if vs { r.visibility = String(vs&.view()) }
+                } else if kv == "has-doc".s {
+                    var vb = v.getBool()
+                    if vb { r.hasDocSet = true; r.hasDoc = *vb }
+                } else if kv == "has-attr".s {
+                    var vs = v.getString()
+                    if vs { r.hasAttr = String(vs&.view()) }
+                } else if kv == "missing-attr".s {
+                    var vs = v.getString()
+                    if vs { r.missingAttr = String(vs&.view()) }
+                } else if kv == "name".s {
+                    var nm = yRegexOrStr(&v)
+                    r.nameMatches = &&nm.0
+                    r.nameNotMatches = &&nm.1
+                } else if kv == "path".s {
+                    var pm = yRegexOrStr(&v)
+                    r.pathMatches = &&pm.0
+                } else if kv == "text".s {
+                    var tm = yRegexOrStr(&v)
+                    r.textMatches = &&tm.0
+                    r.textNotMatches = &&tm.1
+                } else if isMetavarKey(kv) {
+                    r.varPreds.push(parseVarPredicate(kv, &v))
+                }
+            }
+        }
+    }
+
+    return &&r
+}
+
+func parseSevOrObj(val: &const Value, defVal: LintSeverity): LintSeverity {
+    var s = val.getString()
+    if s { return parseSeverity(s&.view(), defVal) }
+    var b = val.getBool()
+    if b { return *b ? defVal : LintSeverity.Off }
+    if val.isObject() {
+        var sevStr = yStr(val, "severity".s, "warn".s)
+        return parseSeverity(sevStr.view(), defVal)
+    }
+    return defVal
+}
+
+func parseBuiltinSection(cfg: &LintConfig, obj: &const Value): void {
+    if !obj.isObject() { return }
+    var map = obj.getObject()
+    if map == null { return }
+    for (const k, v: map) {
+        var kv = k.view()
+        if kv == "unused-import".s {
+            cfg.builtin.unusedImport = parseSevOrObj(&v, LintSeverity.Warn)
+        } else if kv == "empty-block".s {
+            cfg.builtin.emptyBlock = parseSevOrObj(&v, LintSeverity.Warn)
+        } else if kv == "self-comparison".s {
+            cfg.builtin.selfComparison = parseSevOrObj(&v, LintSeverity.Warn)
+        } else if kv == "redundant-else-return".s {
+            cfg.builtin.redundantElseReturn = parseSevOrObj(&v, LintSeverity.Info)
+        } else if kv == "require-pub-doc".s {
+            cfg.builtin.requirePubDoc = parseSevOrObj(&v, LintSeverity.Warn)
+        } else if kv == "prefer-optional-borrow".s {
+            cfg.builtin.preferOptionalBorrow = parseSevOrObj(&v, LintSeverity.Warn)
+        } else if kv == "redundant-ptr-deref".s {
+            cfg.builtin.redundantPtrDeref = parseSevOrObj(&v, LintSeverity.Warn)
+        } else if kv == "max-func-lines".s {
+            cfg.builtin.maxFuncLinesSev = parseSevOrObj(&v, LintSeverity.Warn)
+            if v.isObject() {
+                cfg.builtin.maxFuncLines = yInt(&v, "max".s, cfg.builtin.maxFuncLines)
+            } else {
+                var iv = v.getInt()
+                if iv {
+                    cfg.builtin.maxFuncLinesSev = LintSeverity.Warn
+                    cfg.builtin.maxFuncLines = *iv
+                }
+            }
+        } else if kv == "max-params".s {
+            cfg.builtin.maxParamsSev = parseSevOrObj(&v, LintSeverity.Warn)
+            if v.isObject() {
+                cfg.builtin.maxParams = yInt(&v, "max".s, cfg.builtin.maxParams)
+            } else {
+                var iv = v.getInt()
+                if iv {
+                    cfg.builtin.maxParamsSev = LintSeverity.Warn
+                    cfg.builtin.maxParams = *iv
+                }
+            }
+        } else if kv == "naming-convention".s {
+            cfg.builtin.naming.severity = parseSevOrObj(&v, LintSeverity.Warn)
+            if v.isObject() {
+                cfg.builtin.naming.files = yStr(&v, "files".s, cfg.builtin.naming.files.view())
+                cfg.builtin.naming.types = yStr(&v, "types".s, cfg.builtin.naming.types.view())
+                cfg.builtin.naming.funcs = yStr(&v, "funcs".s, cfg.builtin.naming.funcs.view())
+                cfg.builtin.naming.consts = yStr(&v, "consts".s, cfg.builtin.naming.consts.view())
+            }
+        }
+    }
+}
+
+// Upserts a rule by `id` (later configs override earlier ones with the same `id`).
+func upsertRule(cfg: &LintConfig, rule: LintRule): void {
+    var i = 0.u64
+    while i < cfg.rules.size() {
+        if cfg.rules.[<i32>i].id.view() == rule.id.view() {
+            cfg.rules.[<i32>i] = &&rule
+            return
+        }
+        i += 1
+    }
+    cfg.rules.push(&&rule)
+}
+
+pub func mergeYamlIntoLintConfig(cfg: &LintConfig, yamlText: strview, baseDir: strview, depth: i32 = 0): !void {
+    if depth > 8 { return }
+    var doc = parseYaml(yamlText)
+    if !doc.isObject() { return }
+
+    // Accept either top-level `lint:` section (`.cxy.yaml`) or standalone rule file (`rules:`/`builtin:`/`extends:`)
+    var lintSecOpt = doc.get(String("lint"))
+    var rootRef = (lintSecOpt && lintSecOpt&.isObject()) ? &(*lintSecOpt) : &doc
+
+    // 1. `extends:` (presets or relative rule files)
+    var exts = yStrList(rootRef, "extends".s)
+    for (const ext, _: exts) {
+        var ev = ext.view()
+        if ev == "recommended".s || ev == "strict".s || ev == "minimal".s || ev == "none".s {
+            applyPreset(cfg, ev)
+        } else {
+            var extPath = ev.startswith("/".s) ? String(ev) : joinPath(baseDir, ev)
+            var extTxt = readAll(extPath.str())
+            var extParent = pathParent(extPath.view())
+            mergeYamlIntoLintConfig(cfg, extTxt.view(), extParent.view(), depth + 1)
+        }
+    }
+
+    // 2. `exclude:` globs
+    var excl = yStrList(rootRef, "exclude".s)
+    for (const ex, _: excl) {
+        cfg.exclude.push(String(ex.view()))
+    }
+
+    // 3. `builtin:` toggles & options
+    var builtOpt = rootRef.get(String("builtin"))
+    if builtOpt && builtOpt&.isObject() {
+        parseBuiltinSection(cfg, &(*builtOpt))
+    }
+
+    // 4. `rules:` custom declarative rules
+    var rulesOpt = rootRef.get(String("rules"))
+    if rulesOpt && rulesOpt&.isArray() {
+        var arr = rulesOpt&.getArray()
+        if arr != null {
+            for (const item, _: arr) {
+                var rOpt = parseRuleObj(&item)
+                if rOpt {
+                    upsertRule(cfg, &&(*rOpt))
+                }
+            }
+        }
+    }
+}
+
+pub func loadLintConfig(
+    configFlag: strview,
+    extraRules: &const Vector[String],
+    presetOverride: strview,
+    startPath: strview
+): !LintConfig {
+    var cfg = LintConfig{}
+    // Default excludes
+    cfg.exclude.push(String(".cxy/**"))
+    cfg.exclude.push(String("tests/**/__snapshots/**"))
+
+    // Start from `recommended` unless a preset or standalone `--rules` without config overrides it
+    if !presetOverride.empty() {
+        applyPreset(&cfg, presetOverride)
+    } else if extraRules.empty() {
+        applyPreset(&cfg, "recommended".s)
+    } else {
+        applyPreset(&cfg, "none".s)
+    }
+
+    var cfgPath = !configFlag.empty() ? String(configFlag) : discoverConfigPath(startPath)
+    if !cfgPath.empty() && fileExists(cfgPath.view()) {
+        var absCfg = pathAbsolute(String(cfgPath.view())) catch String(cfgPath.view())
+        cfg.configPath = String(absCfg.view())
+        cfg.rootDir = pathParent(absCfg.view())
+        var raw = readAll(absCfg.str())
+        mergeYamlIntoLintConfig(&cfg, raw.view(), cfg.rootDir.view(), 0)
+    } else {
+        cfg.rootDir = getCwdString()
+    }
+
+    // Apply explicit `--rules` files on top
+    for (const rf, _: extraRules) {
+        var absRf = pathAbsolute(String(rf.view())) catch String(rf.view())
+        var raw = readAll(absRf.str())
+        var rfParent = pathParent(absRf.view())
+        mergeYamlIntoLintConfig(&cfg, raw.view(), rfParent.view(), 0)
+    }
+
+    // Explicit `--preset` flag always wins
+    if !presetOverride.empty() {
+        applyPreset(&cfg, presetOverride)
+    }
+
+    return &&cfg
+}
