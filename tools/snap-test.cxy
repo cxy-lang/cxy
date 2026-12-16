@@ -1,0 +1,1475 @@
+module snap_test
+
+// Pure-Cxy parallel snapshot & FileCheck test runner (`tools/snap-test.cxy`).
+// Replaces Stage 0's bash `runner.sh`, `trace/run.sh`, and Python test scripts
+// with zero external dependencies (no bash 4, Python, FileCheck, or diff).
+
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+import "errno.h" as cerrno
+import "dirent.h" as dirent
+import "poll.h" as cpoll
+import "sys/wait.h" as syswait
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Command, RootCommand, Flag } from "stdlib/args.cxy"
+import { readAll, getenv, setenv } from "stdlib/os.cxy"
+import { absolute as pathAbsolute } from "stdlib/path.cxy"
+import { Value } from "stdlib/value.cxy"
+import { parse as parseYaml } from "stdlib/yaml.cxy"
+import { joinPath } from "../src/engine/vfs.cxy"
+import { fileExists, dirExists, mkdirp, getCwdString } from "../src/package/glob.cxy"
+
+// ====================================================================== Data model
+
+struct EnvPair {
+    key: String = String("")
+    value: String = String("")
+}
+
+struct SuiteConfig {
+    name: String = String("")
+    command: String = String("")
+    args = Vector[String]()
+    execute: bool = false
+    execArgs = Vector[String]()
+    env = Vector[EnvPair]()
+    snapshotExt: String = String(".out")
+    checkLeaks: bool = true
+    sharedSnapshots: bool = false
+}
+
+struct TestTask {
+    testPath: String = String("")
+    relPath: String = String("")
+    displayName: String = String("")
+    testDir: String = String("")
+    stem: String = String("")
+    suite = SuiteConfig{}
+}
+
+enum TestOutcome: i32 {
+    Passed = 0,
+    Failed = 1,
+    Updated = 2,
+    Skipped = 3
+}
+
+struct TestResult {
+    taskIdx: i32 = 0
+    outcome = TestOutcome.Passed
+    durationMs: u64 = 0
+    detail: String = String("")
+}
+
+struct RunnerConfig {
+    rootDir: String = String("")
+    testsDir: String = String("")
+    cxyBin: String = String("")
+    stdlibDir: String = String("")
+    pluginsDir: String = String("")
+    filter: String = String("")
+    suiteFilter: String = String("")
+    update: bool = false
+    jobs: i32 = 4
+    color: bool = true
+    verbose: bool = false
+}
+
+// ====================================================================== String & path helpers
+
+func osVariantSuffix(): strview {
+    #if (defined MACOS) {
+        return ".darwin".s
+    } else {
+        return ".linux".s
+    }
+}
+
+func pathDirname(p: strview): String {
+    var last = -1.i64
+    var i = 0.u64
+    while i < p.size() {
+        if p.[i] == '/' { last = <i64>i }
+        i += 1
+    }
+    if last < 0 { return String(".") }
+    if last == 0 { return String("/") }
+    return String(p.substr(0, last))
+}
+
+func pathBasename(p: strview): String {
+    var last = -1.i64
+    var i = 0.u64
+    while i < p.size() {
+        if p.[i] == '/' { last = <i64>i }
+        i += 1
+    }
+    if last < 0 { return String(p) }
+    return String(p.substr(<u64>(last + 1)))
+}
+
+func stripCxyExt(name: strview): String {
+    if name.endswith(".cxy".s) {
+        return String(name.substr(0, <i64>(name.size() - 4)))
+    }
+    return String(name)
+}
+
+func containsStr(hay: strview, needle: strview): bool {
+    if needle.empty() { return true }
+    if hay.size() < needle.size() { return false }
+    var i = 0.u64
+    while i + needle.size() <= hay.size() {
+        if hay.substr(i, <i64>needle.size()) == needle {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func replaceAllStr(src: strview, needle: strview, repl: strview): String {
+    if needle.empty() || src.size() < needle.size() {
+        return String(src)
+    }
+    var out = String("")
+    var i = 0.u64
+    while i < src.size() {
+        if i + needle.size() <= src.size() && src.substr(i, <i64>needle.size()) == needle {
+            out << repl
+            i += needle.size()
+        } else {
+            out << src.[i]
+            i += 1
+        }
+    }
+    return &&out
+}
+
+// Pipe-separated substring match (`a|b|c`)
+func matchesPipeFilter(hay: strview, filter: strview): bool {
+    if filter.empty() { return true }
+    var start = 0.u64
+    while start <= filter.size() {
+        var end = start
+        while end < filter.size() && filter.[end] != '|' {
+            end += 1
+        }
+        var part = filter.substr(start, <i64>(end - start)).trim()
+        if !part.empty() && containsStr(hay, part) {
+            return true
+        }
+        if end >= filter.size() { break }
+        start = end + 1
+    }
+    return false
+}
+
+func splitLines(text: strview): Vector[String] {
+    var lines = Vector[String]()
+    if text.empty() { return &&lines }
+    var start = 0.u64
+    while start < text.size() {
+        var end = start
+        while end < text.size() && text.[end] != '\n' {
+            end += 1
+        }
+        var lineEnd = end
+        if lineEnd > start && text.[lineEnd - 1] == '\r' {
+            lineEnd -= 1
+        }
+        lines.push(String(text.substr(start, <i64>(lineEnd - start))))
+        start = end < text.size() ? end + 1 : end
+    }
+    return &&lines
+}
+
+func splitWhitespace(s: strview): Vector[String] {
+    var out = Vector[String]()
+    var i = 0.u64
+    while i < s.size() {
+        while i < s.size() && (s.[i] == ' ' || s.[i] == '\t' || s.[i] == '\r' || s.[i] == '\n') {
+            i += 1
+        }
+        var start = i
+        while i < s.size() && s.[i] != ' ' && s.[i] != '\t' && s.[i] != '\r' && s.[i] != '\n' {
+            i += 1
+        }
+        if i > start {
+            out.push(String(s.substr(start, <i64>(i - start))))
+        }
+    }
+    return &&out
+}
+
+func normalizeOutput(raw: strview, rootDir: strview, testsDir: strview): String {
+    var s1 = !rootDir.empty() ? replaceAllStr(raw, rootDir, "<ROOT>".s) : String(raw)
+    var s2 = (!testsDir.empty() && testsDir != rootDir)
+        ? replaceAllStr(s1.view(), testsDir, "<TESTS>".s)
+        : &&s1
+    // Strip trailing blank newlines then ensure single trailing newline if non-empty
+    var end = s2.size()
+    while end > 0 && (s2.view().[end - 1] == '\n' || s2.view().[end - 1] == '\r') {
+        end -= 1
+    }
+    var trimmed = String(s2.view().substr(0, <i64>end))
+    if !trimmed.empty() {
+        trimmed << "\n"
+    }
+    return &&trimmed
+}
+
+func formatDuration(ms: u64): String {
+    if ms < 1000 { return f"{ms} ms" }
+    if ms < 60000 {
+        var sec = ms / 1000
+        var tenth = (ms % 1000) / 100
+        return f"{sec}.{tenth} s"
+    }
+    var mins = ms / 60000
+    var remSec = (ms % 60000) / 1000
+    return f"{mins}m {remSec}s"
+}
+
+func writeFileString(path: strview, content: strview): bool {
+    var p = String(path)
+    var fd = fcntl.open(p.str() !: ^const char, O_CREAT! | O_WRONLY! | O_TRUNC!, 0o644)
+    if fd < 0 { return false }
+    var ptr = content.data() !: ^const u8
+    var rem = content.size()
+    while rem > 0 {
+        var n = unistd.write(fd, ptr !: ^const void, rem)
+        if (n < 0 && errno! == EINTR!) { continue }
+        if n <= 0 {
+            unistd.close(fd)
+            return false
+        }
+        ptr = ptr + n
+        rem -= <u64>n
+    }
+    unistd.close(fd)
+    return true
+}
+
+// ====================================================================== YAML suite config
+
+func yamlString(obj: &const Value, key: strview, defVal: strview): String {
+    var opt = obj.get(String(key))
+    if !opt { return String(defVal) }
+    var s = opt&.getString()
+    if s { return String(s&.view()) }
+    var iv = opt&.getInt()
+    if iv { return f"{*iv}" }
+    return String(defVal)
+}
+
+func yamlBool(obj: &const Value, key: strview, defVal: bool): bool {
+    var opt = obj.get(String(key))
+    if !opt { return defVal }
+    var b = opt&.getBool()
+    if b { return *b }
+    return defVal
+}
+
+func yamlStringList(obj: &const Value, key: strview): Vector[String] {
+    var out = Vector[String]()
+    var opt = obj.get(String(key))
+    if !opt { return &&out }
+    if opt&.isArray() {
+        var arr = opt&.getArray()
+        if arr != null {
+            for (const item, _: arr) {
+                var s = item.getString()
+                if s {
+                    out.push(String(s&.view()))
+                } else {
+                    var iv = item.getInt()
+                    if iv { out.push(f"{*iv}") }
+                }
+            }
+        }
+    } else {
+        var s = opt&.getString()
+        if s {
+            var toks = splitWhitespace(s&.view())
+            for (const t, _: toks) { out.push(String(t.view())) }
+        }
+    }
+    return &&out
+}
+
+func parseOneSuite(obj: &const Value): SuiteConfig {
+    var sc = SuiteConfig{}
+    sc.name = yamlString(obj, "name".s, "".s)
+    sc.command = yamlString(obj, "command".s, "".s)
+    sc.args = yamlStringList(obj, "args".s)
+    sc.execute = yamlBool(obj, "execute".s, false)
+    sc.execArgs = yamlStringList(obj, "exec_args".s)
+    sc.snapshotExt = yamlString(obj, "snapshot_ext".s, ".out".s)
+    sc.checkLeaks = yamlBool(obj, "check_leaks".s, sc.execute)
+    sc.sharedSnapshots = yamlBool(obj, "shared_snapshots".s, false)
+
+    var envOpt = obj.get(String("env"))
+    if envOpt && envOpt&.isObject() {
+        var envMap = envOpt&.getObject()
+        if envMap != null {
+            for (const k, v: envMap) {
+                var sv = v.getString()
+                if sv {
+                    sc.env.push(EnvPair{key: String(k.view()), value: String(sv&.view())})
+                } else {
+                    var iv = v.getInt()
+                    if iv {
+                        sc.env.push(EnvPair{key: String(k.view()), value: f"{*iv}"})
+                    }
+                }
+            }
+        }
+    }
+    return &&sc
+}
+
+func cloneSuite(src: &const SuiteConfig): SuiteConfig {
+    var dst = SuiteConfig{
+        name: String(src.name.view()),
+        command: String(src.command.view()),
+        execute: src.execute,
+        snapshotExt: String(src.snapshotExt.view()),
+        checkLeaks: src.checkLeaks,
+        sharedSnapshots: src.sharedSnapshots
+    }
+    for (const a, _: src.args) { dst.args.push(String(a.view())) }
+    for (const ea, _: src.execArgs) { dst.execArgs.push(String(ea.view())) }
+    for (const ep, _: src.env) {
+        dst.env.push(EnvPair{key: String(ep.key.view()), value: String(ep.value.view())})
+    }
+    return &&dst
+}
+
+pub func parseSuiteYaml(content: strview): Vector[SuiteConfig] {
+    var out = Vector[SuiteConfig]()
+    var doc = parseYaml(content) catch { return &&out }
+    if !doc.isObject() { return &&out }
+
+    var suitesOpt = doc.get(String("suites"))
+    if suitesOpt && suitesOpt&.isArray() {
+        var arr = suitesOpt&.getArray()
+        if arr != null {
+            for (const item, _: arr) {
+                if item.isObject() {
+                    out.push(parseOneSuite(&item))
+                }
+            }
+        }
+        return &&out
+    }
+    out.push(parseOneSuite(&doc))
+    return &&out
+}
+
+func findNearestSuiteYaml(startDir: strview, stopDir: strview): String? {
+    var cur = String(startDir)
+    while !cur.empty() {
+        var cand = joinPath(cur.view(), "suite.yaml".s)
+        if fileExists(cand.view()) {
+            return &&cand
+        }
+        if cur.view() == stopDir { break }
+        var parent = pathDirname(cur.view())
+        if parent.view() == cur.view() { break }
+        cur = &&parent
+    }
+    return null
+}
+
+// ====================================================================== Per-file directives
+
+struct FileDirectives {
+    skip: bool = false
+    skipReason: String = String("")
+    fileCheck: bool = false
+    addArgs = Vector[String]()
+    removeArgs = Vector[String]()
+    checks = Vector[CheckRule]()
+}
+
+enum CheckKind: i32 {
+    Match = 0,
+    Next = 1,
+    Not = 2
+}
+
+struct CheckRule {
+    kind = CheckKind.Match
+    pattern: String = String("")
+    lineNo: u64 = 0
+}
+
+pub func parseFileDirectives(content: strview): FileDirectives {
+    var d = FileDirectives{}
+    var lines = splitLines(content)
+    for (const line, idx: lines) {
+        var trimmed = line.view().trim()
+        if !trimmed.startswith("//".s) { continue }
+        var body = trimmed.substr(2).trim()
+        if body.startswith("@TEST_SKIP".s) {
+            d.skip = true
+            var rest = body.substr(10).trim()
+            if rest.startswith(":".s) { rest = rest.substr(1).trim() }
+            d.skipReason = String(rest)
+        } else if body.startswith("@TEST:".s) {
+            var rest = body.substr(6).trim()
+            if containsStr(rest, "FileCheck".s) {
+                d.fileCheck = true
+            }
+        } else if body.startswith("@TEST_ARGS:".s) {
+            var toks = splitWhitespace(body.substr(11))
+            for (const tok, _: toks) {
+                var tv = tok.view()
+                if tv.startswith("+".s) && tv.size() > 1 {
+                    d.addArgs.push(String(tv.substr(1)))
+                } else if tv.startswith("~".s) && tv.size() > 1 {
+                    d.removeArgs.push(String(tv.substr(1)))
+                }
+            }
+        } else if body.startswith("CHECK-NEXT:".s) {
+            d.checks.push(CheckRule{
+                kind: CheckKind.Next,
+                pattern: String(body.substr(11).trim()),
+                lineNo: idx + 1
+            })
+        } else if body.startswith("CHECK-NOT:".s) {
+            d.checks.push(CheckRule{
+                kind: CheckKind.Not,
+                pattern: String(body.substr(10).trim()),
+                lineNo: idx + 1
+            })
+        } else if body.startswith("CHECK:".s) {
+            d.checks.push(CheckRule{
+                kind: CheckKind.Match,
+                pattern: String(body.substr(6).trim()),
+                lineNo: idx + 1
+            })
+        }
+    }
+    return &&d
+}
+
+pub func applyTestArgs(
+    baseArgs: &const Vector[String],
+    dir: &const FileDirectives
+): Vector[String] {
+    var out = Vector[String]()
+    for (const a, _: baseArgs) {
+        var removed = false
+        for (const rm, _: dir.removeArgs) {
+            if a.view() == rm.view() { removed = true; break }
+        }
+        if !removed {
+            out.push(String(a.view()))
+        }
+    }
+    for (const add, _: dir.addArgs) {
+        out.push(String(add.view()))
+    }
+    return &&out
+}
+
+// Pure-Cxy FileCheck verifier (`CHECK:`, `CHECK-NEXT:`, `CHECK-NOT:`)
+pub func runFileCheck(output: strview, checks: &const Vector[CheckRule]): String {
+    var outLines = splitLines(output)
+    var cursor = 0.u64
+    var pendingNots = Vector[i32]()
+
+    for (const rule, ri: checks) {
+        if rule.kind == CheckKind.Not {
+            pendingNots.push(<i32>ri)
+            continue
+        }
+        if rule.kind == CheckKind.Next {
+            if cursor >= outLines.size() || !containsStr(outLines.[<i32>cursor].view(), rule.pattern.view()) {
+                return f"CHECK-NEXT failed (line {rule.lineNo}): expected '{rule.pattern}' at output line {cursor + 1}"
+            }
+            cursor += 1
+            continue
+        }
+        // CheckKind.Match: scan forward from cursor
+        var foundAt = -1.i64
+        var i = cursor
+        while i < outLines.size() {
+            if containsStr(outLines.[<i32>i].view(), rule.pattern.view()) {
+                foundAt = <i64>i
+                break
+            }
+            i += 1
+        }
+        if foundAt < 0 {
+            return f"CHECK failed (line {rule.lineNo}): pattern '{rule.pattern}' not found after output line {cursor}"
+        }
+        // Verify any pending CHECK-NOT patterns did not appear in [cursor, foundAt)
+        for (const notIdx, _: pendingNots) {
+            var nr = &checks.[notIdx]
+            var j = cursor
+            while <i64>j < foundAt {
+                if containsStr(outLines.[<i32>j].view(), nr.pattern.view()) {
+                    return f"CHECK-NOT failed (line {nr.lineNo}): forbidden '{nr.pattern}' matched at output line {j + 1}"
+                }
+                j += 1
+            }
+        }
+        pendingNots.clear()
+        cursor = <u64>(foundAt + 1)
+    }
+
+    // Trailing CHECK-NOT rules scan to end of output
+    for (const notIdx, _: pendingNots) {
+        var nr = &checks.[notIdx]
+        var j = cursor
+        while j < outLines.size() {
+            if containsStr(outLines.[<i32>j].view(), nr.pattern.view()) {
+                return f"CHECK-NOT failed (line {nr.lineNo}): forbidden '{nr.pattern}' matched at output line {j + 1}"
+            }
+            j += 1
+        }
+    }
+    return String("")
+}
+
+// ====================================================================== Built-in line diff
+
+pub func buildUnifiedDiff(
+    expectedLabel: strview,
+    actualLabel: strview,
+    expectedText: strview,
+    actualText: strview,
+    color: bool
+): String {
+    var exp = splitLines(expectedText)
+    var act = splitLines(actualText)
+    var m = exp.size()
+    var n = act.size()
+
+    var red = color ? "\033[31m".s : "".s
+    var green = color ? "\033[32m".s : "".s
+    var cyan = color ? "\033[36m".s : "".s
+    var reset = color ? "\033[0m".s : "".s
+
+    var out = String("")
+    out << red << "--- " << expectedLabel << reset << "\n"
+    out << green << "+++ " << actualLabel << reset << "\n"
+
+    // For very large files, show first differing region directly to keep O(m*n) tiny
+    if m * n > 250000 {
+        var first = 0.u64
+        while first < m && first < n && exp.[<i32>first].view() == act.[<i32>first].view() {
+            first += 1
+        }
+        out << cyan << "@@ first difference at line " << (first + 1) << " @@" << reset << "\n"
+        var ctxStart = first >= 2 ? first - 2 : 0.u64
+        var i = ctxStart
+        while i < first {
+            out << " " << exp.[<i32>i] << "\n"
+            i += 1
+        }
+        var shown = 0.u64
+        i = first
+        while i < m && shown < 20 {
+            out << red << "-" << exp.[<i32>i] << reset << "\n"
+            i += 1
+            shown += 1
+        }
+        shown = 0
+        i = first
+        while i < n && shown < 20 {
+            out << green << "+" << act.[<i32>i] << reset << "\n"
+            i += 1
+            shown += 1
+        }
+        return &&out
+    }
+
+    // LCS DP table of size (m+1) * (n+1)
+    var stride = n + 1
+    var dp = Vector[u32]()
+    dp.resize((m + 1) * stride)
+    var total = (m + 1) * stride
+    var k = 0.u64
+    while k < total { dp.push(0); k += 1 }
+
+    var ii = <i64>m - 1
+    while ii >= 0 {
+        var jj = <i64>n - 1
+        while jj >= 0 {
+            var idx = <u64>ii * stride + <u64>jj
+            if exp.[<i32>ii].view() == act.[<i32>jj].view() {
+                dp.[<i32>idx] = dp.[<i32>((<u64>ii + 1) * stride + <u64>jj + 1)] + 1
+            } else {
+                var down = dp.[<i32>((<u64>ii + 1) * stride + <u64>jj)]
+                var right = dp.[<i32>(<u64>ii * stride + <u64>jj + 1)]
+                dp.[<i32>idx] = down >= right ? down : right
+            }
+            jj -= 1
+        }
+        ii -= 1
+    }
+
+    // Reconstruct edit script: 0 = eq, 1 = del, 2 = add
+    var ops = Vector[i32]()
+    var opLines = Vector[String]()
+    var ei = 0.u64
+    var ai = 0.u64
+    while ei < m || ai < n {
+        if ei < m && ai < n && exp.[<i32>ei].view() == act.[<i32>ai].view() {
+            ops.push(0)
+            opLines.push(String(exp.[<i32>ei].view()))
+            ei += 1
+            ai += 1
+        } else if ei < m && (ai >= n || dp.[<i32>((ei + 1) * stride + ai)] >= dp.[<i32>(ei * stride + ai + 1)]) {
+            ops.push(1)
+            opLines.push(String(exp.[<i32>ei].view()))
+            ei += 1
+        } else {
+            ops.push(2)
+            opLines.push(String(act.[<i32>ai].view()))
+            ai += 1
+        }
+    }
+
+    // Emit hunks with 2 lines of context
+    var opCount = ops.size()
+    var pos = 0.u64
+    while pos < opCount {
+        while pos < opCount && ops.[<i32>pos] == 0 { pos += 1 }
+        if pos >= opCount { break }
+        var hStart = pos >= 2 ? pos - 2 : 0.u64
+        var hEnd = pos
+        var eqRun = 0.u64
+        while hEnd < opCount {
+            if ops.[<i32>hEnd] == 0 {
+                eqRun += 1
+                if eqRun > 4 { break }
+            } else {
+                eqRun = 0
+            }
+            hEnd += 1
+        }
+        if eqRun > 2 { hEnd -= (eqRun - 2) }
+        out << cyan << "@@ hunk @@" << reset << "\n"
+        var p = hStart
+        while p < hEnd {
+            var op = ops.[<i32>p]
+            if op == 0 {
+                out << " " << opLines.[<i32>p] << "\n"
+            } else if op == 1 {
+                out << red << "-" << opLines.[<i32>p] << reset << "\n"
+            } else {
+                out << green << "+" << opLines.[<i32>p] << reset << "\n"
+            }
+            p += 1
+        }
+        pos = hEnd
+    }
+    return &&out
+}
+
+// ====================================================================== Subprocess runner
+
+struct ProcResult {
+    exitCode: i32 = -1
+    output: String = String("")
+}
+
+func runProcessCapture(argv: &const Vector[String], extraEnv: &const Vector[EnvPair]): ProcResult {
+    var res = ProcResult{}
+    if argv.empty() { return &&res }
+
+    var pipeFds: [i32, 2] = [-1, -1]
+    if unistd.pipe(pipeFds) != 0 {
+        res.output = String("snap-test: pipe() failed")
+        return &&res
+    }
+
+    var pid = unistd.fork()
+    if pid < 0 {
+        unistd.close(pipeFds.[0])
+        unistd.close(pipeFds.[1])
+        res.output = String("snap-test: fork() failed")
+        return &&res
+    }
+
+    if pid == 0 {
+        unistd.close(pipeFds.[0])
+        unistd.dup2(pipeFds.[1], 1)
+        unistd.dup2(pipeFds.[1], 2)
+        if pipeFds.[1] > 2 { unistd.close(pipeFds.[1]) }
+
+        var devNull = fcntl.open("/dev/null" !: ^const char, O_RDONLY!, 0)
+        if devNull >= 0 {
+            unistd.dup2(devNull, 0)
+            if devNull > 2 { unistd.close(devNull) }
+        }
+
+        for (const ep, _: extraEnv) {
+            setenv(ep.key.str(), ep.value.str(), true) catch discard
+        }
+
+        var raw = Vector[string]()
+        for (const a, _: argv) {
+            raw.push(a.str())
+        }
+        raw.push(null)
+        unistd.execvp(argv.[0].str() !: ^const char, raw.data() !: ^^char)
+        unistd._exit(127)
+    }
+
+    unistd.close(pipeFds.[1])
+    var buf: [char, 4096] = []
+    while true {
+        var n = unistd.read(pipeFds.[0], buf !: ^void, 4096)
+        if (n < 0 && errno! == EINTR!) { continue }
+        if n <= 0 { break }
+        res.output.append(buf !: ^const char, <u64>n)
+    }
+    unistd.close(pipeFds.[0])
+
+    var status = 0.i32
+    while true {
+        var r = syswait.waitpid(pid, ptrof status, 0)
+        if (r < 0 && errno! == EINTR!) { continue }
+        break
+    }
+    if (status & 0x7f) == 0 {
+        res.exitCode = (status >> 8) & 0xff
+    } else {
+        res.exitCode = 128 + (status & 0x7f)
+    }
+    return &&res
+}
+
+func hasRuntimeErrorOutput(out: strview): bool {
+    return containsStr(out, "ERROR: AddressSanitizer".s) ||
+           containsStr(out, "ERROR: LeakSanitizer".s) ||
+           containsStr(out, "=== CXY Memory Leak Summary ===".s) ||
+           containsStr(out, "[LEAK]".s) ||
+           containsStr(out, "panic:".s) ||
+           containsStr(out, "assertion failed:".s)
+}
+
+// ====================================================================== Single test execution
+
+func expandArgVars(arg: strview, cfg: &const RunnerConfig): String {
+    var s1 = replaceAllStr(arg, "$TESTS_DIR".s, cfg.testsDir.view())
+    return replaceAllStr(s1.view(), "$ROOT_DIR".s, cfg.rootDir.view())
+}
+
+func executeOneTask(task: &const TestTask, taskIdx: i32, cfg: &const RunnerConfig): TestResult {
+    var t0 = timestamp()
+    var res = TestResult{taskIdx: taskIdx}
+
+    var testSource = readAll(task.testPath.str()) catch {
+        res.outcome = TestOutcome.Failed
+        res.durationMs = timestamp() - t0
+        res.detail = f"failed to read test file '{task.testPath}'"
+        return &&res
+    }
+
+    var dirs = parseFileDirectives(testSource.view())
+    if dirs.skip {
+        res.outcome = TestOutcome.Skipped
+        res.durationMs = timestamp() - t0
+        res.detail = String(dirs.skipReason.view())
+        return &&res
+    }
+
+    // Build command + args
+    var cmdBin = task.suite.command.empty()
+        ? String(cfg.cxyBin.view())
+        : expandArgVars(task.suite.command.view(), cfg)
+    var cmdBase = pathBasename(cmdBin.view())
+    var isCxy = cmdBase.view() == "cxy".s
+
+    var effectiveArgs = applyTestArgs(&task.suite.args, &dirs)
+    var argv = Vector[String]()
+    argv.push(String(cmdBin.view()))
+    for (const a, _: effectiveArgs) {
+        argv.push(expandArgVars(a.view(), cfg))
+    }
+    if isCxy && !cfg.stdlibDir.empty() {
+        var hasStdlib = false
+        for (const a, _: argv) {
+            if a.view() == "--stdlib".s || a.view().startswith("--stdlib=".s) {
+                hasStdlib = true
+                break
+            }
+        }
+        if !hasStdlib {
+            argv.push(String("--stdlib"))
+            argv.push(String(cfg.stdlibDir.view()))
+        }
+    }
+
+    var env = Vector[EnvPair]()
+    if !cfg.pluginsDir.empty() {
+        env.push(EnvPair{key: String("CXY_PLUGINS_DIR"), value: String(cfg.pluginsDir.view())})
+    }
+    env.push(EnvPair{key: String("CXY_MEM_SOCKET"), value: String("0")})
+    for (const ep, _: task.suite.env) {
+        env.push(EnvPair{
+            key: String(ep.key.view()),
+            value: expandArgVars(ep.value.view(), cfg)
+        })
+    }
+
+    var rawOut = String("")
+    var status = 0.i32
+    var leakedOrPanicked = false
+
+    if task.suite.execute {
+        var myPid = unistd.getpid()
+        var tmpBin = f"/tmp/cxy_snap_{myPid}_{taskIdx}"
+        argv.push(String("-o"))
+        argv.push(String(tmpBin.view()))
+        argv.push(String(task.testPath.view()))
+
+        var comp = runProcessCapture(&argv, &env)
+        status = comp.exitCode
+        rawOut = &&comp.output
+        if status == 0 && fileExists(tmpBin.view()) {
+            var runArgv = Vector[String]()
+            runArgv.push(String(tmpBin.view()))
+            for (const ea, _: task.suite.execArgs) {
+                runArgv.push(expandArgVars(ea.view(), cfg))
+            }
+            var run = runProcessCapture(&runArgv, &env)
+            status = run.exitCode
+            rawOut = &&run.output
+            if task.suite.checkLeaks && hasRuntimeErrorOutput(rawOut.view()) {
+                leakedOrPanicked = true
+            }
+        }
+        unistd.unlink(tmpBin.str() !: ^const char)
+    } else {
+        argv.push(String(task.testPath.view()))
+        var comp = runProcessCapture(&argv, &env)
+        status = comp.exitCode
+        rawOut = &&comp.output
+    }
+
+    var actual = normalizeOutput(rawOut.view(), cfg.rootDir.view(), cfg.testsDir.view())
+    res.durationMs = timestamp() - t0
+
+    // Inline FileCheck mode
+    if dirs.fileCheck {
+        if leakedOrPanicked {
+            res.outcome = TestOutcome.Failed
+            res.detail = f"runtime error/leak detected:\n{actual}"
+            return &&res
+        }
+        var fcErr = runFileCheck(actual.view(), &dirs.checks)
+        if !fcErr.empty() {
+            res.outcome = TestOutcome.Failed
+            res.detail = f"{fcErr}\n--- actual output ---\n{actual}"
+            return &&res
+        }
+        res.outcome = TestOutcome.Passed
+        return &&res
+    }
+
+    // Snapshot path resolution
+    var snapBase = joinPath(task.testDir.view(), "__snapshots".s)
+    var snapDir = (task.suite.name.empty() || task.suite.sharedSnapshots)
+        ? &&snapBase
+        : joinPath(snapBase.view(), task.suite.name.view())
+
+    var snapName = f"{task.stem}{task.suite.snapshotExt}"
+    var expectedPath = joinPath(snapDir.view(), snapName.view())
+
+    if leakedOrPanicked {
+        res.outcome = TestOutcome.Failed
+        res.detail = f"runtime error or memory leak detected (exit {status}):\n{actual}"
+        return &&res
+    }
+
+    if status != 0 {
+        var failName = f"{task.stem}.fail"
+        var failPath = joinPath(snapDir.view(), failName.view())
+        var osFailPath = f"{failPath}{osVariantSuffix()}"
+        if fileExists(osFailPath.view()) {
+            expectedPath = &&osFailPath
+        } else if fileExists(failPath.view()) || cfg.update {
+            expectedPath = &&failPath
+        } else {
+            res.outcome = TestOutcome.Failed
+            res.detail = f"command failed with exit code {status} (no .fail snapshot at '{failPath}'):\n{actual}"
+            return &&res
+        }
+    } else {
+        var osPath = f"{expectedPath}{osVariantSuffix()}"
+        if fileExists(osPath.view()) {
+            expectedPath = &&osPath
+        }
+    }
+
+    if cfg.update {
+        mkdirp(snapDir.view())
+        if !writeFileString(expectedPath.view(), actual.view()) {
+            res.outcome = TestOutcome.Failed
+            res.detail = f"failed to write snapshot '{expectedPath}'"
+            return &&res
+        }
+        res.outcome = TestOutcome.Updated
+        return &&res
+    }
+
+    if !fileExists(expectedPath.view()) {
+        res.outcome = TestOutcome.Failed
+        res.detail = f"missing snapshot '{expectedPath}' (re-run with --update to create it)\n--- actual output ---\n{actual}"
+        return &&res
+    }
+
+    var expRaw = readAll(expectedPath.str()) catch {
+        res.outcome = TestOutcome.Failed
+        res.detail = f"failed to read snapshot '{expectedPath}'"
+        return &&res
+    }
+    var expected = normalizeOutput(expRaw.view(), cfg.rootDir.view(), cfg.testsDir.view())
+    if actual.view() != expected.view() {
+        res.outcome = TestOutcome.Failed
+        res.detail = buildUnifiedDiff(
+            expectedPath.view(), task.testPath.view(),
+            expected.view(), actual.view(), cfg.color
+        )
+        return &&res
+    }
+
+    res.outcome = TestOutcome.Passed
+    return &&res
+}
+
+// ====================================================================== Parallel runner
+
+struct WorkerSlot {
+    active: bool = false
+    pid: i32 = -1
+    readFd: i32 = -1
+    taskIdx: i32 = -1
+    buf: String = String("")
+}
+
+func writeAllFd(fd: i32, data: strview): void {
+    var ptr = data.data() !: ^const u8
+    var rem = data.size()
+    while rem > 0 {
+        var n = unistd.write(fd, ptr !: ^const void, rem)
+        if (n < 0 && errno! == EINTR!) { continue }
+        if n <= 0 { break }
+        ptr = ptr + n
+        rem -= <u64>n
+    }
+}
+
+func serializeResult(r: &const TestResult): String {
+    var out = f"{<i32>r.outcome}\n{r.durationMs}\n"
+    out << r.detail.view()
+    return &&out
+}
+
+func parseU64Simple(s: strview): u64 {
+    var val = 0.u64
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c < '0' || c > '9' { break }
+        val = val * 10 + <u64>(c - '0')
+        i += 1
+    }
+    return val
+}
+
+func deserializeResult(taskIdx: i32, payload: strview): TestResult {
+    var res = TestResult{taskIdx: taskIdx, outcome: TestOutcome.Failed}
+    var nl1 = -1.i64
+    var i = 0.u64
+    while i < payload.size() {
+        if payload.[i] == '\n' { nl1 = <i64>i; break }
+        i += 1
+    }
+    if nl1 < 0 {
+        res.detail = String("worker exited unexpectedly without reporting a result")
+        return &&res
+    }
+    var code = parseU64Simple(payload.substr(0, nl1))
+    if code == 0 { res.outcome = TestOutcome.Passed }
+    else if code == 1 { res.outcome = TestOutcome.Failed }
+    else if code == 2 { res.outcome = TestOutcome.Updated }
+    else { res.outcome = TestOutcome.Skipped }
+
+    var nl2 = -1.i64
+    i = <u64>(nl1 + 1)
+    while i < payload.size() {
+        if payload.[i] == '\n' { nl2 = <i64>i; break }
+        i += 1
+    }
+    if nl2 < 0 {
+        res.durationMs = parseU64Simple(payload.substr(<u64>(nl1 + 1)))
+        return &&res
+    }
+    res.durationMs = parseU64Simple(payload.substr(<u64>(nl1 + 1), nl2 - nl1 - 1))
+    res.detail = String(payload.substr(<u64>(nl2 + 1)))
+    return &&res
+}
+
+func runAllTasks(tasks: &const Vector[TestTask], cfg: &const RunnerConfig): Vector[TestResult] {
+    var results = Vector[TestResult]()
+    for (const _, i: tasks) {
+        results.push(TestResult{taskIdx: <i32>i})
+    }
+    if tasks.empty() { return &&results }
+
+    // Serial fast path when jobs <= 1
+    if cfg.jobs <= 1 {
+        for (const t, i: tasks) {
+            results.[<i32>i] = executeOneTask(&t, <i32>i, cfg)
+        }
+        return &&results
+    }
+
+    var maxSlots = cfg.jobs > 32 ? 32.i32 : cfg.jobs
+    var slots = Vector[WorkerSlot]()
+    var si = 0.i32
+    while si < maxSlots {
+        slots.push(WorkerSlot{})
+        si += 1
+    }
+
+    var nextTask = 0.u64
+    var activeCount = 0.i32
+    var buf: [char, 4096] = []
+
+    while nextTask < tasks.size() || activeCount > 0 {
+        // Fill idle worker slots
+        si = 0
+        while si < maxSlots && nextTask < tasks.size() {
+            if !slots.[si].active {
+                var pfd: [i32, 2] = [-1, -1]
+                if unistd.pipe(pfd) != 0 {
+                    results.[<i32>nextTask] = executeOneTask(&tasks.[<i32>nextTask], <i32>nextTask, cfg)
+                    nextTask += 1
+                    si += 1
+                    continue
+                }
+                var tIdx = <i32>nextTask
+                var pid = unistd.fork()
+                if pid == 0 {
+                    unistd.close(pfd.[0])
+                    var r = executeOneTask(&tasks.[tIdx], tIdx, cfg)
+                    var wire = serializeResult(&r)
+                    writeAllFd(pfd.[1], wire.view())
+                    unistd.close(pfd.[1])
+                    unistd._exit(0)
+                }
+                unistd.close(pfd.[1])
+                if pid < 0 {
+                    unistd.close(pfd.[0])
+                    results.[tIdx] = executeOneTask(&tasks.[tIdx], tIdx, cfg)
+                    nextTask += 1
+                    si += 1
+                    continue
+                }
+                slots.[si].active = true
+                slots.[si].pid = pid
+                slots.[si].readFd = pfd.[0]
+                slots.[si].taskIdx = tIdx
+                slots.[si].buf.clear()
+                activeCount += 1
+                nextTask += 1
+            }
+            si += 1
+        }
+
+        if activeCount == 0 { break }
+
+        // Poll all active pipes to drain output without deadlocking
+        var pollFds: [cpoll.pollfd, 32] = []
+        var slotMap: [i32, 32] = []
+        var nfds = 0.u32
+        si = 0
+        while si < maxSlots {
+            if slots.[si].active {
+                pollFds.[nfds] = cpoll.pollfd{fd: slots.[si].readFd, events: <i16>POLLIN!, revents: 0}
+                slotMap.[nfds] = si
+                nfds += 1
+            }
+            si += 1
+        }
+
+        var rc = cpoll.poll(pollFds, nfds, 100)
+        if rc <= 0 { continue }
+
+        var pi = 0.u32
+        while pi < nfds {
+            if pollFds.[pi].revents != 0 {
+                var sIdx = slotMap.[pi]
+                var n = unistd.read(slots.[sIdx].readFd, buf !: ^void, 4096)
+                if n > 0 {
+                    slots.[sIdx].buf.append(buf !: ^const char, <u64>n)
+                } else if (n == 0 || (n < 0 && errno! != EINTR!)) {
+                    unistd.close(slots.[sIdx].readFd)
+                    var st = 0.i32
+                    while true {
+                        var wr = syswait.waitpid(slots.[sIdx].pid, ptrof st, 0)
+                        if (wr < 0 && errno! == EINTR!) { continue }
+                        break
+                    }
+                    var tIdx = slots.[sIdx].taskIdx
+                    results.[tIdx] = deserializeResult(tIdx, slots.[sIdx].buf.view())
+                    slots.[sIdx].active = false
+                    slots.[sIdx].pid = -1
+                    slots.[sIdx].readFd = -1
+                    slots.[sIdx].buf.clear()
+                    activeCount -= 1
+                }
+            }
+            pi += 1
+        }
+    }
+
+    return &&results
+}
+
+// ====================================================================== Discovery
+
+func collectTestFiles(dir: strview, out: &Vector[String]): void {
+    var dStr = String(dir)
+    var dp = dirent.opendir(dStr.str() !: ^const char)
+    if dp == null { return }
+
+    var subdirs = Vector[String]()
+    var files = Vector[String]()
+    while true {
+        var ent = dirent.readdir(dp)
+        if ent == null { break }
+        var name = strview(ent.d_name !: string)
+        if name == ".".s || name == "..".s || name == "__snapshots".s { continue }
+        var full = joinPath(dir, name)
+        if dirExists(full.view()) {
+            subdirs.push(&&full)
+        } else if name.endswith(".cxy".s) && !name.startswith("_".s) {
+            files.push(&&full)
+        }
+    }
+    dirent.closedir(dp)
+
+    // Simple lexicographical sort for deterministic order
+    sortStrings(&files)
+    sortStrings(&subdirs)
+    for (const f, _: files) { out.push(String(f.view())) }
+    for (const sd, _: subdirs) { collectTestFiles(sd.view(), out) }
+}
+
+func strLess(a: strview, b: strview): bool {
+    var n = a.size() < b.size() ? a.size() : b.size()
+    var i = 0.u64
+    while i < n {
+        if a.[i] != b.[i] { return a.[i] < b.[i] }
+        i += 1
+    }
+    return a.size() < b.size()
+}
+
+func sortStrings(v: &Vector[String]): void {
+    var i = 1.u64
+    while i < v.size() {
+        var j = i
+        while j > 0 && strLess(v.[<i32>j].view(), v.[<i32>(j - 1)].view()) {
+            var tmp = String(v.[<i32>(j - 1)].view())
+            v.[<i32>(j - 1)].clear()
+            v.[<i32>(j - 1)] << v.[<i32>j].view()
+            v.[<i32>j].clear()
+            v.[<i32>j] << tmp.view()
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+func discoverTasks(cfg: &const RunnerConfig): Vector[TestTask] {
+    var files = Vector[String]()
+    collectTestFiles(cfg.testsDir.view(), &files)
+
+    var tasks = Vector[TestTask]()
+    for (const f, _: files) {
+        var rel = f.view().startswith(cfg.testsDir.view()) && f.size() > cfg.testsDir.size() + 1
+            ? f.view().substr(cfg.testsDir.size() + 1)
+            : f.view()
+        if !matchesPipeFilter(rel, cfg.filter.view()) { continue }
+
+        var tDir = pathDirname(f.view())
+        var base = pathBasename(f.view())
+        var stem = stripCxyExt(base.view())
+
+        var suites = Vector[SuiteConfig]()
+        var cfgFileOpt = findNearestSuiteYaml(tDir.view(), cfg.testsDir.view())
+        if cfgFileOpt {
+            var yamlText = readAll((*cfgFileOpt).str()) catch String("")
+            suites = parseSuiteYaml(yamlText.view())
+        }
+        if suites.empty() {
+            var defSuite = SuiteConfig{}
+            defSuite.args.push(String("dev"))
+            defSuite.args.push(String("--dump-ast=CXY"))
+            defSuite.args.push(String("--no-color"))
+            defSuite.args.push(String("--no-progress"))
+            defSuite.args.push(String("--clean-ast"))
+            defSuite.snapshotExt = String(".cxy")
+            suites.push(&&defSuite)
+        }
+
+        for (const sc, _: suites) {
+            if !cfg.suiteFilter.empty() && !matchesPipeFilter(sc.name.view(), cfg.suiteFilter.view()) {
+                continue
+            }
+            var disp = sc.name.empty()
+                ? String(rel)
+                : f"{rel} [{sc.name}]"
+            tasks.push(TestTask{
+                testPath: String(f.view()),
+                relPath: String(rel),
+                displayName: &&disp,
+                testDir: String(tDir.view()),
+                stem: String(stem.view()),
+                suite: cloneSuite(&sc)
+            })
+        }
+    }
+    return &&tasks
+}
+
+// ====================================================================== CLI entrypoint
+
+func runRunner(cfg: &const RunnerConfig): i32 {
+    if !dirExists(cfg.testsDir.view()) {
+        stderr << "error: test directory does not exist: '" << cfg.testsDir << "'\n"
+        return 1
+    }
+
+    var tasks = discoverTasks(cfg)
+    if tasks.empty() {
+        stderr << "No matching snapshot tests found in '" << cfg.testsDir << "'\n"
+        return 0
+    }
+
+    var green = cfg.color ? "\033[1;32m".s : "".s
+    var red = cfg.color ? "\033[1;31m".s : "".s
+    var yellow = cfg.color ? "\033[1;33m".s : "".s
+    var dim = cfg.color ? "\033[90m".s : "".s
+    var reset = cfg.color ? "\033[0m".s : "".s
+
+    var totalStart = timestamp()
+    println("Running ", tasks.size(), " snapshot test(s) (jobs=", cfg.jobs, ")...")
+    var results = runAllTasks(&tasks, cfg)
+    var totalMs = timestamp() - totalStart
+
+    var passed = 0.u64
+    var failed = 0.u64
+    var updated = 0.u64
+    var skipped = 0.u64
+
+    for (const r, i: results) {
+        var t = &tasks.[<i32>i]
+        var dur = formatDuration(r.durationMs)
+        switch (r.outcome) {
+            case TestOutcome.Passed => {
+                passed += 1
+                if cfg.verbose {
+                    stdout << "  " << green << "✔" << reset << " " << t.displayName
+                           << " " << dim << "(" << dur << ")" << reset << "\n"
+                }
+            }
+            case TestOutcome.Updated => {
+                updated += 1
+                stdout << "  " << yellow << "↻" << reset << " " << t.displayName
+                       << " " << yellow << "UPDATED" << reset << " " << dim << "(" << dur << ")" << reset << "\n"
+            }
+            case TestOutcome.Skipped => {
+                skipped += 1
+                stdout << "  " << yellow << "−" << reset << " " << t.displayName
+                       << " " << yellow << "SKIPPED" << reset
+                if !r.detail.empty() {
+                    stdout << " (" << r.detail << ")"
+                }
+                stdout << "\n"
+            }
+            case TestOutcome.Failed => {
+                failed += 1
+                stdout << "  " << red << "✘ " << t.displayName << " FAILED" << reset
+                       << " " << dim << "(" << dur << ")" << reset << "\n"
+                if !r.detail.empty() {
+                    stdout << r.detail
+                    if !r.detail.view().endswith("\n".s) { stdout << "\n" }
+                }
+            }
+        }
+    }
+
+    var totalDur = formatDuration(totalMs)
+    stdout << "----------------------------------------------------------\n"
+    stdout << "Snapshot Summary: "
+           << green << passed << " passed" << reset
+    if updated > 0 { stdout << ", " << yellow << updated << " updated" << reset }
+    if skipped > 0 { stdout << ", " << yellow << skipped << " skipped" << reset }
+    stdout << ", " << (failed > 0 ? red : green) << failed << " failed" << reset
+           << " (" << totalDur << ")\n"
+    stdout << "----------------------------------------------------------\n"
+
+    return failed == 0 ? 0 : 1
+}
+
+#if (!defined __CXY_TEST__) {
+func main(args: [string]): i32 {
+    var root = RootCommand("snap-test", "Pure-Cxy parallel snapshot & FileCheck test runner")
+    var fDir = Flag("test-dir", 'd', "Directory containing snapshot tests", "tests".s)
+    root.addFlag(&&fDir) catch discard
+    var fFilter = Flag("filter", 'f', "Pipe-separated substring filter on test paths", "".s)
+    root.addFlag(&&fFilter) catch discard
+    var fSuite = Flag("suite", 's', "Pipe-separated filter on suite names", "".s)
+    root.addFlag(&&fSuite) catch discard
+    var fUpdate = Flag("update", 'u', "Update snapshot files with current output", false)
+    root.addFlag(&&fUpdate) catch discard
+    var fJobs = Flag("jobs", 'j', "Number of parallel workers", 4.i64)
+    root.addFlag(&&fJobs) catch discard
+    var fCxy = Flag("cxy", "Path to cxy compiler binary", ".cxy/build/cxy".s)
+    root.addFlag(&&fCxy) catch discard
+    var fStdlib = Flag("stdlib", "Optional stdlib directory passed as --stdlib", "".s)
+    root.addFlag(&&fStdlib) catch discard
+    var fPlugins = Flag("plugins-dir", "Optional compiler plugins directory", "".s)
+    root.addFlag(&&fPlugins) catch discard
+    var fNoColor = Flag("no-color", "Disable ANSI color output", false)
+    root.addFlag(&&fNoColor) catch discard
+    var fVerbose = Flag("verbose", 'v', "Print every passing test", false)
+    root.addFlag(&&fVerbose) catch discard
+
+    var restStrings = Vector[string]()
+    var idx = 1.u64
+    while (idx < len!(args)) {
+        restStrings.push(args.[idx])
+        idx += 1
+    }
+    var rest = slice!(restStrings.data(), restStrings.size())
+    var parsed = root.parse(rest) catch {
+        stderr << "snap-test: " << ex!.what() << "\n"
+        return 2
+    }
+    if !parsed.1 {
+        if parsed.0.flagValues.getBool("help".s) {
+            parsed.0.help(&stdout)
+        }
+        return 0
+    }
+
+    var cmd = parsed.0
+    var cwd = getCwdString()
+    var rawTestDir = String(cmd.flagValues.getString("test-dir".s))
+    var absTestDir = pathAbsolute(rawTestDir) catch String(rawTestDir.view())
+    var rawCxy = String(cmd.flagValues.getString("cxy".s))
+    var absCxy = pathAbsolute(rawCxy) catch String(rawCxy.view())
+
+    var pluginsDir = String(cmd.flagValues.getString("plugins-dir".s))
+    if pluginsDir.empty() {
+        var cxyDir = pathDirname(absCxy.view())
+        var autoPlugins = joinPath(cxyDir.view(), "plugins".s)
+        if dirExists(autoPlugins.view()) {
+            pluginsDir = &&autoPlugins
+        }
+    }
+
+    var stdlibDir = String(cmd.flagValues.getString("stdlib".s))
+    if stdlibDir.empty() {
+        var envStd = getenv("CXY_STDLIB_DIR", "") catch "".s
+        if !envStd.empty() { stdlibDir = String(envStd) }
+    }
+
+    var jobs = <i32>cmd.flagValues.getInt("jobs".s)
+    if jobs < 1 { jobs = 1 }
+    var useColor = !cmd.flagValues.getBool("no-color".s) && unistd.isatty(1) != 0
+
+    var cfg = RunnerConfig{
+        rootDir: &&cwd,
+        testsDir: &&absTestDir,
+        cxyBin: &&absCxy,
+        stdlibDir: &&stdlibDir,
+        pluginsDir: &&pluginsDir,
+        filter: String(cmd.flagValues.getString("filter".s)),
+        suiteFilter: String(cmd.flagValues.getString("suite".s)),
+        update: cmd.flagValues.getBool("update".s),
+        jobs: jobs,
+        color: useColor,
+        verbose: cmd.flagValues.getBool("verbose".s)
+    }
+    return runRunner(&cfg)
+}
+}
+
+// ====================================================================== Unit tests
+
+test "parseSuiteYaml supports single-suite and multi-suite YAML" {
+    var multi = """
+suites:
+  - name: run
+    args: [build, --without-builtins, --no-color]
+    execute: true
+    snapshot_ext: .out
+  - name: memtrace
+    args: [build, --without-builtins, --memory-trace]
+    execute: true
+    check_leaks: true
+"""
+    var suites = parseSuiteYaml(strview(multi))
+    ok!(suites.size() == 2)
+    ok!(suites.[0].name.view() == "run".s && suites.[0].execute && suites.[0].args.size() == 3)
+    ok!(suites.[1].name.view() == "memtrace".s && suites.[1].checkLeaks)
+
+    var single = """
+args: [dev, --last-stage=Codegen, -o, /dev/null]
+snapshot_ext: .out
+"""
+    var s2 = parseSuiteYaml(strview(single))
+    ok!(s2.size() == 1 && s2.[0].name.empty() && !s2.[0].execute)
+}
+
+test "parseFileDirectives and applyTestArgs handle +arg, ~arg, and FileCheck" {
+    var src = """
+// @TEST_ARGS: ~--without-builtins +--debug
+// @TEST: FileCheck
+// CHECK: hello
+// CHECK-NEXT: world
+// CHECK-NOT: boom
+// CHECK: done
+"""
+    var dirs = parseFileDirectives(strview(src))
+    ok!(dirs.fileCheck)
+    ok!(dirs.checks.size() == 4)
+
+    var base = Vector[String]()
+    base.push(String("build"))
+    base.push(String("--without-builtins"))
+    base.push(String("--no-color"))
+    var merged = applyTestArgs(&base, &dirs)
+    ok!(merged.size() == 3)
+    ok!(merged.[0].view() == "build".s)
+    ok!(merged.[1].view() == "--no-color".s)
+    ok!(merged.[2].view() == "--debug".s)
+
+    var goodOut = "preamble\nhello\nworld\nmiddle\ndone\n".s
+    ok!(runFileCheck(goodOut, &dirs.checks).empty())
+
+    var badOut = "hello\nworld\nboom\ndone\n".s
+    ok!(!runFileCheck(badOut, &dirs.checks).empty())
+}
+
+test "buildUnifiedDiff produces clean unified hunks" {
+    var diff = buildUnifiedDiff("exp".s, "act".s, "a\nb\nc\n".s, "a\nB\nc\n".s, false)
+    ok!(containsStr(diff.view(), "-b\n".s))
+    ok!(containsStr(diff.view(), "+B\n".s))
+}

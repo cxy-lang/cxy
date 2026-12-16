@@ -53,13 +53,18 @@ for spec in \
     src/utils/wait-lock.cxy \
     src/utils/mem-client.cxy \
     src/utils/mem-snapshot.cxy \
-    src/utils/mem-report.cxy
+    src/utils/mem-report.cxy \
+    tools/snap-test.cxy
 do
     echo "--- $spec ---"
     "$STAGE1" test "$spec"
 done
 
-echo "=== 6. Differential test suite (when Stage 0 is available) ==="
+echo "=== 6. Snapshot test suite (tests/) ==="
+"$STAGE1" build -O 0 tools/snap-test.cxy -o .cxy/build/snap-test
+.cxy/build/snap-test --cxy "$STAGE1" --stdlib "$CXY_STDLIB_DIR" -j 4
+
+echo "=== 7. Differential test suite (when Stage 0 is available) ==="
 if command -v cxy >/dev/null 2>&1; then
     cxy package build diff-test
     .cxy/build/diff-test
