@@ -1894,7 +1894,8 @@ pub class BodyChecker[E] {
                 var isRange = false
                 if ce.kind() == SyntaxKind.BinaryExpr {
                     var bx = *ce.to[BinaryExpr]()
-                    if bx.op() && (*bx.op()).kind() == SyntaxKind.DotDot && bx.lhs() && bx.rhs() {
+                    if bx.op() && ((*bx.op()).kind() == SyntaxKind.DotDot || (*bx.op()).kind() == SyntaxKind.DotDotEqual) &&
+                       bx.lhs() && bx.rhs() {
                         isRange = true
                         var lTy = checkExpr(*bx.lhs(), condTy)
                         var rTy = checkExpr(*bx.rhs(), condTy)
@@ -4667,21 +4668,136 @@ pub class BodyChecker[E] {
             return _types.tBool
         }
 
-        // `??` optional coalesce: unwrap LHS T?, unify with RHS
+        // `??` optional coalesce: unwrap LHS T?, unify with RHS (or diverge on `return`/`break`/`continue`/`raise`)
         if op == SyntaxKind.Coalesce {
             var lhsTy = _types.stripRef(unwrapResultIfThrowing(checkExpr(*b.lhs(), NO_TYPE)))
             if lhsTy == _types.tAuto {
-                if b.rhs() { checkExpr(*b.rhs(), NO_TYPE) }
+                if b.rhsStmt() { checkStmt(*b.rhsStmt()) }
+                else if b.rhs() { checkExpr(*b.rhs(), NO_TYPE) }
                 return _types.tAuto
             }
             var ld = _types.get(lhsTy)
             var unwrapped = ld.kind == TypeKind.Optional ? ld.inner : lhsTy
+            if b.rhsStmt() {
+                checkStmt(*b.rhsStmt())
+                return unwrapped
+            }
             var rhsTy = b.rhs() ? unwrapResultIfThrowing(checkExpr(*b.rhs(), unwrapped)) : unwrapped
-            if unwrapped != _types.tError && rhsTy != _types.tError && !isAssignable(unwrapped, rhsTy) {
+            if unwrapped != _types.tError && rhsTy != _types.tError &&
+               !isAssignable(unwrapped, rhsTy) && !isStrviewFromString(unwrapped, rhsTy) {
                 if isAssignable(rhsTy, unwrapped) { return rhsTy }
                 reportTypeMismatch(b.span(), unwrapped, rhsTy, "'??' branch type mismatch")
             }
             return unwrapped
+        }
+
+        // `x in rhs` / `x !in rhs`: tuple/range membership or container `` `in` `` operator overload
+        if op == SyntaxKind.KwIn {
+            var inLhsTy = unwrapResultIfThrowing(checkExpr(*b.lhs(), NO_TYPE))
+            var inLVal = _types.stripRef(resolveNarrowed(inLhsTy))
+            if !b.rhs() { return _types.tBool }
+            var rhsNode = *b.rhs()
+            var isRangeNode = false
+            if rhsNode.kind() == SyntaxKind.BinaryExpr {
+                var rbx = *rhsNode.to[BinaryExpr]()
+                if rbx.op() && ((*rbx.op()).kind() == SyntaxKind.DotDot || (*rbx.op()).kind() == SyntaxKind.DotDotEqual) {
+                    isRangeNode = true
+                }
+            }
+            var isParenSpecial = false
+            if rhsNode.kind() == SyntaxKind.ParenExpr && (*rhsNode.to[ParenExpr]()).expr() {
+                var pInn = *(*rhsNode.to[ParenExpr]()).expr()
+                if pInn.kind() == SyntaxKind.ImplicitMemberExpr {
+                    isParenSpecial = true
+                } else if pInn.kind() == SyntaxKind.BinaryExpr {
+                    var pbx = *pInn.to[BinaryExpr]()
+                    if pbx.op() && ((*pbx.op()).kind() == SyntaxKind.DotDot || (*pbx.op()).kind() == SyntaxKind.DotDotEqual) {
+                        isParenSpecial = true
+                    }
+                }
+            }
+            if rhsNode.kind() == SyntaxKind.TupleExpr {
+                var te = *rhsNode.to[TupleExpr]()
+                for (const el, _: te.elems()) {
+                    var isElRange = false
+                    if el.kind() == SyntaxKind.BinaryExpr {
+                        var ebx = *el.to[BinaryExpr]()
+                        if ebx.op() && ((*ebx.op()).kind() == SyntaxKind.DotDot || (*ebx.op()).kind() == SyntaxKind.DotDotEqual) {
+                            isElRange = true
+                            if ebx.lhs() { checkExpr(*ebx.lhs(), inLVal) }
+                            if ebx.rhs() { checkExpr(*ebx.rhs(), inLVal) }
+                        }
+                    }
+                    if !isElRange {
+                        var elTy = unwrapResultIfThrowing(checkExpr(el, inLVal))
+                        var elVal = _types.stripRef(resolveNarrowed(elTy))
+                        if inLVal != _types.tError && elVal != _types.tError &&
+                           inLVal != _types.tAuto && elVal != _types.tAuto &&
+                           !isAssignable(inLVal, elVal) && !isAssignable(elVal, inLVal) &&
+                           !isStrviewFromString(inLVal, elVal) && !isStrviewFromString(elVal, inLVal) &&
+                           !(isStringLike(inLVal) && isStringLike(elVal)) &&
+                           promoteBinaryType(inLVal, elVal) == NO_TYPE {
+                            reportTypeMismatch(el.span(), inLVal, elVal, "incompatible element type in 'in' membership check")
+                        }
+                    }
+                }
+                return _types.tBool
+            }
+            if isRangeNode {
+                var rbx = *rhsNode.to[BinaryExpr]()
+                if rbx.lhs() { checkExpr(*rbx.lhs(), inLVal) }
+                if rbx.rhs() { checkExpr(*rbx.rhs(), inLVal) }
+                return _types.tBool
+            }
+            if isParenSpecial {
+                var pInn = *(*rhsNode.to[ParenExpr]()).expr()
+                if pInn.kind() == SyntaxKind.BinaryExpr {
+                    var pbx = *pInn.to[BinaryExpr]()
+                    if pbx.lhs() { checkExpr(*pbx.lhs(), inLVal) }
+                    if pbx.rhs() { checkExpr(*pbx.rhs(), inLVal) }
+                } else {
+                    checkExpr(pInn, inLVal)
+                }
+                return _types.tBool
+            }
+            // Container `in` operator overload: `x in container` -> `container.`in`(x)`
+            var rhsTy = unwrapResultIfThrowing(checkExpr(rhsNode, NO_TYPE))
+            var rVal = _types.stripRef(resolveNarrowed(rhsTy))
+            if rVal == _types.tError || rVal == _types.tAuto || inLVal == _types.tError || inLVal == _types.tAuto {
+                return _types.tBool
+            }
+            var rd = _types.get(rVal)
+            if rd.kind == TypeKind.Nominal {
+                var inOpNm = _names.intern("in".s)
+                var cands = findAllMembersInHierarchy(rd.defId, inOpNm)
+                if cands.empty() {
+                    cands = findAllMembersInHierarchy(rd.defId, _names.intern("op__in".s))
+                }
+                if !cands.empty() {
+                    var rArgs = Vector[TypeId]()
+                    rArgs.push(inLVal)
+                    var matched = matchOverload(&cands, &rd.elems, &rArgs)
+                    if matched {
+                        _out.setResolution(b.rawIndex(), (*matched).0)
+                        var mFs = (*matched).1
+                        if !mFs.genericParams.empty() {
+                            var inferred = Vector[TypeId]()
+                            var g = 0.u64
+                            while g < mFs.genericParams.size() { inferred.push(NO_TYPE); g += 1 }
+                            if !(*matched).2.empty() {
+                                unifyTypeVar((*matched).0, (*matched).2.[0], inLVal, &inferred)
+                            }
+                            _out.setCallTypeArgs(b.rawIndex(), cloneTypeIds(&inferred))
+                        }
+                        return _types.tBool
+                    }
+                }
+            }
+            if _speculativeDepth == 0 {
+                var rFmt = _types.format(rVal, _names, _defs)
+                _out.diags.error(b.span(), f"type '{rFmt}' does not support the 'in' operator")
+            }
+            return _types.tError
         }
 
         var lhsTy = unwrapResultIfThrowing(checkExpr(*b.lhs(), expected))
@@ -4767,8 +4883,8 @@ pub class BodyChecker[E] {
             return _types.tBool
         }
 
-        // Range `a..b`
-        if op == SyntaxKind.DotDot {
+        // Range `a..b` / `a..=b`
+        if op == SyntaxKind.DotDot || op == SyntaxKind.DotDotEqual {
             var p = promoteBinaryType(lVal, rVal)
             if p != NO_TYPE { return concretizeLiteral(p) }
             return concretizeLiteral(lhsTy)
@@ -5515,6 +5631,11 @@ pub class BodyChecker[E] {
                     reportTypeMismatch(h.span(), okTy, hTy, "catch handler type mismatch")
                 }
             }
+            _inCatchHandler = savedInCatchH
+        } else if c.handlerStmt() {
+            var savedInCatchH = _inCatchHandler
+            _inCatchHandler = true
+            checkStmt(*c.handlerStmt())
             _inCatchHandler = savedInCatchH
         }
         popLocals()
