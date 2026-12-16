@@ -14,7 +14,7 @@ import { Hasher64 } from "@cxy-core/src/base/hash.cxy"
 import { SyntaxKind, demangleOpName, compoundAssignOpNames } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
-    SyntaxNode, SyntaxToken, SourceFile, Item, Member, Stmt, Expr, TypeNode,
+    SyntaxNode, SyntaxToken, SourceFile, Item, Member, MemberList, Stmt, Expr, TypeNode,
     FuncDecl, StructDecl, ClassDecl, InterfaceDecl, ExceptionDecl, FieldDecl, TestDecl, BlockStmt, ExprStmt,
     IfStmt, ForStmt, WhileStmt, SwitchStmt, MatchStmt, CaseClause, DeferStmt,
     AsmStmt, AsmOperand, ReturnStmt, RaiseStmt, YieldStmt, VarDecl, Literal, SuffixExpr, TypedExpr,
@@ -419,6 +419,9 @@ pub class BodyChecker[E] {
         if node.kind() == SyntaxKind.ExceptionDecl {
             return checkExceptionWhat(fnDefId, *node.to[ExceptionDecl]())
         }
+        if node.kind() == SyntaxKind.StructDecl || node.kind() == SyntaxKind.ClassDecl {
+            return checkTypeComptimeBlocksInstantiated(fnDefId, node, ownerTypeArgs)
+        }
         var fnOpt = node.to[FuncDecl]()
         if !fnOpt {
             _out.computeHash()
@@ -583,6 +586,54 @@ pub class BodyChecker[E] {
         return _out
     }
 
+    - func checkMemberComptimeBlocks(mems: MemberList): void {
+        for (const m, _: mems.members()) {
+            var mNode = m.syntax()
+            if mNode.kind() != SyntaxKind.ComptimeBlockMember { continue }
+            var ch = _tree.firstChild(mNode.rawIndex())
+            while ch != NO_ELEMENT {
+                if _tree.kind(ch) == SyntaxKind.BlockStmt {
+                    var blkOpt = BlockStmt.cast(_tree, ch)
+                    if blkOpt { checkBlock(*blkOpt) }
+                }
+                ch = _tree.nextSibling(ch)
+            }
+        }
+    }
+
+    - func checkTypeComptimeBlocksInstantiated(
+        typeDefId: DefId,
+        node: SyntaxNode,
+        ownerTypeArgs: &const Vector[TypeId]
+    ): BodyResult {
+        var tdOpt = _sigs.getTypeDef(typeDefId)
+        if !tdOpt {
+            _out.computeHash()
+            return _out
+        }
+        var td = *tdOpt
+        var concreteSelf = !ownerTypeArgs.empty()
+            ? _types.nominal(typeDefId, cloneTypeIds(ownerTypeArgs))
+            : td.selfType
+        _enclosingType = concreteSelf
+        _typeRes.pushInstantiatedFrame(typeDefId, concreteSelf, &td.genericParams, ownerTypeArgs)
+        _comptime.addInstantiatedGenericFrame(typeDefId, concreteSelf, &td.genericParams, ownerTypeArgs)
+        pushLocals()
+        _cenv.pushFrame()
+        var mems = node.kind() == SyntaxKind.StructDecl
+            ? (*node.to[StructDecl]()).members()
+            : (node.kind() == SyntaxKind.ClassDecl ? (*node.to[ClassDecl]()).members() : null)
+        if mems {
+            checkMemberComptimeBlocks(*mems)
+        }
+        _cenv.popFrame()
+        popLocals()
+        _typeRes.popFrame()
+        _comptime.popGenericFrame()
+        _out.computeHash()
+        return _out
+    }
+
     func checkTypeFields(typeDefId: DefId): BodyResult {
         var spOpt = _spans.getDef(typeDefId)
         if !spOpt {
@@ -591,7 +642,7 @@ pub class BodyChecker[E] {
         }
         var tdOpt = _sigs.getTypeDef(typeDefId)
         var pushed = false
-        if tdOpt && !(*tdOpt).genericParams.empty() {
+        if tdOpt {
             _enclosingType = (*tdOpt).selfType
             _typeRes.pushFrame(typeDefId, (*tdOpt).selfType, &(*tdOpt).genericParams)
             _comptime.addGenericFrame(typeDefId, (*tdOpt).selfType, &(*tdOpt).genericParams)
@@ -637,6 +688,13 @@ pub class BodyChecker[E] {
                         checkExpr(*fd.init(), expected)
                     }
                 }
+            }
+            if tdOpt && (*tdOpt).hasComptimeBlock && (*tdOpt).genericParams.empty() {
+                pushLocals()
+                _cenv.pushFrame()
+                checkMemberComptimeBlocks(*mems)
+                _cenv.popFrame()
+                popLocals()
             }
         }
         if pushed {
@@ -2946,6 +3004,33 @@ pub class BodyChecker[E] {
         return _types.tAuto
     }
 
+    - func findRuntimeLocalInExpr(idx: u32): (Name, TextRange)? {
+        if idx == NO_ELEMENT { return null }
+        var k = _tree.kind(idx)
+        if k == SyntaxKind.TypeinfoExpr || k == SyntaxKind.PathType { return null }
+        if k == SyntaxKind.PathExpr {
+            var peOpt = PathExpr.cast(_tree, idx)
+            if peOpt {
+                var segs = (*peOpt).segments()
+                if segs.size() == 1 && segs.[0].name() {
+                    var tok = *segs.[0].name()
+                    var nm = _names.intern(tok.text())
+                    if lookupLocal(nm) && !_cenv.get(nm) {
+                        return (nm, tok.span())
+                    }
+                }
+            }
+            return null
+        }
+        var ch = _tree.firstChild(idx)
+        while ch != NO_ELEMENT {
+            var hit = findRuntimeLocalInExpr(ch)
+            if hit { return hit }
+            ch = _tree.nextSibling(ch)
+        }
+        return null
+    }
+
     - func checkVarDecl(vd: VarDecl): void {
         if vd.isComptime() {
             var cTy = _types.tAuto
@@ -2981,6 +3066,15 @@ pub class BodyChecker[E] {
                     return
                 }
                 if cv.kind == ComptimeKind.Error {
+                    if _speculativeDepth == 0 {
+                        var rtHit = findRuntimeLocalInExpr((*vd.init()).rawIndex())
+                        if rtHit {
+                            _out.diags.error(
+                                (*rtHit).1,
+                                f"variable '{_names.lookup((*rtHit).0)}' cannot be evaluated at compile time"
+                            )
+                        }
+                    }
                     // Indeterminate type expression like `#const M = Target.targetType`
                     if vd.names() {
                         for (const tok, _: (*vd.names()).idents()) {
@@ -5625,10 +5719,25 @@ pub class BodyChecker[E] {
                     var iTy = _out.typeOf((*idx.index()).rawIndex()) ?? _types.tI64
                     idxArgTys.push(_types.stripRef(iTy))
                 }
-                var matched = matchOverload(&cands, &bd.elems, &idxArgTys)
+                var baseConst = isExprConst(*idx.base())
+                var matched = matchOverload(&cands, &bd.elems, &idxArgTys, baseConst)
+                if !matched && baseConst {
+                    var mutMatch = matchOverload(&cands, &bd.elems, &idxArgTys, false)
+                    if mutMatch {
+                        _out.diags.error(idx.span(), String("cannot call non-const operator '[]' on a const receiver"))
+                        return _types.tError
+                    }
+                }
                 if matched {
                     _out.setResolution(idx.rawIndex(), (*matched).0)
-                    var ret = _types.substitute((*matched).1.retType, bd.defId, &bd.elems)
+                    var rawRet = (*matched).1.retType
+                    if rawRet == NO_TYPE || rawRet == _types.tAuto {
+                        rawRet = _env.getInferredRet((*matched).0)
+                    }
+                    var ret = _types.substitute(rawRet, bd.defId, &bd.elems)
+                    if (*matched).1.isConst && _types.get(ret).kind == TypeKind.Reference {
+                        ret = _types.reference(_types.stripRef(ret), true)
+                    }
                     return ret
                 }
             }
@@ -5810,6 +5919,20 @@ pub class BodyChecker[E] {
         var sigOpt = lookupTypeDefSig(td.defId)
         if !sigOpt { return targetTy }
         var sig = *sigOpt
+        if sig.isUnion && !se.fields().empty() {
+            var uName = _names.lookup(sig.name)
+            _out.diags.error(se.span(), f"union '{uName}' cannot be initialized with named fields; use '{uName}{{}}' to zero-initialize")
+            return _types.tError
+        }
+        if sig.hasComptimeBlock && !td.elems.empty() && areAllConcrete(&td.elems) && _speculativeDepth == 0 {
+            _out.instantiations.push(InstantiationReq{
+                defId: td.defId,
+                ownerTypeArgs: cloneTypeIds(&td.elems),
+                typeArgs: Vector[TypeId](),
+                variadicTypes: Vector[TypeId](),
+                callSpan: se.span()
+            })
+        }
         for (const fi, _: se.fields()) {
             var fExpected = NO_TYPE
             if fi.name() {
@@ -5869,6 +5992,7 @@ pub class BodyChecker[E] {
         var curDef = NO_DEF
         var curFile = _file
         var isNs = false
+        var isTypeRef = false
 
         if tok0.kind() == SyntaxKind.KwThis {
             if _enclosingType == NO_TYPE {
@@ -5884,6 +6008,7 @@ pub class BodyChecker[E] {
             }
             curTy = _enclosingType
             curDef = _types.get(_enclosingType).defId
+            isTypeRef = true
         } else if tok0.kind() == SyntaxKind.KwSuper {
             if _enclosingType == NO_TYPE {
                 _out.diags.error(tok0.span(), String("'super' used outside of a class"))
@@ -5945,6 +6070,7 @@ pub class BodyChecker[E] {
                     var gvOpt = _typeRes.lookupGenericVar(nm0)
                     if gvOpt {
                         curTy = *gvOpt
+                        isTypeRef = true
                     } else {
                         var scOpt = _scope.get(nm0)
                         if !scOpt {
@@ -5963,6 +6089,9 @@ pub class BodyChecker[E] {
                             curDef = b.defId
                             curFile = b.file
                             curTy = typeForDef(b.defId, b.defKind, &args0, seg0.span())
+                            isTypeRef = (b.defKind == DefKind.Struct || b.defKind == DefKind.Class ||
+                                         b.defKind == DefKind.Exception || b.defKind == DefKind.Interface ||
+                                         b.defKind == DefKind.TypeAlias || b.defKind == DefKind.Enum)
                         }
                     }
                 }
@@ -5993,11 +6122,28 @@ pub class BodyChecker[E] {
                 isNs = b.kind == BindingKind.ModuleNs
                 curFile = b.file
                 curDef = b.defId
-                if !isNs { curTy = typeForDef(b.defId, b.defKind, &sArgs, seg.span()) }
+                if !isNs {
+                    curTy = typeForDef(b.defId, b.defKind, &sArgs, seg.span())
+                    isTypeRef = (b.defKind == DefKind.Struct || b.defKind == DefKind.Class ||
+                                 b.defKind == DefKind.Exception || b.defKind == DefKind.Interface ||
+                                 b.defKind == DefKind.TypeAlias || b.defKind == DefKind.Enum)
+                }
             } else {
                 var memRes = resolveMemberType(curTy, nm, tok.span(), &sArgs)
                 curTy = memRes.0
                 curDef = memRes.1
+                if isTypeRef && curDef != NO_DEF {
+                    var fsOpt = lookupFuncSig(curDef)
+                    if fsOpt && (*fsOpt).isMethod && _speculativeDepth == 0 {
+                        var fnNm = _names.lookup((*fsOpt).name)
+                        _out.diags.error(tok.span(), f"method '{fnNm}' is not static and cannot be called through a type")
+                    }
+                    var mInfo = _defs.info(curDef)
+                    isTypeRef = mInfo && ((*mInfo).kind == DefKind.Struct || (*mInfo).kind == DefKind.Class ||
+                                          (*mInfo).kind == DefKind.Enum || (*mInfo).kind == DefKind.TypeAlias)
+                } else {
+                    isTypeRef = false
+                }
             }
             i += 1
         }
@@ -6685,6 +6831,19 @@ pub class BodyChecker[E] {
                             )
                             return _types.tError
                         }
+                    }
+                }
+                if info && ((*info).kind == DefKind.Struct || (*info).kind == DefKind.Class) {
+                    var ctorTdOpt = lookupTypeDefSig(cd.defId)
+                    if ctorTdOpt && (*ctorTdOpt).hasComptimeBlock && !cd.elems.empty() &&
+                       areAllConcrete(&cd.elems) && _speculativeDepth == 0 {
+                        _out.instantiations.push(InstantiationReq{
+                            defId: cd.defId,
+                            ownerTypeArgs: cloneTypeIds(&cd.elems),
+                            typeArgs: Vector[TypeId](),
+                            variadicTypes: Vector[TypeId](),
+                            callSpan: ce.span()
+                        })
                     }
                 }
                 var initName = symName(Sym.Init)
