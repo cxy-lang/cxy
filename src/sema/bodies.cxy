@@ -16,7 +16,7 @@ import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     SyntaxNode, SyntaxToken, SourceFile, Item, Member, MemberList, Stmt, Expr, TypeNode,
     FuncDecl, StructDecl, ClassDecl, InterfaceDecl, ExceptionDecl, TypeAlias, FieldDecl, TestDecl, BlockStmt, ExprStmt,
-    IfStmt, ForStmt, WhileStmt, SwitchStmt, MatchStmt, CaseClause, DeferStmt,
+    IfStmt, ForStmt, WhileStmt, BreakStmt, ContinueStmt, SwitchStmt, MatchStmt, CaseClause, DeferStmt,
     AsmStmt, AsmOperand, ReturnStmt, RaiseStmt, YieldStmt, VarDecl, Literal, SuffixExpr, TypedExpr,
     FStringExpr, PathExpr, PathSegment, ParenExpr, TupleExpr, ArrayExpr,
     StructExpr, FieldInit, PrefixExpr, PostfixExpr, BinaryExpr, AssignExpr,
@@ -37,7 +37,7 @@ import {
 import {
     ModuleSignatures, FuncSig, TypeDefSig, EnumSig, FieldSig, VarSig,
     SIG_FUNC_ATTR_NODISCARD, SIG_FUNC_ATTR_EXPLICIT, SIG_FUNC_ATTR_TESTONLY,
-    SIG_FUNC_ATTR_CALLSITE,
+    SIG_FUNC_ATTR_CALLSITE, SIG_FUNC_ATTR_PROPERTY,
     TypeResolver, hasAttrSym, extractAlignAttr
 } from "./signatures.cxy"
 import {
@@ -86,6 +86,8 @@ pub class BodyResult {
     callTypeArgs = HashMap[u32, Vector[TypeId]]();
     callArgOrder = HashMap[u32, Vector[i32]]();
     streamSinkCalls = HashMap[u32, bool]();
+    propertyReads = HashMap[u32, DefId]();
+    propertyWrites = HashMap[u32, DefId]();
     instantiations = Vector[InstantiationReq]();
     diags = Diagnostics();
     inferredRet: TypeId = NO_TYPE;
@@ -143,6 +145,32 @@ pub class BodyResult {
     const func isStreamSinkCall(astIdx: u32): bool {
         var f = streamSinkCalls.[astIdx]
         return f && *f
+    }
+
+    func setPropertyRead(astIdx: u32, getterDef: DefId): void {
+        if !recording { return }
+        if astIdx != NO_ELEMENT && getterDef != NO_DEF {
+            propertyReads.insert(astIdx, getterDef)
+        }
+    }
+
+    const func propertyReadOf(astIdx: u32): DefId? {
+        var f = propertyReads.[astIdx]
+        if f { return *f }
+        return null
+    }
+
+    func setPropertyWrite(astIdx: u32, setterDef: DefId): void {
+        if !recording { return }
+        if astIdx != NO_ELEMENT && setterDef != NO_DEF {
+            propertyWrites.insert(astIdx, setterDef)
+        }
+    }
+
+    const func propertyWriteOf(astIdx: u32): DefId? {
+        var f = propertyWrites.[astIdx]
+        if f { return *f }
+        return null
     }
 
     const func callTypeArgsOf(astIdx: u32): Vector[TypeId]? {
@@ -246,6 +274,18 @@ pub class BodyChecker[E] {
     - _narrowStack = Vector[NarrowFrame]();
     - _inAssignLhs: bool = false;
     - _inDirectCallee: bool = false;
+    - _lhsPropActive: bool = false;
+    - _lhsPropGetter: DefId = NO_DEF;
+    - _lhsPropSetter: DefId = NO_DEF;
+    - _lhsPropGetterOwner: DefId = NO_DEF;
+    - _lhsPropGetterArgs = Vector[TypeId]();
+    - _lhsPropSetterOwner: DefId = NO_DEF;
+    - _lhsPropSetterArgs = Vector[TypeId]();
+    - _lhsPropRecvConst: bool = false;
+    - _lhsPropName: Name = 0;
+    - _lhsPropSegIdx: u32 = NO_ELEMENT;
+    - _lhsPropIsOptChain: bool = false;
+    - _loopLabels = Vector[Name]();
     - _viewSources = HashMap[Name, Name]();
 
     func `init`(
@@ -1310,6 +1350,7 @@ pub class BodyChecker[E] {
         dst = resolveNarrowed(dst)
         src = resolveNarrowed(src)
         if dst == src { return true }
+        if src == _types.tNever { return true }
         if dst == _types.tAuto || src == _types.tAuto { return true }
 
         var dd = _types.get(dst)
@@ -1949,6 +1990,15 @@ pub class BodyChecker[E] {
            lastKind == SyntaxKind.BreakStmt || lastKind == SyntaxKind.ContinueStmt {
             return true
         }
+        if lastKind == SyntaxKind.ExprStmt && lastNode != NO_ELEMENT {
+            var es = ExprStmt.of(_tree, lastNode)
+            if es.expr() {
+                var eTy = _out.typeOf((*es.expr()).rawIndex())
+                if eTy && *eTy == _types.tNever {
+                    return true
+                }
+            }
+        }
         if lastKind == SyntaxKind.IfStmt && lastNode != NO_ELEMENT {
             var ifs = IfStmt.of(_tree, lastNode)
             if ifs.thenBranch() && ifs.elseBranch() {
@@ -1968,7 +2018,10 @@ pub class BodyChecker[E] {
 
     - func unifyBranchType(curTy: TypeId, armTy: TypeId, span: TextRange, ctxMsg: string): TypeId {
         if armTy == NO_TYPE || armTy == _types.tAuto || armTy == _types.tError { return curTy }
-        if curTy == NO_TYPE || curTy == _types.tAuto {
+        if armTy == _types.tNever {
+            return curTy == NO_TYPE ? _types.tNever : curTy
+        }
+        if curTy == NO_TYPE || curTy == _types.tAuto || curTy == _types.tNever {
             return armTy
         }
         if curTy == _types.tError { return curTy }
@@ -2563,6 +2616,20 @@ pub class BodyChecker[E] {
             }
             case SyntaxKind.WhileStmt => {
                 var ws = *st.to[WhileStmt]()
+                var lblNm = 0.u32
+                if ws.label() {
+                    var lTok = *ws.label()
+                    lblNm = _names.intern(lTok.text())
+                    if _speculativeDepth == 0 {
+                        for (const existing, _: _loopLabels) {
+                            if existing == lblNm {
+                                _out.diags.error(lTok.span(), f"duplicate loop label '{lTok.text()}'")
+                                break
+                            }
+                        }
+                    }
+                }
+                _loopLabels.push(lblNm)
                 pushLocals()
                 if ws.cond() {
                     var cn = *ws.cond()
@@ -2574,6 +2641,7 @@ pub class BodyChecker[E] {
                 }
                 if ws.body() { checkStmt(*ws.body()) }
                 popLocals()
+                _loopLabels.pop()
             }
             case SyntaxKind.ComptimeWhile => {
                 var cw = *st.to[ComptimeWhile]()
@@ -2805,8 +2873,59 @@ pub class BodyChecker[E] {
                     }
                 }
                 if fs.cond() { checkExpr(*fs.cond(), _types.tBool) }
+                var forLbl = 0.u32
+                if fs.label() {
+                    var lTok = *fs.label()
+                    forLbl = _names.intern(lTok.text())
+                    if _speculativeDepth == 0 {
+                        for (const existing, _: _loopLabels) {
+                            if existing == forLbl {
+                                _out.diags.error(lTok.span(), f"duplicate loop label '{lTok.text()}'")
+                                break
+                            }
+                        }
+                    }
+                }
+                _loopLabels.push(forLbl)
                 if fs.body() { checkStmt(*fs.body()) }
+                _loopLabels.pop()
                 popLocals()
+            }
+            case SyntaxKind.BreakStmt => {
+                var bs = *st.to[BreakStmt]()
+                if _speculativeDepth == 0 {
+                    if _loopLabels.empty() {
+                        _out.diags.error(bs.span(), String("'break' statement outside of loop"))
+                    } else if bs.label() {
+                        var lTok = *bs.label()
+                        var targetNm = _names.intern(lTok.text())
+                        var foundLbl = false
+                        for (const existing, _: _loopLabels) {
+                            if existing == targetNm { foundLbl = true; break }
+                        }
+                        if !foundLbl {
+                            _out.diags.error(lTok.span(), f"unknown loop label '{lTok.text()}'")
+                        }
+                    }
+                }
+            }
+            case SyntaxKind.ContinueStmt => {
+                var cs = *st.to[ContinueStmt]()
+                if _speculativeDepth == 0 {
+                    if _loopLabels.empty() {
+                        _out.diags.error(cs.span(), String("'continue' statement outside of loop"))
+                    } else if cs.label() {
+                        var lTok = *cs.label()
+                        var targetNm = _names.intern(lTok.text())
+                        var foundLbl = false
+                        for (const existing, _: _loopLabels) {
+                            if existing == targetNm { foundLbl = true; break }
+                        }
+                        if !foundLbl {
+                            _out.diags.error(lTok.span(), f"unknown loop label '{lTok.text()}'")
+                        }
+                    }
+                }
             }
             case SyntaxKind.SwitchStmt => {
                 checkSwitchStmt(*st.to[SwitchStmt](), false, NO_TYPE)
@@ -3024,6 +3143,99 @@ pub class BodyChecker[E] {
             break
         }
         return &&out
+    }
+
+    - func findPropertyInHierarchy(
+        defId: DefId,
+        memberName: Name,
+        recvArgs: &const Vector[TypeId]
+    ): (bool, DefId, DefId, Vector[TypeId], DefId, DefId, Vector[TypeId]) {
+        // Returns (isProperty, getterDef, getterOwner, getterArgs, setterDef, setterOwner, setterArgs)
+        var isProp = false
+        var getterDef = NO_DEF
+        var getterOwner = NO_DEF
+        var getterArgs = Vector[TypeId]()
+        var setterDef = NO_DEF
+        var setterOwner = NO_DEF
+        var setterArgs = Vector[TypeId]()
+
+        var curDef = defId
+        var curArgs = cloneTypeIds(recvArgs)
+        var depth = 0.u32
+        while curDef != NO_DEF && depth < 16 {
+            depth += 1
+            var f = _env.defFile(curDef)
+            var ms = _env.getMembers(f, curDef, memberName) catch Vector[ScopeBinding]()
+            for (const m, _: ms) {
+                if m.defKind != DefKind.Func { continue }
+                var fsOpt = lookupFuncSig(m.defId)
+                if !fsOpt || !(*fsOpt).isMethod { continue }
+                if (((*fsOpt).funcAttrs & SIG_FUNC_ATTR_PROPERTY) != 0) {
+                    isProp = true
+                }
+                if (*fsOpt).params.size() == 0 && getterDef == NO_DEF {
+                    getterDef = m.defId
+                    getterOwner = curDef
+                    getterArgs = cloneTypeIds(&curArgs)
+                } else if (*fsOpt).params.size() == 1 && setterDef == NO_DEF {
+                    setterDef = m.defId
+                    setterOwner = curDef
+                    setterArgs = cloneTypeIds(&curArgs)
+                }
+            }
+            var tdOpt = lookupTypeDefSig(curDef)
+            if !tdOpt { break }
+            var td = *tdOpt
+            // Also inspect directly implemented interfaces when looking through an interface or class/struct
+            if !td.interfaces.empty() {
+                for (const ifTy, _: td.interfaces) {
+                    var subIf = _types.substitute(ifTy, curDef, &curArgs)
+                    var ifd = _types.get(subIf)
+                    if ifd.kind != TypeKind.Nominal { continue }
+                    var ifFile = _env.defFile(ifd.defId)
+                    var ifMs = _env.getMembers(ifFile, ifd.defId, memberName) catch Vector[ScopeBinding]()
+                    for (const im, _: ifMs) {
+                        if im.defKind != DefKind.Func { continue }
+                        var ifsOpt = lookupFuncSig(im.defId)
+                        if !ifsOpt || !(*ifsOpt).isMethod { continue }
+                        if (((*ifsOpt).funcAttrs & SIG_FUNC_ATTR_PROPERTY) != 0) {
+                            isProp = true
+                        }
+                        if (*ifsOpt).params.size() == 0 && getterDef == NO_DEF {
+                            getterDef = im.defId
+                            getterOwner = ifd.defId
+                            getterArgs = cloneTypeIds(&ifd.elems)
+                        } else if (*ifsOpt).params.size() == 1 && setterDef == NO_DEF {
+                            setterDef = im.defId
+                            setterOwner = ifd.defId
+                            setterArgs = cloneTypeIds(&ifd.elems)
+                        }
+                    }
+                }
+            }
+            if td.baseType != NO_TYPE {
+                var subBase = _types.substitute(td.baseType, curDef, &curArgs)
+                var bd = _types.get(subBase)
+                if bd.kind == TypeKind.Nominal {
+                    curDef = bd.defId
+                    curArgs = cloneTypeIds(&bd.elems)
+                    continue
+                }
+            }
+            break
+        }
+        return (isProp, getterDef, getterOwner, &&getterArgs, setterDef, setterOwner, &&setterArgs)
+    }
+
+    - func isCallableType(ty: TypeId): bool {
+        if ty == NO_TYPE || ty == _types.tError || ty == _types.tAuto { return false }
+        var base = _types.stripRef(unwrapResultIfThrowing(resolveNarrowed(ty)))
+        var d = _types.get(base)
+        if d.kind == TypeKind.Func || d.kind == TypeKind.Iterator { return true }
+        if d.kind == TypeKind.Nominal {
+            return !findAllMembersInHierarchy(d.defId, symName(Sym.RawOpCall)).empty()
+        }
+        return false
     }
 
     - func suggestNearestMember(defId: DefId, query: strview): strview {
@@ -3850,7 +4062,21 @@ pub class BodyChecker[E] {
     // ---- expressions
 
     - func checkExpr(expr: Expr, expected: TypeId): TypeId {
+        var ek = expr.kind()
+        var preserveCtx = ek == SyntaxKind.PathExpr || ek == SyntaxKind.MemberExpr ||
+                          ek == SyntaxKind.ParenExpr || ek == SyntaxKind.ModulePathExpr ||
+                          ek == SyntaxKind.AttributedExpr
+        var savedLhs = _inAssignLhs
+        var savedCallee = _inDirectCallee
+        if !preserveCtx {
+            _inAssignLhs = false
+            _inDirectCallee = false
+        }
         var ty = checkExprImpl(expr, expected)
+        if !preserveCtx {
+            _inAssignLhs = savedLhs
+            _inDirectCallee = savedCallee
+        }
         _out.setExprType(expr.rawIndex(), ty)
         return ty
     }
@@ -4357,6 +4583,17 @@ pub class BodyChecker[E] {
                             }
                             return _types.tAuto
                         }
+                    }
+                    case Sym.Todo, Sym.Unreachable => {
+                        if args.size() > 1 && _speculativeDepth == 0 {
+                            _out.diags.error(mc.span(), f"'{mTok.text()}!' expects at most 1 argument, got {args.size()}")
+                        }
+                        var ai = 0.u64
+                        while ai < args.size() {
+                            checkExpr(@copy args.[<i32>ai], _types.tString)
+                            ai += 1
+                        }
+                        return _types.tNever
                     }
                     case Sym.Alloca => {
                         if !args.empty() {
@@ -5850,9 +6087,150 @@ pub class BodyChecker[E] {
         var lhsExpr = *a.lhs()
         var rhsExpr = *a.rhs()
         var savedInAssignLhs = _inAssignLhs
+        _lhsPropActive = false
+        _lhsPropGetter = NO_DEF
+        _lhsPropSetter = NO_DEF
+        _lhsPropSegIdx = NO_ELEMENT
+        _lhsPropIsOptChain = false
         _inAssignLhs = true
         var lhsTy = checkExpr(lhsExpr, NO_TYPE)
         _inAssignLhs = savedInAssignLhs
+        if _lhsPropActive {
+            var pGetter = _lhsPropGetter
+            var pSetter = _lhsPropSetter
+            var pGetterOwner = _lhsPropGetterOwner
+            var pGetterArgs = &&_lhsPropGetterArgs
+            var pSetterOwner = _lhsPropSetterOwner
+            var pSetterArgs = &&_lhsPropSetterArgs
+            var pRecvConst = _lhsPropRecvConst
+            var pName = _lhsPropName
+            var pSegIdx = _lhsPropSegIdx
+            var pIsOpt = _lhsPropIsOptChain
+            _lhsPropActive = false
+            _lhsPropGetterArgs = Vector[TypeId]()
+            _lhsPropSetterArgs = Vector[TypeId]()
+            if pIsOpt && _speculativeDepth == 0 {
+                _out.diags.error(a.span(), f"cannot assign to optional-chained property '{_names.lookup(pName)}'")
+                checkExpr(rhsExpr, NO_TYPE)
+                return _types.tError
+            }
+            if pSetter == NO_DEF {
+                if _speculativeDepth == 0 {
+                    _out.diags.error(a.span(), f"property '{_names.lookup(pName)}' is read-only")
+                }
+                checkExpr(rhsExpr, NO_TYPE)
+                return _types.tError
+            }
+            var sFsOpt = lookupFuncSig(pSetter)
+            if !sFsOpt || (*sFsOpt).params.empty() {
+                checkExpr(rhsExpr, NO_TYPE)
+                return _types.tError
+            }
+            var sFs = *sFsOpt
+            if _speculativeDepth == 0 {
+                if sFs.isPrivate && !canAccessPrivateMember(pSetterOwner) {
+                    var oInf = _defs.info(pSetterOwner)
+                    var oNm = oInf ? _names.lookup((*oInf).name) : "".s
+                    _out.diags.error(a.span(), f"cannot access private property setter '{_names.lookup(pName)}' of '{oNm}'")
+                }
+                if pRecvConst && !sFs.isConst {
+                    _out.diags.error(a.span(), f"cannot assign to property '{_names.lookup(pName)}' on a const receiver")
+                }
+            }
+            warnIfDeprecated(a.span(), pSetter, DefKind.Func)
+            var setParamTy = _types.substitute(sFs.params.[0].typeId, pSetterOwner, &pSetterArgs)
+
+            // Plain property assignment: `obj.prop = rhs`
+            if !isCompound {
+                var rhsTy = unwrapResultIfThrowing(checkExpr(rhsExpr, setParamTy))
+                if setParamTy != _types.tError && rhsTy != _types.tError &&
+                   !isAssignable(setParamTy, rhsTy) && !isStrviewFromString(setParamTy, rhsTy) &&
+                   !isImplicitlyConstructible(setParamTy, rhsTy) {
+                    reportTypeMismatch(rhsExpr.span(), setParamTy, rhsTy, "property assignment type mismatch")
+                }
+                checkNotNoCopy(a.span(), rhsExpr, rhsTy, setParamTy)
+                _out.setPropertyWrite(a.rawIndex(), pSetter)
+                return setParamTy
+            }
+
+            // Compound property assignment (`+=`, `??=`, etc.) requires a getter too
+            if pGetter == NO_DEF {
+                if _speculativeDepth == 0 {
+                    _out.diags.error(a.span(), f"property '{_names.lookup(pName)}' is write-only")
+                }
+                checkExpr(rhsExpr, NO_TYPE)
+                return _types.tError
+            }
+            var gFsOpt = lookupFuncSig(pGetter)
+            if !gFsOpt {
+                checkExpr(rhsExpr, NO_TYPE)
+                return _types.tError
+            }
+            var gFs = *gFsOpt
+            if _speculativeDepth == 0 && gFs.isPrivate && !canAccessPrivateMember(pGetterOwner) {
+                var oInf = _defs.info(pGetterOwner)
+                var oNm = oInf ? _names.lookup((*oInf).name) : "".s
+                _out.diags.error(a.span(), f"cannot access private property getter '{_names.lookup(pName)}' of '{oNm}'")
+            }
+            var getTy = gFs.retType
+            if getTy == NO_TYPE || getTy == _types.tAuto { getTy = _env.getInferredRet(pGetter) }
+            getTy = _types.substitute(getTy, pGetterOwner, &pGetterArgs)
+            var getBase = _types.stripRef(getTy)
+
+            if opKind == SyntaxKind.CoalesceEqual {
+                var gd = _types.get(getBase)
+                if gd.kind != TypeKind.Optional {
+                    if getBase != _types.tError && getBase != _types.tAuto && _speculativeDepth == 0 {
+                        var tFmt = _types.format(getBase, _names, _defs)
+                        _out.diags.error(a.span(), f"'??=' requires an optional left-hand side, got '{tFmt}'")
+                    }
+                    checkExpr(rhsExpr, NO_TYPE)
+                    return _types.tError
+                }
+                var innerTy = gd.inner
+                var rhsTy = unwrapResultIfThrowing(checkExpr(rhsExpr, innerTy))
+                if innerTy != _types.tError && rhsTy != _types.tError &&
+                   !isAssignable(innerTy, rhsTy) && !isAssignable(getBase, rhsTy) &&
+                   !isStrviewFromString(innerTy, rhsTy) {
+                    reportTypeMismatch(rhsExpr.span(), innerTy, rhsTy, "'??=' assignment type mismatch")
+                }
+                checkNotNoCopy(a.span(), rhsExpr, rhsTy, innerTy)
+                _out.setPropertyRead(pSegIdx, pGetter)
+                _out.setPropertyWrite(a.rawIndex(), pSetter)
+                return getBase
+            }
+
+            var rhsTy = unwrapResultIfThrowing(checkExpr(rhsExpr, NO_TYPE))
+            var gd = _types.get(getBase)
+            var resValTy = getBase
+            if gd.kind == TypeKind.Nominal && !isEnumNominal(getBase) {
+                var ops = compoundAssignOpNames(opKind)
+                var binNm = _names.intern(ops.1)
+                var binCands = findAllMembersInHierarchy(gd.defId, binNm)
+                var mArgs = Vector[TypeId]()
+                mArgs.push(_types.stripRef(rhsTy))
+                var matched = matchOverload(&binCands, &gd.elems, &mArgs, false)
+                if matched {
+                    var opDef = (*matched).0
+                    resValTy = resolveSubstMethodRet(opDef, &(*matched).1, gd.defId, &gd.elems, getBase)
+                    _out.setResolution(a.rawIndex(), opDef)
+                    warnIfDeprecated(a.span(), opDef, DefKind.Func)
+                } else if _speculativeDepth == 0 && rhsTy != _types.tError && rhsTy != _types.tAuto {
+                    var tFmt = _types.format(getBase, _names, _defs)
+                    _out.diags.error(a.span(), f"type '{tFmt}' does not overload '{ops.1}' operator")
+                    return _types.tError
+                }
+            } else {
+                checkPrimitiveCompoundAssign(a.span(), opKind, getBase, rhsTy)
+            }
+            if setParamTy != _types.tError && resValTy != _types.tError &&
+               !isAssignable(setParamTy, resValTy) && !isStrviewFromString(setParamTy, resValTy) {
+                reportTypeMismatch(a.span(), setParamTy, resValTy, "property compound assignment type mismatch")
+            }
+            _out.setPropertyRead(pSegIdx, pGetter)
+            _out.setPropertyWrite(a.rawIndex(), pSetter)
+            return setParamTy
+        }
         var target = _types.stripRef(lhsTy)
         // Null-coalescing assignment (`opt ??= rhs`)
         if opKind == SyntaxKind.CoalesceEqual {
@@ -6045,7 +6423,9 @@ pub class BodyChecker[E] {
         var thenTy = t.thenExpr() ? unwrapResultIfThrowing(checkExpr(*t.thenExpr(), expected)) : (t.cond() ? unwrapResultIfThrowing(checkExpr(*t.cond(), expected)) : _types.tError)
         var elseTy = t.elseExpr() ? unwrapResultIfThrowing(checkExpr(*t.elseExpr(), thenTy)) : thenTy
         if !isAssignable(thenTy, elseTy) {
-            if isAssignable(elseTy, thenTy) { return elseTy }
+            if isAssignable(elseTy, thenTy) { return concretizeLiteral(elseTy) }
+            if elseTy == _types.tNull { return _types.optional(concretizeLiteral(thenTy)) }
+            if thenTy == _types.tNull { return _types.optional(concretizeLiteral(elseTy)) }
             if isStrviewFromString(thenTy, elseTy) { return thenTy }
             if isStrviewFromString(elseTy, thenTy) { return elseTy }
             reportTypeMismatch(t.span(), thenTy, elseTy, "ternary branch type mismatch")
@@ -6409,6 +6789,8 @@ pub class BodyChecker[E] {
                 var savedConst = _curFuncIsConst
                 var savedHasRet = _hasExplicitReturn
                 var savedInferred = _out.inferredRet
+                var savedLoops = &&_loopLabels
+                _loopLabels = Vector[Name]()
                 _expectedRet = retTy != _types.tAuto ? retTy : (expRetHint != NO_TYPE ? expRetHint : _types.tAuto)
                 _retIsThrows = isThrows
                 _curFuncIsConst = false
@@ -6431,6 +6813,7 @@ pub class BodyChecker[E] {
                 _curFuncIsConst = savedConst
                 _hasExplicitReturn = savedHasRet
                 _out.inferredRet = savedInferred
+                _loopLabels = &&savedLoops
             } else {
                 var bTy = checkExpr(b, retTy != _types.tAuto ? retTy : expRetHint)
                 if retTy == _types.tAuto { retTy = concretizeLiteral(bTy) }
@@ -7014,7 +7397,10 @@ pub class BodyChecker[E] {
                             }
                         }
                         if memHit {
-                            var memRes = resolveMemberType(_enclosingType, lookupNm, tok0.span(), &args0)
+                            var memRes = resolveMemberType(
+                                _enclosingType, lookupNm, tok0.span(), &args0,
+                                seg0.rawIndex(), segs.size() == 1, _curFuncIsConst, false, false
+                            )
                             curTy = memRes.0
                             curDef = memRes.1
                             foundSelfMember = true
@@ -7088,9 +7474,20 @@ pub class BodyChecker[E] {
                                  b.defKind == DefKind.TypeAlias || b.defKind == DefKind.Enum)
                 }
             } else {
-                var memRes = resolveMemberType(curTy, nm, tok.span(), &sArgs)
+                var segRecvConst = isPathPrefixConst(pe, i)
+                var curD = _types.get(curTy)
+                if (curD.kind == TypeKind.Reference || curD.kind == TypeKind.Pointer) && curD.flag {
+                    segRecvConst = true
+                }
+                var memRes = resolveMemberType(
+                    curTy, nm, tok.span(), &sArgs,
+                    seg.rawIndex(), i + 1 == segs.size(), segRecvConst, false, isTypeRef
+                )
                 curTy = memRes.0
                 curDef = memRes.1
+                if curTy != NO_TYPE && curTy != _types.tError {
+                    _out.setExprType(seg.rawIndex(), curTy)
+                }
                 if isTypeRef && curDef != NO_DEF {
                     var fsOpt = lookupFuncSig(curDef)
                     if fsOpt && (*fsOpt).isMethod && _speculativeDepth == 0 {
@@ -7377,7 +7774,12 @@ pub class BodyChecker[E] {
         recvTy: TypeId,
         memberName: Name,
         span: TextRange,
-        explicitArgs: &const Vector[TypeId]
+        explicitArgs: &const Vector[TypeId],
+        segRawIdx: u32 = NO_ELEMENT,
+        isFinalSeg: bool = false,
+        recvConst: bool = false,
+        isOptChain: bool = false,
+        isTypeRef: bool = false
     ): (TypeId, DefId) {
         if recvTy == NO_TYPE || recvTy == _types.tError { return (_types.tError, NO_DEF) }
         var base = _types.stripRef(unwrapResultIfThrowing(resolveNarrowed(recvTy)))
@@ -7515,6 +7917,76 @@ pub class BodyChecker[E] {
             }
         }
         if memKind == DefKind.Func {
+            var prop = findPropertyInHierarchy(d.defId, memberName, &d.elems)
+            if prop.0 {
+                if isTypeRef && _speculativeDepth == 0 {
+                    _out.diags.error(
+                        span,
+                        f"property '{_names.lookup(memberName)}' is not static and cannot be accessed through a type"
+                    )
+                    return (_types.tError, NO_DEF)
+                }
+                if isFinalSeg && _inAssignLhs {
+                    _lhsPropActive = true
+                    _lhsPropGetter = prop.1
+                    _lhsPropGetterOwner = prop.2
+                    _lhsPropGetterArgs = @copy prop.3
+                    _lhsPropSetter = prop.4
+                    _lhsPropSetterOwner = prop.5
+                    _lhsPropSetterArgs = @copy prop.6
+                    _lhsPropRecvConst = recvConst
+                    _lhsPropName = memberName
+                    _lhsPropSegIdx = segRawIdx
+                    _lhsPropIsOptChain = isOptChain
+                    if prop.1 != NO_DEF {
+                        var gFsOpt = lookupFuncSig(prop.1)
+                        if gFsOpt {
+                            var gRet = (*gFsOpt).retType
+                            if gRet == NO_TYPE || gRet == _types.tAuto { gRet = _env.getInferredRet(prop.1) }
+                            return (_types.substitute(gRet, prop.2, &prop.3), NO_DEF)
+                        }
+                    }
+                    if prop.4 != NO_DEF {
+                        var sFsOpt = lookupFuncSig(prop.4)
+                        if sFsOpt && !(*sFsOpt).params.empty() {
+                            return (_types.substitute((*sFsOpt).params.[0].typeId, prop.5, &prop.6), NO_DEF)
+                        }
+                    }
+                    return (_types.tError, NO_DEF)
+                }
+                if prop.1 == NO_DEF {
+                    if _speculativeDepth == 0 {
+                        _out.diags.error(span, f"property '{_names.lookup(memberName)}' is write-only")
+                    }
+                    return (_types.tError, NO_DEF)
+                }
+                var gFsOpt = lookupFuncSig(prop.1)
+                if !gFsOpt { return (_types.tError, NO_DEF) }
+                var gFs = *gFsOpt
+                if _speculativeDepth == 0 {
+                    if gFs.isPrivate && !canAccessPrivateMember(prop.2) {
+                        var oInf = _defs.info(prop.2)
+                        var oNm = oInf ? _names.lookup((*oInf).name) : "".s
+                        _out.diags.error(span, f"cannot access private property '{_names.lookup(memberName)}' of '{oNm}'")
+                    }
+                    if recvConst && !gFs.isConst {
+                        _out.diags.error(span, f"cannot read non-const property '{_names.lookup(memberName)}' on a const receiver")
+                    }
+                }
+                var gRet = gFs.retType
+                if gRet == NO_TYPE || gRet == _types.tAuto { gRet = _env.getInferredRet(prop.1) }
+                gRet = _types.substitute(gRet, prop.2, &prop.3)
+                if gFs.isThrows { gRet = _types.result(gRet) }
+                if isFinalSeg && _inDirectCallee && !isCallableType(gRet) {
+                    if _speculativeDepth == 0 {
+                        _out.diags.error(span, f"'{_names.lookup(memberName)}' is a @property; access it without '()'")
+                    }
+                    return (_types.tError, NO_DEF)
+                }
+                warnIfDeprecated(span, prop.1, DefKind.Func)
+                _out.setPropertyRead(segRawIdx, prop.1)
+                return (gRet, NO_DEF)
+            }
             _lastRecvType = base
             _lastMemberName = memberName
             var fsOpt = lookupFuncSig(memDef)
@@ -7574,8 +8046,15 @@ pub class BodyChecker[E] {
 
     - func checkMemberExpr(me: MemberExpr): TypeId {
         if !me.base() { return _types.tError }
+        var savedLhs = _inAssignLhs
+        var savedCallee = _inDirectCallee
+        _inAssignLhs = false
+        _inDirectCallee = false
         var baseTy = checkExpr(*me.base(), NO_TYPE)
+        var baseConst = isCallReceiverConst(*me.base())
         if me.tupleIndex() {
+            _inAssignLhs = savedLhs
+            _inDirectCallee = savedCallee
             var d = _types.get(_types.stripRef(unwrapResultIfThrowing(baseTy)))
             if d.kind == TypeKind.Tuple {
                 var idx = <u64>strtoll((*me.tupleIndex()).text().str() !: ^const char, null, 10)
@@ -7586,6 +8065,8 @@ pub class BodyChecker[E] {
         if me.substitute() {
             var sub = *me.substitute()
             var cv = _comptime.evalExpr(Expr.of(sub.rawTree(), sub.rawIndex()))
+            _inAssignLhs = savedLhs
+            _inDirectCallee = savedCallee
             if cv.kind == ComptimeKind.Int && cv.intVal >= 0 {
                 var d = _types.get(_types.stripRef(unwrapResultIfThrowing(baseTy)))
                 if d.kind == TypeKind.Pointer { d = _types.get(d.inner) }
@@ -7599,6 +8080,8 @@ pub class BodyChecker[E] {
             }
             return _types.tAuto
         }
+        _inAssignLhs = savedLhs
+        _inDirectCallee = savedCallee
         if me.member() {
             var pe = *me.member()
             var segs = pe.segments()
@@ -7629,14 +8112,28 @@ pub class BodyChecker[E] {
                     }
                 }
             }
-            for (const seg, _: segs) {
+            var si = 0.u64
+            while si < segs.size() {
+                var seg = segs.[<i32>si]
                 if !seg.name() { return _types.tError }
                 var tok = *seg.name()
                 var nm = _names.intern(tok.text())
                 var sArgs = resolveSegmentArgs(seg)
-                var res = resolveMemberType(curTy, nm, tok.span(), &sArgs)
+                var segConst = si == 0 ? baseConst : false
+                var cd = _types.get(curTy)
+                if (cd.kind == TypeKind.Reference || cd.kind == TypeKind.Pointer) && cd.flag {
+                    segConst = true
+                }
+                var res = resolveMemberType(
+                    curTy, nm, tok.span(), &sArgs,
+                    seg.rawIndex(), si + 1 == segs.size(), segConst, isOptDot, false
+                )
                 curTy = res.0
                 curDef = res.1
+                if curTy != NO_TYPE && curTy != _types.tError {
+                    _out.setExprType(seg.rawIndex(), curTy)
+                }
+                si += 1
             }
             _out.setResolution(me.rawIndex(), curDef)
             if isOptDot && curTy != _types.tError && curTy != _types.tAuto {

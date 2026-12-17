@@ -37,7 +37,8 @@ import {
 import {
     ModuleSignatures, FuncSig, TypeDefSig, EnumSig, FieldSig, VarSig, ConstValKind,
     SIG_FUNC_ATTR_USED, SIG_FUNC_ATTR_MODULE_INIT, SIG_FUNC_ATTR_MODULE_FINI,
-    SIG_FUNC_ATTR_NORETURN, SIG_FUNC_ATTR_CALLSITE, SIG_FUNC_ATTR_EXPLICIT
+    SIG_FUNC_ATTR_NORETURN, SIG_FUNC_ATTR_CALLSITE, SIG_FUNC_ATTR_EXPLICIT,
+    SIG_FUNC_ATTR_PROPERTY
 } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
 import {
@@ -670,7 +671,7 @@ pub class IrLowerer : LowerCtx {
                     case PrimKind.F64, PrimKind.UntypedFloat => res = mod.types.tF64
                     case PrimKind.String => res = mod.types.tCString
                     case PrimKind.Null => res = mod.types.tVoidPtr
-                    case PrimKind.Auto => res = mod.types.tVoid
+                    case PrimKind.Auto, PrimKind.Never => res = mod.types.tVoid
                 }
             }
             case TypeKind.Pointer => {
@@ -964,7 +965,7 @@ pub class IrLowerer : LowerCtx {
             var vi = 2.u32
             for (const s, _: vSlots) {
                 vtFields.push(IrField{
-                    name: s.name,
+                    name: s.fieldName != 0 ? s.fieldName : s.name,
                     typeId: s.fnPtrIr,
                     index: vi
                 })
@@ -1162,8 +1163,16 @@ pub class IrLowerer : LowerCtx {
                     if (*fsOpt).isThrows { rTy = makeResultTypeId(rTy) }
                     var retIr = lowerType(rTy)
                     var fnPtrIr = mod.types.pointer(mod.types.funcType(&&ps, retIr, false))
+                    var fieldNm = mNm
+                    for (const exSl, _: slots) {
+                        if exSl.name == mNm {
+                            fieldNm = db.names.intern(f"{db.names.lookup(mNm)}__{slots.size()}".view())
+                            break
+                        }
+                    }
                     slots.push(VirtualSlot{
                         name: mNm,
+                        fieldName: fieldNm,
                         sigDef: mDef,
                         implDef: mDef,
                         ownerArgs: cloneTypeIds(cArgs),
@@ -3357,7 +3366,29 @@ pub class IrLowerer : LowerCtx {
     }
 
     @private
+    @private
+    func emitZeroValForIrType(dstIr: IrTypeId): IrExprId {
+        if dstIr == NO_IR_TYPE || dstIr == mod.types.tVoid { return NO_IR_ID }
+        var d = mod.types.get(dstIr)
+        switch (d.tag) {
+            case IrTypeTag.Void => return NO_IR_ID
+            case IrTypeTag.Bool => return b.boolConst(false)
+            case IrTypeTag.Char, IrTypeTag.I8, IrTypeTag.I16, IrTypeTag.I32, IrTypeTag.I64, IrTypeTag.I128,
+                 IrTypeTag.U8, IrTypeTag.U16, IrTypeTag.U32, IrTypeTag.U64, IrTypeTag.U128, IrTypeTag.Enum =>
+                return b.intConst(0, dstIr)
+            case IrTypeTag.F32, IrTypeTag.F64 => return b.floatConst(0.0, dstIr)
+            case IrTypeTag.Pointer, IrTypeTag.Func => return b.nullConst(dstIr)
+            case IrTypeTag.Struct, IrTypeTag.Array, IrTypeTag.UntaggedUnion =>
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: dstIr})
+            ... => return b.intConst(0, dstIr)
+        }
+    }
+
     func wrapForExpected(val: IrExprId, srcTy: TypeId, dstTy: TypeId, isRefSlot: bool = false): IrExprId {
+        if srcTy == db.types.tNever {
+            if dstTy == NO_TYPE || dstTy == db.types.tVoid || dstTy == db.types.tNever { return NO_IR_ID }
+            return emitZeroValForIrType(lowerType(dstTy))
+        }
         if val == NO_IR_ID || dstTy == NO_TYPE || srcTy == NO_TYPE { return val }
         var dstKind = db.types.get(dstTy).kind
         var srcKind = db.types.get(srcTy).kind
@@ -4790,6 +4821,209 @@ pub class IrLowerer : LowerCtx {
         return curTy
     }
 
+    @private
+    func findPropertyMethodOnType(recvTy: TypeId, propNm: Name, wantSetter: bool): DefId {
+        var base = db.types.stripRef(recvTy)
+        var d = db.types.get(base)
+        if d.kind == TypeKind.Pointer || d.kind == TypeKind.Optional {
+            base = db.types.stripRef(d.inner)
+            d = db.types.get(base)
+        }
+        if d.kind != TypeKind.Nominal { return NO_DEF }
+        var wantParams = wantSetter ? 1.u64 : 0.u64
+        var isProp = false
+        var bestDef = NO_DEF
+        var curDef = d.defId
+        var depth = 0.u32
+        while curDef != NO_DEF && depth < 16 {
+            depth += 1
+            var tdOpt = lookupTypeDefSig(curDef)
+            if !tdOpt { break }
+            for (const mDef, _: (*tdOpt).methods) {
+                var mFs = lookupFuncSig(mDef)
+                if !mFs || !(*mFs).isMethod || (*mFs).name != propNm { continue }
+                if (((*mFs).funcAttrs & SIG_FUNC_ATTR_PROPERTY) != 0) { isProp = true }
+                if (*mFs).params.size() == wantParams && bestDef == NO_DEF {
+                    bestDef = mDef
+                }
+            }
+            if (*tdOpt).baseType == NO_TYPE { break }
+            var bd = db.types.get(db.types.stripRef((*tdOpt).baseType))
+            if bd.kind != TypeKind.Nominal { break }
+            curDef = bd.defId
+        }
+        return isProp ? bestDef : NO_DEF
+    }
+
+    @private
+    func resolveConcretePropertyDef(recvTy: TypeId, propDef: DefId, wantSetter: bool): DefId {
+        var pInfo = db.defs.info(propDef)
+        if !pInfo { return propDef }
+        var ownerInfo = (*pInfo).parent != NO_DEF ? db.defs.info((*pInfo).parent) : null
+        if ownerInfo && (*ownerInfo).kind == DefKind.Interface {
+            var conc = findPropertyMethodOnType(recvTy, (*pInfo).name, wantSetter)
+            if conc != NO_DEF { return conc }
+        }
+        return propDef
+    }
+
+    @private
+    func emitPropertyGetterCall(
+        recvVal: IrExprId,
+        recvTy: TypeId,
+        rawGetterDef: DefId,
+        span: TextRange,
+        allowVirtual: bool = true
+    ): (IrExprId, TypeId) {
+        var getterDef = resolveConcretePropertyDef(recvTy, rawGetterDef, false)
+        var gInfo = db.defs.info(getterDef)
+        var gFsOpt = lookupFuncSig(getterDef)
+        if !gInfo || !gFsOpt { return (NO_IR_ID, db.types.tError) }
+        var gFs = *gFsOpt
+        var ownerDef = (*gInfo).parent
+        var ownerArgs = resolveOwnerTypeArgs(recvTy, ownerDef)
+        var rawRet = gFs.retType
+        if rawRet == NO_TYPE || rawRet == db.types.tAuto {
+            var br = db.body(getterDef) catch BodyResult(getterDef, (*gInfo).file)
+            if br.inferredRet != NO_TYPE && br.inferredRet != db.types.tAuto {
+                rawRet = br.inferredRet
+            }
+        }
+        var okTy = db.types.substitute(rawRet, ownerDef, &ownerArgs)
+        var okIr = lowerType(okTy)
+        var callRetCxy = gFs.isThrows ? makeResultTypeId(okTy) : okTy
+        var callRetIr = lowerType(callRetCxy)
+        var recv = ensureMethodReceiver(recvVal, recvTy)
+
+        // Virtual dispatch for class receivers when allowed
+        var recvBase = db.types.stripRef(recvTy)
+        if allowVirtual && isClassType(recvBase) {
+            var recvIr = lowerType(recvBase)
+            var elemIr = mod.types.get(recvIr).inner
+            var vtStructOpt = vtableTypeByAgg.[elemIr]
+            var slotsOpt = vtableSlotsByAgg.[elemIr]
+            if vtStructOpt && slotsOpt {
+                var foundIdx = -1.i32
+                var si = 0.u64
+                while si < (*slotsOpt).size() {
+                    var cand = &(*slotsOpt).[<i32>si]
+                    if cand.name == (*gInfo).name && cand.paramCount == 0 {
+                        foundIdx = <i32>si
+                        break
+                    }
+                    si += 1
+                }
+                if foundIdx >= 0 {
+                    var sl = &(*slotsOpt).[<i32>foundIdx]
+                    var rbd = db.types.get(recvBase)
+                    var isClosedDirect = sl.isClosed && getterDef != sl.implDef &&
+                        rbd.kind == TypeKind.Nominal && ownerDef == rbd.defId
+                    if !isClosedDirect {
+                        var vtPtrIr = mod.types.pointer(*vtStructOpt)
+                        var vptr = b.member(b.cast(recv, recvIr), symName(Sym.Vptr), vtPtrIr, 0)
+                        var fnPtr = b.member(vptr, sl.fieldName != 0 ? sl.fieldName : sl.name, sl.fnPtrIr, <u32>foundIdx + 2)
+                        var vArgs = Vector[IrExprId]()
+                        vArgs.push(b.cast(recv, mod.types.tVoidPtr))
+                        var vCall = b.callExpr(fnPtr, &&vArgs, callRetIr)
+                        var unwrapped = maybeUnwrapThrows(this, vCall, gFs.isThrows, okTy, okIr, span)
+                        if unwrapped != NO_IR_ID && mod.types.isDestructible(okIr) && db.types.get(okTy).kind != TypeKind.Reference {
+                            var gTmp = b.initTemp(okIr, unwrapped)
+                            unwrapped = b.varRef(gTmp, okIr)
+                        }
+                        return (unwrapped, okTy)
+                    }
+                }
+            }
+        }
+
+        var mIr = enqueueFunc(getterDef, &&ownerArgs)
+        var cA = b.fn.allocArgs1(recv)
+        var fnRef = b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: mIr})
+        var cExpr = b.fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: callRetIr, lhs: fnRef, args: cA.0, argsLen: cA.1})
+        var unwrapped = maybeUnwrapThrows(this, cExpr, gFs.isThrows, okTy, okIr, span)
+        if unwrapped != NO_IR_ID && mod.types.isDestructible(okIr) && db.types.get(okTy).kind != TypeKind.Reference {
+            var gTmp = b.initTemp(okIr, unwrapped)
+            unwrapped = b.varRef(gTmp, okIr)
+        }
+        return (unwrapped, okTy)
+    }
+
+    @private
+    func emitPropertySetterCall(
+        recvPtrExpr: IrExprId,
+        recvTy: TypeId,
+        rawSetterDef: DefId,
+        valExpr: IrExprId,
+        valTy: TypeId,
+        span: TextRange,
+        allowVirtual: bool = true
+    ): void {
+        var setterDef = resolveConcretePropertyDef(recvTy, rawSetterDef, true)
+        var sInfo = db.defs.info(setterDef)
+        var sFsOpt = lookupFuncSig(setterDef)
+        if !sInfo || !sFsOpt || (*sFsOpt).params.empty() { return }
+        var sFs = *sFsOpt
+        var ownerDef = (*sInfo).parent
+        var ownerArgs = resolveOwnerTypeArgs(recvTy, ownerDef)
+        var setParamTy = db.types.substitute(sFs.params.[0].typeId, ownerDef, &ownerArgs)
+        var setParamIsRef = db.types.get(setParamTy).kind == TypeKind.Reference
+        var argVal = wrapForExpected(valExpr, valTy, setParamTy, setParamIsRef)
+        var callRetCxy = sFs.isThrows ? makeResultTypeId(db.types.tVoid) : db.types.tVoid
+        var callRetIr = lowerType(callRetCxy)
+
+        var recvBase = db.types.stripRef(recvTy)
+        if allowVirtual && isClassType(recvBase) {
+            var recvIr = lowerType(recvBase)
+            var elemIr = mod.types.get(recvIr).inner
+            var vtStructOpt = vtableTypeByAgg.[elemIr]
+            var slotsOpt = vtableSlotsByAgg.[elemIr]
+            if vtStructOpt && slotsOpt {
+                var foundIdx = -1.i32
+                var si = 0.u64
+                while si < (*slotsOpt).size() {
+                    var cand = &(*slotsOpt).[<i32>si]
+                    if cand.name == (*sInfo).name && cand.paramCount == 1 {
+                        foundIdx = <i32>si
+                        break
+                    }
+                    si += 1
+                }
+                if foundIdx >= 0 {
+                    var sl = &(*slotsOpt).[<i32>foundIdx]
+                    var rbd = db.types.get(recvBase)
+                    var isClosedDirect = sl.isClosed && setterDef != sl.implDef &&
+                        rbd.kind == TypeKind.Nominal && ownerDef == rbd.defId
+                    if !isClosedDirect {
+                        var vtPtrIr = mod.types.pointer(*vtStructOpt)
+                        var vptr = b.member(b.cast(recvPtrExpr, recvIr), symName(Sym.Vptr), vtPtrIr, 0)
+                        var fnPtr = b.member(vptr, sl.fieldName != 0 ? sl.fieldName : sl.name, sl.fnPtrIr, <u32>foundIdx + 2)
+                        var vArgs = Vector[IrExprId]()
+                        vArgs.push(b.cast(recvPtrExpr, mod.types.tVoidPtr))
+                        vArgs.push(argVal)
+                        var vCall = b.callExpr(fnPtr, &&vArgs, callRetIr)
+                        var resCall = maybeUnwrapThrows(this, vCall, sFs.isThrows, db.types.tVoid, mod.types.tVoid, span)
+                        if resCall != NO_IR_ID && !sFs.isThrows {
+                            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: resCall})
+                        }
+                        return
+                    }
+                }
+            }
+        }
+
+        var mIr = enqueueFunc(setterDef, &&ownerArgs)
+        var sArgs = Vector[IrExprId]()
+        sArgs.push(recvPtrExpr)
+        sArgs.push(argVal)
+        var sA = b.fn.allocArgs(&sArgs)
+        var fnRef = b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: mIr})
+        var cExpr = b.fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: callRetIr, lhs: fnRef, args: sA.0, argsLen: sA.1})
+        var resCall = maybeUnwrapThrows(this, cExpr, sFs.isThrows, db.types.tVoid, mod.types.tVoid, span)
+        if resCall != NO_IR_ID && !sFs.isThrows {
+            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: resCall})
+        }
+    }
+
     // Lower segments `0 .. count-1` of a PathExpr, returning (IrExprId, Cxy TypeId)
     @private
     func lowerMemberPathTail(
@@ -4797,17 +5031,29 @@ pub class IrLowerer : LowerCtx {
         baseTy: TypeId,
         segs: &const AstList[PathSegment],
         startIdx: u64,
-        count: u64
+        count: u64,
+        allowFirstVirtual: bool = true
     ): (IrExprId, TypeId) {
         var curExpr = baseExpr
         var curTy = baseTy
         var i = startIdx
         while i < count {
-            if !segs.[<i32>i].name() { break }
-            var sTok = *segs.[<i32>i].name()
+            var seg = segs.[<i32>i]
+            if !seg.name() { break }
+            var sTok = *seg.name()
             var fNm = db.names.intern(sTok.text())
-            curTy = resolveFieldTypeOn(curTy, fNm)
-            curExpr = b.member(curExpr, fNm, lowerType(curTy))
+            var getterDef = curBody.propertyReadOf(seg.rawIndex()) ?? NO_DEF
+            if getterDef == NO_DEF && !curTypeArgs.empty() {
+                getterDef = findPropertyMethodOnType(curTy, fNm, false)
+            }
+            if getterDef != NO_DEF {
+                var gRes = emitPropertyGetterCall(curExpr, curTy, getterDef, seg.span(), i == startIdx ? allowFirstVirtual : true)
+                curExpr = gRes.0
+                curTy = gRes.1
+            } else {
+                curTy = resolveFieldTypeOn(curTy, fNm)
+                curExpr = b.member(curExpr, fNm, lowerType(curTy))
+            }
             i += 1
         }
         return (curExpr, curTy)
@@ -4853,7 +5099,7 @@ pub class IrLowerer : LowerCtx {
                         }
                     }
                 }
-                return lowerMemberPathTail(curExpr, curTy, &segs, 1, count)
+                return lowerMemberPathTail(curExpr, curTy, &segs, 1, count, false)
             }
         }
 
@@ -5140,6 +5386,15 @@ pub class IrLowerer : LowerCtx {
             var thisRef = b.varRef((*thisLoc).0, lowerType(curTy))
             return lowerMemberPathTail(thisRef, curTy, &segs, 0, count)
         }
+        var thisCap = closureCaptures.[symName(Sym.KwThis)]
+        if thisCap {
+            var cap = *thisCap
+            var curTy = cap.cxyType
+            var envRef = b.varRef(cap.envPtrVar, cap.envPtrType)
+            var curExpr = b.member(envRef, cap.fieldName, cap.fieldIrType)
+            if cap.isRef { curExpr = b.deref(curExpr, lowerType(curTy)) }
+            return lowerMemberPathTail(curExpr, curTy, &segs, 0, count)
+        }
 
         return (b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: lowerType(fullTy), intVal: 0}), fullTy)
     }
@@ -5412,9 +5667,10 @@ pub class IrLowerer : LowerCtx {
 
                     b.bb = thenBB
                     var innerVal = b.member(b.varRef(optVar, optRefIr), symName(Sym.Val), lowerType(innerTy), 1)
-                    var fIr = lowerType(fTy)
-                    var fVal = b.fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: fIr, lhs: innerVal, memberName: fNm})
-                    var wrapped = wrapForExpected(fVal, fTy, resOptTy, false)
+                    var optTail = lowerMemberPathTail(innerVal, innerTy, &segsOpt, 0, segsOpt.size())
+                    var fVal = optTail.0
+                    var actualFTy = isValidCxyType(optTail.1) ? optTail.1 : fTy
+                    var wrapped = wrapForExpected(fVal, actualFTy, resOptTy, false)
                     b.assign(b.varRef(outVar, resOptIr), wrapped)
                     b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
 
@@ -5495,7 +5751,18 @@ pub class IrLowerer : LowerCtx {
         if me.member() {
             var segs = (*me.member()).segments()
             if !segs.empty() && segs.[0].name() {
-                var fNm = db.names.intern((*segs.[0].name()).text())
+                var seg0 = segs.[0]
+                var hasProp = !!curBody.propertyReadOf(seg0.rawIndex())
+                if !hasProp && !curTypeArgs.empty() {
+                    var fNm0 = db.names.intern((*seg0.name()).text())
+                    hasProp = findPropertyMethodOnType(baseTy, fNm0, false) != NO_DEF
+                }
+                if hasProp || segs.size() > 1 {
+                    var tailRes = lowerMemberPathTail(obj, baseTy, &segs, 0, segs.size())
+                    if isValidCxyType(tailRes.1) { lastExprCxyType = tailRes.1 }
+                    return tailRes.0
+                }
+                var fNm = db.names.intern((*seg0.name()).text())
                 if !isValidCxyType(ty) {
                     var fOpt = resolveFieldTypeOnOpt(baseTy, fNm)
                     if fOpt {
@@ -5677,19 +5944,8 @@ pub class IrLowerer : LowerCtx {
             }
             return b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: resIr, lhs: operand})
         }
-        if opK == SyntaxKind.LNot && od.kind == TypeKind.Optional {
-            lastExprCxyType = db.types.tBool
-            var tag = b.fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tU32, lhs: operand, memberIdx: 0, memberName: symName(Sym.Tag)})
-            var zero = b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: 0})
-            return b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: mod.types.tBool, bop: IrBinaryOp.Eq, lhs: tag, rhs: zero})
-        }
-        if opK == SyntaxKind.LNot && od.kind == TypeKind.Func && od.count == 0 {
-            lastExprCxyType = db.types.tBool
-            var fnPtr = b.fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tVoidPtr, lhs: operand, memberIdx: 1, memberName: symName(Sym.Fn)})
-            var nullPtr = b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: mod.types.tVoidPtr})
-            return b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: mod.types.tBool, bop: IrBinaryOp.Eq, lhs: fnPtr, rhs: nullPtr})
-        }
-        if opK == SyntaxKind.LNot && od.kind == TypeKind.Iterator {
+        if opK == SyntaxKind.LNot && (od.kind == TypeKind.Optional || od.kind == TypeKind.Slice ||
+           (od.kind == TypeKind.Func && od.count == 0) || od.kind == TypeKind.Iterator) {
             lastExprCxyType = db.types.tBool
             var truthy = wrapTruthyCond(this, operand, opTy)
             return b.fn.emitExpr(IrExpr{tag: IrExprTag.Unary, typeId: mod.types.tBool, uop: IrUnaryOp.LNot, lhs: truthy})
@@ -6143,14 +6399,16 @@ pub class IrLowerer : LowerCtx {
             } else if bx.rhs() {
                 var rhsVal = lowerExpr(*bx.rhs(), true)
                 var rTy = resolveExprCxyType((*bx.rhs()).rawIndex(), lastExprCxyType)
-                if isValidCxyType(rTy) && isValidCxyType(resCxyTy) && b.exprType(rhsVal) != irTy {
-                    rhsVal = wrapForExpected(rhsVal, rTy, resCxyTy, false)
+                if rhsVal != NO_IR_ID {
+                    if isValidCxyType(rTy) && isValidCxyType(resCxyTy) && b.exprType(rhsVal) != irTy {
+                        rhsVal = wrapForExpected(rhsVal, rTy, resCxyTy, false)
+                    }
+                    b.fn.emitStmt(b.bb, IrStmt{
+                        tag: IrStmtTag.Assign,
+                        lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: outV}),
+                        rhs: rhsVal
+                    })
                 }
-                b.fn.emitStmt(b.bb, IrStmt{
-                    tag: IrStmtTag.Assign,
-                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: outV}),
-                    rhs: rhsVal
-                })
                 b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
             }
 
@@ -6255,6 +6513,7 @@ pub class IrLowerer : LowerCtx {
             b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
 
             b.bb = mergeBB
+            lastExprCxyType = db.types.tBool
             return b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: mod.types.tBool, varId: condV})
         }
 
@@ -6919,6 +7178,225 @@ pub class IrLowerer : LowerCtx {
     }
 
     @private
+    func lowerPropertyAssign(
+        ax: AssignExpr,
+        lExpr: Expr,
+        rExpr: Expr,
+        setterDef: DefId,
+        opK: SyntaxKind,
+        isStmt: bool
+    ): IrExprId {
+        var recvVal = NO_IR_ID
+        var recvTy = NO_TYPE
+        var propSegIdx = NO_ELEMENT
+        var propNm = 0.u32
+        var allowVirtual = true
+
+        if lExpr.kind() == SyntaxKind.PathExpr {
+            var pe = *lExpr.to[PathExpr]()
+            var segs = pe.segments()
+            if segs.empty() { return NO_IR_ID }
+            var lastSeg = segs.[<i32>(segs.size() - 1)]
+            propSegIdx = lastSeg.rawIndex()
+            if lastSeg.name() { propNm = db.names.intern((*lastSeg.name()).text()) }
+            if segs.size() >= 2 {
+                var preTy = resolvePathPrefixType(pe, segs.size() - 1)
+                var pr = lowerPathPrefix(pe, segs.size() - 1, preTy)
+                recvVal = pr.0
+                recvTy = isValidCxyType(pr.1) ? pr.1 : preTy
+                if segs.[0].name() && (*segs.[0].name()).kind() == SyntaxKind.KwSuper {
+                    allowVirtual = false
+                }
+            } else {
+                var thisLoc = lookupLocal(symName(Sym.KwThis))
+                if thisLoc {
+                    recvTy = (*thisLoc).1
+                    recvVal = b.varRef((*thisLoc).0, lowerType(recvTy))
+                } else {
+                    var thisCap = closureCaptures.[symName(Sym.KwThis)]
+                    if thisCap {
+                        var cap = *thisCap
+                        recvTy = cap.cxyType
+                        var envRef = b.varRef(cap.envPtrVar, cap.envPtrType)
+                        recvVal = b.member(envRef, cap.fieldName, cap.fieldIrType)
+                        if cap.isRef { recvVal = b.deref(recvVal, lowerType(recvTy)) }
+                    }
+                }
+            }
+        } else if lExpr.kind() == SyntaxKind.MemberExpr {
+            var me = *lExpr.to[MemberExpr]()
+            if !me.base() || !me.member() { return NO_IR_ID }
+            var baseNode = *me.base()
+            var baseTy = exprType(baseNode.rawIndex())
+            var obj = lowerExpr(baseNode)
+            if isValidCxyType(lastExprCxyType) &&
+               (!isValidCxyType(baseTy) || (!curTypeArgs.empty() && baseTy != lastExprCxyType)) {
+                baseTy = lastExprCxyType
+            }
+            var segs = (*me.member()).segments()
+            if segs.empty() { return NO_IR_ID }
+            var lastSeg = segs.[<i32>(segs.size() - 1)]
+            propSegIdx = lastSeg.rawIndex()
+            if lastSeg.name() { propNm = db.names.intern((*lastSeg.name()).text()) }
+            if segs.size() >= 2 {
+                var tail = lowerMemberPathTail(obj, baseTy, &segs, 0, segs.size() - 1)
+                recvVal = tail.0
+                recvTy = tail.1
+            } else {
+                recvVal = obj
+                recvTy = baseTy
+            }
+        }
+        if recvVal == NO_IR_ID || !isValidCxyType(recvTy) { return NO_IR_ID }
+
+        // Evaluate receiver ONCE into a temp so compound assignments (`+=`, `??=`) don't re-evaluate it.
+        var recvBase = db.types.stripRef(recvTy)
+        var recvIsOwnedClassRval = isClassType(recvBase) && recvVal != NO_IR_ID &&
+            b.fn.exprs.[<i32>recvVal].tag != IrExprTag.VarRef &&
+            b.fn.exprs.[<i32>recvVal].tag != IrExprTag.GlobalRef &&
+            b.fn.exprs.[<i32>recvVal].tag != IrExprTag.Member &&
+            b.fn.exprs.[<i32>recvVal].tag != IrExprTag.Index &&
+            b.fn.exprs.[<i32>recvVal].tag != IrExprTag.Deref
+        var recvPtr = ensureMethodReceiver(recvVal, recvTy)
+        var recvPtrIr = b.exprType(recvPtr)
+        var recvTmp = b.initTemp(recvPtrIr, recvPtr)
+        if !recvIsOwnedClassRval {
+            b.fn.vars.[<i32>recvTmp].isRefParam = true
+        }
+        var recvPtrTy = isClassType(recvBase) ? recvBase : db.types.pointer(recvBase)
+
+        // Plain assignment: `obj.prop = rhs`
+        if opK == SyntaxKind.Assign {
+            var rVal = lowerExpr(rExpr, true)
+            var rTy = resolveExprCxyType(rExpr.rawIndex(), lastExprCxyType)
+            if isStmt {
+                emitPropertySetterCall(b.varRef(recvTmp, recvPtrIr), recvPtrTy, setterDef, rVal, rTy, ax.span(), allowVirtual)
+                return NO_IR_ID
+            }
+            var sInfo = db.defs.info(setterDef)
+            var sFsOpt = lookupFuncSig(setterDef)
+            var setParamTy = rTy
+            if sInfo && sFsOpt && !(*sFsOpt).params.empty() {
+                var sOwnerArgs = resolveOwnerTypeArgs(recvPtrTy, (*sInfo).parent)
+                setParamTy = db.types.substitute((*sFsOpt).params.[0].typeId, (*sInfo).parent, &sOwnerArgs)
+            }
+            var wrapped = wrapForExpected(rVal, rTy, setParamTy, false)
+            var wIr = lowerType(setParamTy)
+            var retTmp = b.initTemp(wIr, wrapped)
+            emitPropertySetterCall(b.varRef(recvTmp, recvPtrIr), recvPtrTy, setterDef, b.varRef(retTmp, wIr), setParamTy, ax.span(), allowVirtual)
+            lastExprCxyType = setParamTy
+            return b.varRef(retTmp, wIr)
+        }
+
+        // Compound assignment (`??=`, `+=`, `-=`, etc.) requires getter + setter
+        var getterDef = propSegIdx != NO_ELEMENT ? (curBody.propertyReadOf(propSegIdx) ?? NO_DEF) : NO_DEF
+        if getterDef == NO_DEF && propNm != 0 {
+            getterDef = findPropertyMethodOnType(recvPtrTy, propNm, false)
+        }
+        if getterDef == NO_DEF { return NO_IR_ID }
+
+        var gRes = emitPropertyGetterCall(b.varRef(recvTmp, recvPtrIr), recvPtrTy, getterDef, ax.span(), allowVirtual)
+        var curVal = gRes.0
+        var getTy = gRes.1
+        var getBase = db.types.stripRef(getTy)
+
+        if opK == SyntaxKind.CoalesceEqual {
+            var optIr = lowerType(getBase)
+            var optVar = b.initTemp(optIr, curVal)
+            var cond = wrapTruthyCond(this, b.varRef(optVar, optIr), getBase)
+            var noneBB = b.addBlock(BlockLabel.CoalNone)
+            var mergeBB = b.addBlock(BlockLabel.CoalMerge)
+            b.branchIf(cond, mergeBB, noneBB)
+
+            b.bb = noneBB
+            var rVal = lowerExpr(rExpr, true)
+            var rTy = resolveExprCxyType(rExpr.rawIndex(), lastExprCxyType)
+            var innerTy = db.types.get(getBase).kind == TypeKind.Optional ? db.types.get(getBase).inner : getBase
+            if db.types.get(db.types.stripRef(rTy)).kind != TypeKind.Optional {
+                rVal = wrapForExpected(rVal, rTy, innerTy, false)
+                rVal = wrapForExpected(rVal, innerTy, getBase, false)
+            } else {
+                rVal = wrapForExpected(rVal, rTy, getBase, false)
+            }
+            if isStmt {
+                emitPropertySetterCall(b.varRef(recvTmp, recvPtrIr), recvPtrTy, setterDef, rVal, getBase, ax.span(), allowVirtual)
+            } else {
+                b.assign(b.varRef(optVar, optIr), rVal)
+                emitPropertySetterCall(b.varRef(recvTmp, recvPtrIr), recvPtrTy, setterDef, b.varRef(optVar, optIr), getBase, ax.span(), allowVirtual)
+            }
+            b.branch(mergeBB)
+
+            b.bb = mergeBB
+            if isStmt { return NO_IR_ID }
+            lastExprCxyType = getBase
+            var outRef = b.varRef(optVar, optIr)
+            if mod.types.isDestructible(optIr) || mod.types.needsCopy(optIr) {
+                return b.move(outRef, optIr)
+            }
+            return outRef
+        }
+
+        var rVal = lowerExpr(rExpr, true)
+        var rTy = resolveExprCxyType(rExpr.rawIndex(), lastExprCxyType)
+        var newVal = NO_IR_ID
+        var newValTy = getBase
+        var binOpDefOpt = curBody.resolutionOf(ax.rawIndex())
+        if binOpDefOpt && db.types.get(getBase).kind == TypeKind.Nominal {
+            var opDef = *binOpDefOpt
+            var opInfo = db.defs.info(opDef)
+            var opFsOpt = lookupFuncSig(opDef)
+            if opInfo && opFsOpt {
+                var opOwner = (*opInfo).parent
+                var opOwnerArgs = resolveOwnerTypeArgs(getBase, opOwner)
+                var opRet = db.types.substitute((*opFsOpt).retType, opOwner, &opOwnerArgs)
+                var opRetIr = lowerType(opRet)
+                var opRecv = ensureMethodReceiver(curVal, getTy)
+                var opArg = rVal
+                if !(*opFsOpt).params.empty() {
+                    var p0Ty = db.types.substitute((*opFsOpt).params.[0].typeId, opOwner, &opOwnerArgs)
+                    var p0Ref = db.types.get(p0Ty).kind == TypeKind.Reference
+                    opArg = wrapForExpected(rVal, rTy, p0Ty, p0Ref)
+                }
+                var opFnIr = enqueueFunc(opDef, &&opOwnerArgs)
+                var opArgs = Vector[IrExprId]()
+                opArgs.push(opRecv)
+                opArgs.push(opArg)
+                var oA = b.fn.allocArgs(&opArgs)
+                var fnRef = b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: opFnIr})
+                newVal = b.fn.emitExpr(IrExpr{tag: IrExprTag.Call, typeId: opRetIr, lhs: fnRef, args: oA.0, argsLen: oA.1})
+                newValTy = opRet
+            }
+        }
+        if newVal == NO_IR_ID {
+            var lhsV = curVal
+            if db.types.get(getTy).kind == TypeKind.Reference && !isClassType(getTy) {
+                lhsV = b.deref(lhsV, lowerType(getBase))
+            }
+            var rhsV = rVal
+            if db.types.get(rTy).kind == TypeKind.Reference && !isClassType(rTy) {
+                rhsV = b.deref(rhsV, lowerType(db.types.stripRef(rTy)))
+            }
+            newVal = b.fn.emitExpr(IrExpr{
+                tag: IrExprTag.Binary,
+                typeId: lowerType(getBase),
+                bop: assignOpToBinaryOp(opK),
+                lhs: lhsV,
+                rhs: rhsV
+            })
+            newValTy = getBase
+        }
+        if isStmt {
+            emitPropertySetterCall(b.varRef(recvTmp, recvPtrIr), recvPtrTy, setterDef, newVal, newValTy, ax.span(), allowVirtual)
+            return NO_IR_ID
+        }
+        var nIr = lowerType(newValTy)
+        var nTmp = b.initTemp(nIr, newVal)
+        emitPropertySetterCall(b.varRef(recvTmp, recvPtrIr), recvPtrTy, setterDef, b.varRef(nTmp, nIr), newValTy, ax.span(), allowVirtual)
+        lastExprCxyType = newValTy
+        return b.varRef(nTmp, nIr)
+    }
+
+    @private
     func lowerAssignExpr(ax: AssignExpr, isStmt: bool = false): IrExprId {
         if !ax.lhs() || !ax.rhs() || !ax.op() { return NO_IR_ID }
         var lExpr = *ax.lhs()
@@ -6938,6 +7416,43 @@ pub class IrLowerer : LowerCtx {
                     }
                 }
             }
+        }
+        var propSetterOpt = curBody.propertyWriteOf(ax.rawIndex())
+        if !propSetterOpt && !curTypeArgs.empty() {
+            if lExpr.kind() == SyntaxKind.PathExpr {
+                var pe = *lExpr.to[PathExpr]()
+                var segs = pe.segments()
+                if !segs.empty() && segs.[<i32>(segs.size() - 1)].name() {
+                    var pNm = db.names.intern((*segs.[<i32>(segs.size() - 1)].name()).text())
+                    var recvTyChk = NO_TYPE
+                    if segs.size() >= 2 {
+                        recvTyChk = resolvePathPrefixType(pe, segs.size() - 1)
+                    } else {
+                        var tl = lookupLocal(symName(Sym.KwThis))
+                        if tl { recvTyChk = (*tl).1 }
+                    }
+                    if isValidCxyType(recvTyChk) {
+                        var sFound = findPropertyMethodOnType(recvTyChk, pNm, true)
+                        if sFound != NO_DEF { propSetterOpt = sFound }
+                    }
+                }
+            } else if lExpr.kind() == SyntaxKind.MemberExpr {
+                var me = *lExpr.to[MemberExpr]()
+                if me.base() && me.member() {
+                    var segs = (*me.member()).segments()
+                    if segs.size() == 1 && segs.[0].name() {
+                        var pNm = db.names.intern((*segs.[0].name()).text())
+                        var bTyChk = exprType((*me.base()).rawIndex())
+                        if isValidCxyType(bTyChk) {
+                            var sFound = findPropertyMethodOnType(bTyChk, pNm, true)
+                            if sFound != NO_DEF { propSetterOpt = sFound }
+                        }
+                    }
+                }
+            }
+        }
+        if propSetterOpt {
+            return lowerPropertyAssign(ax, lExpr, rExpr, *propSetterOpt, opK, isStmt)
         }
         var opAssignDef = curBody.resolutionOf(ax.rawIndex())
         if !opAssignDef && lExpr.kind() == SyntaxKind.IndexExpr &&
@@ -7068,11 +7583,13 @@ pub class IrLowerer : LowerCtx {
             b.bb = thenBB
             var tExpr = *tx.thenExpr()
             var tVal = wrapForExpected(lowerExpr(tExpr), exprType(tExpr.rawIndex()), ty, false)
-            b.fn.emitStmt(b.bb, IrStmt{
-                tag: IrStmtTag.Assign,
-                lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tv}),
-                rhs: tVal
-            })
+            if tVal != NO_IR_ID {
+                b.fn.emitStmt(b.bb, IrStmt{
+                    tag: IrStmtTag.Assign,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tv}),
+                    rhs: tVal
+                })
+            }
             b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
         } else {
             // Short-form Elvis operator: `cond ?: elseExpr` evaluates `cond` once.
@@ -7100,11 +7617,13 @@ pub class IrLowerer : LowerCtx {
         b.bb = elseBB
         var eExpr = *tx.elseExpr()
         var eVal = wrapForExpected(lowerExpr(eExpr, true), exprType(eExpr.rawIndex()), ty, false)
-        b.fn.emitStmt(b.bb, IrStmt{
-            tag: IrStmtTag.Assign,
-            lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tv}),
-            rhs: eVal
-        })
+        if eVal != NO_IR_ID {
+            b.fn.emitStmt(b.bb, IrStmt{
+                tag: IrStmtTag.Assign,
+                lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tv}),
+                rhs: eVal
+            })
+        }
         b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
 
         b.bb = mergeBB

@@ -1,6 +1,6 @@
 # Cxy Syntactic Sugar & Ergonomics Design (`cxy-cxy` Only)
 
-> **Status**: All Phases 1–5 implemented and verified in `cxy-cxy` + `@cxy-core`.
+> **Status**: Wave 1 (Phases 1–5) implemented and verified in `cxy-cxy` + `@cxy-core`; Wave 2 (Phases 6–8) designed below.
 > **Scope**: `cxy-cxy` (and `@cxy-core`'s lossless CST parser where new grammar forms are needed). **Not** backported to Stage 0.
 
 ---
@@ -408,29 +408,238 @@ var opts = makeClient("https://api.example.com", followRedirects: true)
 |---|---|---|
 | **Flow-sensitive optional narrowing** | `if const x { x.len() }` (without `x&.`) | Purely semantic (zero syntax). Only sound for immutable bindings (`const`) or locals proven unmodified in the branch; `x&.` already makes borrowing explicit. |
 | **UFCS (`.`) or `->` threading** | `text.trim().split(",")` or `text -> trim() -> split(",")` | Alternatives to `\|>`: UFCS reuses `.` (falling back to free functions when no method exists, like D/Nim); `->` is currently unused in Cxy's grammar (like Clojure threading) if visual distinction from methods is preferred. |
+| **Switch & `match` guards (`if cond`)** | `i32 as n if n < 0 => "neg"`, `0..=100 if isVip => "vip"` | Deferred — adds grammar/exhaustiveness complexity (guarded arms can't satisfy exhaustiveness and must fall through to later arms). Revisit later if needed. |
 
 ---
 
-## 5. Resolved Design Decisions
+## 7. Wave 2 — Properties, Control-Flow Polish & Payload Enums
+
+### 7.1 `@property` Methods (Getters, Setters & Compound Assignment)
+
+**Motivation**: Computed getters and validated setters currently force callers to write `vec.len()` or `rect.setWidth(10)` instead of clean field-like access `vec.len` / `rect.width = 10`:
+```cxy
+class Rect {
+    - _w: i32
+    - _h: i32
+
+    @property
+    const func width(): i32 => _w
+
+    @property
+    func width(v: i32): void {
+        assert!(v >= 0)
+        _w = v
+    }
+
+    @property
+    const func area(): i32 => _w * _h
+}
+
+var r = Rect(10, 20)
+var a = r.area       // calls r.area()
+r.width = 15         // calls r.width(15)
+r.width += 5         // evaluates r once -> r.width(r.width() + 5)
+```
+
+**Grammar (`@cxy-core`)**: **None** — reuses existing `@property` attribute on method declarations.
+
+**Sema & Lowering (`cxy-cxy`)**:
+1. **Signature rules**:
+   - A `@property` method must be a struct/class/interface instance method with either **0 parameters** (getter, returning non-`void`) or **1 parameter** (setter, returning `void`). Any other arity or free function is a compile error.
+   - If both getter and setter exist with the same name on a type, the setter's parameter type must match (be assignable from) the getter's return type.
+   - A `@property` name cannot collide with a field name on the same type (use private `_name` backing field + public `@property func name`).
+   - Supports `virtual` / `@override` / interfaces cleanly (property attribute is inherited/checked on overrides).
+2. **Access & diagnostics**:
+   - Reading `obj.prop` (or `obj?.prop`) resolves the 0-arg `@property` getter and checks `const` receiver compatibility. Reading a setter-only property is a compile error.
+   - Assigning `obj.prop = val` resolves the 1-arg `@property` setter (mutable receiver required). Assigning to a getter-only property emits `property 'area' is read-only`.
+   - Compound assignment `obj.prop += rhs` / `obj.prop ??= rhs` evaluates `obj` **once** into a temp, reads the getter, applies the operation, and calls the setter.
+   - Calling `obj.prop()` emits `'prop' is a @property; access it as 'obj.prop' without '()'` — **unless** the getter's return type is itself callable (`func(...)` or `op__call`), in which case `obj.prop(args)` invokes the getter and calls the returned callable.
+3. **Zero ABI / Codegen change**: lowers directly to normal method calls (`Call` / virtual dispatch) in `lowerMemberExpr` and `lowerAssignExpr`.
+
+---
+
+### 7.2 Labeled `break` / `continue` (`'outer: while ...`)
+
+**Motivation**: Breaking or continuing an outer loop from inside a nested loop currently requires boolean flags:
+```cxy
+'outer: for const row: grid {
+    for const cell: row {
+        if cell == target { break 'outer }
+        if cell < 0 { continue 'outer }
+    }
+}
+```
+
+**Grammar (`@cxy-core`)**:
+- Lex/parse `'ident:` before `for` / `while` (disambiguated cleanly from char literals `'a'` by checking that after `'` + `Ident` there is NOT a closing `'`, and on loop headers a `:` follows).
+- Allow optional `'ident` after `break` and `continue` (`break 'outer`, `continue 'outer`).
+
+**Sema & Lowering (`cxy-cxy`)**:
+- Track active loop labels on the loop stack; error on unknown label or duplicate label in nested scope.
+- `break 'label` / `continue 'label` unwinds scopes (`emitScopeExitsDownTo`) down to the target `LoopFrame.scopeDepth` and branches to its `breakBlock` / `continueBlock`.
+
+---
+
+### 7.3 `todo!()` & `unreachable!()` Builtin Macros (`Never` Type)
+
+**Motivation**: In expression-oriented `switch`/`match`/`if` arms or stubbed functions, panicking placeholders shouldn't force fake dummy return values:
+```cxy
+var label = switch kind {
+    .Ok => "ok"
+    .Pending => todo!("pending state")
+    .Impossible => unreachable!()
+}
+```
+
+**Sema & Lowering (`cxy-cxy`)**:
+- Both are builtin macros taking 0 or 1 message argument, returning `Never` (assignable to any expected type and treated as diverging in `switch`/`match`/`if`/`??`/`catch`!).
+- Lower to `__cxy_panic(file, line, col, msg)` followed by an unreachable terminator.
+
+---
+
+### 7.4 Raw Strings (`r"..."`) & Dedented Multi-Line Strings (`"""..."""`, `f"""..."""`)
+
+**Motivation**: Regex patterns, SQL queries, Windows/POSIX paths, and HTML/template snippets suffer from double-escaping and awkward indentation:
+```cxy
+const RE = r"^\d{4}-\d{2}-\d{2}\s+\w+$"
+
+var sql = """
+    SELECT id, name
+    FROM users
+    WHERE org_id = $1
+    """
+
+var html = f"""
+    <div class="{cls}">
+        <h1>{title}</h1>
+    </div>
+    """
+```
+
+**Lexer (`@cxy-core`)**:
+- `r"..."` (and `r#"..."#` if quotes appear inside): raw string literal with no escape-sequence processing.
+- `"""..."""` and `f"""..."""`: multi-line string/f-string; strip the leading newline immediately after opening `"""` and dedent every line by the whitespace column of the closing `"""` (Swift/Kotlin/Java text-block rule).
+
+---
+
+### 7.5 Expression `if`, Optional Indexing (`?.[i]`), & `distinct` Newtypes
+
+1. **Expression `if`**:
+   ```cxy
+   var level = if score >= 90 {
+       yield "A"
+   } else if score >= 80 {
+       yield "B"
+   } else {
+       yield "C"
+   }
+   ```
+   - Single-statement/expression or `{ ...; yield val }` blocks, requires an `else` branch in expression position, unifies branch types identically to expression `switch`/`match`.
+2. **Optional indexing (`arr?.[i]`, `map?.[key]`)**:
+   - Grammar: `?.[` (`OptionalDotLBracket` or `OptionalDot` + `LBracket`) parallel to `?.` and `.[i]`.
+   - Evaluates receiver once; if `null`, evaluates to `null` (of type `Elem?`); otherwise indexes and wraps result in `Optional`.
+3. **`distinct` Newtypes (`distinct type UserId = u64`)**:
+   - Zero-cost compile-time nominal wrapper around any underlying type.
+   - Not implicitly interchangeable with `u64` or `OrgId` (`distinct type OrgId = u64`), preventing swapped-ID bugs at compile time.
+   - Explicit conversion via `<u64>uid` and `UserId(raw)`; optionally supports methods attached to the distinct type.
+
+---
+
+### 7.6 Named Payload Enums (Algebraic Data Types — Extending `enum`)
+
+**Design Choice — Extend `enum` directly (Rust / Swift style) rather than adding a new `sumtype` keyword**:
+- **Zero new keywords** and **100% backwards-compatible** with existing integer `enum`s.
+- Plain `enum Color : u8 { Red, Green = 2, Blue }` (no variant has `(...)`) keeps its exact integer ABI, `switch` codegen, and integer casts.
+- Payload `enum` (any variant declares `(...)`) becomes a tagged union struct reusing `cxy-cxy`'s existing `IrTypeCategory.Union` layout, RAII `__dtor`/`__copy` synthesis, `--memory-trace` visitors, and `switch (tag)` codegen.
+- Keeps `A | B` anonymous unions untouched for ad-hoc unions where variant types are already distinct.
+
+```cxy
+// Payload enum (supports unit variants, single/multi-field positional or named payloads, generics, methods, compact tag size)
+enum Token : u8 {
+    Eof,
+    Int(i64),
+    Ident(strview),
+    Error(msg: String, line: i32),
+
+    const func isEof(): bool => match this {
+        .Eof => true
+        ... => false
+    }
+}
+
+// Construction via Type.Variant(...) or shorthand .Variant(...)
+var t1 = Token.Int(42)
+var t2: Token = .Error("unexpected char".S, 12)
+var t3: Token = .Eof
+
+// Exhaustive pattern matching via `match` (reuses Phase 4 destructuring ownership rules!)
+var desc = match t2 {
+    .Eof => "eof".S
+    .Int(n) => f"int:{n}"
+    .Ident(s) => f"id:{s}"
+    .Error(msg, line) => f"err@{line}:{msg}"
+}
+```
+
+**Rules & Semantics**:
+- **Grammar (`@cxy-core`)**:
+  - `EnumOption` accepts optional `(Type, ...)` or `(name: Type, ...)` payload parameter list.
+  - `enum` body allows methods alongside variants (just like structs/classes) and optional generic parameters `enum Outcome[T, E] { Ok(T), Err(E) }`.
+  - `match` `CaseClause` accepts `.Variant[(b1, b2, ...)]` or `EnumType.Variant[(b1, b2, ...)]` patterns (unambiguous against `A | B` type arms because `.Variant` starts with `.` and `EnumType.Variant` resolves to an `EnumOption`).
+- **Sema (`cxy-cxy`)**:
+  - Plain integer casts (`<i32>tok`) and `= constInt` discriminants are rejected on payload enums with a clear diagnostic (`payload enum 'Token' is not an integer type`).
+  - `: u8` / `: u16` / `: u32` on a payload enum selects the tag field's integer width (defaults to `u32`).
+  - Named payload fields support Phase 5 named call arguments (`Token.Error(line: 12, msg: "bad".S)`).
+  - `match` exhaustiveness checks that every variant is covered (unless `...` is present).
+  - **Ownership**: `match tok` borrows `@nocopy` payloads as `&const` and retains RC payloads (zero hidden clones); `match &&tok` moves payloads out and zeroes the moved tag so `drop tok` will not double-drop.
+- **IR Lowering (`cxy-cxy`)**:
+  - Lowers directly to the existing tagged union representation `struct { <tagTy> tag; union { ... } val; }` (unit variants have no payload slot in the union, multi-field variants store a tuple/anon struct in their union slot).
+  - Automatically inherits `__dtor_*`, `__copy_*`, `--memory-trace` visitors, and `switch (tmp.tag)` lowering!
+
+---
+
+### 7.7 Extension Methods (`extend Type { ... }`)
+
+**Motivation**: Packages often want fluent helpers on stdlib or foreign types (`strview`, `String`, `Vector[T]`) without modifying stdlib or introducing unrestricted UFCS ambiguities:
+```cxy
+extend strview {
+    const func isBlank(): bool => this.trim().empty()
+    const func stripPrefix(pfx: strview): strview {
+        return this.startsWith(pfx) ? this.substr(pfx.size()) : this
+    }
+}
+```
+
+**Rules**:
+- Scoped by normal module imports (`pub extend ...` exported like functions; no orphan global pollution).
+- Inherent methods on the target type **always** take precedence over extension methods (cannot silently shadow or break existing methods); ambiguous imports across two extensions emit a compile error.
+- Zero runtime overhead: lowers to ordinary static functions taking `this: &const T` / `&T`.
+
+---
+
+## 8. Resolved Design Decisions
 
 1. **Range inclusivity (`..` vs `..=`)**: Keep `..` half-open `[a, b)` in expressions/loops (matching Cxy `for`, Rust, Swift, Zig) and add `..=` for inclusive `[a, b]` (`'0'..='9'`). Existing `switch` `case a..b =>` stays inclusive for backwards compatibility and also accepts `a..=b`.
 2. **`x in container` generality**: Support both compile-time tuple/range membership (`k in (.A, .B)`, `x in 0..n`) and extensible container membership via operator overload `` `in` `` (`op__in`) on `HashSet`, `HashMap`, `Vector`, `strview`, etc. (`!in` automatically negates).
 3. **Error-defer spelling**: `defer! stmt` / `defer! { ... }` (mirrors `!T` throwing syntax, zero new keywords).
 4. **Expression `switch`/`match` block yield**: Explicit `yield expr` inside `{ ... }` blocks (consistent with `catch { ...; yield val }` and avoids semicolon-significant tail expressions); single-expression arms use `=> expr`.
 5. **Struct punning move syntax**: Support `Foo{ &&x, y }` alongside `Foo{ x, y }` (explicit ownership, matches Cxy's `&&` move convention).
+6. **Typed `catch match` dispatch**: `is-a` semantics with compile-time error on shadowed/duplicate arms (`BaseErr` before `SubErr`), lowered to O(1) `switch (ex->__vptr->__tid)` for leaf `exception`/`@final` arms with `__cxy_isa` fallback for non-final base classes.
+7. **Named payload enums vs new keyword**: Extend `enum` directly (zero new keywords, 100% backwards-compatible plain integer `enum`s, `: u8` sets tag width on payload enums, keeps `A | B` anonymous unions untouched).
 
 ---
 
-## 6. Suggested Implementation Order
-
-If we move forward after resolving the open questions above, a clean incremental sequence is:
+## 9. Implementation Roadmap
 
 | Phase | Features | Touches | Status |
 |---|---|---|---|
 | **Phase 1** (Zero/tiny grammar) | Zero-cost `StringLiteral` → `strview` + wider implicit construction, `Struct{ x, y }` punning, `??=` | `cxy-core` (tiny), `bodies.cxy`, `lower.cxy` | Done (`8df548e`) |
 | **Phase 2** (Control-flow wins) | `?? return/break/continue/raise`, `catch return/...`, `x in (.A, .B)` / `!in` | `cxy-core`, `bodies.cxy`, `lower.cxy` | Done (`792c702`) |
-| **Phase 3** (Blocks & cleanup) | Expression `switch`/`match`, `defer!`, block `catch`, typed `catch match` | `cxy-core`, `bodies.cxy`, `lower*.cxy` | Done (`e76128b`) |
-| **Phase 4** (Data & lambdas) | Struct destructuring, `...base` update, contextual closure inference | `cxy-core`, `bodies.cxy`, `lower*.cxy` | Done (`a995839`) |
-| **Phase 5** (Call ergonomics) | Named call arguments (`fn(a, flag: true)`) | `cxy-core`, `bodies.cxy`, `lower-call.cxy` | Done |
+| **Phase 3** (Blocks & cleanup) | Expression `switch`/`match`, `defer!`, block `catch`, typed `catch match` (`switch tid` + shadow check) | `cxy-core`, `bodies.cxy`, `lower*.cxy` | Done (`e76128b`) |
+| **Phase 4** (Data & lambdas) | Struct/tuple destructuring, `...base` update, contextual closure inference | `cxy-core`, `bodies.cxy`, `lower*.cxy` | Done (`a995839`) |
+| **Phase 5** (Call ergonomics) | Named call arguments (`fn(a, flag: true)`) | `cxy-core`, `bodies.cxy`, `lower-call.cxy` | Done (`3ee8d3d`) |
+| **Phase 6** (Properties & flow) | `@property` getters/setters, labeled `break`/`continue`, `todo!()`/`unreachable!()` | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done |
+| **Phase 7** (Literals & exprs) | Raw strings (`r"..."`), dedented `"""..."""` / `f"""..."""`, expression `if`, optional indexing (`?.[i]`), `distinct` newtypes | `cxy-core` (lexer+grammar), `bodies.cxy`, `lower*.cxy` | Planned |
+| **Phase 8** (ADTs & extensions) | Named payload `enum` (ADTs + `match` patterns), `extend` extension methods | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Planned |
 
-Every phase updates `cxy fmt` and adds end-to-end runtime + `--memory-trace` + `verifyIrMemory` tests in `src/ir/lower.spec.cxy`.
+Every phase updates `cxy fmt` and adds end-to-end runtime (`[run]` + `[memtrace]` with 0 leaks) and sema diagnostic snapshot tests under `tests/lang/sugar/`.

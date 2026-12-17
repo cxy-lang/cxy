@@ -97,6 +97,7 @@ pub const SIG_FUNC_ATTR_NODISCARD: u16     = 1.u16 << 11
 pub const SIG_FUNC_ATTR_EXPLICIT: u16      = 1.u16 << 12
 pub const SIG_FUNC_ATTR_TESTONLY: u16      = 1.u16 << 13
 pub const SIG_FUNC_ATTR_CALLSITE: u16      = 1.u16 << 14
+pub const SIG_FUNC_ATTR_PROPERTY: u16      = 1.u16 << 15
 
 pub struct ParamSig {
     name: Name = 0
@@ -2093,6 +2094,7 @@ func extractFuncAttrs(attrsOpt: AttributeList?): u16 {
         else if an.isSym(Sym.NoDiscard) { mask |= SIG_FUNC_ATTR_NODISCARD }
         else if an.isSym(Sym.Explicit) { mask |= SIG_FUNC_ATTR_EXPLICIT }
         else if an.isSym(Sym.Testonly) { mask |= SIG_FUNC_ATTR_TESTONLY }
+        else if an.isSym(Sym.Property) { mask |= SIG_FUNC_ATTR_PROPERTY }
     }
     return mask
 }
@@ -2398,6 +2400,30 @@ pub class SignatureBuilder[E] {
         if validateMemtraceAttr(fn, nm, isOverrideFn, isTaskFn) {
             fnAttrs |= SIG_FUNC_ATTR_CALLSITE
         }
+        if (fnAttrs & SIG_FUNC_ATTR_PROPERTY) != 0 {
+            if !isMethod || isStaticFn {
+                _out.diags.error(fn.span(), String("@property can only be applied to instance methods"))
+            } else if fn.opName() || nm == symName(Sym.Init) || nm == symName(Sym.OpInit) ||
+                      nm == symName(Sym.Deinit) || nm == symName(Sym.OpDeinit) ||
+                      nm == symName(Sym.Destructor) || nm == symName(Sym.OpDestructor) {
+                _out.diags.error(fn.span(), String("@property cannot be applied to operators, constructors, or destructors"))
+            } else if params.size() > 1 {
+                _out.diags.error(
+                    fn.span(),
+                    f"@property method '{_names.lookup(nm)}' must take 0 parameters (getter) or 1 parameter (setter)"
+                )
+            } else if params.size() == 0 && retTy == _types.tVoid {
+                _out.diags.error(
+                    fn.span(),
+                    f"@property getter '{_names.lookup(nm)}' cannot return void"
+                )
+            } else if params.size() == 1 && retTy != _types.tVoid && retTy != _types.tAuto {
+                _out.diags.error(
+                    fn.span(),
+                    f"@property setter '{_names.lookup(nm)}' must return void"
+                )
+            }
+        }
         var fnSec = extractStringAttr(fn.attrs(), Sym.Section, _names)
         var fnLink = extractStringAttr(fn.attrs(), Sym.Linkage, _names)
         var depFn = extractDeprecatedAttr(fn.attrs(), _names)
@@ -2637,6 +2663,72 @@ pub class SignatureBuilder[E] {
         _res.popFrame()
 
         validateBuiltinAttr(attrsOpt)
+        // Validate @property methods on this type: field collisions, duplicates, getter/setter type agreement
+        var propGetters = HashMap[Name, DefId]()
+        var propSetters = HashMap[Name, DefId]()
+        for (const mDef, _: methods) {
+            var mFs = _out.getFunc(mDef)
+            if !mFs { continue }
+            if (((*mFs).funcAttrs & SIG_FUNC_ATTR_PROPERTY) == 0) { continue }
+            var pNm = (*mFs).name
+            var mSpan = _spans.getDef(mDef) ? (*_spans.getDef(mDef)).fullSpan : SyntaxNode.of(_tree, rawIdx).span()
+            for (const f, _: fields) {
+                if f.name == pNm {
+                    _out.diags.error(
+                        mSpan,
+                        f"@property '{_names.lookup(pNm)}' collides with field of the same name on '{_names.lookup(nm)}'"
+                    )
+                    break
+                }
+            }
+            if (*mFs).params.size() == 0 {
+                if propGetters.[pNm] {
+                    _out.diags.error(mSpan, f"duplicate @property getter '{_names.lookup(pNm)}'")
+                } else {
+                    propGetters.insert(pNm, mDef)
+                }
+            } else if (*mFs).params.size() == 1 {
+                if propSetters.[pNm] {
+                    _out.diags.error(mSpan, f"duplicate @property setter '{_names.lookup(pNm)}'")
+                } else {
+                    propSetters.insert(pNm, mDef)
+                }
+            }
+        }
+        if !propGetters.empty() || !propSetters.empty() {
+            for (const mDef, _: methods) {
+                var mFs = _out.getFunc(mDef)
+                if !mFs { continue }
+                if (((*mFs).funcAttrs & SIG_FUNC_ATTR_PROPERTY) != 0) { continue }
+                var mNm = (*mFs).name
+                if propGetters.[mNm] || propSetters.[mNm] {
+                    var mSpan = _spans.getDef(mDef) ? (*_spans.getDef(mDef)).fullSpan : SyntaxNode.of(_tree, rawIdx).span()
+                    _out.diags.error(
+                        mSpan,
+                        f"method '{_names.lookup(mNm)}' conflicts with @property of the same name"
+                    )
+                }
+            }
+            for (const pNm, sDef: propSetters) {
+                var gDefOpt = propGetters.[pNm]
+                if !gDefOpt { continue }
+                var gFs = _out.getFunc(*gDefOpt)
+                var sFs = _out.getFunc(sDef)
+                if gFs && sFs && !(*sFs).params.empty() {
+                    var gRet = (*gFs).retType
+                    var sParam = (*sFs).params.[0].typeId
+                    if gRet != NO_TYPE && gRet != _types.tAuto && gRet != _types.tError &&
+                       sParam != NO_TYPE && sParam != _types.tAuto && sParam != _types.tError &&
+                       _types.stripRef(gRet) != _types.stripRef(sParam) {
+                        var sSpan = _spans.getDef(sDef) ? (*_spans.getDef(sDef)).fullSpan : SyntaxNode.of(_tree, rawIdx).span()
+                        _out.diags.error(
+                            sSpan,
+                            f"@property setter '{_names.lookup(pNm)}' parameter type does not match getter return type"
+                        )
+                    }
+                }
+            }
+        }
         var isPocoTd = hasAttrSym(attrsOpt, Sym.Poco)
         if isPocoTd {
             if baseTy != NO_TYPE {
