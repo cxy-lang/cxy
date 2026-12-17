@@ -617,6 +617,32 @@ extend strview {
 
 ---
 
+### 7.8 Comptime Reflection, Sugar Parity & `@comptime func` (Phase 9)
+
+> Full specification and examples: see [`docs/comptime.md`](./comptime.md).
+
+Extends Cxy's comptime reflection (`#T`, `T.members`, `has_member!`, `base_of!`, `#for`, `#{...}`) for Wave 1–2 types and adds reusable pure compile-time functions:
+
+- **Phase 9A — Type Reflection & Comptime Sugar Parity**:
+  1. **`@distinct` newtypes**: `T.isDistinct` (orthogonal — `isStruct`/`isClass`/`isInteger`/`isPrimitive` return `false`), `T.targetType` & `base_of!(#T)` return the underlying type, `sizeof!(#T)` delegates to the underlying type, `T.attributes` reads `TypeDecl` attributes.
+  2. **Tagged (payload) `enum` ADTs**: `T.isTaggedEnum` (`true`) with `T.isEnum` kept `false` (backwards-compatible with plain integer enum code), `base_of!(#T)` → tag integer type, accurate `sizeof!(#T)`, `T.variants` / `T.variantsCount` (`V.name`, `V.value`, `V.isUnit`, `V.hasPayload`, `V.isNamed`, `V.T`, `V.fields`, `V.attributes`), `has_member!` on enum methods, `#for (const V: T.variants)` inside `match`, `val is .Variant` / `val is .#{V.name}`, and dynamic construction `T.#{V.name}` / `T.#{V.name}(args...)`.
+  3. **`@property` reflection**: deduplicated single `MemberMeta` (`M.isProperty`, `M.hasGetter`, `M.hasSetter`, `M.T`), `has_member!(#T, "prop", #PropTy)` value-type matching, and `obj.#{M.name}` getter/setter dispatch.
+  4. **`extend` in `has_member!`**: `has_member!(#T, name [, sig])` checks inherent members then in-scope `_scope.extensions` (while `T.members` stays intrinsic-only).
+  5. **Expanded structural & signature reflection**:
+     - `T.fields` / `T.fieldsCount`, `T.methods` / `T.methodsCount`, `T.interfaces`
+     - Member modifiers: `M.isPublic`, `M.isPrivate`, `M.isStatic`, `M.isConst`
+     - Function/method signature reflection: `M.T`, `F.returnType`, `F.params`, `F.paramsCount`, `F.isThrows`
+     - Generic instantiation args: `T.isGeneric`, `T.typeArgs`, `T.typeArgsCount`
+     - `implements!(#T, #I)` interface satisfaction check & `T.isCopyable`
+     - `alignof!(#T)` and `offsetof!(#T, "field")` in comptime evaluation
+  6. **Comptime sugar parity**: `..=` inclusive ranges (`0..=5`, `len!(0..=5)`, `#for`), `in`/`!in` in comptime (`#if (#T in (#i32, #i64))`), `T.isNever`, expression `if`, and comptime `f"..."` interpolation.
+- **Phase 9B — Reusable `@comptime func`**:
+  - Pure compile-time functions (`@comptime pub func ...`) with regular Cxy control flow (`var`, `if`, `for`, `while`, `switch`, `return`, recursion), importable across modules, accepting/returning any `ComptimeVal` (including types and `MemberMeta`), constant-folded at call sites, with step/depth guardrails and zero runtime footprint.
+- **Phase 9C — Generic Contracts & `where` Clauses**:
+  - Unified generic bounds `T: Bound` using `+` (AND), `|` (OR), `!` (NOT), and `(...)` covering interfaces (`T: Named + Measurable`), base classes, allowed type sets (`T: string | i32`), built-in predicates (`T: isStruct + isCopyable`), and 1-arg `@comptime func` concepts (`T: Serializable`), plus optional contextual `where <comptime-bool-expr>` for multi-parameter constraints.
+
+---
+
 ## 8. Resolved Design Decisions
 
 1. **Range inclusivity (`..` vs `..=`)**: Keep `..` half-open `[a, b)` in expressions/loops (matching Cxy `for`, Rust, Swift, Zig) and add `..=` for inclusive `[a, b]` (`'0'..='9'`). Existing `switch` `case a..b =>` stays inclusive for backwards compatibility and also accepts `a..=b`.
@@ -626,6 +652,7 @@ extend strview {
 5. **Struct punning move syntax**: Support `Foo{ &&x, y }` alongside `Foo{ x, y }` (explicit ownership, matches Cxy's `&&` move convention).
 6. **Typed `catch match` dispatch**: `is-a` semantics with compile-time error on shadowed/duplicate arms (`BaseErr` before `SubErr`), lowered to O(1) `switch (ex->__vptr->__tid)` for leaf `exception`/`@final` arms with `__cxy_isa` fallback for non-final base classes.
 7. **Named payload enums vs new keyword**: Extend `enum` directly (zero new keywords, 100% backwards-compatible plain integer `enum`s, `: u8` sets tag width on payload enums, keeps `A | B` anonymous unions untouched).
+8. **Comptime classification of payload enums & `@distinct`**: Keep `T.isTaggedEnum` and `T.isDistinct` orthogonal (`T.isEnum` stays `false` on payload enums; `T.isStruct`/`T.isInteger` stay `false` on `@distinct`) so existing generic `#if (T.isEnum)` / `#if (T.isStruct)` code never misfires.
 
 ---
 
@@ -641,6 +668,9 @@ extend strview {
 | **Phase 6** (Properties & flow) | `@property` getters/setters, labeled `break`/`continue`, `todo!()`/`unreachable!()` | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done (`e5ad5bd`) |
 | **Phase 7** (Literals & exprs) | Raw strings (`r"..."`), dedented `"""..."""` / `f"""..."""`, expression `if`, optional indexing (`?.[i]`), `@distinct` newtypes | `cxy-core` (lexer+grammar), `bodies.cxy`, `lower*.cxy` | Done (`f051950`) |
 | **Phase 8A** (Payload ADTs) | Named payload `enum` (unit/positional/named variants, compact tags, generics, methods, `match` patterns, RAII) | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done (`98ae0ba`) |
-| **Phase 8B** (Extensions) | `extend` extension methods (`extend Type { ... }`, `extend[T] Vector[T] { ... }`) | `cxy-core`, `scope.cxy`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done |
+| **Phase 8B** (Extensions) | `extend` extension methods (`extend Type { ... }`, `extend[T] Vector[T] { ... }`) | `cxy-core`, `scope.cxy`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done (`025b937`) |
+| **Phase 9A** (Comptime reflection) | `@distinct`, tagged `enum`, `@property`, `extend`, `fields`/`methods`/visibility, func sigs, `typeArgs`, `implements!`, `isCopyable`, `alignof!`/`offsetof!`, `..=`/`in`/`f"..."`/expr `if` | `cxy-core`, `comptime.cxy`, `bodies.cxy`, `lower*.cxy` | Planned |
+| **Phase 9B** (Comptime functions) | Reusable `@comptime func` (AST interpreter, module imports, type/value returns, constant folding, step/depth limits) | `signatures.cxy`, `comptime.cxy`, `bodies.cxy`, `lower*.cxy` | Planned |
+| **Phase 9C** (Generic contracts) | Generic bounds (`T: A + B`, `T: i32 \| string`, `T: isStruct`, `T: Concept`, `!`, `where` clauses) with call-site & body enforcement | `cxy-core`, `signatures.cxy`, `comptime.cxy`, `bodies.cxy`, `fmt` | Planned |
 
 Every phase updates `cxy fmt` and adds end-to-end runtime (`[run]` + `[memtrace]` with 0 leaks) and sema diagnostic snapshot tests under `tests/lang/sugar/`.
