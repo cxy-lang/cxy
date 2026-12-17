@@ -191,6 +191,11 @@ pub class CompilerDb {
         rt.bumpRevision(Durability.High)
     }
 
+    func addPluginAlias(spec: strview): void {
+        plugins.addAliasSpec(spec)
+        rt.bumpRevision(Durability.High)
+    }
+
     func ensureBuiltinsFile(): FileId {
         if _builtinsFile != NO_FILE { return _builtinsFile }
         _builtinsFile = vfs.setFileText(
@@ -1100,10 +1105,28 @@ func computeExports(db: &CompilerDb, file: u32): !ModuleExports {
     }
 
     for (const imp, _: it.imports) {
-        if !imp.isExport || imp.isPlugin {
+        if imp.isPlugin {
             continue
         }
-        var targetOpt = db.resolveImport(file, db.names.lookup(imp.spec))
+        var specView = db.names.lookup(imp.spec)
+        if isCHeaderSpec(specView) {
+            var hOpt = db.resolveCHeader(file, specView)
+            if hOpt {
+                var hexOpt: ModuleExports? = db.cHeader(*hOpt) catch null
+                if hexOpt {
+                    for (const k, b: (*hexOpt).bindings) {
+                        if b.defKind == DefKind.Macro && !ex.getMacro(k) {
+                            ex.macros.insert(k, @copy b)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if !imp.isExport {
+            continue
+        }
+        var targetOpt = db.resolveImport(file, specView)
         if !targetOpt || *targetOpt == file {
             continue
         }
@@ -1147,6 +1170,58 @@ func computeExports(db: &CompilerDb, file: u32): !ModuleExports {
     return ex
 }
 
+func collectTransitiveOverridesAndMacros(
+    db: &CompilerDb,
+    startFile: u32,
+    visited: &HashMap[u32, bool],
+    outOverrides: &HashMap[Name, ScopeBinding],
+    outMacros: &HashMap[Name, ScopeBinding]?
+): void {
+    if visited.[startFile] { return }
+    visited.insert(startFile, true)
+    var itOpt: ItemTree? = tryItems(db, startFile) catch null
+    if !itOpt { return }
+    var it = *itOpt
+    for (const idx, _: it.topItems) {
+        var entry = &it.items.[<i32>idx]
+        if entry.isBuiltinOverride && entry.aliasName != 0 {
+            outOverrides.insert(entry.aliasName, ScopeBinding{
+                kind: BindingKind.Def,
+                defId: entry.defId,
+                defKind: entry.kind,
+                file: startFile,
+                name: entry.aliasName
+            })
+        }
+        if outMacros && entry.kind == DefKind.Macro && !entry.isPrivate && !(*outMacros).[entry.name] {
+            (*outMacros).insert(entry.name, ScopeBinding{
+                kind: BindingKind.Def,
+                defId: entry.defId,
+                defKind: DefKind.Macro,
+                file: startFile,
+                name: entry.name
+            })
+        }
+    }
+    for (const imp, _: it.imports) {
+        if imp.isPlugin { continue }
+        var specStr = db.names.lookup(imp.spec)
+        if isCHeaderSpec(specStr) { continue }
+        var targetOpt = db.resolveImport(startFile, specStr)
+        if !targetOpt || *targetOpt == startFile { continue }
+        collectTransitiveOverridesAndMacros(db, *targetOpt, visited, outOverrides, outMacros)
+    }
+}
+
+pub func collectBuiltinOverrides(
+    db: &CompilerDb,
+    startFile: u32,
+    visited: &HashMap[u32, bool],
+    out: &HashMap[Name, ScopeBinding]
+): void {
+    collectTransitiveOverridesAndMacros(db, startFile, visited, out, null)
+}
+
 func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
     var it = db.items(file)
     var sc = ModuleScope(file)
@@ -1180,29 +1255,6 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
             }
         }
     }
-    if !db.vfs.stdlibDir().empty() {
-        var cPath = joinPath(db.vfs.stdlibDir(), "stdlib/coro.cxy".s)
-        var cOpt = db.vfs.hasFileOnDiskOrVfs(cPath.view())
-        if cOpt && *cOpt != file {
-            var citOpt = tryItems(db, *cOpt)
-            if citOpt {
-                var cit = *citOpt
-                for (const idx, _: cit.topItems) {
-                    var entry = &cit.items.[<i32>idx]
-                    if entry.isBuiltinOverride && entry.aliasName != 0 {
-                        sc.insert(entry.aliasName, ScopeBinding{
-                            kind: BindingKind.Def,
-                            defId: entry.defId,
-                            defKind: entry.kind,
-                            file: *cOpt,
-                            name: entry.aliasName
-                        })
-                    }
-                }
-            }
-        }
-    }
-
     // 0b. File-level `@cDefine` / `@cInclude` directives feed C header imports
     if !it.cDefines.empty() || !it.cIncludeDirs.empty() {
         var fDir = dirName(db.vfs.pathOf(file))
@@ -1229,6 +1281,8 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
     }
 
     // 1. Imported bindings
+    var ovVisited = HashMap[u32, bool]()
+    ovVisited.insert(file, true)
     for (const imp, _: it.imports) {
         if imp.isPlugin {
             continue
@@ -1282,21 +1336,14 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
         }
         var target = *targetOpt
         if !imp.entities.empty() || imp.alias == 0 {
-            var targetItemsForOverrides = tryItems(db, target)
-            if targetItemsForOverrides {
-                var tio = *targetItemsForOverrides
-                for (const idx, _: tio.topItems) {
-                    var entry = &tio.items.[<i32>idx]
-                    if entry.isBuiltinOverride && entry.aliasName != 0 {
-                        sc.insert(entry.aliasName, ScopeBinding{
-                            kind: BindingKind.Def,
-                            defId: entry.defId,
-                            defKind: entry.kind,
-                            file: target,
-                            name: entry.aliasName
-                        })
-                    }
-                }
+            var ovOut = HashMap[Name, ScopeBinding]()
+            var macOut = HashMap[Name, ScopeBinding]()
+            collectTransitiveOverridesAndMacros(db, target, &ovVisited, &ovOut, &macOut)
+            for (const ovName, ovBind: ovOut) {
+                sc.insert(ovName, @copy ovBind)
+            }
+            for (const macName, macBind: macOut) {
+                if !sc.getMacro(macName) { sc.macros.insert(macName, @copy macBind) }
             }
         }
         if !imp.entities.empty() {
@@ -1312,7 +1359,7 @@ func computeScope(db: &CompilerDb, file: u32): !ModuleScope {
             }
             // Non-private macros from imported modules are visible in scope (Stage 0 parity, e.g. LOG_TIME_FMT! from time.cxy)
             for (const k, b: tex.macros) {
-                if !sc.getMacro(k) { sc.insert(k, @copy b) }
+                if !sc.getMacro(k) { sc.macros.insert(k, @copy b) }
             }
         } else if imp.alias != 0 {
             // Lazy: `import "x.cxy" as ns` does not parse target until ns.foo is queried

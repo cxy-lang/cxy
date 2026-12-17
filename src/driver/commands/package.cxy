@@ -6,6 +6,8 @@ module driver_cmd_package
 
 import "unistd.h" as unistd
 import "stdio.h" as cstdio
+import "poll.h" as cpoll
+import "errno.h" as cerrno
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { Command, Flag, PositionalArg } from "stdlib/args.cxy"
@@ -14,9 +16,11 @@ import { dirname as pathDirname, absolute as pathAbsolute } from "stdlib/path.cx
 import { joinPath } from "../../engine/vfs.cxy"
 import { BufferedFileWriter } from "../../codegen/c.cxy"
 import { parseEnumOr } from "@cxy-core/src/base/enum.cxy"
-import { DriverOptions, OptLevel, resolveStdlibDir } from "../options.cxy"
+import { parseCxyInt } from "@cxy-core/src/base/strings.cxy"
+import { DriverOptions, OptLevel, DumpStatsMode, resolveStdlibDir, isAiMode } from "../options.cxy"
+import { isColorSupported } from "../log.cxy"
 import { buildCmd } from "./build.cxy"
-import { testCmd } from "./test.cxy"
+import { testCmd, resolveParallelJobs, emitAiTestOutput, waitChildExitCode } from "./test.cxy"
 import {
     fileExists, dirExists, pathExists, mkdirp, removeDirRecursive,
     expandGlob, isScriptCached, getCwdString
@@ -144,15 +148,20 @@ func resolvePackageDir(cxyfileFlag: strview): !String {
         }
         if fileExists(cxyfileFlag) {
             var abs = pathAbsolute(String(cxyfileFlag)) catch String(cxyfileFlag)
-            var dn = pathDirname(abs)
-            var dirStr = String()
-            match (dn) {
-                case String as sv => dirStr << sv.view()
-                case strview as vv => dirStr << vv
-                case string as cv => dirStr << cv
-                ... => {}
+            var av = abs.view()
+            var lastSlash = -1.i64
+            var si = 0.u64
+            while si < av.size() {
+                if av.[si] == '/' { lastSlash = <i64>si }
+                si += 1
             }
-            return &&dirStr
+            if lastSlash > 0 {
+                return String(av.substr(0, lastSlash))
+            }
+            if lastSlash == 0 {
+                return String("/")
+            }
+            return getCwdString()
         }
         raise PackageError(f"Cxyfile not found: '{cxyfileFlag}'")
     }
@@ -227,6 +236,8 @@ func applyFlagToken(tok: strview, opts: &DriverOptions): void {
         opts.stdlibDir = String(tok.substr(9))
     } else if tok.startswith("--plugins-dir=".s) {
         opts.pluginsDir = String(tok.substr(14))
+    } else if tok.startswith("--plugin-alias=".s) {
+        opts.pluginAliases.push(String(tok.substr(15)))
     } else if tok.startswith("--deps-dir=".s) {
         opts.depsDir = String(tok.substr(11))
     }
@@ -239,7 +250,7 @@ func applyFlagList(flags: &const Vector[String], opts: &DriverOptions): void {
         if (f == "--c-lib".s || f == "--c-lib-dir".s || f == "--c-header-dir".s ||
             f == "--c-define".s || f == "--c-flag".s || f == "--cflags".s ||
             f == "--define".s || f == "-D".s || f == "-O".s ||
-            f == "--stdlib".s || f == "--plugins-dir".s || f == "--deps-dir".s) &&
+            f == "--stdlib".s || f == "--plugins-dir".s || f == "--plugin-alias".s || f == "--deps-dir".s) &&
            <u64>(i + 1) < flags.size() {
             var next = flags.[i + 1].view()
             if f == "--c-lib".s { opts.cLibs.push(String(next)) }
@@ -251,6 +262,7 @@ func applyFlagList(flags: &const Vector[String], opts: &DriverOptions): void {
             else if f == "-O".s { opts.optLevel = parseEnumOr[OptLevel](next, opts.optLevel) }
             else if f == "--stdlib".s { opts.stdlibDir = String(next) }
             else if f == "--plugins-dir".s { opts.pluginsDir = String(next) }
+            else if f == "--plugin-alias".s { opts.pluginAliases.push(String(next)) }
             else if f == "--deps-dir".s { opts.depsDir = String(next) }
             i += 2
             continue
@@ -271,6 +283,7 @@ func cloneDriverOptions(src: &const DriverOptions): DriverOptions {
         warningAsError: String(src.warningAsError.view()),
         noColor: src.noColor,
         noProgress: src.noProgress,
+        aiMode: src.aiMode,
         withoutBuiltins: src.withoutBuiltins,
         withoutMm: src.withoutMm,
         sharedRt: src.sharedRt,
@@ -282,6 +295,7 @@ func cloneDriverOptions(src: &const DriverOptions): DriverOptions {
         dumpStats: src.dumpStats
     }
     for (const d, _: src.defines) { dst.defines.push(String(d.view())) }
+    for (const pa, _: src.pluginAliases) { dst.pluginAliases.push(String(pa.view())) }
     for (const c, _: src.cflags) { dst.cflags.push(String(c.view())) }
     for (const cd, _: src.cDefines) { dst.cDefines.push(String(cd.view())) }
     for (const hd, _: src.cHeaderDirs) { dst.cHeaderDirs.push(String(hd.view())) }
@@ -362,8 +376,12 @@ func packageBuildCmd(
         raise PackageError(f"failed to create build directory: '{buildDir}'")
     }
 
+    var defaultBuildDir = joinPath(packageDir.view(), ".cxy/build".s)
     var installFlags = Vector[String]()
     readInstallFlags(buildDir.view(), false, &installFlags)
+    if installFlags.empty() && buildDir.view() != defaultBuildDir.view() {
+        readInstallFlags(defaultBuildDir.view(), false, &installFlags)
+    }
 
     // Collect build targets to compile
     var targets = Vector[PackageBuild]()
@@ -433,21 +451,31 @@ func packageBuildCmd(
         raise PackageError(f"failed to change directory to '{packageDir}'")
     }
 
-    println("Building package '", meta.name, "'...")
+    var ai = baseOpts.aiMode || isAiMode()
+    if !ai { println("Building package '", meta.name, "'...") }
     var allOk = true
+    var emittedAiFailure = false
     for (const target, _: targets) {
         var entry = String(target.config.entry.view())
         if entry.empty() {
             var defEntry = findDefaultEntry(packageDir.view())
             if !defEntry {
-                stderr << "error: no entry point specified for build '" << target.name << "'\n"
+                if ai {
+                    stdout << "error: no entry point specified for build '" << target.name << "'\n"
+                } else {
+                    stderr << "error: no entry point specified for build '" << target.name << "'\n"
+                }
                 allOk = false
                 continue
             }
             entry = &&(*defEntry)
         }
         if !fileExists(entry.view()) {
-            stderr << "error: entry point does not exist for build '" << target.name << "': " << entry << "\n"
+            if ai {
+                stdout << "error: entry point does not exist for build '" << target.name << "': " << entry << "\n"
+            } else {
+                stderr << "error: entry point does not exist for build '" << target.name << "': " << entry << "\n"
+            }
             allOk = false
             continue
         }
@@ -458,20 +486,35 @@ func packageBuildCmd(
         var opts = cloneDriverOptions(baseOpts)
         applyBuildConfigToOpts(&target.config, &installFlags, buildDir.view(), release, &opts)
 
-        println("  Building target '", target.name, "' (", entry, " -> ", outName, ")")
-        var rc = buildCmd(entry.view(), outName.view(), buildDir.view(), &opts, !verbose) catch {
-            stderr << "error: build failed for target '" << target.name << "': " << ex!.what() << "\n"
+        if !ai { println("  Building target '", target.name, "' (", entry, " -> ", outName, ")") }
+        var rc = buildCmd(entry.view(), outName.view(), buildDir.view(), &opts, ai ? false : !verbose, false, ai) catch {
+            if ai {
+                stdout << "error: " << ex!.what() << "\n"
+            } else {
+                stderr << "error: build failed for target '" << target.name << "': " << ex!.what() << "\n"
+            }
             yield 1
         }
         if rc != 0 {
-            stderr << "error: build failed for target '" << target.name << "'\n"
+            if ai {
+                emittedAiFailure = true
+            } else {
+                stderr << "error: build failed for target '" << target.name << "'\n"
+            }
             allOk = false
-        } else {
+        } else if !ai {
             println("  Built target '", target.name, "'")
         }
     }
 
     unistd.chdir(origDir.str() !: ^const char)
+    if ai {
+        if allOk {
+            stdout << "build: ok\n"
+        } else if !emittedAiFailure {
+            stdout << "build: failed (1 error)\n"
+        }
+    }
     return allOk ? 0 : 1
 }
 
@@ -524,10 +567,19 @@ func saveFailedTests(failedPath: strview, failed: &const Vector[String]): void {
     bw.flush()
 }
 
+struct PkgTestWorkerSlot {
+    pid: i32 = -1
+    fd: i32 = -1
+    fileIdx: u64 = 0
+    buf: String = String("")
+    active: bool = false
+}
+
 func packageTestCmd(
     specificFiles: &const Vector[strview],
     buildDirFlag: strview,
     filterStr: strview,
+    parallel: i64,
     rerunFailed: bool,
     keepBin: bool,
     cxyfileFlag: strview,
@@ -543,8 +595,12 @@ func packageTestCmd(
     mkdirp(buildDir.view())
 
     var failedPath = joinPath(buildDir.view(), ".failed-tests".s)
+    var defaultBuildDir = joinPath(packageDir.view(), ".cxy/build".s)
     var installFlags = Vector[String]()
     readInstallFlags(buildDir.view(), true, &installFlags)
+    if installFlags.empty() && buildDir.view() != defaultBuildDir.view() {
+        readInstallFlags(defaultBuildDir.view(), true, &installFlags)
+    }
 
     var discovered = Vector[String]()
     if rerunFailed {
@@ -563,6 +619,23 @@ func packageTestCmd(
         }
     }
 
+    // Map each discovered test file path to the index of its `meta.tests` entry with custom `args`
+    var testArgsMap = HashMap[String, i32]()
+    var tiRule = 0.i32
+    for (const t, _: meta.tests) {
+        if !t.args.empty() {
+            var matched = Vector[String]()
+            expandGlob(packageDir.view(), t.file.view(), &matched)
+            for (const mf, _: matched) {
+                var key = String(mf.view())
+                if !testArgsMap.[key] {
+                    testArgsMap.insert(&&key, tiRule)
+                }
+            }
+        }
+        tiRule += 1
+    }
+
     // Apply --filter substring if provided
     var testFiles = Vector[String]()
     for (const f, _: discovered) {
@@ -571,12 +644,17 @@ func packageTestCmd(
         }
     }
 
-    println("Running tests for package '", meta.name, "'...")
+    var ai = baseOpts.aiMode || isAiMode()
+    if !ai { println("Running tests for package '", meta.name, "'...") }
     if testFiles.empty() {
-        println("No test files matched.")
+        if ai {
+            stdout << "tests: 0 passed, 0 failed\n"
+        } else {
+            println("No test files matched.")
+        }
         return 0
     }
-    println("Found ", testFiles.size(), " test file(s)")
+    if !ai { println("Found ", testFiles.size(), " test file(s)") }
 
     var origDir = getCwdString()
     if unistd.chdir(packageDir.str() !: ^const char) != 0 {
@@ -585,48 +663,229 @@ func packageTestCmd(
 
     var passed = 0.u64
     var failed = 0.u64
+    var totalCasesPassed = 0.u64
+    var totalCasesFailed = 0.u64
     var failedFiles = Vector[String]()
 
-    for (const tf, _: testFiles) {
-        var opts = cloneDriverOptions(baseOpts)
-        applyFlagList(&installFlags, &opts)
-        applyFlagList(&PACKAGE_PASSTHROUGH_ARGS, &opts)
-        if !verbose { opts.noProgress = true }
-        // Find matching test config args if any
-        for (const t, _: meta.tests) {
-            if !t.isPattern && t.file.view() == tf.view() {
-                applyFlagList(&t.args, &opts)
+    var jobs = resolveParallelJobs(parallel)
+    if jobs > 1 && testFiles.size() > 1 {
+        var total = testFiles.size()
+        var slotsCount = jobs < total ? jobs : total
+        if !ai { println("Running with ", slotsCount, " parallel workers") }
+        var workers = Vector[PkgTestWorkerSlot]()
+        var si = 0.u64
+        while si < slotsCount {
+            workers.push(PkgTestWorkerSlot{})
+            si += 1
+        }
+        var nextIdx = 0.u64
+        var activeCount = 0.u64
+
+        while nextIdx < total || activeCount > 0 {
+            while nextIdx < total && activeCount < slotsCount {
+                var slot = 0.u64
+                while slot < slotsCount && workers.[<i32>slot].active {
+                    slot += 1
+                }
+                var idx = nextIdx
+                nextIdx += 1
+                var tf = testFiles.[<i32>idx].view()
+
+                var opts = cloneDriverOptions(baseOpts)
+                applyFlagList(&installFlags, &opts)
+                applyFlagList(&PACKAGE_PASSTHROUGH_ARGS, &opts)
+                opts.noProgress = true
+                var tfKey = String(tf)
+                var ruleIdxOpt = testArgsMap.[tfKey]
+                if ruleIdxOpt {
+                    applyFlagList(&meta.tests.[*ruleIdxOpt].args, &opts)
+                }
+
+                var pfd: [i32, 2] = [-1, -1]
+                if unistd.pipe(ptrof pfd.[0]) != 0 {
+                    stderr << "  error: pipe() failed for test " << tf << "\n"
+                    failed += 1
+                    totalCasesFailed += 1
+                    failedFiles.push(String(tf))
+                    continue
+                }
+
+                cstdio.fflush(null)
+                var pid = unistd.fork()
+                if pid < 0 {
+                    unistd.close(pfd.[0])
+                    unistd.close(pfd.[1])
+                    stderr << "  error: fork() failed for test " << tf << "\n"
+                    failed += 1
+                    totalCasesFailed += 1
+                    failedFiles.push(String(tf))
+                    continue
+                }
+
+                if pid == 0 {
+                    unistd.close(pfd.[0])
+                    unistd.dup2(pfd.[1], 1)
+                    unistd.dup2(pfd.[1], 2)
+                    unistd.close(pfd.[1])
+                    var childRc = testCmd(tf, buildDir.view(), keepBin, &opts) catch {
+                        stderr << "  error: " << ex!.what() << "\n"
+                        yield 1
+                    }
+                    cstdio.fflush(null)
+                    unistd._exit(childRc)
+                }
+
+                unistd.close(pfd.[1])
+                var sIdx = <i32>slot
+                workers.[sIdx].pid = pid
+                workers.[sIdx].fd = pfd.[0]
+                workers.[sIdx].fileIdx = idx
+                workers.[sIdx].buf = String("")
+                workers.[sIdx].active = true
+                activeCount += 1
+            }
+
+            if activeCount == 0 { break }
+
+            var pfds = Vector[cpoll.pollfd]()
+            var slotMap = Vector[i32]()
+            var s = 0.u64
+            while s < slotsCount {
+                var si2 = <i32>s
+                if workers.[si2].active {
+                    pfds.push(cpoll.pollfd{fd: workers.[si2].fd, events: <i16>POLLIN!, revents: 0})
+                    slotMap.push(si2)
+                }
+                s += 1
+            }
+
+            var ready = cpoll.poll(pfds.data(), <u32>pfds.size(), -1)
+            if ready < 0 {
+                if (errno! == EINTR!) { continue }
                 break
             }
-        }
-        println("Running test ", tf)
-        cstdio.fflush(null)
-        var pid = unistd.fork()
-        var rc = 1.i32
-        if pid == 0 {
-            var childRc = testCmd(tf.view(), buildDir.view(), keepBin, &opts) catch {
-                stderr << "  error: " << ex!.what() << "\n"
-                yield 1
+
+            var k = 0.u64
+            while k < pfds.size() {
+                var ki = <i32>k
+                if pfds.[ki].revents == 0 {
+                    k += 1
+                    continue
+                }
+                var w = &workers.[slotMap.[ki]]
+                var chunk: [char, 4096] = []
+                var n = unistd.read(w.fd, ptrof chunk.[0] !: ^void, 4096)
+                if n > 0 {
+                    w.buf.append(ptrof chunk.[0] !: ^const char, <u64>n)
+                } else if (n == 0 || (n < 0 && errno! != EINTR! && errno! != EAGAIN!)) {
+                    unistd.close(w.fd)
+                    var rc = waitChildExitCode(w.pid)
+                    var tfDone = testFiles.[<i32>w.fileIdx].view()
+                    if ai {
+                        var counts = emitAiTestOutput(w.buf.view(), rc)
+                        totalCasesPassed += counts.0
+                        totalCasesFailed += counts.1
+                    } else if verbose {
+                        println("Running test ", tfDone)
+                        if !w.buf.empty() {
+                            stdout << w.buf.view()
+                        }
+                    } else {
+                        if rc == 0 {
+                            println(" ✔ Running test ", tfDone)
+                        } else {
+                            println(" ✗ Running test ", tfDone)
+                            if !w.buf.empty() {
+                                stdout << w.buf.view()
+                            }
+                        }
+                    }
+                    if rc == 0 {
+                        passed += 1
+                    } else {
+                        failed += 1
+                        failedFiles.push(String(tfDone))
+                    }
+                    w.buf = String("")
+                    w.active = false
+                    activeCount -= 1
+                }
+                k += 1
             }
-            cstdio.fflush(null)
-            unistd._exit(childRc)
-        } else if pid > 0 {
-            var proc = Process(pid)
-            rc = proc.wait() catch 1
-        } else {
-            stderr << "  error: fork() failed for test " << tf << "\n"
-            rc = 1
         }
-        if rc == 0 {
-            passed += 1
-        } else {
-            failed += 1
-            failedFiles.push(String(tf.view()))
+    } else {
+        for (const tf, _: testFiles) {
+            var opts = cloneDriverOptions(baseOpts)
+            applyFlagList(&installFlags, &opts)
+            applyFlagList(&PACKAGE_PASSTHROUGH_ARGS, &opts)
+            if !verbose || ai { opts.noProgress = true }
+            // Find matching test config args if any
+            var tfKey = String(tf.view())
+            var ruleIdxOpt = testArgsMap.[tfKey]
+            if ruleIdxOpt {
+                applyFlagList(&meta.tests.[*ruleIdxOpt].args, &opts)
+            }
+            if !ai { println("Running test ", tf) }
+            cstdio.fflush(null)
+            var pfd: [i32, 2] = [-1, -1]
+            var usePipe = ai && unistd.pipe(ptrof pfd.[0]) == 0
+            var pid = unistd.fork()
+            var rc = 1.i32
+            var childOut = String()
+            if pid == 0 {
+                if usePipe {
+                    unistd.close(pfd.[0])
+                    unistd.dup2(pfd.[1], 1)
+                    unistd.dup2(pfd.[1], 2)
+                    unistd.close(pfd.[1])
+                }
+                var childRc = testCmd(tf.view(), buildDir.view(), keepBin, &opts) catch {
+                    stderr << "  error: " << ex!.what() << "\n"
+                    yield 1
+                }
+                cstdio.fflush(null)
+                unistd._exit(childRc)
+            } else if pid > 0 {
+                if usePipe {
+                    unistd.close(pfd.[1])
+                    var buf: [char, 4096] = []
+                    while true {
+                        var n = unistd.read(pfd.[0], ptrof buf.[0] !: ^void, 4096)
+                        if n <= 0 { break }
+                        childOut.append(ptrof buf.[0] !: ^const char, <u64>n)
+                    }
+                    unistd.close(pfd.[0])
+                }
+                rc = waitChildExitCode(pid)
+            } else {
+                if usePipe {
+                    unistd.close(pfd.[0])
+                    unistd.close(pfd.[1])
+                }
+                stderr << "  error: fork() failed for test " << tf << "\n"
+                rc = 1
+            }
+            if ai {
+                var counts = emitAiTestOutput(childOut.view(), rc)
+                totalCasesPassed += counts.0
+                totalCasesFailed += counts.1
+            }
+            if rc == 0 {
+                passed += 1
+            } else {
+                failed += 1
+                failedFiles.push(String(tf.view()))
+            }
         }
     }
 
     saveFailedTests(failedPath.view(), &failedFiles)
     unistd.chdir(origDir.str() !: ^const char)
+
+    if ai {
+        stdout << "tests: " << totalCasesPassed << " passed, " << totalCasesFailed << " failed\n"
+        return failed == 0 ? 0 : 1
+    }
 
     println("\nTest Summary:")
     println("  Total:  ", passed + failed)
@@ -899,7 +1158,7 @@ func installOneDep(
                 raise PackageError(f"failed to symlink '{dep.name}' -> '{absSrc}'")
             }
         }
-        println("  Linked '", dep.name, "' -> ", absSrc)
+        if !isAiMode() { println("  Linked '", dep.name, "' -> ", absSrc) }
     } else if !dep.repository.empty() {
         lock.source = String(dep.repository.view())
         if dirExists(dest.view()) {
@@ -921,7 +1180,7 @@ func installOneDep(
             }
             cmd.push(String(dep.repository.view()))
             cmd.push(String(dest.view()))
-            println("  Cloning '", dep.name, "' from ", dep.repository, "...")
+            if !isAiMode() { println("  Cloning '", dep.name, "' from ", dep.repository, "...") }
             var res = captureExec(&cmd)
             if res.rc != 0 {
                 raise PackageError(f"git clone failed for '{dep.name}' (rc={res.rc})")
@@ -995,12 +1254,17 @@ func runInstallScriptsList(
                     : joinPath(buildDirVal, "plugins".s)
                 mkdirp(pluginsOutDir.view())
                 var entryPath = joinPath(packageDir, isc.pluginEntry.view())
+                var aiInstall = isAiMode()
                 var pOpts = DriverOptions{
                     stdlibDir: resolveStdlibDir("".s),
                     depsDir: pkgsDirVal.empty() ? String(".cxy/packages") : String(pkgsDirVal),
-                    pluginsDir: String(pluginsOutDir.view())
+                    pluginsDir: String(pluginsOutDir.view()),
+                    noColor: aiInstall || !isColorSupported(1, false),
+                    noProgress: aiInstall || !verbose,
+                    aiMode: aiInstall,
+                    dumpStats: aiInstall ? DumpStatsMode.None : DumpStatsMode.Summary
                 }
-                if verbose {
+                if verbose && !aiInstall {
                     println("  Building Cxy plugin '", isc.name, "' (", entryPath, ")...")
                 }
                 var rc = buildCmd(
@@ -1008,8 +1272,9 @@ func runInstallScriptsList(
                     isc.name.view(),
                     pluginsOutDir.view(),
                     &pOpts,
-                    !verbose,
-                    true
+                    aiInstall ? true : !verbose,
+                    true,
+                    aiInstall
                 ) catch {
                     if isc.required {
                         raise PackageError(f"required plugin '{isc.name}' build failed: {ex!.what()}")
@@ -1040,7 +1305,7 @@ func runInstallScriptsList(
         } else {
             continue
         }
-        println("  Running install script '", isc.name, "'...")
+        if !isAiMode() { println("  Running install script '", isc.name, "'...") }
         var res = captureShell(cmdStr.view())
         if res.rc != 0 {
             if isc.required {
@@ -1107,7 +1372,8 @@ func packageInstallCmd(
         raise PackageError(f"--frozen-lockfile set but lockfile not found: '{lockPath}'")
     }
 
-    println("Installing dependencies for package '", meta.name, "'...")
+    var ai = isAiMode()
+    if !ai { println("Installing dependencies for package '", meta.name, "'...") }
     var visited = HashMap[String, bool]()
     var locked = Vector[LockedPackage]()
 
@@ -1151,10 +1417,12 @@ func packageInstallCmd(
         popSelfBinPath(&oldPath)
     }
 
-    if locked.empty() {
-        println("No dependencies to install.")
-    } else {
-        println("Installed ", locked.size(), " dependency(ies).")
+    if !ai {
+        if locked.empty() {
+            println("No dependencies to install.")
+        } else {
+            println("Installed ", locked.size(), " dependency(ies).")
+        }
     }
     return 0
 }
@@ -1274,11 +1542,16 @@ func makePackageDriverOptions(
     debug: bool,
     quiet: bool
 ): DriverOptions {
+    var ai = isAiMode()
+    var noCol = ai || !isColorSupported(1, false)
     var opts = DriverOptions{
         stdlibDir: resolveStdlibDir("".s),
         depsDir: packagesDir.empty() ? String(".cxy/packages") : String(packagesDir),
         debug: debug,
-        noProgress: quiet
+        noColor: noCol,
+        noProgress: quiet || ai || noCol,
+        aiMode: ai,
+        dumpStats: ai ? DumpStatsMode.None : DumpStatsMode.Summary
     }
     return &&opts
 }
@@ -1330,7 +1603,14 @@ pub func registerPackageCommand(root: &Command): void {
             c.flagValues.getString("cxyfile".s),
             c.flagValues.getBool("verbose".s),
             &opts
-        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+        ) catch {
+            if isAiMode() {
+                stdout << "error: " << ex!.what() << "\nbuild: failed (1 error)\n"
+            } else {
+                stderr << "error: " << ex!.what() << "\n"
+            }
+            yield 1
+        }
     })
     pkg.addCommand(&&bCmd) catch discard
 
@@ -1340,6 +1620,13 @@ pub func registerPackageCommand(root: &Command): void {
     tCmd.addFlag(&&tDir) catch discard
     var tFilter = Flag("filter", "Only run tests whose path contains this substring", "".s)
     tCmd.addFlag(&&tFilter) catch discard
+    var tPar = Flag(
+        "parallel",
+        'j',
+        "Run tests in parallel (default: 1; 0 = half of CPU cores, capped at half of CPU cores)",
+        1.i64
+    )
+    tCmd.addFlag(&&tPar) catch discard
     var tRerun = Flag("rerun-failed", "Re-run only tests that failed on the previous run", false)
     tCmd.addFlag(&&tRerun) catch discard
     var tKeep = Flag("keep", "Keep compiled test binaries", false)
@@ -1355,6 +1642,7 @@ pub func registerPackageCommand(root: &Command): void {
             &c.args,
             c.flagValues.getString("build-dir".s),
             c.flagValues.getString("filter".s),
+            c.flagValues.getInt("parallel".s),
             c.flagValues.getBool("rerun-failed".s),
             c.flagValues.getBool("keep".s),
             c.flagValues.getString("cxyfile".s),
@@ -1425,7 +1713,14 @@ pub func registerPackageCommand(root: &Command): void {
             c.flagValues.getString("packages-dir".s),
             c.flagValues.getString("cxyfile".s),
             c.flagValues.getBool("verbose".s)
-        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
+        ) catch {
+            if isAiMode() {
+                stdout << "install: failed: " << ex!.what() << "\n"
+            } else {
+                stderr << "error: " << ex!.what() << "\n"
+            }
+            yield 1
+        }
     })
     pkg.addCommand(&&iCmd) catch discard
 

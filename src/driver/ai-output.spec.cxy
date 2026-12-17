@@ -1,0 +1,157 @@
+module driver_ai_output_spec
+
+// End-to-end tests for `CXY_AI=1` agent-friendly output and piped ANSI suppression.
+// Tests build error, C-level failure, failing test, passing build/test, and
+// package install/build/test, each with and without `CXY_AI=1`.
+
+import "unistd.h" as unistd
+import "sys/stat.h" as stat
+import { Vector } from "stdlib/vector.cxy"
+import { execvp, setenv, unsetenv } from "stdlib/os.cxy"
+import { BufferedFileWriter } from "../codegen/c.cxy"
+import { removeDirRecursive, mkdirp, getCwdString } from "../package/glob.cxy"
+
+func writeTextFile(path: strview, content: strview): !void {
+    var owned = String(path)
+    var bw = BufferedFileWriter.open(owned.str())
+    bw << content
+    bw.flush()
+}
+
+func runShellCapture(cmd: String): !(i32, String) {
+    var argv: [string, 4] = ["sh", "-c", cmd.str(), null]
+    var proc = execvp("sh", slice!(argv, 4))
+    var out = proc.stdout().readAsync() catch String("")
+    var err = proc.stderr().readAsync() catch String("")
+    var code = proc.wait() catch -1.i32
+    if !err.empty() {
+        out << err.view()
+    }
+    return (code, &&out)
+}
+
+func hasAnsi(s: strview): bool => !!s.find("\x1b[".s)
+
+test "CXY_AI=1 vs default mode: build ok, build error, C-level failure, passing/failing tests, and piped package commands" {
+    var tmpDir = "/tmp/cxy_ai_e2e_spec".s
+    removeDirRecursive(tmpDir)
+    mkdirp(tmpDir)
+    mkdirp("/tmp/cxy_ai_e2e_spec/src".s)
+    mkdirp("/tmp/cxy_ai_e2e_spec/tests".s)
+    mkdirp("/tmp/cxy_ai_e2e_spec/dep".s)
+
+    writeTextFile("/tmp/cxy_ai_e2e_spec/ok.cxy".s, "func main(): i32 => 0\n".s) catch { ok!(false); return }
+    writeTextFile("/tmp/cxy_ai_e2e_spec/err.cxy".s, "func main(): i32 {\n    var x: i32 = \"wrong\"\n    return x\n}\n".s) catch { ok!(false); return }
+    writeTextFile("/tmp/cxy_ai_e2e_spec/cfail.cxy".s, "extern func cxy_missing_sym_e2e_xyz(): void\nfunc main(): i32 {\n    cxy_missing_sym_e2e_xyz()\n    return 0\n}\n".s) catch { ok!(false); return }
+    writeTextFile("/tmp/cxy_ai_e2e_spec/tpass.cxy".s, "test \"a\" {\n    println(\"hidden pass log\")\n    ok!(1 + 1 == 2)\n}\ntest \"b\" {\n    ok!(true)\n}\n".s) catch { ok!(false); return }
+    writeTextFile("/tmp/cxy_ai_e2e_spec/tfail.cxy".s, "import test \"stdlib/testing.cxy\"\ntest \"pass_one\" {\n    println(\"should not show in ai mode\")\n    assertEq!(2 + 2, 4)\n}\ntest \"fail_one\" {\n    println(\"diag line\")\n    assertEq!(2 + 2, 5)\n}\n".s) catch { ok!(false); return }
+
+    writeTextFile("/tmp/cxy_ai_e2e_spec/dep/Cxyfile.yaml".s, "package:\n  name: mini-dep\n  version: \"0.1.0\"\n".s) catch { ok!(false); return }
+    writeTextFile("/tmp/cxy_ai_e2e_spec/src/main.cxy".s, "func main(): i32 => 0\n".s) catch { ok!(false); return }
+    writeTextFile("/tmp/cxy_ai_e2e_spec/tests/ok.cxy".s, "test \"pkg ok\" {\n    ok!(true)\n}\n".s) catch { ok!(false); return }
+    writeTextFile("/tmp/cxy_ai_e2e_spec/Cxyfile.yaml".s, """package:
+  name: mini-app
+  version: "0.1.0"
+dependencies:
+  - name: mini-dep
+    path: ./dep
+builds:
+  app:
+    entry: src/main.cxy
+    output: mini-app
+tests:
+  - file: tests/ok.cxy
+""".s) catch { ok!(false); return }
+
+    var cwd = getCwdString()
+    var bin = f"{cwd.view()}/.cxy/build/cxy"
+
+    // 1. Build OK: CXY_AI=1 vs default
+    var bOkAi = runShellCapture(f"CXY_AI=1 {bin} build --build-dir {tmpDir} -o ok_ai {tmpDir}/ok.cxy") catch { ok!(false); return }
+    ok!(bOkAi.0 == 0)
+    ok!(bOkAi.1.view() == "build: ok\n".s)
+    ok!(!hasAnsi(bOkAi.1.view()))
+
+    var bOkDef = runShellCapture(f"CXY_AI=0 {bin} build --build-dir {tmpDir} -o ok_def {tmpDir}/ok.cxy") catch { ok!(false); return }
+    ok!(bOkDef.0 == 0)
+    ok!(bOkDef.1.view().contains("Compilation success".s))
+    ok!(bOkDef.1.view().contains("memory:".s))
+    ok!(!hasAnsi(bOkDef.1.view()))
+
+    // 2. Build Error: CXY_AI=1 vs default
+    var bErrAi = runShellCapture(f"CXY_AI=1 {bin} build --build-dir {tmpDir} -o err_ai {tmpDir}/err.cxy") catch { ok!(false); return }
+    ok!(bErrAi.0 != 0)
+    ok!(bErrAi.1.view().contains("/tmp/cxy_ai_e2e_spec/err.cxy:2:18: error:".s))
+    ok!(bErrAi.1.view().contains("^^^^^^^".s))
+    ok!(bErrAi.1.view().contains("build: failed (1 error)\n".s))
+    ok!(!bErrAi.1.view().contains("memory:".s))
+    ok!(!hasAnsi(bErrAi.1.view()))
+
+    var bErrDef = runShellCapture(f"CXY_AI=0 {bin} build --build-dir {tmpDir} -o err_def {tmpDir}/err.cxy") catch { ok!(false); return }
+    ok!(bErrDef.0 != 0)
+    ok!(bErrDef.1.view().contains("Compilation failure".s))
+    ok!(!hasAnsi(bErrDef.1.view()))
+
+    // 3. C-level failure: CXY_AI=1 vs default
+    var cFailAi = runShellCapture(f"CXY_AI=1 {bin} build --build-dir {tmpDir} -o cfail_ai {tmpDir}/cfail.cxy") catch { ok!(false); return }
+    ok!(cFailAi.0 != 0)
+    ok!(cFailAi.1.view().contains("internal: generated C did not compile\n".s))
+    ok!(cFailAi.1.view().contains("build: failed (1 error)\n".s))
+    ok!(!cFailAi.1.view().contains("clang -".s))
+    ok!(!hasAnsi(cFailAi.1.view()))
+
+    var cFailDef = runShellCapture(f"CXY_AI=0 {bin} build --build-dir {tmpDir} -o cfail_def {tmpDir}/cfail.cxy") catch { ok!(false); return }
+    ok!(cFailDef.0 != 0)
+    ok!(cFailDef.1.view().contains("cc failed".s))
+    ok!(!hasAnsi(cFailDef.1.view()))
+
+    // 4. Passing tests: CXY_AI=1 vs default
+    var tPassAi = runShellCapture(f"CXY_AI=1 {bin} test --build-dir {tmpDir} {tmpDir}/tpass.cxy") catch { ok!(false); return }
+    ok!(tPassAi.0 == 0)
+    ok!(tPassAi.1.view() == "tests: 2 passed, 0 failed\n".s)
+    ok!(!tPassAi.1.view().contains("hidden pass log".s))
+    ok!(!hasAnsi(tPassAi.1.view()))
+
+    var tPassDef = runShellCapture(f"CXY_AI=0 NO_COLOR=1 {bin} test --build-dir {tmpDir} {tmpDir}/tpass.cxy") catch { ok!(false); return }
+    ok!(tPassDef.0 == 0)
+    ok!(tPassDef.1.view().contains("PASSED 2 tests!".s))
+    ok!(!hasAnsi(tPassDef.1.view()))
+
+    // 5. Failing test: CXY_AI=1 vs default
+    var tFailAi = runShellCapture(f"CXY_AI=1 {bin} test --build-dir {tmpDir} {tmpDir}/tfail.cxy") catch { ok!(false); return }
+    ok!(tFailAi.0 != 0)
+    ok!(tFailAi.1.view().contains("FAIL fail_one (".s))
+    ok!(tFailAi.1.view().contains("Expected 4 to equal 5".s))
+    ok!(tFailAi.1.view().contains("diag line".s))
+    ok!(!tFailAi.1.view().contains("should not show in ai mode".s))
+    ok!(tFailAi.1.view().contains("tests: 1 passed, 1 failed\n".s))
+    ok!(!hasAnsi(tFailAi.1.view()))
+
+    var tFailDef = runShellCapture(f"CXY_AI=0 NO_COLOR=1 {bin} test --build-dir {tmpDir} {tmpDir}/tfail.cxy") catch { ok!(false); return }
+    ok!(tFailDef.0 != 0)
+    ok!(tFailDef.1.view().contains("FAILED - 1/2 tests failed!".s))
+    ok!(!hasAnsi(tFailDef.1.view()))
+
+    // 6. Package install, package build, package test: CXY_AI=1 and piped default (zero ANSI)
+    var pInstAi = runShellCapture(f"cd {tmpDir} && CXY_AI=1 {bin} package install") catch { ok!(false); return }
+    ok!(pInstAi.0 == 0)
+    ok!(pInstAi.1.empty())
+
+    var pBuildAi = runShellCapture(f"cd {tmpDir} && CXY_AI=1 {bin} package build") catch { ok!(false); return }
+    ok!(pBuildAi.0 == 0)
+    ok!(pBuildAi.1.view() == "build: ok\n".s)
+
+    var pBuildDef = runShellCapture(f"cd {tmpDir} && CXY_AI=0 {bin} package build") catch { ok!(false); return }
+    ok!(pBuildDef.0 == 0)
+    ok!(!hasAnsi(pBuildDef.1.view()))
+
+    var pTestAi = runShellCapture(f"cd {tmpDir} && CXY_AI=1 {bin} package test") catch { ok!(false); return }
+    ok!(pTestAi.0 == 0)
+    ok!(pTestAi.1.view() == "tests: 1 passed, 0 failed\n".s)
+
+    var pTestDef = runShellCapture(f"cd {tmpDir} && CXY_AI=0 NO_COLOR=1 {bin} package test") catch { ok!(false); return }
+    ok!(pTestDef.0 == 0)
+    ok!(!hasAnsi(pTestDef.1.view()))
+
+    removeDirRecursive(tmpDir)
+}

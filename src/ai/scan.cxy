@@ -5,14 +5,16 @@ module ai_scan
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
-import { readAll } from "stdlib/os.cxy"
-import { absolute as pathAbsolute } from "stdlib/path.cxy"
+import { Stat, readAll, lstat as osLstat, getenv, setenv, unsetenv } from "stdlib/os.cxy"
+import { Path, PathLike, ls as pathLs, absolute as pathAbsolute } from "stdlib/path.cxy"
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
 import { TextRange, LineIndex } from "@cxy-core/src/base/text.cxy"
 import { sha256Hex } from "@cxy-core/src/base/sha256.cxy"
 import { SyntaxKind, isTrivia } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
-    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl,
+    SourceFile, FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl,
     VarDecl, MacroDecl, ExceptionDecl, ReturnStmt
 } from "@cxy-core/src/syntax/ast.cxy"
 import { FileId, NO_FILE, dirName, joinPath } from "../engine/vfs.cxy"
@@ -25,8 +27,8 @@ import {
 import { TypeId, NO_TYPE } from "../sema/types.cxy"
 import { ModuleSignatures } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
-import { fileExists, dirExists, expandGlob, getCwdString } from "../package/glob.cxy"
-import { findCxyfileDir, loadCxyfileFromDir } from "../package/cxyfile.cxy"
+import { fileExists, dirExists, getCwdString, mkdirp, removeDirRecursive } from "../package/glob.cxy"
+import { findCxyfileDir, loadCxyfileFromDir, PackageMetadata } from "../package/cxyfile.cxy"
 
 pub struct AiSymbolRecord {
     key: String = String("")
@@ -552,6 +554,188 @@ func symbolKindName(tree: SyntaxTree, entry: &const ItemEntry, dsp: &const DefSp
 
 // ====================================================================== File scanning
 
+struct SymbolDisambigInfo {
+    isCallable: bool = false
+    paramSig: String = String("")
+    isConstMethod: bool = false
+    genericSig: String = String("")
+}
+
+struct PackageExportFilter {
+    exportAll: bool = true
+    // Maps declaration name in source file -> exported name (same if not aliased)
+    exportedNames = HashMap[String, String]()
+}
+
+struct ScanFileEntry {
+    absPath: String = String("")
+    filter = PackageExportFilter{}
+    skipIfEmpty: bool = false
+}
+
+func extractFuncDisambigInfo(tree: SyntaxTree, astIdx: u32, container: strview): SymbolDisambigInfo {
+    var info = SymbolDisambigInfo{}
+    if astIdx == NO_ELEMENT { return &&info }
+    var fnOpt = FuncDecl.cast(tree, astIdx)
+    if !fnOpt { return &&info }
+    var fn = *fnOpt
+    info.isCallable = true
+    info.isConstMethod = fn.isConst()
+
+    var ps = String("(")
+    var first = true
+    if fn.params() {
+        for (const p, _: (*fn.params()).params()) {
+            if !first { ps << "," }
+            first = false
+            if p.typeNode() {
+                var rawTy = (*p.typeNode()).text().trim()
+                var flat = collapseSingleLine(rawTy)
+                var resolved = container.empty()
+                    ? &&flat
+                    : resolveThisKeyword(flat.view(), container)
+                if p.isVariadic() && !resolved.view().startswith("...".s) {
+                    ps << "..."
+                }
+                ps << resolved.view()
+            } else if p.isVariadic() {
+                ps << "..."
+            } else {
+                ps << "_"
+            }
+        }
+    }
+    ps << ")"
+    info.paramSig = &&ps
+
+    if fn.genericParams() {
+        var gpRaw = (*fn.genericParams()).text().trim()
+        info.genericSig = collapseSingleLine(gpRaw)
+    }
+    return &&info
+}
+
+func countKeyFreqs(symbols: &const Vector[AiSymbolRecord]): HashMap[String, u32] {
+    var counts = HashMap[String, u32]()
+    for (const s, _: symbols) {
+        var k = String(s.key.view())
+        var cur = counts.[k]
+        counts.[String(s.key.view())] = cur ? (*cur + 1.u32) : 1.u32
+    }
+    return &&counts
+}
+
+func disambiguateSymbolKeys(
+    symbols: &Vector[AiSymbolRecord],
+    infos: &const Vector[SymbolDisambigInfo]
+): void {
+    var n = symbols.size()
+    if n <= 1 { return }
+
+    // Pass 1: Disambiguate colliding keys using callable parameter types `(T1,T2,...)`.
+    // Non-overloaded symbols keep their clean base key unchanged.
+    var counts = countKeyFreqs(symbols)
+    var hasCollision = false
+    var i = 0.u64
+    while i < n {
+        var cOpt = counts.[String(symbols.[<i32>i].key.view())]
+        if cOpt && *cOpt > 1.u32 {
+            hasCollision = true
+            if infos.[<i32>i].isCallable {
+                symbols.[<i32>i].key << infos.[<i32>i].paramSig.view()
+            }
+        }
+        i += 1
+    }
+    if !hasCollision { return }
+
+    // Pass 2: Disambiguate remaining callable collisions that differ in `const` qualifier
+    // (e.g. `func data()` vs `const func data()`, `func deref()` vs `const func deref()`).
+    counts = countKeyFreqs(symbols)
+    var appendConst = Vector[bool]()
+    var anyStillColliding = false
+    i = 0
+    while i < n {
+        var needConst = false
+        var cOpt = counts.[String(symbols.[<i32>i].key.view())]
+        if cOpt && *cOpt > 1.u32 {
+            anyStillColliding = true
+            if infos.[<i32>i].isCallable && infos.[<i32>i].isConstMethod {
+                var curKey = symbols.[<i32>i].key.view()
+                var j = 0.u64
+                while j < n {
+                    if j != i && symbols.[<i32>j].key.view() == curKey &&
+                       infos.[<i32>j].isCallable && !infos.[<i32>j].isConstMethod {
+                        needConst = true
+                        break
+                    }
+                    j += 1
+                }
+            }
+        }
+        appendConst.push(needConst)
+        i += 1
+    }
+    if !anyStillColliding { return }
+    i = 0
+    while i < n {
+        if appendConst.[<i32>i] {
+            symbols.[<i32>i].key << " const"
+        }
+        i += 1
+    }
+
+    // Pass 3: Disambiguate remaining collisions using generic parameter lists (e.g. `[T]` vs `[T, U]`)
+    // or `:module` when a Module doc record shares a name with another declaration.
+    counts = countKeyFreqs(symbols)
+    var appendGeneric = Vector[bool]()
+    var appendModule = Vector[bool]()
+    anyStillColliding = false
+    i = 0
+    while i < n {
+        var needGen = false
+        var needMod = false
+        var cOpt = counts.[String(symbols.[<i32>i].key.view())]
+        if cOpt && *cOpt > 1.u32 {
+            anyStillColliding = true
+            if infos.[<i32>i].isCallable && !infos.[<i32>i].genericSig.empty() {
+                needGen = true
+            } else if symbols.[<i32>i].kind.view() == "Module".s {
+                needMod = true
+            }
+        }
+        appendGeneric.push(needGen)
+        appendModule.push(needMod)
+        i += 1
+    }
+    if !anyStillColliding { return }
+    i = 0
+    while i < n {
+        if appendGeneric.[<i32>i] {
+            symbols.[<i32>i].key << infos.[<i32>i].genericSig.view()
+        } else if appendModule.[<i32>i] {
+            symbols.[<i32>i].key << ":module"
+        }
+        i += 1
+    }
+
+    // Pass 4: Guarantee uniqueness — append `#2`, `#3`, ... for any remaining duplicates.
+    var seen = HashMap[String, u32]()
+    i = 0
+    while i < n {
+        var base = String(symbols.[<i32>i].key.view())
+        var prev = seen.[base]
+        if prev {
+            var nextIdx = *prev + 1.u32
+            seen.[String(base.view())] = nextIdx
+            symbols.[<i32>i].key << "#" << nextIdx
+        } else {
+            seen.[String(base.view())] = 1.u32
+        }
+        i += 1
+    }
+}
+
 func collectItemRecords(
     db: CompilerDb,
     tree: SyntaxTree,
@@ -567,21 +751,32 @@ func collectItemRecords(
     container: strview,
     topContainer: strview,
     parentIsInternal: bool,
-    out: &Vector[AiSymbolRecord]
+    includeModuleOnly: bool,
+    parentIsModuleOnly: bool,
+    exportFilter: &const PackageExportFilter,
+    out: &Vector[AiSymbolRecord],
+    outDisambig: &Vector[SymbolDisambigInfo]
 ): void {
     var entry = &it.items.[<i32>itemIdx]
     if entry.kind == DefKind.Test || entry.name == 0 {
         return
     }
     var isOverride = entry.isBuiltinOverride && entry.aliasName != 0
-    if (!entry.isPub && !isOverride) || entry.isPrivate {
+    if entry.isPrivate {
         return
+    }
+    var hasContainer = !container.empty()
+    var isModuleOnly = parentIsModuleOnly
+    if !entry.isPub && !isOverride {
+        if !includeModuleOnly || hasContainer {
+            return
+        }
+        isModuleOnly = true
     }
     var rawNm = db.names.lookup(entry.name)
     var nm = isOverride ? db.names.lookup(entry.aliasName) : rawNm
     if nm.empty() { return }
 
-    var hasContainer = !container.empty()
     var isDunder = nm.size() >= 2 && nm.[0] == '_' && nm.[1] == '_'
 
     // Phase 6.13: `_`-prefixed names (single underscore, both members and top-level
@@ -590,8 +785,19 @@ func collectItemRecords(
         return
     }
 
+    // Package export filtering: when scanning via `index.cxy` exports, emit only
+    // exported top-level declarations (and all of their public members).
+    var exportedImportName = String(nm)
+    if !hasContainer && !exportFilter.exportAll {
+        var expOpt = exportFilter.exportedNames.[String(nm)]
+        if !expOpt {
+            return
+        }
+        exportedImportName = String((*expOpt).view())
+    }
+
     var isInternal = parentIsInternal || isDunder
-    var visStr = isInternal ? "internal".s : "public".s
+    var visStr = isInternal ? "internal".s : (isModuleOnly ? "module".s : "public".s)
 
     var dspOpt = spans.getDef(entry.defId)
     var dsp = dspOpt ? *dspOpt : DefSpan{}
@@ -621,16 +827,20 @@ func collectItemRecords(
         sig << ": " << retStr.view()
     }
     var doc = extractDocComment(src, declStart)
-    var impTarget = hasContainer ? topContainer : nm
+    var impTarget = hasContainer ? topContainer : exportedImportName.view()
     var impModule = importFrom.empty() ? importPath : importFrom
     var impLine = String("")
-    if !isBuiltins {
+    if !isBuiltins && !isModuleOnly {
         if isOverride && !hasContainer {
             impLine << "import \"" << impModule << "\""
         } else {
             impLine << "import { " << impTarget << " } from \"" << impModule << "\""
         }
     }
+
+    var dInfo = entry.kind == DefKind.Func
+        ? extractFuncDisambigInfo(tree, dsp.astIndex, container)
+        : SymbolDisambigInfo{}
 
     out.push(AiSymbolRecord{
         key: &&key,
@@ -645,27 +855,30 @@ func collectItemRecords(
         startLine: startLine,
         endLine: endLine
     })
+    outDisambig.push(&&dInfo)
 
     // Recurse into members (methods, fields, enum variants, nested types)
     if !entry.members.empty() {
         var nextContainer = hasContainer ? f"{container}.{nm}" : String(nm)
-        var nextTop = hasContainer ? String(topContainer) : String(nm)
+        var nextTop = hasContainer ? String(topContainer) : String(exportedImportName.view())
         for (const mIdx, _: entry.members) {
             collectItemRecords(
                 db, tree, src, lineIdx, it, spans, sigs, mIdx,
-                importPath, importFrom, isBuiltins, nextContainer.view(), nextTop.view(), isInternal, out
+                importPath, importFrom, isBuiltins, nextContainer.view(), nextTop.view(),
+                isInternal, includeModuleOnly, isModuleOnly, exportFilter, out, outDisambig
             )
         }
     }
 }
 
-pub func scanFileInDb(
+func scanFileInDbInternal(
     db: CompilerDb,
     file: FileId,
     importPath: strview,
     sourceName: strview,
     isBuiltins: bool,
-    importFrom: strview = "".s
+    importFrom: strview,
+    exportFilter: &const PackageExportFilter
 ): !AiFileRecord {
     var tree = db.parse(file)
     var it = db.items(file)
@@ -681,17 +894,53 @@ pub func scanFileInDb(
         path: String(importPath),
         hash: f"sha256:{digest.view()}"
     }
+    var disambig = Vector[SymbolDisambigInfo]()
 
-    var seenTopNames = HashMap[String, bool]()
+    var includeModuleOnly = sourceName == "project".s
+
+    // Emit a Module record when a `module <name>` declaration has a doc comment
+    var sfOpt = SourceFile.cast(tree, 0)
+    if sfOpt && (*sfOpt).moduleDecl() {
+        var md = *(*sfOpt).moduleDecl()
+        var mStart = firstNonTriviaStart(tree, md.rawIndex(), md.span().start)
+        var mEnd = lastNonTriviaEnd(tree, md.rawIndex(), md.span().end)
+        var mDoc = extractDocComment(src, mStart)
+        if !mDoc.empty() {
+            var mName = it.moduleName != 0 ? db.names.lookup(it.moduleName) : "".s
+            if mName.empty() && md.name() { mName = (*md.name()).text() }
+            if !mName.empty() {
+                var mStartLine = <u64>mStart <= src.size() ? lineIdx.lineCol(mStart).line + 1 : 1.u32
+                var mEndLine = (mStart < mEnd && <u64>mEnd <= src.size()) ? lineIdx.lineCol(mEnd - 1).line + 1 : mStartLine
+                var mImp = isBuiltins ? String("") : f"import \"{importFrom.empty() ? importPath : importFrom}\""
+                rec.symbols.push(AiSymbolRecord{
+                    key: f"cxy:{importPath}#{mName}",
+                    kind: String("Module"),
+                    name: String(mName),
+                    container: String(""),
+                    signature: f"module {mName}",
+                    returns: String(""),
+                    doc: &&mDoc,
+                    importLine: &&mImp,
+                    visibility: String("public"),
+                    startLine: mStartLine,
+                    endLine: mEndLine
+                })
+                disambig.push(SymbolDisambigInfo{})
+            }
+        }
+    }
+
+    var seenActiveTopNames = HashMap[String, bool]()
     for (const topIdx, _: it.topItems) {
         var beforeCount = rec.symbols.size()
         collectItemRecords(
             db, tree, src, &lineIdx, it, spans, sigs, topIdx,
-            importPath, importFrom, isBuiltins, "".s, "".s, false, &rec.symbols
+            importPath, importFrom, isBuiltins, "".s, "".s, false, includeModuleOnly, false,
+            exportFilter, &rec.symbols, &disambig
         )
         if rec.symbols.size() > beforeCount {
             var topSym = &rec.symbols.[<i32>beforeCount]
-            seenTopNames.[String(topSym.name.view())] = true
+            seenActiveTopNames.[String(topSym.name.view())] = true
         }
     }
 
@@ -704,25 +953,50 @@ pub func scanFileInDb(
     var allIt = allPair.0
     var allSpans = allPair.1
     var noSigs = null as ModuleSignatures
+    var seenInactiveSigs = HashMap[String, bool]()
     for (const topIdx, _: allIt.topItems) {
         var entry = &allIt.items.[<i32>topIdx]
         if entry.kind == DefKind.Test || entry.name == 0 { continue }
         var isOverride = entry.isBuiltinOverride && entry.aliasName != 0
-        if (!entry.isPub && !isOverride) || entry.isPrivate { continue }
+        if entry.isPrivate { continue }
+        if !entry.isPub && !isOverride && !includeModuleOnly { continue }
         var nm = isOverride ? db.names.lookup(entry.aliasName) : db.names.lookup(entry.name)
         if nm.empty() { continue }
         var nmKey = String(nm)
-        if seenTopNames.contains(nmKey) { continue }
+        if seenActiveTopNames.contains(nmKey) { continue }
+        var dspOpt = allSpans.getDef(entry.defId)
+        var dInfo = (entry.kind == DefKind.Func && dspOpt)
+            ? extractFuncDisambigInfo(tree, (*dspOpt).astIndex, "".s)
+            : SymbolDisambigInfo{}
+        var inactiveDedup = dInfo.isCallable
+            ? f"{nm}|{dInfo.paramSig.view()}|{dInfo.isConstMethod ? 1 : 0}"
+            : String(nm)
+        if seenInactiveSigs.contains(inactiveDedup) { continue }
         var beforeCount = rec.symbols.size()
         collectItemRecords(
             db, tree, src, &lineIdx, allIt, allSpans, noSigs, topIdx,
-            importPath, importFrom, isBuiltins, "".s, "".s, false, &rec.symbols
+            importPath, importFrom, isBuiltins, "".s, "".s, false, includeModuleOnly, false,
+            exportFilter, &rec.symbols, &disambig
         )
         if rec.symbols.size() > beforeCount {
-            seenTopNames.[String(nm)] = true
+            seenInactiveSigs.[&&inactiveDedup] = true
         }
     }
+
+    disambiguateSymbolKeys(&rec.symbols, &disambig)
     return &&rec
+}
+
+pub func scanFileInDb(
+    db: CompilerDb,
+    file: FileId,
+    importPath: strview,
+    sourceName: strview,
+    isBuiltins: bool,
+    importFrom: strview = "".s
+): !AiFileRecord {
+    var noFilter = PackageExportFilter{exportAll: true}
+    return scanFileInDbInternal(db, file, importPath, sourceName, isBuiltins, importFrom, &noFilter)
 }
 
 // ====================================================================== Path normalization & file discovery
@@ -744,8 +1018,450 @@ func stripDirPrefix(absPath: strview, dirPrefix: strview): strview? {
 func isTestOnlyFilename(path: strview): bool {
     return path.endswith(".spec.cxy".s) ||
            path.endswith(".test.cxy".s) ||
+           path.endswith("_spec.cxy".s) ||
+           path.endswith("_test.cxy".s) ||
            path.endswith("/spec.cxy".s) ||
            path == "spec.cxy".s
+}
+
+func isPackageNonApiDirName(name: strview): bool {
+    return name == "examples".s ||
+           name == "example".s ||
+           name == "tests".s ||
+           name == "test".s ||
+           name.startswith("test-".s) ||
+           name.startswith("test_".s) ||
+           name == "fixtures".s ||
+           name == "fixture".s ||
+           name == "bench".s ||
+           name == "benches".s ||
+           name == "benchmarks".s
+}
+
+func hasPathSegment(path: strview, target: strview): bool {
+    var start = 0.u64
+    var i = 0.u64
+    while i <= path.size() {
+        if i == path.size() || path.[i] == '/' {
+            if i > start {
+                var seg = path.substr(start, <i64>(i - start))
+                if seg == target { return true }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+func hasHiddenPathSegment(relPath: strview): bool {
+    var start = 0.u64
+    var i = 0.u64
+    while i <= relPath.size() {
+        if i == relPath.size() || relPath.[i] == '/' {
+            if i > start {
+                var seg = relPath.substr(start, <i64>(i - start))
+                if seg != ".".s && seg != "..".s && seg.[0] == '.' {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+func baseNameOf(path: strview): strview {
+    var i = <i64>path.size() - 1
+    while i >= 0 {
+        if path.[<u64>i] == '/' {
+            return path.substr(<u64>(i + 1))
+        }
+        i -= 1
+    }
+    return path
+}
+
+func normalizeDirStr(p: strview): strview {
+    var cur = p
+    while cur.size() > 1 && cur.[cur.size() - 1] == '/' {
+        cur = cur.substr(0, <i64>(cur.size() - 1))
+    }
+    return cur
+}
+
+func addSkipDir(rootAbs: strview, rawDir: strview, out: &Vector[String], allowMatchRoot: bool = false): void {
+    var trimmed = normalizeDirStr(rawDir.trim())
+    if trimmed.empty() || trimmed == ".".s || trimmed.contains("{{".s) { return }
+    var full = trimmed.[0] == '/' ? String(trimmed) : joinPath(rootAbs, trimmed)
+    var norm = normalizeDirStr(full.view())
+    var normRoot = normalizeDirStr(rootAbs)
+    if !allowMatchRoot && norm == normRoot { return }
+    var cand = String(norm)
+    var absOpt = pathAbsolute(String(norm)) catch String("")
+    if !absOpt.empty() {
+        var absNorm = normalizeDirStr(absOpt.view())
+        if allowMatchRoot || absNorm != normRoot {
+            out.push(String(absNorm))
+        }
+    }
+    out.push(&&cand)
+}
+
+func collectProjectPackagesSkipDirs(
+    rootDirAbs: strview,
+    cwdDir: strview,
+    rawPkgsDir: strview,
+    envPkgsDir: strview,
+    outSkipDirs: &Vector[String]
+): void {
+    var normRoot = normalizeDirStr(rootDirAbs)
+    var cxyDirOpt = findCxyfileDir(normRoot)
+    var cxyRoot = cxyDirOpt ? String(normalizeDirStr((*cxyDirOpt).view())) : String("")
+
+    if !rawPkgsDir.empty() {
+        var rawTrim = rawPkgsDir.trim()
+        var isAbs = !rawTrim.empty() && rawTrim.[0] == '/'
+        addSkipDir(normRoot, rawTrim, outSkipDirs, isAbs)
+        if !isAbs {
+            if !cxyRoot.empty() && cxyRoot.view() != normRoot {
+                addSkipDir(cxyRoot.view(), rawTrim, outSkipDirs, false)
+            }
+            if !cwdDir.empty() && normalizeDirStr(cwdDir) != normRoot {
+                addSkipDir(cwdDir, rawTrim, outSkipDirs, false)
+            }
+        }
+    }
+    if !envPkgsDir.empty() {
+        var envTrim = envPkgsDir.trim()
+        var isAbs = !envTrim.empty() && envTrim.[0] == '/'
+        addSkipDir(normRoot, envTrim, outSkipDirs, isAbs)
+        if !isAbs {
+            if !cxyRoot.empty() && cxyRoot.view() != normRoot {
+                addSkipDir(cxyRoot.view(), envTrim, outSkipDirs, false)
+            }
+            if !cwdDir.empty() && normalizeDirStr(cwdDir) != normRoot {
+                addSkipDir(cwdDir, envTrim, outSkipDirs, false)
+            }
+        }
+    }
+}
+
+func collectConfiguredBuildDirs(rootDirAbs: strview, outSkipDirs: &Vector[String]): void {
+    var normRoot = normalizeDirStr(rootDirAbs)
+    // Default build folder & `.cxy` under the scanned root
+    addSkipDir(normRoot, "build".s, outSkipDirs)
+    addSkipDir(normRoot, ".cxy".s, outSkipDirs)
+
+    var cxyDirOpt = findCxyfileDir(normRoot)
+    if !cxyDirOpt { return }
+    var cxyRoot = String(normalizeDirStr((*cxyDirOpt).view()))
+    if cxyRoot.view() != normRoot {
+        addSkipDir(cxyRoot.view(), "build".s, outSkipDirs)
+        addSkipDir(cxyRoot.view(), ".cxy".s, outSkipDirs)
+    }
+    var meta = loadCxyfileFromDir(cxyRoot.view()) catch { return }
+
+    // Script environment variables that point to build/output folders
+    for (const ev, _: meta.scriptEnv) {
+        var nm = ev.name.view()
+        if nm == "BUILD_DIR".s || nm == "PROJECT_BUILD_DIR".s || nm == "OUT_DIR".s || nm == "BIN_DIR".s {
+            addSkipDir(cxyRoot.view(), ev.value.view(), outSkipDirs)
+        }
+    }
+
+    // Build output / plugins directories in `build:` and `builds:`
+    if !meta.build.pluginsDir.empty() {
+        addSkipDir(cxyRoot.view(), meta.build.pluginsDir.view(), outSkipDirs)
+    }
+    if meta.build.output.view().contains("/".s) {
+        var outDir = dirName(meta.build.output.view())
+        if !outDir.empty() && outDir != ".".s && outDir != "src".s {
+            addSkipDir(cxyRoot.view(), outDir, outSkipDirs)
+        }
+    }
+    for (const b, _: meta.builds) {
+        if !b.config.pluginsDir.empty() {
+            addSkipDir(cxyRoot.view(), b.config.pluginsDir.view(), outSkipDirs)
+        }
+        if b.config.output.view().contains("/".s) {
+            var outDir = dirName(b.config.output.view())
+            if !outDir.empty() && outDir != ".".s && outDir != "src".s {
+                addSkipDir(cxyRoot.view(), outDir, outSkipDirs)
+            }
+        }
+    }
+}
+
+func isUnderAnyDir(absPath: strview, skipDirs: &const Vector[String]): bool {
+    var normPath = normalizeDirStr(absPath)
+    for (const d, _: skipDirs) {
+        var dv = normalizeDirStr(d.view())
+        if dv.empty() { continue }
+        if normPath == dv || !!stripDirPrefix(normPath, dv) {
+            return true
+        }
+    }
+    return false
+}
+
+func sortStringVec(vec: &Vector[String], startIdx: i64 = 0): void {
+    var n = <i64>vec.size()
+    var i = startIdx + 1
+    while i < n {
+        var j = i
+        while j > startIdx && vec.[<i32>(j - 1)].view() > vec.[<i32>j].view() {
+            var tmp = String(vec.[<i32>(j - 1)].view())
+            vec.[<i32>(j - 1)] = String(vec.[<i32>j].view())
+            vec.[<i32>j] = &&tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+func sortScanEntries(vec: &Vector[ScanFileEntry], startIdx: i64 = 0): void {
+    var n = <i64>vec.size()
+    var i = startIdx + 1
+    while i < n {
+        var j = i
+        while j > startIdx && vec.[<i32>(j - 1)].absPath.view() > vec.[<i32>j].absPath.view() {
+            var tmp = @copy vec.[<i32>(j - 1)]
+            vec.[<i32>(j - 1)] = @copy vec.[<i32>j]
+            vec.[<i32>j] = &&tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+func walkScanDir(
+    curAbs: strview,
+    isPackageMode: bool,
+    skipDirs: &const Vector[String],
+    seen: &HashMap[String, bool],
+    out: &Vector[String]
+): void {
+    if isUnderAnyDir(curAbs, skipDirs) { return }
+    var subdirs = Vector[String]()
+    var curPath = Path(curAbs)
+    pathLs(curPath, (entry: PathLike): bool => {
+        var eStr = String()
+        match (entry) {
+            case String as sv => eStr << sv.view()
+            case Path as pv => eStr << pv.str()
+            case strview as vv => eStr << vv
+            case string as cv => eStr << cv
+        }
+        var ev = eStr.view()
+        var fname = baseNameOf(ev)
+        if fname.empty() || fname == ".".s || fname == "..".s { return true }
+
+        var st = Stat{}
+        if osLstat(eStr.str(), ptrof st) != 0 { return true }
+        var ftype = <u32>st.st_mode & 0o170000.u32
+        var isSymlink = ftype == 0o120000.u32
+        var isDir = ftype == 0o040000.u32
+        var isReg = ftype == 0o100000.u32
+
+        if isSymlink {
+            // Never recurse into symlinked directories (prevents cycles & installed package traversal).
+            if dirExists(ev) || !fileExists(ev) { return true }
+            isReg = true
+        }
+
+        if isDir {
+            // Always skip hidden/dot directories (`.cxy`, `.git`, `.cache`, ...) and `node_modules`.
+            if fname.[0] == '.' || fname == "node_modules".s { return true }
+            if isPackageMode && isPackageNonApiDirName(fname) { return true }
+            if isUnderAnyDir(ev, skipDirs) { return true }
+            subdirs.push(&&eStr)
+            return true
+        }
+
+        if isReg {
+            if !fname.endswith(".cxy".s) { return true }
+            if isTestOnlyFilename(ev) { return true }
+            if isUnderAnyDir(ev, skipDirs) { return true }
+            var abs = pathAbsolute(String(ev)) catch String(ev)
+            if isUnderAnyDir(abs.view(), skipDirs) { return true }
+            if !seen.contains(abs) {
+                seen.[String(abs.view())] = true
+                out.push(&&abs)
+            }
+        }
+        return true
+    }, false) catch discard
+
+    sortStringVec(&subdirs)
+    for (const sub, _: subdirs) {
+        walkScanDir(sub.view(), isPackageMode, skipDirs, seen, out)
+    }
+}
+
+func resolveLocalExportFile(fromFileAbs: strview, pkgRootAbs: strview, spec: strview): String? {
+    if spec.empty() { return null }
+    if spec.[0] == '@' || spec.startswith("stdlib/".s) { return null }
+    var fromDir = dirName(fromFileAbs)
+    var cand1 = joinPath(fromDir, spec)
+    var resolved = String("")
+    if fileExists(cand1.view()) {
+        resolved = pathAbsolute(String(cand1.view())) catch &&cand1
+    } else {
+        var cand2 = f"{cand1.view()}.cxy"
+        if fileExists(cand2.view()) {
+            resolved = pathAbsolute(String(cand2.view())) catch &&cand2
+        } else {
+            var cand3 = joinPath(cand1.view(), "index.cxy".s)
+            if fileExists(cand3.view()) {
+                resolved = pathAbsolute(String(cand3.view())) catch &&cand3
+            }
+        }
+    }
+    if resolved.empty() { return null }
+    var normRoot = normalizeDirStr(pkgRootAbs)
+    if !stripDirPrefix(resolved.view(), normRoot) {
+        return null
+    }
+    return &&resolved
+}
+
+func fileHasPublicDecls(it: ItemTree): bool {
+    for (const topIdx, _: it.topItems) {
+        var entry = &it.items.[<i32>topIdx]
+        if entry.kind == DefKind.Test || entry.name == 0 || entry.isPrivate { continue }
+        var isOverride = entry.isBuiltinOverride && entry.aliasName != 0
+        if entry.isPub || isOverride { return true }
+    }
+    return false
+}
+
+func discoverPackageIndexExports(
+    db: CompilerDb,
+    pkgRootAbs: strview,
+    indexPathAbs: strview,
+    seenFiles: &HashMap[String, bool],
+    outEntries: &Vector[ScanFileEntry]
+): bool {
+    // Follows `export ... from "./..."` transitively starting at `<pkgRoot>/index.cxy`.
+    // Returns true if `index.cxy` defines or re-exports a package API surface.
+    var filtersByFile = HashMap[String, PackageExportFilter]()
+    var order = Vector[String]()
+    var visited = HashMap[String, u64]()
+    var queue = Vector[String]()
+
+    var rootIdxKey = String(indexPathAbs)
+    filtersByFile.[String(indexPathAbs)] = PackageExportFilter{exportAll: true}
+    queue.push(&&rootIdxKey)
+
+    var anyExportOrPub = false
+    var qi = 0.u64
+    while qi < queue.size() {
+        var curPath = String(queue.[<i32>qi].view())
+        qi += 1
+
+        var curFilterOpt = filtersByFile.[String(curPath.view())]
+        var curFilter = curFilterOpt ? @copy (*curFilterOpt) : PackageExportFilter{exportAll: true}
+        var curSig = curFilter.exportAll ? 0xFFFFFFFF.u64 : (curFilter.exportedNames.size() + 1.u64)
+        var visOpt = visited.[curPath]
+        if visOpt && *visOpt == curSig { continue }
+        visited.[String(curPath.view())] = curSig
+
+        var readOk = true
+        var text = readAll(curPath.str()) catch {
+            readOk = false
+            yield String("")
+        }
+        if !readOk { continue }
+
+        var fid = db.vfs.setFileText(db.rt, curPath.view(), &&text, Durability.Low)
+        var it: ItemTree = db.items(fid) catch (null as ItemTree)
+        if it == null { continue }
+
+        var hasPub = fileHasPublicDecls(it)
+        if hasPub {
+            anyExportOrPub = true
+            var alreadyOrdered = false
+            for (const f, _: order) {
+                if f.view() == curPath.view() { alreadyOrdered = true; break }
+            }
+            if !alreadyOrdered {
+                order.push(String(curPath.view()))
+            }
+        }
+
+        for (const imp, _: it.imports) {
+            if !imp.isExport || imp.spec == 0 { continue }
+            var specStr = db.names.lookup(imp.spec)
+            var targetOpt = resolveLocalExportFile(curPath.view(), pkgRootAbs, specStr)
+            if !targetOpt { continue }
+            var targetAbs = &&(*targetOpt)
+            anyExportOrPub = true
+
+            var existingOpt = filtersByFile.[String(targetAbs.view())]
+            var nextFilter = existingOpt ? @copy (*existingOpt) : PackageExportFilter{exportAll: false}
+
+            if imp.entities.empty() {
+                // `export "./src/foo.cxy"` or `export * from "./src/foo.cxy"`
+                if curFilter.exportAll {
+                    nextFilter.exportAll = true
+                } else {
+                    for (const k, v: curFilter.exportedNames) {
+                        nextFilter.exportedNames.[String(k.view())] = String(v.view())
+                    }
+                }
+            } else {
+                for (const ent, _: imp.entities) {
+                    if ent.name == 0 { continue }
+                    var srcNm = db.names.lookup(ent.name)
+                    var expNm = ent.alias != 0 ? db.names.lookup(ent.alias) : srcNm
+                    if srcNm.empty() || expNm.empty() { continue }
+                    if curFilter.exportAll {
+                        nextFilter.exportedNames.[String(srcNm)] = String(expNm)
+                    } else {
+                        var mapped = curFilter.exportedNames.[String(expNm)]
+                        if mapped {
+                            nextFilter.exportedNames.[String(srcNm)] = String((*mapped).view())
+                        }
+                    }
+                }
+            }
+
+            var nextSig = nextFilter.exportAll ? 0xFFFFFFFF.u64 : (nextFilter.exportedNames.size() + 1.u64)
+            var targetVis = visited.[targetAbs]
+            filtersByFile.[String(targetAbs.view())] = &&nextFilter
+            if !targetVis || *targetVis != nextSig {
+                queue.push(String(targetAbs.view()))
+            }
+            var alreadyOrdered = false
+            for (const f, _: order) {
+                if f.view() == targetAbs.view() { alreadyOrdered = true; break }
+            }
+            if !alreadyOrdered {
+                order.push(&&targetAbs)
+            }
+        }
+    }
+
+    if !anyExportOrPub || order.empty() {
+        return false
+    }
+
+    var startOut = <i64>outEntries.size()
+    for (const fPath, _: order) {
+        if seenFiles.contains(fPath) { continue }
+        seenFiles.[String(fPath.view())] = true
+        var fltOpt = filtersByFile.[String(fPath.view())]
+        var flt = fltOpt ? @copy (*fltOpt) : PackageExportFilter{exportAll: true}
+        outEntries.push(ScanFileEntry{
+            absPath: String(fPath.view()),
+            filter: &&flt,
+            skipIfEmpty: true
+        })
+    }
+    sortScanEntries(outEntries, startOut)
+    return true
 }
 
 func stripLeadingAt(name: strview): strview {
@@ -822,10 +1538,12 @@ pub func computeImportPathAndSource(
         var src = sourceOverride.empty() ? String("stdlib") : String(sourceOverride)
         return (String(*stdRel), &&src)
     }
-    var pkgRel = stripDirPrefix(absFile, packagesDir)
-    if pkgRel {
-        var src = sourceOverride.empty() ? String("package") : String(sourceOverride)
-        return (String(*pkgRel), &&src)
+    if sourceOverride != "project".s {
+        var pkgRel = stripDirPrefix(absFile, packagesDir)
+        if pkgRel {
+            var src = sourceOverride.empty() ? String("package") : String(sourceOverride)
+            return (String(*pkgRel), &&src)
+        }
     }
     var cwdRel = stripDirPrefix(absFile, cwdDir)
     if cwdRel {
@@ -863,25 +1581,150 @@ pub func computeScanTargets(
 }
 
 pub func collectScanFiles(inputs: &const Vector[String], out: &Vector[String]): void {
+    var seen = HashMap[String, bool]()
     for (const raw, _: inputs) {
         var p = raw.view()
         if dirExists(p) {
-            var dirNorm = p
-            while dirNorm.size() > 1 && dirNorm.[dirNorm.size() - 1] == '/' {
-                dirNorm = dirNorm.substr(0, <i64>(dirNorm.size() - 1))
-            }
-            var found = Vector[String]()
-            expandGlob(dirNorm, "**/*.cxy".s, &found)
-            for (const rel, _: found) {
-                if isTestOnlyFilename(rel.view()) { continue }
-                var joined = joinPath(dirNorm, rel.view())
-                var cand = fileExists(joined.view()) ? &&joined : String(rel.view())
-                var abs = pathAbsolute(cand) catch String(cand.view())
+            var absDir = pathAbsolute(String(p)) catch String(normalizeDirStr(p))
+            var skipDirs = Vector[String]()
+            collectConfiguredBuildDirs(absDir.view(), &skipDirs)
+            var startIdx = <i64>out.size()
+            walkScanDir(absDir.view(), false, &skipDirs, &seen, out)
+            sortStringVec(out, startIdx)
+        } else if fileExists(p) {
+            var abs = pathAbsolute(String(p)) catch String(p)
+            if !seen.contains(abs) {
+                seen.[String(abs.view())] = true
                 out.push(&&abs)
+            }
+        }
+    }
+}
+
+func collectAiScanEntries(
+    db: CompilerDb,
+    inputs: &const Vector[String],
+    sourceOverride: strview,
+    packageNameOverride: strview,
+    absStdlib: strview,
+    absPkgs: strview,
+    rawPkgsDir: strview,
+    envPkgsDir: strview,
+    cwdDir: strview,
+    outEntries: &Vector[ScanFileEntry]
+): void {
+    var effSource = (sourceOverride.empty() && !packageNameOverride.empty())
+        ? "package".s
+        : sourceOverride
+    var seen = HashMap[String, bool]()
+
+    for (const raw, _: inputs) {
+        var p = raw.view()
+        if dirExists(p) {
+            var absDir = pathAbsolute(String(p)) catch String(normalizeDirStr(p))
+            var inputIsPkg = effSource == "package".s ||
+                (effSource.empty() && !absPkgs.empty() &&
+                 (normalizeDirStr(absDir.view()) == normalizeDirStr(absPkgs) ||
+                  !!stripDirPrefix(absDir.view(), absPkgs)))
+            var inputIsStdlib = effSource == "stdlib".s ||
+                (effSource.empty() && !absStdlib.empty() &&
+                 (normalizeDirStr(absDir.view()) == normalizeDirStr(absStdlib) ||
+                  !!stripDirPrefix(absDir.view(), absStdlib)))
+            var inputIsProject = effSource == "project".s || (!inputIsPkg && !inputIsStdlib)
+
+            var skipDirs = Vector[String]()
+            collectConfiguredBuildDirs(absDir.view(), &skipDirs)
+            if inputIsProject {
+                collectProjectPackagesSkipDirs(
+                    absDir.view(), cwdDir, rawPkgsDir, envPkgsDir, &skipDirs
+                )
+                if !absPkgs.empty() {
+                    skipDirs.push(String(normalizeDirStr(absPkgs)))
+                }
+                // For project scans, never scan a hidden directory, `.cxy`, build dir, or packages dir.
+                var cwdRel = stripDirPrefix(absDir.view(), cwdDir)
+                if cwdRel && hasHiddenPathSegment(*cwdRel) {
+                    continue
+                }
+                var cxyDirOpt = findCxyfileDir(absDir.view())
+                if cxyDirOpt {
+                    var cxyRel = stripDirPrefix(absDir.view(), (*cxyDirOpt).view())
+                    if cxyRel && hasHiddenPathSegment(*cxyRel) {
+                        continue
+                    }
+                }
+                var bn = baseNameOf(normalizeDirStr(absDir.view()))
+                if !bn.empty() && bn != ".".s && bn != "..".s && bn.[0] == '.' {
+                    continue
+                }
+                if !p.empty() && p.[0] != '/' && hasHiddenPathSegment(p) {
+                    continue
+                }
+                if isUnderAnyDir(absDir.view(), &skipDirs) {
+                    continue
+                }
+            }
+
+            // For package scans of a package root with `index.cxy`, follow `index.cxy` exports
+            // so only the package's public API surface is indexed (never examples/tests/internal plugins).
+            if inputIsPkg {
+                var idxCand = joinPath(absDir.view(), "index.cxy".s)
+                if fileExists(idxCand.view()) {
+                    var idxAbs = pathAbsolute(String(idxCand.view())) catch String(idxCand.view())
+                    if discoverPackageIndexExports(db, absDir.view(), idxAbs.view(), &seen, outEntries) {
+                        continue
+                    }
+                }
+            }
+
+            var dirFiles = Vector[String]()
+            walkScanDir(absDir.view(), inputIsPkg, &skipDirs, &seen, &dirFiles)
+            sortStringVec(&dirFiles)
+            for (const f, _: dirFiles) {
+                outEntries.push(ScanFileEntry{
+                    absPath: String(f.view()),
+                    filter: PackageExportFilter{exportAll: true},
+                    skipIfEmpty: false
+                })
             }
         } else if fileExists(p) {
             var abs = pathAbsolute(String(p)) catch String(p)
-            out.push(&&abs)
+            if effSource == "project".s {
+                var cwdRel = stripDirPrefix(abs.view(), cwdDir)
+                if cwdRel && hasHiddenPathSegment(*cwdRel) {
+                    continue
+                }
+                var fileDir = dirName(abs.view())
+                var cxyDirOpt = findCxyfileDir(fileDir)
+                if cxyDirOpt {
+                    var cxyRel = stripDirPrefix(abs.view(), (*cxyDirOpt).view())
+                    if cxyRel && hasHiddenPathSegment(*cxyRel) {
+                        continue
+                    }
+                }
+                if !p.empty() && p.[0] != '/' && hasHiddenPathSegment(p) {
+                    continue
+                }
+                var fileSkipDirs = Vector[String]()
+                collectConfiguredBuildDirs(fileDir, &fileSkipDirs)
+                collectProjectPackagesSkipDirs(
+                    fileDir, cwdDir, rawPkgsDir, envPkgsDir, &fileSkipDirs
+                )
+                if !absPkgs.empty() {
+                    fileSkipDirs.push(String(normalizeDirStr(absPkgs)))
+                }
+                if isUnderAnyDir(abs.view(), &fileSkipDirs) {
+                    continue
+                }
+            }
+            if !seen.contains(abs) {
+                seen.[String(abs.view())] = true
+                outEntries.push(ScanFileEntry{
+                    absPath: &&abs,
+                    filter: PackageExportFilter{exportAll: true},
+                    skipIfEmpty: false
+                })
+            }
         }
     }
 }
@@ -896,8 +1739,12 @@ pub func runAiScan(
     packageNameOverride: strview = "".s
 ): !i32 {
     var db = CompilerDb()
+    var envPkgsDir = String(getenv("CXY_PACKAGES_DIR", "") catch "".s)
+    var effPkgsRaw = !packagesDir.empty()
+        ? packagesDir
+        : (!envPkgsDir.empty() ? envPkgsDir.view() : "".s)
     var absStdlib = stdlibDir.empty() ? String("") : (pathAbsolute(String(stdlibDir)) catch String(stdlibDir))
-    var absPkgs = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
+    var absPkgs = effPkgsRaw.empty() ? String("") : (pathAbsolute(String(effPkgsRaw)) catch String(effPkgsRaw))
     if !absStdlib.empty() { db.setStdlibDir(absStdlib.view()) }
     if !absPkgs.empty() { db.setPackagesDir(absPkgs.view()) }
     var cwdDir = getCwdString()
@@ -909,24 +1756,38 @@ pub func runAiScan(
         writeFileRecordJsonl(os, &bRec)
     }
 
-    var files = Vector[String]()
-    collectScanFiles(inputs, &files)
+    var entries = Vector[ScanFileEntry]()
+    collectAiScanEntries(
+        db, inputs, sourceOverride, packageNameOverride,
+        absStdlib.view(), absPkgs.view(), packagesDir, envPkgsDir.view(), cwdDir.view(), &entries
+    )
     var pkgNameCache = HashMap[String, String]()
 
-    for (const fPath, _: files) {
-        var readOk = true
-        var text = readAll(fPath.str()) catch {
-            stderr << "cxy ai scan: failed to read '" << fPath << "'\n"
-            readOk = false
-            yield String("")
+    for (const ent, _: entries) {
+        var fPath = ent.absPath.view()
+        var fidOpt = db.vfs.findPath(fPath)
+        var fid = fidOpt ? *fidOpt : NO_FILE
+        if fid == NO_FILE {
+            var readOk = true
+            var fOwned = String(fPath)
+            var text = readAll(fOwned.str()) catch {
+                stderr << "cxy ai scan: failed to read '" << fPath << "'\n"
+                readOk = false
+                yield String("")
+            }
+            if !readOk { continue }
+            fid = db.vfs.setFileText(db.rt, fPath, &&text, Durability.Low)
         }
-        if !readOk { continue }
-        var fid = db.vfs.setFileText(db.rt, fPath.view(), &&text, Durability.Low)
         var target = computeScanTargets(
-            fPath.view(), absStdlib.view(), absPkgs.view(), cwdDir.view(),
+            fPath, absStdlib.view(), absPkgs.view(), cwdDir.view(),
             sourceOverride, packageNameOverride, &pkgNameCache
         )
-        var rec = scanFileInDb(db, fid, target.0.view(), target.1.view(), false, target.2.view())
+        var rec = scanFileInDbInternal(
+            db, fid, target.0.view(), target.1.view(), false, target.2.view(), &ent.filter
+        )
+        if ent.skipIfEmpty && rec.symbols.empty() {
+            continue
+        }
         writeFileRecordJsonl(os, &rec)
     }
 
@@ -945,12 +1806,22 @@ test "scanFileInDb extracts builtins strview.endswith and docs" {
 
     var foundStrview = false
     var foundEndswith = false
-    var foundEqOp = false
+    var foundEqOpRef = false
+    var foundEqOpVal = false
+    var foundBytesDataMut = false
+    var foundBytesDataConst = false
     var foundSptrAlias = false
     var foundInternal = false
     var leakedUnderscore = false
     var foundPrintln = false
+    var seenKeys = HashMap[String, bool]()
+    var dupKeys = 0
     for (const s, _: rec.symbols) {
+        var kCopy = String(s.key.view())
+        if seenKeys.contains(kCopy) {
+            dupKeys += 1
+        }
+        seenKeys.[String(s.key.view())] = true
         if s.container.view() == "strview".s && s.name.view() == "_size".s {
             leakedUnderscore = true
         }
@@ -968,9 +1839,19 @@ test "scanFileInDb extracts builtins strview.endswith and docs" {
             ok!(s.signature.view().endswith(": bool".s))
             ok!(s.startLine > 0 && s.endLine >= s.startLine)
         }
-        if s.key.view() == "cxy:builtin#strview.==".s && s.kind.view() == "Operator".s {
-            foundEqOp = true
+        if s.key.view() == "cxy:builtin#strview.==(&const strview)".s && s.kind.view() == "Operator".s {
+            foundEqOpRef = true
             ok!(s.returns.view() == "bool".s)
+        }
+        if s.key.view() == "cxy:builtin#strview.==(strview)".s && s.kind.view() == "Operator".s {
+            foundEqOpVal = true
+            ok!(s.returns.view() == "bool".s)
+        }
+        if s.key.view() == "cxy:builtin#Bytes.data()".s && s.kind.view() == "Method".s {
+            foundBytesDataMut = true
+        }
+        if s.key.view() == "cxy:builtin#Bytes.data() const".s && s.kind.view() == "Method".s {
+            foundBytesDataConst = true
         }
         if s.key.view() == "cxy:builtin#sptr".s && s.kind.view() == "TypeAlias".s {
             foundSptrAlias = true
@@ -983,10 +1864,14 @@ test "scanFileInDb extracts builtins strview.endswith and docs" {
             foundPrintln = true
         }
     }
+    ok!(dupKeys == 0)
     ok!(!leakedUnderscore)
     ok!(foundStrview)
     ok!(foundEndswith)
-    ok!(foundEqOp)
+    ok!(foundEqOpRef)
+    ok!(foundEqOpVal)
+    ok!(foundBytesDataMut)
+    ok!(foundBytesDataConst)
     ok!(foundSptrAlias)
     ok!(foundInternal)
     ok!(foundPrintln)
@@ -1150,4 +2035,404 @@ pub class PathField {
     ok!(tStd.0.view() == "src/ai/scan.cxy".s)
     ok!(tStd.1.view() == "stdlib".s)
     ok!(tStd.2.view() == "src/ai/scan.cxy".s)
+}
+
+test "scanFileInDb keeps non-pub as module-only for project, omits for stdlib/package, and emits Module doc" {
+    var db = CompilerDb()
+    var src = """/// Sample module overview.
+/// Example: `run()`
+module sample
+
+/// Public entrypoint.
+pub func run(): void {}
+
+/// Helper only visible in this module.
+func helper(): i32 => 1
+
+/// Private underscore helper (never emitted).
+func _secret(): i32 => 2
+
+struct LocalState {
+    count: i32 = 0
+}
+"""
+    var fid = db.vfs.setFileText(db.rt, "src/sample.cxy".s, String(src), Durability.Low)
+
+    // 1. project source: emits Module + pub `run` + module-only `helper`, `LocalState`, `LocalState.count`; skips `_secret`
+    var projRec = scanFileInDb(db, fid, "src/sample.cxy".s, "project".s, false)
+    var sawMod = false
+    var sawRunPub = false
+    var sawHelperMod = false
+    var sawLocalStateMod = false
+    var sawSecret = false
+    for (const s, _: projRec.symbols) {
+        if s.kind.view() == "Module".s && s.name.view() == "sample".s {
+            sawMod = s.doc.view().contains("Sample module overview".s)
+        }
+        if s.name.view() == "run".s {
+            sawRunPub = s.visibility.view() == "public".s && !s.importLine.empty()
+        }
+        if s.name.view() == "helper".s {
+            sawHelperMod = s.visibility.view() == "module".s && s.importLine.empty()
+        }
+        if s.name.view() == "LocalState".s {
+            sawLocalStateMod = s.visibility.view() == "module".s && s.importLine.empty()
+        }
+        if s.name.view() == "_secret".s { sawSecret = true }
+    }
+    ok!(sawMod && sawRunPub && sawHelperMod && sawLocalStateMod && !sawSecret)
+
+    // 2. stdlib source: omits non-pub `helper` and `LocalState`
+    var stdRec = scanFileInDb(db, fid, "stdlib/sample.cxy".s, "stdlib".s, false)
+    var stdHasHelper = false
+    var stdHasRun = false
+    for (const s, _: stdRec.symbols) {
+        if s.name.view() == "helper".s || s.name.view() == "LocalState".s { stdHasHelper = true }
+        if s.name.view() == "run".s { stdHasRun = true }
+    }
+    ok!(stdHasRun && !stdHasHelper)
+
+    // 3. package source: omits non-pub `helper` and `LocalState`
+    var pkgRec = scanFileInDb(db, fid, "@demo/src/sample.cxy".s, "package".s, false, "@demo".s)
+    var pkgHasHelper = false
+    var pkgHasRun = false
+    for (const s, _: pkgRec.symbols) {
+        if s.name.view() == "helper".s || s.name.view() == "LocalState".s { pkgHasHelper = true }
+        if s.name.view() == "run".s { pkgHasRun = true }
+    }
+    ok!(pkgHasRun && !pkgHasHelper)
+}
+
+test {
+    func writeScanTestFile(path: strview, content: strview): void {
+        var dir = dirName(path)
+        if !dir.empty() { mkdirp(dir) }
+        var pOwned = String(path)
+        var fd = fcntl.open(pOwned.str() !: ^const char, O_WRONLY! | O_CREAT! | O_TRUNC!, 0o644)
+        if fd >= 0 {
+            unistd.write(fd, content.data() !: ^const void, content.size())
+            unistd.close(fd)
+        }
+    }
+}
+
+test "scanFileInDb disambiguates overloaded functions, methods, constructors, and const overloads" {
+    var db = CompilerDb()
+    var src = """module overloads
+
+pub struct CpuSampler {}
+pub struct Snapshot {}
+pub struct SessionKey {}
+pub struct CardProps {}
+pub class View {}
+
+pub func snapshot(): Snapshot => Snapshot{}
+pub func snapshot(sampler: &CpuSampler): Snapshot => Snapshot{}
+
+pub func createSessionToken(subject: strview, secret: strview, ttl: i64 = 10): String => String("")
+pub func createSessionToken(subject: strview, key: &const SessionKey, ttl: i64 = 10): String => String("")
+
+pub func isSameOriginWrite(sfs: strview, origin: strview, host: strview): bool => true
+pub func isSameOriginWrite(sfs: strview, origin: strview, host: strview, allowed: [strview]): bool => true
+
+pub func uniqueHelper(x: i32): i32 => x
+
+pub class Card {
+    func `init`(props: CardProps) {}
+    func `init`(body: View) {}
+    func render(): void {}
+    func render(title: strview): void {}
+    func data(): i32 => 0
+    const func data(): i32 => 1
+    func `==`(other: &const This): bool => true
+    func `==`(other: i32): bool => false
+    func `[]`(idx: u64): i32 => 0
+    const func `[]`(idx: u64): i32 => 1
+    const func onlyOnce(): bool => true
+}
+"""
+    var fid = db.vfs.setFileText(db.rt, "src/overloads.cxy".s, String(src), Durability.Low)
+    var rec = scanFileInDb(db, fid, "@kit/src/overloads.cxy".s, "package".s, false, "@kit".s)
+
+    var keys = HashMap[String, bool]()
+    var dupCount = 0
+    for (const s, _: rec.symbols) {
+        var k = String(s.key.view())
+        if keys.contains(k) { dupCount += 1 }
+        keys.[String(s.key.view())] = true
+    }
+    ok!(dupCount == 0)
+
+    // Non-overloaded declarations keep clean keys without parameter suffixes
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#uniqueHelper")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.onlyOnce")))
+
+    // Overloaded top-level functions get unique parameter-type keys
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#snapshot()")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#snapshot(&CpuSampler)")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#createSessionToken(strview,strview,i64)")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#createSessionToken(strview,&const SessionKey,i64)")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#isSameOriginWrite(strview,strview,strview)")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#isSameOriginWrite(strview,strview,strview,[strview])")))
+
+    // Overloaded constructors, methods, operators, and const/non-const overloads get unique keys
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.init(CardProps)")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.init(View)")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.render()")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.render(strview)")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.data()")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.data() const")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.==(&const Card)")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.==(i32)")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.[](u64)")))
+    ok!(keys.contains(String("cxy:@kit/src/overloads.cxy#Card.[](u64) const")))
+}
+
+test "runAiScan --source project skips .cxy/packages, hidden dirs, build dirs, and configured Cxyfile build dirs" {
+    var root = "/tmp/cxy_ai_scan_proj_test".s
+    removeDirRecursive(root)
+    mkdirp(root)
+    defer removeDirRecursive(root)
+
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_proj_test/Cxyfile.yaml".s,
+        """package:
+  name: demo-app
+  version: 0.1.0
+builds:
+  app:
+    entry: src/main.cxy
+    output: dist/demo-app
+scripts:
+  env:
+    BUILD_DIR: custom-out
+""".s
+    )
+    writeScanTestFile("/tmp/cxy_ai_scan_proj_test/src/main.cxy".s, "module main\npub func appEntry(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_proj_test/.cxy/packages/cxyml/src/view.cxy".s, "module view\npub class View {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_proj_test/.cxy/build/generated.cxy".s, "module gen\npub func genFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_proj_test/src/.cxy/nested.cxy".s, "module nested\npub func nestedHidden(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_proj_test/.hidden/secret.cxy".s, "module hid\npub func hiddenFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_proj_test/build/tmp.cxy".s, "module bld\npub func buildFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_proj_test/dist/gen.cxy".s, "module dst\npub func distFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_proj_test/custom-out/gen.cxy".s, "module cout\npub func customOutFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_proj_test/node_modules/pkg/a.cxy".s, "module nm\npub func nodeModFn(): void {}\n".s)
+
+    // Also add a symlinked package inside .cxy/packages/
+    var extPkg = "/tmp/cxy_ai_scan_proj_ext_pkg"
+    removeDirRecursive(strview(extPkg))
+    writeScanTestFile("/tmp/cxy_ai_scan_proj_ext_pkg/src/ext.cxy".s, "module ext\npub func extPkgFn(): void {}\n".s)
+    defer removeDirRecursive(strview(extPkg))
+    var symLink = "/tmp/cxy_ai_scan_proj_test/.cxy/packages/ext-pkg"
+    unistd.unlink(symLink !: ^const char)
+    unistd.symlink(extPkg !: ^const char, symLink !: ^const char)
+
+    var inputs = Vector[String]()
+    inputs.push(String(root))
+    var out = String("")
+    var rc = runAiScan(
+        &inputs,
+        false,
+        "project".s,
+        "".s,
+        "/tmp/cxy_ai_scan_proj_test/.cxy/packages".s,
+        &out
+    )
+    ok!(rc == 0)
+    ok!(out.view().contains("appEntry".s))
+    ok!(!out.view().contains("cxyml".s))
+    ok!(!out.view().contains("View".s))
+    ok!(!out.view().contains("genFn".s))
+    ok!(!out.view().contains("nestedHidden".s))
+    ok!(!out.view().contains("hiddenFn".s))
+    ok!(!out.view().contains("buildFn".s))
+    ok!(!out.view().contains("distFn".s))
+    ok!(!out.view().contains("customOutFn".s))
+    ok!(!out.view().contains("nodeModFn".s))
+    ok!(!out.view().contains("extPkgFn".s))
+}
+
+test "runAiScan --source project skips hidden dirs and non-hidden CXY_PACKAGES_DIR (relative and absolute)" {
+    var root = "/tmp/cxy_ai_scan_env_pkgs_test".s
+    removeDirRecursive(root)
+    mkdirp(root)
+    defer removeDirRecursive(root)
+
+    var prevPkgsEnv = String(getenv("CXY_PACKAGES_DIR", "") catch "".s)
+    defer {
+        if prevPkgsEnv.empty() {
+            unsetenv("CXY_PACKAGES_DIR") catch discard
+        } else {
+            setenv("CXY_PACKAGES_DIR", prevPkgsEnv.str(), true) catch discard
+        }
+    }
+
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_env_pkgs_test/Cxyfile.yaml".s,
+        "package:\n  name: env-demo\n  version: 0.1.0\n".s
+    )
+    writeScanTestFile("/tmp/cxy_ai_scan_env_pkgs_test/src/app.cxy".s, "module app\npub func projectAppFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_env_pkgs_test/.migent/scratch.cxy".s, "module migent\npub func migentHiddenFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_env_pkgs_test/.cxy/packages/dep/a.cxy".s, "module dep\npub func dotCxyPkgFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_env_pkgs_test/vendor_pkgs/kit_rel/src/lib.cxy".s, "module kit_rel\npub func relEnvPkgFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_env_pkgs_test/abs_vendor/kit_abs/src/lib.cxy".s, "module kit_abs\npub func absEnvPkgFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_env_pkgs_test/build/gen.cxy".s, "module gen\npub func buildOutFn(): void {}\n".s)
+
+    var inputs = Vector[String]()
+    inputs.push(String(root))
+
+    // 1. Relative non-hidden CXY_PACKAGES_DIR (relative to project root)
+    setenv("CXY_PACKAGES_DIR", "vendor_pkgs", true) catch discard
+    var outRel = String("")
+    var rcRel = runAiScan(&inputs, false, "project".s, "".s, ".cxy/packages".s, &outRel)
+    ok!(rcRel == 0)
+    ok!(outRel.view().contains("projectAppFn".s))
+    ok!(outRel.view().contains("absEnvPkgFn".s))
+    ok!(!outRel.view().contains("migentHiddenFn".s))
+    ok!(!outRel.view().contains("dotCxyPkgFn".s))
+    ok!(!outRel.view().contains("relEnvPkgFn".s))
+    ok!(!outRel.view().contains("buildOutFn".s))
+
+    // 2. Absolute non-hidden CXY_PACKAGES_DIR
+    setenv("CXY_PACKAGES_DIR", "/tmp/cxy_ai_scan_env_pkgs_test/abs_vendor", true) catch discard
+    var outAbs = String("")
+    var rcAbs = runAiScan(&inputs, false, "project".s, "".s, "".s, &outAbs)
+    ok!(rcAbs == 0)
+    ok!(outAbs.view().contains("projectAppFn".s))
+    ok!(outAbs.view().contains("relEnvPkgFn".s))
+    ok!(!outAbs.view().contains("migentHiddenFn".s))
+    ok!(!outAbs.view().contains("dotCxyPkgFn".s))
+    ok!(!outAbs.view().contains("absEnvPkgFn".s))
+    ok!(!outAbs.view().contains("buildOutFn".s))
+
+    // 3. Direct subdirectory/file inputs inside hidden dir or CXY_PACKAGES_DIR are also skipped
+    var directInputs = Vector[String]()
+    directInputs.push(String("/tmp/cxy_ai_scan_env_pkgs_test/.migent"))
+    directInputs.push(String("/tmp/cxy_ai_scan_env_pkgs_test/abs_vendor"))
+    directInputs.push(String("/tmp/cxy_ai_scan_env_pkgs_test/abs_vendor/kit_abs/src/lib.cxy"))
+    directInputs.push(String("/tmp/cxy_ai_scan_env_pkgs_test/.migent/scratch.cxy"))
+    var outDirect = String("")
+    var rcDirect = runAiScan(&directInputs, false, "project".s, "".s, "".s, &outDirect)
+    ok!(rcDirect == 0)
+    ok!(outDirect.empty())
+
+    // 4. --source project never strips the packages prefix from paths
+    var pathPair = computeImportPathAndSource(
+        "/tmp/proj/vendor_pkgs/dep/a.cxy".s,
+        "".s,
+        "/tmp/proj/vendor_pkgs".s,
+        "/tmp/proj".s,
+        "project".s
+    )
+    ok!(pathPair.0.view() == "vendor_pkgs/dep/a.cxy".s)
+    ok!(pathPair.1.view() == "project".s)
+}
+
+test "runAiScan --source package follows index.cxy exports and skips examples/tests/unexported helpers" {
+    var root = "/tmp/cxy_ai_scan_pkg_index_test".s
+    removeDirRecursive(root)
+    mkdirp(root)
+    defer removeDirRecursive(root)
+
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_pkg_index_test/Cxyfile.yaml".s,
+        "package:\n  name: mini-kit\n  version: 0.1.0\n".s
+    )
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_pkg_index_test/index.cxy".s,
+        """package mini_kit
+export { View, runAction } from "./src/view.cxy"
+export { Extra } from "./src/sub/index.cxy"
+""".s
+    )
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_pkg_index_test/src/view.cxy".s,
+        """module view
+pub class View {
+    func render(): void {}
+}
+pub func runAction(x: i32): void {}
+pub func runAction(x: strview): void {}
+pub func unexportedInternalHelper(): void {}
+""".s
+    )
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_pkg_index_test/src/sub/index.cxy".s,
+        "module sub\nexport { Extra } from \"./extra.cxy\"\n".s
+    )
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_pkg_index_test/src/sub/extra.cxy".s,
+        "module extra\npub struct Extra { n: i32 = 0 }\npub func privateToSub(): void {}\n".s
+    )
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_pkg_index_test/examples/components/card.cxy".s,
+        "module card\npub class Card {}\n".s
+    )
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_pkg_index_test/tests/hello.cxy".s,
+        "module hello\npub func helloTest(): void {}\n".s
+    )
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_pkg_index_test/src/plugin2/internal.cxy".s,
+        "module plugin2\npub func pluginInternal(): void {}\n".s
+    )
+
+    var inputs = Vector[String]()
+    inputs.push(String(root))
+    var out = String("")
+    var rc = runAiScan(&inputs, false, "package".s, "".s, "".s, &out)
+    ok!(rc == 0)
+
+    // Exported API + members + both overloads + chained re-exports are present
+    ok!(out.view().contains("\"key\":\"cxy:@mini-kit/src/view.cxy#View\"".s))
+    ok!(out.view().contains("\"key\":\"cxy:@mini-kit/src/view.cxy#View.render\"".s))
+    ok!(out.view().contains("\"key\":\"cxy:@mini-kit/src/view.cxy#runAction(i32)\"".s))
+    ok!(out.view().contains("\"key\":\"cxy:@mini-kit/src/view.cxy#runAction(strview)\"".s))
+    ok!(out.view().contains("\"key\":\"cxy:@mini-kit/src/sub/extra.cxy#Extra\"".s))
+    ok!(out.view().contains("\"key\":\"cxy:@mini-kit/src/sub/extra.cxy#Extra.n\"".s))
+    ok!(out.view().contains("\"import\":\"import { View } from \\\"@mini-kit\\\"\"".s))
+
+    // Examples, tests, internal plugins, and unexported pub helpers are excluded
+    ok!(!out.view().contains("Card".s))
+    ok!(!out.view().contains("helloTest".s))
+    ok!(!out.view().contains("pluginInternal".s))
+    ok!(!out.view().contains("unexportedInternalHelper".s))
+    ok!(!out.view().contains("privateToSub".s))
+}
+
+test "runAiScan --source package without index.cxy skips examples, tests, fixtures, and spec files" {
+    var root = "/tmp/cxy_ai_scan_pkg_noindex_test".s
+    removeDirRecursive(root)
+    mkdirp(root)
+    defer removeDirRecursive(root)
+
+    writeScanTestFile(
+        "/tmp/cxy_ai_scan_pkg_noindex_test/Cxyfile.yaml".s,
+        "package:\n  name: plain-kit\n  version: 0.1.0\n".s
+    )
+    writeScanTestFile("/tmp/cxy_ai_scan_pkg_noindex_test/src/api.cxy".s, "module api\npub func apiFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_pkg_noindex_test/src/api.spec.cxy".s, "module api_spec\npub func specFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_pkg_noindex_test/examples/hello.cxy".s, "module ex\npub func exampleFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_pkg_noindex_test/example/demo.cxy".s, "module ex2\npub func example2Fn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_pkg_noindex_test/tests/unit.cxy".s, "module t1\npub func testsFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_pkg_noindex_test/test/unit.cxy".s, "module t2\npub func testFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_pkg_noindex_test/test-nothreads/kit.cxy".s, "module t3\npub func noThreadsFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_pkg_noindex_test/fixtures/server.cxy".s, "module f1\npub func fixtureFn(): void {}\n".s)
+    writeScanTestFile("/tmp/cxy_ai_scan_pkg_noindex_test/.cxy/packages/dep/a.cxy".s, "module d1\npub func depFn(): void {}\n".s)
+
+    var inputs = Vector[String]()
+    inputs.push(String(root))
+    var out = String("")
+    var rc = runAiScan(&inputs, false, "package".s, "".s, "".s, &out)
+    ok!(rc == 0)
+
+    ok!(out.view().contains("\"key\":\"cxy:@plain-kit/src/api.cxy#apiFn\"".s))
+    ok!(!out.view().contains("specFn".s))
+    ok!(!out.view().contains("exampleFn".s))
+    ok!(!out.view().contains("example2Fn".s))
+    ok!(!out.view().contains("testsFn".s))
+    ok!(!out.view().contains("testFn".s))
+    ok!(!out.view().contains("noThreadsFn".s))
+    ok!(!out.view().contains("fixtureFn".s))
+    ok!(!out.view().contains("depFn".s))
 }

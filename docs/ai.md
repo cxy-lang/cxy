@@ -61,7 +61,7 @@ The engine already knows all of this: declarations with members (`documentSymbol
 | `cxy ai serve` / `cxy ai mcp` | All of the above over stdio with a warm engine, as JSON-RPC or as an MCP server, so repeated calls skip parsing the stdlib again. | the query engine's memoization |
 
 Common flags: `--stdlib <dir>` (default: the installed stdlib, so answers match what projects
-compile against), `--packages <dir>`, `--json`, `--max-lines`.
+compile against), `--packages <dir>` (default: `CXY_PACKAGES_DIR` or `.cxy/packages`), `--json`, `--max-lines`.
 
 ### What an agent sees (illustrative)
 
@@ -102,23 +102,29 @@ JSON Lines on stdout. A `file` record, then that file's `symbol` records:
 | `language`, `source` | the producer's language; the source name given with `--source` |
 | `path` | the path an import uses, or `builtin` |
 | `hash` | the file's content hash; an index skips unchanged files |
-| `key` | stable across scans: `<language>:<path>#<Container>.<name>`; overloads share it. Notes and enrichment hang off it. |
+| `key` | unique and stable across scans: `<language>:<path>#<name>` or `<language>:<path>#<Container>.<name>` for non-overloaded declarations. When multiple declarations in a file share the same base key (overloaded functions, methods, constructors, or operators), each is disambiguated by its normalized parameter types `(<T1>,<T2>,...)` with `This` resolved (e.g. `cxy:stdlib/sysinfo.cxy#snapshot()` vs `cxy:stdlib/sysinfo.cxy#snapshot(&CpuSampler)`), appending ` const` when const/non-const methods have identical parameter types (e.g. `cxy:builtin#Bytes.data()` vs `cxy:builtin#Bytes.data() const`), then generic params / `:module` / `#N` if still colliding. Notes and enrichment hang off it. |
 | `kind` | an LSP SymbolKind name (`Module`, `Class`, `Struct`, `Interface`, `Enum`, `EnumMember`, `Function`, `Method`, `Field`, `Variable`, `Constant`, `TypeParameter`, …), plus `TypeAlias`, `Operator`, `Macro` and `Section` (markdown) |
 | `name`, `container` | the declaration's name; the type it belongs to, or null |
 | `signature` | the declaration as written, up to its body, on one line (with `This` resolved and inferred return types appended) |
 | `returns` | resolved return type for functions/methods/operators (with `This` resolved), or null |
 | `doc` | the comment block right above it (`//` or `///`), or null |
 | `import` | the line an agent writes to use it, or null when none is needed |
-| `visibility` | `public`, or `internal` for `__`-prefixed compiler internals; private (`-` and `_member`) declarations are not emitted |
+| `visibility` | `public`, `module` (non-`pub` declarations in `--source project`, emitted with `import: null`), or `internal` for `__`-prefixed compiler internals; non-`pub` declarations are omitted for `--source stdlib` and `--source package`, and private (`-`, `@private`, `_member`) declarations are never emitted |
 | `lines` | first and last line, 1-based |
 
 Optional fields may be null: a ctags producer has no `doc` or `import`, and lookups still work.
+
+### Project & package file discovery
+
+- **Directory filtering (all scans):** recursive directory scans never follow symlinked subdirectories and always skip every hidden/dot directory (any path part starting with `.`, covering `.cxy/`, `.git/`, `.migent/`, `.cache/`, etc.), `node_modules/`, `build/`, build/output directories configured in `Cxyfile.yaml` (`scripts.env.BUILD_DIR`, `build.output`/`builds.*.output` parent directories, `plugins-dir`), and test-only files (`*.spec.cxy`, `*.test.cxy`, `*_spec.cxy`, `*_test.cxy`, `spec.cxy`).
+- **Project scans (`--source project`):** additionally skip `--packages` (default `.cxy/packages`) and the directory named by `CXY_PACKAGES_DIR` when set in the environment (whether absolute or relative to the project root, even if non-hidden), and never strip the packages prefix from emitted paths, so installed dependencies are never walked or mixed into project records.
 
 ### Package scanning (`--source package`)
 
 When scanning a package (`--source package`, or files under `--packages`), `cxy ai scan` writes records as the package's users see it:
 
 - The package name is read from the enclosing `Cxyfile.yaml` (or overridden with `--package <name>`).
+- **API-only discovery:** when scanning a package root directory containing `index.cxy` with `export` statements or `pub` declarations, `cxy ai scan` follows `index.cxy`'s local `export ... from` graph transitively and emits only the package's exported symbols (and all of their public members). When no `index.cxy` exports exist (e.g. scanning a subdirectory or a package without `index.cxy`), directory walking skips non-API folders (`examples/`, `example/`, `tests/`, `test/`, `test-*`, `test_*`, `fixtures/`, `fixture/`, `bench/`, `benches/`, `benchmarks/`).
 - File paths and symbol keys are namespaced with `@<package>/` so two packages with the same relative path (e.g. `src/path-field.cxy`) never collide:
   - `path`: `"@ui-kit/src/path-field.cxy"`
   - `key`: `"cxy:@ui-kit/src/path-field.cxy#PathField"`
@@ -194,6 +200,23 @@ become a clear diagnostic with a code, an `explain` entry and a `guide` line.
 
 `docs/ai-guide.yaml` holds these as structured language cards (keywords, intents, rules, examples,
 pitfalls), embedded in the binary for `cxy ai guide`.
+
+---
+
+## 6b. `CXY_AI=1` CLI Output Mode
+
+Setting `CXY_AI=1` in the environment switches `cxy` (both Stage 0 and `cxy-cxy`) to compact, agent-friendly output and implies `NO_COLOR`:
+
+- **No noise:** no ANSI color codes, spinners, progress bars, stage step lines, memory/duration stats, or banners.
+- **Build (`cxy build`, `cxy package build`):**
+  - Emits diagnostics with errors first, formatted as `file:line:col: error: message` followed by the source line and caret, capped at 10 errors (`and N more`).
+  - Ends with one line: `build: ok` or `build: failed (N errors)`.
+  - If the generated C fails to compile, emits `internal: generated C did not compile` and the first C error line only (without the `clang`/`cc` command line).
+- **Tests (`cxy test`, `cxy package test`):**
+  - Silent for running and passing tests. For each failure prints `FAIL <name> (<file>:<line>)`, the assertion/message, and any captured output (capped).
+  - Ends with one line: `tests: P passed, F failed`.
+- **Package install (`cxy package install`):** silent on success; one-line failure reason on error.
+- Exit codes are unchanged. Additionally, even without `CXY_AI`, color is emitted only when stdout is a TTY and `NO_COLOR` is unset (including piped `cxy package build` / `cxy package test` child processes).
 
 ---
 

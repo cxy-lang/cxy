@@ -11,12 +11,15 @@ import { Vector } from "stdlib/vector.cxy"
 import { Name, Sym } from "@cxy-core/src/base/interner.cxy"
 import { Diagnostics } from "@cxy-core/src/base/diagnostics.cxy"
 import { SyntaxKind } from "@cxy-core/src/syntax/kinds.cxy"
-import { NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
+import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
-    SyntaxNode, Stmt, Expr, TypeNode, BlockStmt, MemberExpr,
-    RangeExpr, ComptimeFor, ComptimeWhile, ComptimeBlock, ForBinding
+    SyntaxNode, Stmt, Expr, ExprStmt, TypeNode, BlockStmt, MemberExpr, MacroDecl,
+    RangeExpr, ComptimeFor, ComptimeWhile, ComptimeBlock, ForBinding,
+    StructDecl, ClassDecl, TypeAlias
 } from "@cxy-core/src/syntax/ast.cxy"
-import { DefId, NO_DEF, DefKind, evalStaticCond } from "../sema/items.cxy"
+import { DefId, NO_DEF, DefKind, ItemSpans, evalStaticCond } from "../sema/items.cxy"
+import { ModuleScope } from "../sema/scope.cxy"
+import { BodyResult } from "../sema/bodies.cxy"
 import { TypeId, NO_TYPE, TypeKind, cloneTypeIds } from "../sema/types.cxy"
 import { ModuleSignatures } from "../sema/signatures.cxy"
 import {
@@ -97,6 +100,36 @@ class IrMacroArgHook : ComptimeMacroHook {
                 return av
             }
         }
+        var callScOpt: ModuleScope? = _ctx.db.scope(top.callFile) catch null
+        if callScOpt {
+            var mOpt = (*callScOpt).getMacro(name)
+            if mOpt {
+                var mFile = (*mOpt).file
+                var mTreeOpt: SyntaxTree? = _ctx.db.parse(mFile) catch null
+                var mSpansOpt: ItemSpans? = _ctx.db.itemSpans(mFile) catch null
+                var mSp = mSpansOpt ? (*mSpansOpt).getDef((*mOpt).defId) : null
+                if mTreeOpt && mSp {
+                    var mDeclOpt = MacroDecl.cast(*mTreeOpt, (*mSp).astIndex)
+                    if mDeclOpt && !(*mDeclOpt).params() {
+                        var beOpt = (*mDeclOpt).bodyExpr()
+                        if !beOpt && (*mDeclOpt).bodyStmt() {
+                            var bSt = *(*mDeclOpt).bodyStmt()
+                            if bSt.kind() == SyntaxKind.ExprStmt {
+                                beOpt = (*bSt.to[ExprStmt]()).expr()
+                            }
+                        }
+                        if beOpt {
+                            _ctx.macroFrames.pop()
+                            var saved = _ctx.pushFileCtx(mFile, *mTreeOpt, *mSpansOpt, BodyResult(NO_DEF, mFile))
+                            var av = evalCtExpr(&_ctx, *beOpt)
+                            _ctx.popFileCtx(&&saved)
+                            _ctx.macroFrames.push(&&top)
+                            if av.kind != ComptimeKind.Error { return av }
+                        }
+                    }
+                }
+            }
+        }
         return null
     }
 }
@@ -144,6 +177,29 @@ func makeEvaluator(ctx: &LowerCtx): ComptimeEvaluator[DbBodyEnv] {
                 ? ctx.db.types.nominal(ctx.curOwnerDef, cloneTypeIds(&ctx.curTypeArgs))
                 : (*tdOpt).selfType
             ev.addInstantiatedGenericFrame(ctx.curOwnerDef, selfTy, &(*tdOpt).genericParams, &ctx.curTypeArgs)
+            if !ctx.curTypeArgs.empty() && ctx.curTree != null {
+                var ownerSp = ctx.curSpans.getDef(ctx.curOwnerDef)
+                if ownerSp {
+                    var ownerNode = SyntaxNode.of(ctx.curTree, (*ownerSp).astIndex)
+                    var mlOpt = ownerNode.kind() == SyntaxKind.ClassDecl
+                        ? (*ownerNode.to[ClassDecl]()).members()
+                        : (ownerNode.kind() == SyntaxKind.StructDecl ? (*ownerNode.to[StructDecl]()).members() : null)
+                    if mlOpt {
+                        for (const mem, _: (*mlOpt).members()) {
+                            if mem.kind() == SyntaxKind.TypeAlias {
+                                var ta = *mem.to[TypeAlias]()
+                                if ta.name() && ta.typeNode() {
+                                    var taNm = (*ta.name()).interned(ctx.db.names)
+                                    var taTy = ev.resolveTypeNodeOrExpr(*ta.typeNode())
+                                    if taTy != NO_TYPE && taTy != ctx.db.types.tError {
+                                        ev.setComptimeType(taNm, taTy)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -186,10 +242,11 @@ pub func evalCtExpr(ctx: &LowerCtx, e: Expr): ComptimeVal {
 pub func resolveAstTypeNodeCt(ctx: &LowerCtx, tn: TypeNode): TypeId {
     var ev = makeEvaluator(ctx)
     var rt = ev.resolveTypeNodeOrExpr(tn)
-    if rt != NO_TYPE && rt != ctx.db.types.tError { return rt }
+    if rt != NO_TYPE && rt != ctx.db.types.tError && rt != ctx.db.types.tAuto { return rt }
     var cv = ev.evalExpr(Expr.of(tn.rawTree(), tn.rawIndex()))
-    if cv.kind == ComptimeKind.Type && cv.typeVal != NO_TYPE { return cv.typeVal }
+    if cv.kind == ComptimeKind.Type && cv.typeVal != NO_TYPE && cv.typeVal != ctx.db.types.tAuto { return cv.typeVal }
     if cv.kind == ComptimeKind.MemberMeta && cv.meta.typeId != NO_TYPE { return cv.meta.typeId }
+    if rt != NO_TYPE && rt != ctx.db.types.tError { return rt }
     return NO_TYPE
 }
 

@@ -1,13 +1,79 @@
 module driver_cmd_test
 
-// `cxy test` subcommand: compile a Cxy file with `__CXY_TEST__` enabled,
+// `cxy test` subcommand: compile Cxy test file(s) with `__CXY_TEST__` enabled,
 // synthesize `allTestCases` calling `builtins.runTests`, execute, and clean up.
+// Supports multiple source files and `--parallel` / `-j` (default 1, capped at
+// half of available CPU cores; 0 selects the cap).
 
+import "stdio.h" as cstdio
+import "unistd.h" as unistd
+import "poll.h" as cpoll
+import "sys/wait.h" as syswait
+import "signal.h" as csignal
+import "errno.h" as cerrno
+import { Vector } from "stdlib/vector.cxy"
 import { execute } from "stdlib/os.cxy"
 import { Command, Flag, PositionalArg } from "stdlib/args.cxy"
-import "unistd.h" as unistd
-import { DriverOptions, extractDriverOptions } from "../options.cxy"
+import { parseCxyInt } from "@cxy-core/src/base/strings.cxy"
+import { DriverOptions, extractDriverOptions, isAiMode } from "../options.cxy"
 import { buildCmd } from "./build.cxy"
+
+pub func resolveParallelJobs(requested: i64): u64 {
+    var ncpu = unistd.sysconf(_SC_NPROCESSORS_ONLN!)
+    var maxJobs = ncpu >= 2 ? <u64>(ncpu / 2) : 1.u64
+    if requested <= 0 {
+        return maxJobs
+    }
+    var req = <u64>requested
+    return req > maxJobs ? maxJobs : req
+}
+
+pub func emitAiTestOutput(childOut: strview, rc: i32): (u64, u64) {
+    var passed = 0.u64
+    var failed = 0.u64
+    var sawSummary = false
+    var start = 0.u64
+    var ci = 0.u64
+    while ci <= childOut.size() {
+        if ci == childOut.size() || childOut.[ci] == '\n' {
+            var line = childOut.substr(start, <i64>(ci - start))
+            var trimmed = line.trim()
+            if trimmed.startswith("tests: ".s) && !!trimmed.find(" passed, ".s) && trimmed.endswith(" failed".s) {
+                var rest = trimmed.substr(7)
+                var pSep = rest.find(" passed, ".s)
+                if pSep {
+                    var pNum = parseCxyInt(rest.substr(0, <i64>(*pSep)))
+                    var fRest = rest.substr(*pSep + 9)
+                    var fEnd = fRest.find(" failed".s)
+                    var fNum = fEnd ? parseCxyInt(fRest.substr(0, <i64>(*fEnd))) : 0.i64
+                    if pNum > 0 { passed += <u64>pNum }
+                    if fNum > 0 { failed += <u64>fNum }
+                    sawSummary = true
+                }
+            } else if !trimmed.empty() {
+                stdout << line << "\n"
+            }
+            start = ci + 1
+        }
+        ci += 1
+    }
+    if !sawSummary && rc != 0 {
+        failed += 1
+    }
+    return (passed, failed)
+}
+
+pub func waitChildExitCode(pid: i32): i32 {
+    var st = 0.i32
+    while syswait.waitpid(pid, ptrof st, 0) < 0 {
+        if (errno! != EINTR!) { return 1 }
+    }
+    var sig = st & 0x7f
+    if sig == 0 {
+        return (st >> 8) & 0xff
+    }
+    return 128 + sig
+}
 
 pub func testCmd(
     path: strview,
@@ -16,13 +82,16 @@ pub func testCmd(
     opts: &DriverOptions
 ): !i32 {
     opts.testMode = true
-    var binPath = buildDir.empty() ? "/tmp/cxy_test_bin".s : "cxy_test_bin".s
-    var rc = buildCmd(path, binPath, buildDir, opts, false)
+    var pid = unistd.getpid()
+    var binName = buildDir.empty()
+        ? f"/tmp/cxy_test_{pid}"
+        : f"cxy_test_{pid}"
+    var rc = buildCmd(path, binName.view(), buildDir, opts, false, false, opts.aiMode)
     if rc != 0 { return rc }
 
     var execPath = buildDir.empty()
-        ? String("/tmp/cxy_test_bin")
-        : f"{buildDir}/cxy_test_bin"
+        ? String(binName.view())
+        : f"{buildDir}/{binName.view()}"
     var cPath = f"{execPath.view()}.c"
 
     var emptyEnv: [(string, string)] = []
@@ -35,21 +104,277 @@ pub func testCmd(
     return exitCode
 }
 
+struct TestWorkerSlot {
+    pid: i32 = -1
+    fd: i32 = -1
+    fileIdx: u64 = 0
+    buf: String = String("")
+    active: bool = false
+}
+
+func runTestFilesParallel(
+    files: &const Vector[strview],
+    buildDir: strview,
+    keepBin: bool,
+    maxJobs: u64,
+    opts: &DriverOptions
+): !i32 {
+    var total = files.size()
+    var slotsCount = maxJobs < total ? maxJobs : total
+    var workers = Vector[TestWorkerSlot]()
+    var si = 0.u64
+    while si < slotsCount {
+        workers.push(TestWorkerSlot{})
+        si += 1
+    }
+
+    var ai = opts.aiMode || isAiMode()
+    var nextIdx = 0.u64
+    var activeCount = 0.u64
+    var allOk = true
+    var totalPassed = 0.u64
+    var totalFailed = 0.u64
+
+    while nextIdx < total || activeCount > 0 {
+        while nextIdx < total && activeCount < slotsCount {
+            var slot = 0.u64
+            while slot < slotsCount && workers.[<i32>slot].active {
+                slot += 1
+            }
+
+            var pfd: [i32, 2] = [-1, -1]
+            if unistd.pipe(ptrof pfd.[0]) != 0 {
+                stderr << "error: pipe() failed for parallel test worker\n"
+                allOk = false
+                totalFailed += 1
+                nextIdx += 1
+                continue
+            }
+
+            var idx = nextIdx
+            nextIdx += 1
+            var path = @copy files.[<i32>idx]
+            cstdio.fflush(null)
+            var pid = unistd.fork()
+            if pid < 0 {
+                unistd.close(pfd.[0])
+                unistd.close(pfd.[1])
+                stderr << "error: fork() failed for parallel test worker\n"
+                allOk = false
+                totalFailed += 1
+                continue
+            }
+
+            if pid == 0 {
+                unistd.close(pfd.[0])
+                unistd.dup2(pfd.[1], 1)
+                unistd.dup2(pfd.[1], 2)
+                unistd.close(pfd.[1])
+                opts.noProgress = true
+                var childRc = testCmd(path, buildDir, keepBin, opts) catch {
+                    stderr << "error: " << ex!.what() << "\n"
+                    yield 1
+                }
+                cstdio.fflush(null)
+                unistd._exit(childRc)
+            }
+
+            unistd.close(pfd.[1])
+            var sIdx = <i32>slot
+            workers.[sIdx].pid = pid
+            workers.[sIdx].fd = pfd.[0]
+            workers.[sIdx].fileIdx = idx
+            workers.[sIdx].buf = String("")
+            workers.[sIdx].active = true
+            activeCount += 1
+        }
+
+        if activeCount == 0 { break }
+
+        var pfds = Vector[cpoll.pollfd]()
+        var slotMap = Vector[i32]()
+        var s = 0.u64
+        while s < slotsCount {
+            var si2 = <i32>s
+            if workers.[si2].active {
+                pfds.push(cpoll.pollfd{fd: workers.[si2].fd, events: <i16>POLLIN!, revents: 0})
+                slotMap.push(si2)
+            }
+            s += 1
+        }
+
+        var ready = cpoll.poll(pfds.data(), <u32>pfds.size(), -1)
+        if ready < 0 {
+            if (errno! == EINTR!) { continue }
+            allOk = false
+            break
+        }
+
+        var k = 0.u64
+        while k < pfds.size() {
+            var ki = <i32>k
+            if pfds.[ki].revents == 0 {
+                k += 1
+                continue
+            }
+            var w = &workers.[slotMap.[ki]]
+            var chunk: [char, 4096] = []
+            var n = unistd.read(w.fd, ptrof chunk.[0] !: ^void, 4096)
+            if n > 0 {
+                w.buf.append(ptrof chunk.[0] !: ^const char, <u64>n)
+            } else if (n == 0 || (n < 0 && errno! != EINTR! && errno! != EAGAIN!)) {
+                unistd.close(w.fd)
+                var rc = waitChildExitCode(w.pid)
+                if rc != 0 { allOk = false }
+                if ai {
+                    var counts = emitAiTestOutput(w.buf.view(), rc)
+                    totalPassed += counts.0
+                    totalFailed += counts.1
+                } else if !w.buf.empty() {
+                    stdout << w.buf.view()
+                }
+                w.buf = String("")
+                w.active = false
+                activeCount -= 1
+            }
+            k += 1
+        }
+    }
+
+    if ai {
+        stdout << "tests: " << totalPassed << " passed, " << totalFailed << " failed\n"
+    }
+    return allOk ? 0 : 1
+}
+
+pub func testFilesCmd(
+    files: &const Vector[strview],
+    buildDir: strview,
+    keepBin: bool,
+    parallel: i64,
+    opts: &DriverOptions
+): !i32 {
+    if files.size() == 1 {
+        return testCmd(@copy files.[0], buildDir, keepBin, opts)
+    }
+
+    var jobs = resolveParallelJobs(parallel)
+    if jobs > 1 {
+        return runTestFilesParallel(files, buildDir, keepBin, jobs, opts)
+    }
+
+    // Sequential multi-file execution
+    var ai = opts.aiMode || isAiMode()
+    var allOk = true
+    var totalPassed = 0.u64
+    var totalFailed = 0.u64
+    for (const f, _: files) {
+        if ai {
+            var pfd: [i32, 2] = [-1, -1]
+            if unistd.pipe(ptrof pfd.[0]) != 0 {
+                allOk = false
+                totalFailed += 1
+                continue
+            }
+            cstdio.fflush(null)
+            var pid = unistd.fork()
+            if pid == 0 {
+                unistd.close(pfd.[0])
+                unistd.dup2(pfd.[1], 1)
+                unistd.dup2(pfd.[1], 2)
+                unistd.close(pfd.[1])
+                var childRc = testCmd(@copy f, buildDir, keepBin, opts) catch {
+                    stderr << "error: " << ex!.what() << "\n"
+                    yield 1
+                }
+                cstdio.fflush(null)
+                unistd._exit(childRc)
+            } else if pid > 0 {
+                unistd.close(pfd.[1])
+                var childOut = String("")
+                var chunk: [char, 4096] = []
+                while true {
+                    var n = unistd.read(pfd.[0], ptrof chunk.[0] !: ^void, 4096)
+                    if n <= 0 { break }
+                    childOut.append(ptrof chunk.[0] !: ^const char, <u64>n)
+                }
+                unistd.close(pfd.[0])
+                var rc = waitChildExitCode(pid)
+                if rc != 0 { allOk = false }
+                var counts = emitAiTestOutput(childOut.view(), rc)
+                totalPassed += counts.0
+                totalFailed += counts.1
+            } else {
+                unistd.close(pfd.[0])
+                unistd.close(pfd.[1])
+                allOk = false
+                totalFailed += 1
+            }
+        } else {
+            var rc = testCmd(@copy f, buildDir, keepBin, opts)
+            if rc != 0 { allOk = false }
+        }
+    }
+    if ai {
+        stdout << "tests: " << totalPassed << " passed, " << totalFailed << " failed\n"
+    }
+    return allOk ? 0 : 1
+}
+
 pub func registerTestCommand(root: &Command): void {
-    var cmd = Command("test", "Compile and run unit tests in a Cxy file")
+    var cmd = Command("test", "Compile and run unit tests in Cxy file(s)")
     var buildDirFlag = Flag("build-dir", "Build output directory", "".s)
     cmd.addFlag(&&buildDirFlag) catch discard
     var keepFlag = Flag("keep", "Keep compiled test binary and generated C", false)
     cmd.addFlag(&&keepFlag) catch discard
-    cmd.addArg(PositionalArg("file", "Input Cxy source file containing tests", true)) catch discard
+    var parFlag = Flag(
+        "parallel",
+        'j',
+        "Run tests in parallel (default: 1; 0 = half of CPU cores, capped at half of CPU cores)",
+        1.i64
+    )
+    cmd.addFlag(&&parFlag) catch discard
+    cmd.addArg(PositionalArg("files", "Input Cxy source file(s) containing tests", true, true)) catch discard
     cmd.setAction((c: &Command): i32 => {
         var opts = extractDriverOptions(&c.flagValues)
-        return testCmd(
-            @copy c.args.[0],
+        return testFilesCmd(
+            &c.args,
             c.flagValues.getString("build-dir".s),
             c.flagValues.getBool("keep".s),
+            c.flagValues.getInt("parallel".s),
             &opts
         ) catch { println("error: ", ex!.what()); yield 1 }
     })
     root.addCommand(&&cmd) catch discard
+}
+
+test "resolveParallelJobs clamps to half cores and maps <=0 to half cores" {
+    var ncpu = unistd.sysconf(_SC_NPROCESSORS_ONLN!)
+    var expectedMax = ncpu >= 2 ? <u64>(ncpu / 2) : 1.u64
+    ok!(resolveParallelJobs(1) == 1)
+    ok!(resolveParallelJobs(0) == expectedMax)
+    ok!(resolveParallelJobs(-3) == expectedMax)
+    ok!(resolveParallelJobs(99999) == expectedMax)
+    if expectedMax >= 2 {
+        ok!(resolveParallelJobs(2) == 2)
+    }
+}
+
+test "waitChildExitCode reports non-zero for normal failure and signaled child" {
+    var p1 = unistd.fork()
+    if p1 == 0 { unistd._exit(0) }
+    ok!(waitChildExitCode(p1) == 0)
+
+    var p2 = unistd.fork()
+    if p2 == 0 { unistd._exit(7) }
+    ok!(waitChildExitCode(p2) == 7)
+
+    var p3 = unistd.fork()
+    if p3 == 0 {
+        // Trigger SIGABRT (6) directly without sh wrapper
+        csignal.kill(unistd.getpid(), SIGABRT!)
+        unistd._exit(0)
+    }
+    var rc3 = waitChildExitCode(p3)
+    ok!(rc3 == 128 + SIGABRT!)
 }

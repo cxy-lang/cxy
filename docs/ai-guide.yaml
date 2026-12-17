@@ -199,6 +199,14 @@ entries:
         right: var n = counter.value()
         why: Single-underscore and `-` members are module-private outside their defining module.
         code: E0413
+      - wrong: |
+          // other.cxy: exception MyError(msg: String) => msg.str()
+          import { MyError } from "./other.cxy"
+        right: |
+          // other.cxy: pub exception MyError(msg: String) => msg.str()
+          import { MyError } from "./other.cxy"
+        why: Only `pub` top-level declarations (functions, types, exceptions, constants, variables) can be imported from another module.
+        code: E0402
     see_also:
       - cxy:lang#structs/declarations
       - cxy:lang#classes/inheritance
@@ -372,6 +380,7 @@ entries:
       - "`f\"...\"` desugars to `String` + `OutputStream.<<`; any type with `const func \\`str\\`(os: &OutputStream)` interpolates cleanly."
       - Escape a literal `{` in an f-string as `{{`.
       - Multi-line f-strings (`f"""..."""`) are NOT supported (`E0104`) — use `String` and `<<`.
+      - Adjacent string literals (`"a" "b"`) are NOT joined automatically (unlike C/Python) — use a single literal, `"""..."""`, `+` (or `String` + `<<`).
     examples:
       - label: Single-line f-string, raw multi-line literal, and stream builder
         code: |
@@ -389,6 +398,12 @@ entries:
           s << "a: " << x << "\nb: " << y
         why: Multi-line f-strings (`f"""..."""`) are not supported.
         code: E0104
+      - wrong: |
+          var sql = "SELECT id "
+                    "FROM tasks"
+        right: 'var sql = "SELECT id FROM tasks"  // or "SELECT id " + "FROM tasks"'
+        why: Adjacent string literals are not implicitly concatenated in Cxy; use one literal, `"""..."""`, or `+`.
+        code: E0201
     see_also:
       - cxy:lang#strings/types
       - cxy:builtin#OutputStream
@@ -951,7 +966,8 @@ entries:
       - Inside a `!` function, calling another `!` function without `catch` propagates the error automatically.
       - "Inline fallback: `expr catch defaultVal` or `expr catch { ...; yield defaultVal }`."
       - Access the caught exception via `ex!` (or bind it with `catch as e { ... }`).
-      - On a non-void `!T` call, `catch { ... }` MUST `yield` a value or exit via `return`/`raise`; use `catch discard` when discarding (`E0603`).
+      - On a non-void `!T` call, `var x = f() catch as ex { ... }` MUST `yield` a value matching `T` or exit via `return`/`raise`; use `catch discard` when discarding (`E0603`).
+      - Check the concrete exception type with `ex is #MyError` (requires `MyError` to be `pub` if imported from another module).
     examples:
       - label: Custom exception, raise, propagation, and catch yield
         code: |
@@ -963,11 +979,22 @@ entries:
           }
 
           func effectivePort(s: strview): u16 =>
-              readPort(s) catch {
-                  stderr << "config error: " << ex!.what() << "\n"
+              readPort(s) catch as ex {
+                  stderr << "config error: " << ex.what() << "\n"
                   yield 80.u16
               }
     pitfalls:
+      - wrong: |
+          var n = readPort(s) catch as ex {
+              println(ex.what())
+          }
+        right: |
+          var n = readPort(s) catch as ex {
+              println(ex.what())
+              yield 80.u16   // or `return ...`
+          }
+        why: "`var x = f() catch as ex { ... }` produces a value for `x`, so the catch block must `yield` a fallback value or exit via `return`/`raise`."
+        code: E0603
       - wrong: var n = readPort(s) catch { continue }
         right: var n = readPort(s) catch { yield 80.u16 }
         why: A catch block producing a value must `yield` a default or exit via `return`/`raise`.
@@ -1282,3 +1309,165 @@ entries:
     see_also:
       - cxy:builtin#ok
       - cxy:builtin#TestFailed
+      - cxy:lang#testing/http-server
+      - cxy:lang#testing/http-request
+
+  - key: cxy:lang#testing/http-server
+    category: testing
+    aliases: [http-server, http-test]
+    title: Testing an HTTP `Server` in-process (port 0, `fetch`, clean stop)
+    keywords: [Server, Config, fetch, Address, listen, accept, stop, port]
+    intent:
+      - test an http server in process in cxy
+      - bind http server to port 0 or free port in test
+      - send http request with fetch to local test server
+      - stop http server cleanly without sleeping
+    summary: >
+      Use this pattern to test an HTTP `Server` in-process with `fetch` on an OS-assigned
+      loopback port (`0`), with no fixed ports and no sleeps.
+    rules:
+      - "Bind to loopback with port `0`: `Server(Config{ address: Address(\"127.0.0.1\", 0) })`."
+      - "Call `srv.listen()` synchronously before spawning `accept()`: once `listen()` returns, the OS socket is bound and listening, and `srv.port()` (or `srv.address().port()`) returns the OS-assigned ephemeral port — no fixed ports and no `sleepAsync` needed."
+      - "Do NOT call `srv.start()` in a test: `start()` blocks forever on the calling thread and, if spawned, races `listen()` against the first client request."
+      - "Run `srv.accept()` inside an `@task` launched via `@async`, and tear down in a `defer` block with `srv.stop()` followed by `task.join() catch discard` (`stop()` closes the listener and wakes the accept coroutine cleanly)."
+    examples:
+      - label: In-process HTTP server test with port 0 and fetch
+        code: |
+          import "stdlib/coro.cxy"
+          import { Server, Config, Request, Response, Status } from "stdlib/http.cxy"
+          import { fetch } from "stdlib/fetch.cxy"
+          import { Address } from "stdlib/net.cxy"
+
+          @task
+          func acceptLoop(srv: &Server[]): void {
+              srv.accept()
+          }
+
+          test "GET /ping returns pong" {
+              var srv = Server(Config{ address: Address("127.0.0.1", 0), keepAliveTime: 0 })
+              srv("GET /ping", (@unused req: &const Request, res: &Response) => {
+                  res.body() << "pong"
+                  res.end(Status.Ok)
+              })
+
+              srv.listen() catch { ok!(false, "listen failed"); return }
+              var port = srv.port()
+              var task = @async acceptLoop(&srv)
+              defer {
+                  srv.stop()
+                  task.join() catch discard
+              }
+
+              var url = f"http://127.0.0.1:{port}/ping"
+              var resp = fetch(url.s()) catch { ok!(false, "fetch failed"); return }
+              ok!(resp.ok())
+              ok!(resp.body() == "pong")
+          }
+    pitfalls:
+      - wrong: |
+          var srv = Server(Config{ address: Address("127.0.0.1", 8080) })
+          async srv.start()
+          sleepAsync(50)
+          var resp = fetch("http://127.0.0.1:8080/ping".s)
+        right: |
+          var srv = Server(Config{ address: Address("127.0.0.1", 0) })
+          srv.listen()
+          var port = srv.port()
+          var task = @async acceptLoop(&srv)
+          var url = f"http://127.0.0.1:{port}/ping"
+          var resp = fetch(url.s())
+        why: Hardcoded ports collide across parallel tests, and `start()` is for `main` — spawning it races `listen()` against `fetch` instead of binding synchronously with `listen()`.
+      - wrong: |
+          var srv = Server(Config{ address: Address("127.0.0.1", 0) })
+          var port = srv.port() // 0! listen() has not been called yet
+          srv.listen()
+        right: |
+          srv.listen()
+          var port = srv.port()
+        why: The kernel assigns the ephemeral port inside `srv.listen()`; reading `srv.port()` or `srv.address().port()` before `listen()` returns `0`.
+    see_also:
+      - cxy:lang#testing/http-request
+      - cxy:lang#testing/blocks
+      - cxy:lang#concurrency/coroutines
+      - cxy:stdlib/http.cxy#Server
+      - cxy:stdlib/fetch.cxy#fetch
+      - cxy:stdlib/net.cxy#Address
+
+  - key: cxy:lang#testing/http-request
+    category: testing
+    aliases: [http-request, mock-request]
+    title: Building an `http.Request` to unit-test handlers without a `Server`
+    keywords: [Request, Response, Method, HandlerFn, http, unit-test, header, cookie, param, qparam]
+    intent:
+      - build a Request in a unit test without a server
+      - construct mock http Request for handler unit test
+      - test http route handler directly without tcp socket
+    summary: >
+      Use this pattern to build a standalone `http.Request` with method, path/query params,
+      headers, cookies, route params, and body, and invoke HTTP handlers directly against
+      `Response()` with no TCP socket or `Server`.
+    rules:
+      - "Construct a standalone request with `var req = Request(Method.Get, \"/path?k=v\".S)` (or `Request(Method.Post, \"/path\".S, body)` or default `Request()`). Query parameters in `path` are parsed automatically."
+      - "Populate headers, cookies, route params, body, and client IP with chainable setters: `req.header(\"X-Foo\".S, \"bar\".S)`, `req.cookie(\"theme\".s, \"dark\".s)`, `req.param(\"id\".s, \"42\".s)`, `req.body(\"...\".S)`, `req.ip(\"10.0.0.1\".S)`."
+      - "Setting `.cookie(name, value)` updates both the `Cookie` header and the parsed cookie map (so `req.cookie(name)` and `req.header(\"Cookie\".S)` both work); setting `.header(\"Cookie\".S, \"a=1; b=2\".S)` also re-parses cookies automatically."
+      - "You can also feed raw HTTP/1.1 bytes into a default `Request()` with `req.feed(raw.data() !: ^const char, raw.size())`."
+      - "Construct `var res = Response()` and inspect results via `res.status()`, `res.isComplete()`, `res.header(...)`, and `res.body()`."
+    examples:
+      - label: Calling an HTTP handler directly with Request and Response (no Server)
+        code: |
+          import { Request, Response, Method, Status } from "stdlib/http.cxy"
+
+          func handleGreet(req: &const Request, res: &Response): void {
+              var name = req.param("name")
+              if !name || name&.empty() {
+                  res.body() << "missing name"
+                  res.end(Status.BadRequest)
+                  return
+              }
+              var lang = req.qparam("lang", "en".s)
+              var theme = req.cookie("theme")
+              res.header(String("Content-Type"), String("text/plain"))
+              res.body() << lang << ":hello " << *name
+              if theme {
+                  res.body() << " (" << *theme << ")"
+              }
+              res.end(Status.Ok)
+          }
+
+          test "handleGreet reads param, qparam, and cookie without a Server" {
+              var req = Request(Method.Get, "/greet/ada?lang=es".S)
+              req.param("name".s, "ada".s)
+                 .cookie("theme".s, "dark".s)
+
+              var res = Response()
+              handleGreet(&req, &res)
+              ok!(res.status() == Status.Ok)
+              ok!(res.body() == "es:hello ada (dark)")
+              var ct = res.header(String("Content-Type"))
+              ok!(!!ct && *ct == "text/plain")
+
+              var badReq = Request(Method.Get, "/greet".S)
+              var badRes = Response()
+              handleGreet(&badReq, &badRes)
+              ok!(badRes.status() == Status.BadRequest)
+          }
+    pitfalls:
+      - wrong: |
+          var req = Request(Method.Get, "/x".S)
+          req.header("Cookie".S, "a=1".S)
+          // expecting req.header("Cookie".S) to keep old value after req.clear()
+        right: |
+          // Construct a fresh Request() and Response() per test case
+        why: "`Request` and `Response` hold mutable per-request state; reusing them across cases without `clear()` leaks prior headers, cookies, or status."
+      - wrong: |
+          var req = Request()
+          req._path = String("/greet/ada")
+        right: |
+          var req = Request(Method.Get, "/greet/ada".S)
+        why: "Underscore fields on `Request` are module-private (`E0413`); use the public constructor and chainable setters (`.path(...)`, `.header(...)`, `.cookie(...)`, `.param(...)`, `.body(...)`)."
+        code: E0413
+    see_also:
+      - cxy:lang#testing/http-server
+      - cxy:lang#testing/blocks
+      - cxy:stdlib/http.cxy#Request
+      - cxy:stdlib/http.cxy#Response

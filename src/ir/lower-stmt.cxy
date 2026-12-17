@@ -26,7 +26,7 @@ import {
     IR_FUNC_ATTR_INLINE, IR_FUNC_ATTR_NOINLINE
 } from "./ir.cxy"
 import { ComptimeKind } from "../sema/comptime.cxy"
-import { LoopFrame, LowerCtx } from "./lower-ctx.cxy"
+import { DeferEntry, LoopFrame, MacroFrame, LowerCtx } from "./lower-ctx.cxy"
 import {
     setCtVar, collectEnumOptionAttrs, isCtTruthy, evalCtExpr, evalComptimeTypeCond,
     resolveAstTypeNodeCt, resolveComptimeEnumOption, evalComptimeForItems,
@@ -87,11 +87,77 @@ pub func wrapTruthyCond(ctx: &LowerCtx, val: IrExprId, condTy: TypeId): IrExprId
             argsLen: cA.1
         })
     }
-    if cd.kind == TypeKind.Nominal && !ctx.isClassType(condTy) {
-        var truthyDef = ctx.findMethodOnDef(cd.defId, symName(Sym.RawOpTruthy))
+    if cd.kind == TypeKind.Nominal {
+        var truthyDef = ctx.findMethodOnDef(cd.defId, symName(Sym.RawOpTruthy), true)
         if truthyDef != NO_DEF {
-            var fnIr = ctx.enqueueFuncHook(truthyDef, cloneTypeIds(&cd.elems), "".s)
+            var mInfo = ctx.db.defs.info(truthyDef)
+            var tArgs = (mInfo && (*mInfo).parent == cd.defId) ? cloneTypeIds(&cd.elems) : Vector[TypeId]()
+            var fnIr = ctx.enqueueFuncHook(truthyDef, &&tArgs, "".s)
             var recv = ctx.ensureMethodReceiverHook(val, condTy)
+            if ctx.isClassType(condTy) {
+                var sid = ctx.b.scopeId
+                var ve = &ctx.b.fn.exprs.[<i32>recv]
+                var recvIr = ve.typeId
+                var rVar = NO_IR_ID
+                if ve.tag == IrExprTag.VarRef {
+                    rVar = ve.varId
+                } else {
+                    rVar = ctx.b.fn.freshTemp(recvIr, sid)
+                    var isBorrowed = ve.tag == IrExprTag.Member || ve.tag == IrExprTag.Index ||
+                        ve.tag == IrExprTag.Deref || ve.tag == IrExprTag.GlobalRef
+                    if isBorrowed {
+                        ctx.b.fn.vars.[<i32>rVar].isRefParam = true
+                    }
+                    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: rVar, scopeId: sid})
+                    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                        tag: IrStmtTag.Assign,
+                        lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: recvIr, varId: rVar}),
+                        rhs: recv
+                    })
+                }
+                var outVar = ctx.b.fn.freshTemp(ctx.mod.types.tBool, sid)
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: outVar, scopeId: sid})
+                var isNn = ctx.b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Binary,
+                    typeId: ctx.mod.types.tBool,
+                    bop: IrBinaryOp.Neq,
+                    lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: recvIr, varId: rVar}),
+                    rhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: recvIr})
+                })
+                var nnBB = ctx.b.fn.addBlock(BlockLabel.OptNn)
+                var nilBB = ctx.b.fn.addBlock(BlockLabel.OptNil)
+                var endBB = ctx.b.fn.addBlock(BlockLabel.OptEnd)
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: isNn, target: nnBB, falseTarget: nilBB})
+                ctx.b.bb = nnBB
+                var argRecv = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: recvIr, varId: rVar})
+                var fnObj = &ctx.mod.funcs.[<i32>fnIr]
+                if fnObj.paramCount > 0 && fnObj.vars.[0].typeId != recvIr {
+                    argRecv = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: fnObj.vars.[0].typeId, lhs: argRecv})
+                }
+                var cA = ctx.b.fn.allocArgs1(argRecv)
+                var callRes = ctx.b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Call,
+                    typeId: ctx.mod.types.tBool,
+                    lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: fnIr}),
+                    args: cA.0,
+                    argsLen: cA.1
+                })
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                    tag: IrStmtTag.Assign,
+                    lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ctx.mod.types.tBool, varId: outVar}),
+                    rhs: callRes
+                })
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: endBB})
+                ctx.b.bb = nilBB
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                    tag: IrStmtTag.Assign,
+                    lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ctx.mod.types.tBool, varId: outVar}),
+                    rhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx.mod.types.tBool, boolVal: false})
+                })
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: endBB})
+                ctx.b.bb = endBB
+                return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ctx.mod.types.tBool, varId: outVar})
+            }
             var cA = ctx.b.fn.allocArgs1(recv)
             return ctx.b.fn.emitExpr(IrExpr{
                 tag: IrExprTag.Call,
@@ -128,17 +194,43 @@ pub func wrapThrowsOk(ctx: &LowerCtx, val: IrExprId, isThrows: bool, retIrTy: Ir
 }
 
 pub func emitScopeDefers(ctx: &LowerCtx, scopeIdx: u64): void {
-    if scopeIdx >= ctx.scopes.size() { return }
-    var ds = &ctx.scopes.[<i32>scopeIdx].defers
-    var i = ds.size()
+    if scopeIdx >= ctx.scopes.size() || scopeIdx < ctx.curDeferGuard { return }
+    var savedGuard = ctx.curDeferGuard
+    ctx.curDeferGuard = scopeIdx + 1
+    var i = ctx.scopes.[<i32>scopeIdx].defers.size()
     while i > 0 {
         i -= 1
-        var d = ds.[<i32>i]
-        var v = ctx.lowerExprHook(@copy d, true)
-        if v != NO_IR_ID {
-            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: v})
+        var dExpr = @copy ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].expr
+        var dFile = ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].file
+        var dTree = ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].tree
+        var dSpans = ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].spans
+        var dBody = ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].body
+        var needCtxSwitch = dFile != ctx.curFile || dTree != ctx.curTree ||
+            !ctx.macroFrames.empty() || !ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].macroFrames.empty()
+        if needCtxSwitch {
+            var deferMacros = Vector[MacroFrame]()
+            var mi = 0.u64
+            while mi < ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].macroFrames.size() {
+                deferMacros.push(@copy ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].macroFrames.[<i32>mi])
+                mi += 1
+            }
+            var savedFile = ctx.pushFileCtx(dFile, dTree, dSpans, dBody)
+            var savedMacros = &&ctx.macroFrames
+            ctx.macroFrames = &&deferMacros
+            var v = ctx.lowerExprHook(@copy dExpr, true)
+            if v != NO_IR_ID {
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: v})
+            }
+            ctx.macroFrames = &&savedMacros
+            ctx.popFileCtx(savedFile)
+        } else {
+            var v = ctx.lowerExprHook(@copy dExpr, true)
+            if v != NO_IR_ID {
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: v})
+            }
         }
     }
+    ctx.curDeferGuard = savedGuard
 }
 
 pub func emitScopeExitsDownTo(ctx: &LowerCtx, targetDepth: u64): void {
@@ -146,8 +238,10 @@ pub func emitScopeExitsDownTo(ctx: &LowerCtx, targetDepth: u64): void {
     while i > targetDepth {
         i -= 1
         emitScopeDefers(ctx, i)
-        var sid = ctx.scopes.[<i32>i].scopeId
-        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: sid})
+        if i > 0 {
+            var sid = ctx.scopes.[<i32>i].scopeId
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: sid})
+        }
     }
 }
 
@@ -261,6 +355,17 @@ pub func lowerBlockExpr(ctx: &LowerCtx, blk: BlockStmt): IrExprId {
         rawCh = ctx.curTree.nextSibling(rawCh)
     }
 
+    if stmts.empty() {
+        var blkTy = ctx.resolveExprCxyType(blk.rawIndex(), NO_TYPE)
+        var bd = ctx.db.types.get(ctx.db.types.stripRef(blkTy))
+        if bd.kind == TypeKind.AnonStruct || bd.kind == TypeKind.Nominal {
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: sid})
+            ctx.popScope()
+            ctx.lastExprCxyType = blkTy
+            return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: ctx.lowerTypeHook(blkTy)})
+        }
+    }
+
     var result = NO_IR_ID
     var resCxyTy = NO_TYPE
     var i = 0.u64
@@ -328,7 +433,20 @@ pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
         case SyntaxKind.DeferStmt => {
             var ds = *st.to[DeferStmt]()
             if ds.expr() && !ctx.scopes.empty() {
-                ctx.scopes.[<i32>(ctx.scopes.size() - 1)].defers.push(*ds.expr())
+                var savedMacros = Vector[MacroFrame]()
+                var mi = 0.u64
+                while mi < ctx.macroFrames.size() {
+                    savedMacros.push(@copy ctx.macroFrames.[<i32>mi])
+                    mi += 1
+                }
+                ctx.scopes.[<i32>(ctx.scopes.size() - 1)].defers.push(DeferEntry{
+                    expr: *ds.expr(),
+                    file: ctx.curFile,
+                    tree: ctx.curTree,
+                    spans: ctx.curSpans,
+                    body: ctx.curBody,
+                    macroFrames: &&savedMacros
+                })
             }
         }
         case SyntaxKind.ReturnStmt => {
@@ -366,7 +484,7 @@ pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
                     })
                 }
             }
-            emitScopeExitsDownTo(ctx, 1)
+            emitScopeExitsDownTo(ctx, 0)
             ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: ctx.b.fn.exitBlock})
         }
         case SyntaxKind.YieldStmt => {
@@ -451,7 +569,7 @@ pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
                 })
                 ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: resStruct})
             }
-            emitScopeExitsDownTo(ctx, 1)
+            emitScopeExitsDownTo(ctx, 0)
             ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: ctx.b.fn.exitBlock})
         }
         case SyntaxKind.IfStmt => lowerIfStmt(ctx, *st.to[IfStmt]())
@@ -615,7 +733,16 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
         return
     }
     var ty = ctx.exprType(vd.rawIndex())
-    if (!ctx.isValidCxyType(ty) || ty == ctx.db.types.tNull || ty == ctx.db.types.tVoid) && vd.typeNode() {
+    var tyNeedsCtAnn = !ctx.isValidCxyType(ty) || ty == ctx.db.types.tNull || ty == ctx.db.types.tVoid
+    if !tyNeedsCtAnn {
+        var rawD = ctx.db.types.get(ty)
+        if (rawD.kind == TypeKind.Optional || rawD.kind == TypeKind.Reference ||
+            rawD.kind == TypeKind.Pointer || rawD.kind == TypeKind.Result) &&
+           (!ctx.isValidCxyType(rawD.inner) || ctx.db.types.get(rawD.inner).kind == TypeKind.TypeVar) {
+            tyNeedsCtAnn = true
+        }
+    }
+    if tyNeedsCtAnn && vd.typeNode() {
         var annTy = ctx.resolveAstTypeNodeCtHook(*vd.typeNode())
         if ctx.isValidCxyType(annTy) { ty = annTy }
     }
@@ -660,12 +787,26 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
     if idents.empty() { return }
     var tok0 = idents.[0]
     var nm = ctx.db.names.intern(tok0.text())
-    if (!ctx.isValidCxyType(ty) || ty == ctx.db.types.tNull || ty == ctx.db.types.tVoid) && vd.init() {
+    var needInitInfer = !ctx.isValidCxyType(ty) || ty == ctx.db.types.tNull || ty == ctx.db.types.tVoid
+    if !needInitInfer && !vd.typeNode() && td.kind == TypeKind.Nominal {
+        for (const el, _: td.elems) {
+            if !ctx.isValidCxyType(el) { needInitInfer = true; break }
+        }
+    }
+    if needInitInfer && vd.init() {
         var initExpr = *vd.init()
         var initVal = ctx.lowerExprHook(initExpr, true)
         var infTy = ctx.exprType(initExpr.rawIndex())
-        if (!ctx.isValidCxyType(infTy) || infTy == ctx.db.types.tNull || infTy == ctx.db.types.tVoid) &&
-           ctx.isValidCxyType(ctx.lastExprCxyType) {
+        var infNeedsFallback = !ctx.isValidCxyType(infTy) || infTy == ctx.db.types.tNull || infTy == ctx.db.types.tVoid
+        if !infNeedsFallback {
+            var infD = ctx.db.types.get(ctx.db.types.stripRef(infTy))
+            if infD.kind == TypeKind.Nominal {
+                for (const el, _: infD.elems) {
+                    if !ctx.isValidCxyType(el) { infNeedsFallback = true; break }
+                }
+            }
+        }
+        if infNeedsFallback && ctx.isValidCxyType(ctx.lastExprCxyType) {
             infTy = ctx.lastExprCxyType
         }
         if ctx.isValidCxyType(infTy) && infTy != ctx.db.types.tNull && infTy != ctx.db.types.tVoid { ty = infTy }
@@ -1001,7 +1142,7 @@ func emitIncLoopVarAndJump(ctx: &LowerCtx, iv: IrVarId, stepBB: IrBlockId, condB
 func lowerCollectionFor(ctx: &LowerCtx, fs: ForStmt, iterExpr: Expr): void {
     var rawVal = ctx.lowerExprHook(iterExpr, false)
     if rawVal == NO_IR_ID { return }
-    var iterTy = ctx.substType(ctx.exprType(iterExpr.rawIndex()))
+    var iterTy = ctx.resolveExprCxyType(iterExpr.rawIndex(), ctx.lastExprCxyType)
     var stripTy = ctx.db.types.stripRef(iterTy)
     var sd = ctx.db.types.get(stripTy)
 
@@ -1055,15 +1196,18 @@ func lowerCollectionFor(ctx: &LowerCtx, fs: ForStmt, iterExpr: Expr): void {
     var isStrView = sd.kind == TypeKind.Nominal && (nm == symName(Sym.Strview) || nm == symName(Sym.BuiltinString))
     var isCStr = sd.kind == TypeKind.Primitive && sd.prim == PrimKind.String
 
-    var colIr = sd.kind == TypeKind.Array ? ctx.mod.types.pointer(ctx.lowerTypeHook(stripTy)) : ctx.lowerTypeHook(colTy)
+    var isLocalArrLit = sd.kind == TypeKind.Array && ctx.b.fn.exprs.[<i32>colExpr].tag == IrExprTag.ArrayConst
+    var colIr = sd.kind == TypeKind.Array
+        ? (isLocalArrLit ? ctx.lowerTypeHook(stripTy) : ctx.mod.types.pointer(ctx.lowerTypeHook(sd.inner)))
+        : ctx.lowerTypeHook(colTy)
     var colVar = ctx.b.fn.freshTemp(colIr, outerSid)
     ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: colVar, scopeId: outerSid})
-    var wCol = ctx.wrapForExpectedHook(colExpr, iterTy, stripTy, false)
+    var wCol = ctx.wrapForExpectedHook(colExpr, colTy, stripTy, false)
     if sd.kind == TypeKind.Array {
-        if ctx.db.types.get(iterTy).kind == TypeKind.Reference {
+        if isLocalArrLit {
             wCol = colExpr
         } else {
-            wCol = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: colIr, lhs: colExpr})
+            wCol = ctx.b.cast(colExpr, colIr)
         }
     }
     ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
@@ -1309,7 +1453,6 @@ func lowerCollectionFor(ctx: &LowerCtx, fs: ForStmt, iterExpr: Expr): void {
         var rawElem = NO_IR_ID
         if sd.kind == TypeKind.Array {
             var arrBase = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: colIr, varId: colVar})
-            arrBase = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: ctx.lowerTypeHook(stripTy), lhs: arrBase})
             rawElem = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.Index, typeId: elemIr, lhs: arrBase, rhs: idxExpr})
         } else if isCStr {
             var sBase = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: colIr, varId: colVar})

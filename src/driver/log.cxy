@@ -11,7 +11,7 @@ import "stdlib/coro.cxy"
 import "unistd.h" as unistd
 import { Severity, Diagnostic, Diagnostics } from "@cxy-core/src/base/diagnostics.cxy"
 import { TextRange, LineCol, LineIndex, textRange } from "@cxy-core/src/base/text.cxy"
-import { DriverOptions, DumpStatsMode } from "./options.cxy"
+import { DriverOptions, DumpStatsMode, isAiMode } from "./options.cxy"
 
 pub struct StageStat {
     name: String = String("")
@@ -65,7 +65,7 @@ pub func formatDeltaBytes(os: &OutputStream, delta: i64): void {
 }
 
 pub func isColorSupported(fd: i32, noColor: bool): bool {
-    if noColor { return false }
+    if noColor || isAiMode() { return false }
     var envNoColor = getenv("NO_COLOR", "") catch "".s
     if !envNoColor.empty() { return false }
     var envForce = getenv("FORCE_COLOR", "") catch "".s
@@ -195,6 +195,7 @@ func warningListDisables(spec: strview, code: strview): bool {
 pub class ConsoleLogger {
     useColor: bool = false
     showProgress: bool = true
+    aiMode: bool = false
     maxErrors: i64 = 10
     warningsSpec: String = String("")
     warningsAll: bool = false
@@ -202,6 +203,7 @@ pub class ConsoleLogger {
     dumpStats: DumpStatsMode = DumpStatsMode.Summary
 
     errorCount: i64 = 0
+    droppedErrors: i64 = 0
     warningCount: i64 = 0
     startMs: u64 = 0
     startRss: u64 = 0
@@ -228,10 +230,12 @@ pub class ConsoleLogger {
     }
 
     @static func fromOptions(opts: &const DriverOptions, fd: i32 = 1, quietOutput: bool = false): ConsoleLogger {
-        var color = isColorSupported(fd, opts.noColor)
-        var progress = !opts.noProgress && !quietOutput
-        var stats = quietOutput ? DumpStatsMode.None : opts.dumpStats
+        var ai = opts.aiMode || isAiMode()
+        var color = ai ? false : isColorSupported(fd, opts.noColor)
+        var progress = !ai && !opts.noProgress && !quietOutput
+        var stats = (ai || quietOutput) ? DumpStatsMode.None : opts.dumpStats
         var lg = ConsoleLogger(color, progress, opts.maxErrors, stats)
+        lg.aiMode = ai
         lg.warningsSpec = String(opts.warnings.view())
         lg.warningsAll = opts.warningsAll
         lg.warningAsErrorSpec = String(opts.warningAsError.view())
@@ -453,6 +457,51 @@ pub class ConsoleLogger {
         }
     }
 
+    @private
+    func formatAiDiagnostic(
+        os: &OutputStream,
+        path: strview,
+        src: strview,
+        lines: &const LineIndex,
+        diag: &const Diagnostic,
+        effectiveSev: Severity
+    ): void {
+        var beginPos = lines.lineCol(diag.span.start)
+        var endPos = lines.lineCol(diag.span.end)
+        var bRow = beginPos.line + 1
+        var bCol = beginPos.col + 1
+
+        if !path.empty() {
+            os << path << ":" << bRow << ":" << bCol << ": "
+        }
+        switch (effectiveSev) {
+            case Severity.Error => os << "error"
+            case Severity.Warning => os << "warning"
+            case Severity.Note => os << "note"
+        }
+        os << ": " << diag.message.view() << "\n"
+
+        if src.empty() || path.empty() { return }
+        var bRange = lines.lineRange(beginPos.line)
+        var bLine = src.substr(bRange.start, <i64>(bRange.end - bRange.start))
+        os << "  " << bLine << "\n"
+        os << "  "
+        writeIndentForPrefix(os, bLine, <u64>beginPos.col)
+        var spanLen = 1.u64
+        if beginPos.line == endPos.line && diag.span.end > diag.span.start {
+            spanLen = <u64>(diag.span.end - diag.span.start)
+        } else if <u64>beginPos.col < bLine.size() {
+            spanLen = bLine.size() - <u64>beginPos.col
+        }
+        if spanLen == 0 { spanLen = 1 }
+        var k = 0.u64
+        while k < spanLen {
+            os << '^'
+            k += 1
+        }
+        os << "\n"
+    }
+
     func emitDiagnostics(
         os: &OutputStream,
         path: strview,
@@ -464,6 +513,46 @@ pub class ConsoleLogger {
         var lines = LineIndex(src)
         var emittedErrs = 0.i64
         var emittedWarns = 0.i64
+
+        if aiMode {
+            // Errors first, capped at maxErrors; then warnings.
+            var pass = 0.i32
+            while pass < 2 {
+                var i = 0.i32
+                while <u64>i < diags.size() {
+                    var d = &diags.[i]
+                    var sev = d.severity
+                    if sev == Severity.Warning {
+                        if !warningsAll && warningListDisables(warningsSpec.view(), d.code) {
+                            i += 1
+                            continue
+                        }
+                        if warningListMatches(warningAsErrorSpec.view(), d.code) {
+                            sev = Severity.Error
+                        }
+                    }
+                    if pass == 0 && sev != Severity.Error { i += 1; continue }
+                    if pass == 1 && sev != Severity.Warning { i += 1; continue }
+
+                    if sev == Severity.Error {
+                        errorCount += 1
+                        if maxErrors > 0 && errorCount > maxErrors {
+                            droppedErrors += 1
+                            i += 1
+                            continue
+                        }
+                        emittedErrs += 1
+                    } else if sev == Severity.Warning {
+                        warningCount += 1
+                        emittedWarns += 1
+                    }
+                    formatAiDiagnostic(os, path, src, &lines, d, sev)
+                    i += 1
+                }
+                pass += 1
+            }
+            return (emittedErrs, emittedWarns)
+        }
 
         var i = 0.i32
         while <u64>i < diags.size() {
@@ -544,6 +633,18 @@ pub class ConsoleLogger {
     }
 
     func printSummary(os: &OutputStream, ok: bool): void {
+        if aiMode {
+            if ok {
+                os << "build: ok\n"
+            } else {
+                if droppedErrors > 0 {
+                    os << "and " << droppedErrors << " more\n"
+                }
+                var n = errorCount > 0 ? errorCount : 1.i64
+                os << "build: failed (" << n << (n == 1 ? " error)\n" : " errors)\n")
+            }
+            return
+        }
         if dumpStats == DumpStatsMode.None {
             clearProgressLine(os)
             return
@@ -693,4 +794,40 @@ test "ConsoleLogger prints stage progress and compilation summary" {
     ok!(ov.contains("Compilation success\n".s))
     ok!(ov.contains("   memory: ".s))
     ok!(ov.contains("   duration: ".s))
+}
+
+test "ConsoleLogger aiMode formats compact errors-first diagnostics, caps with 'and N more', and emits build summary" {
+    var src = "var a = 1\nvar b: i32 = \"bad\"\nvar c = 2\n".s
+    var diags = Diagnostics()
+    diags.warning(textRange(0, 9), String("unused variable 'a'"))
+    diags.error(textRange(23, 28), String("type mismatch 1"))
+    diags.error(textRange(23, 28), String("type mismatch 2"))
+    diags.error(textRange(23, 28), String("type mismatch 3"))
+
+    var lg = ConsoleLogger(false, false, 2, DumpStatsMode.None)
+    lg.aiMode = true
+    var out = String("")
+    lg.beginStage(&out, "Parse".s, "app.cxy".s)
+    var counts = lg.emitDiagnostics(&out, "app.cxy".s, src, diags)
+    lg.printSummary(&out, false)
+    ok!(counts.0 == 2 && counts.1 == 1)
+    var ov = out.view()
+    // No progress lines, no ANSI codes, no memory/duration stats
+    ok!(!ov.contains("Parsing".s))
+    ok!(!ov.contains("\x1b[".s))
+    ok!(!ov.contains("memory:".s))
+    // Errors emitted before warnings, compact file:line:col format
+    var errPos = ov.find("app.cxy:2:14: error: type mismatch 1\n".s)
+    var warnPos = ov.find("app.cxy:1:1: warning: unused variable 'a'\n".s)
+    ok!(!!errPos && !!warnPos && *errPos < *warnPos)
+    ok!(ov.contains("  var b: i32 = \"bad\"\n".s))
+    ok!(ov.contains("               ^^^^^\n".s))
+    ok!(ov.contains("and 1 more\n".s))
+    ok!(ov.contains("build: failed (3 errors)\n".s))
+
+    var okOut = String("")
+    var okLg = ConsoleLogger(false, false, 10, DumpStatsMode.None)
+    okLg.aiMode = true
+    okLg.printSummary(&okOut, true)
+    ok!(okOut.view() == "build: ok\n".s)
 }

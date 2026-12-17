@@ -48,6 +48,8 @@ for spec in \
     src/package/cxyfile.cxy \
     src/ai/packages.cxy \
     src/ai/scan.cxy \
+    src/driver/log.cxy \
+    src/driver/ai-output.spec.cxy \
     src/plugin/host.cxy \
     src/utils/async-cmd.cxy \
     src/utils/wait-lock.cxy \
