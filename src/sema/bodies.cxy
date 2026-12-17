@@ -25,7 +25,7 @@ import {
     ArgList, ClosureExpr, CatchExpr, RangeExpr, CopyExpr, AttributedExpr,
     IteratorExpr, IteratorMethod,
     LaunchExpr, AsyncExpr, AsyncTaskExpr, ModulePathExpr,
-    SpreadExpr, SymbolExpr, ComptimeWhile, MacroSdlStmt
+    SpreadExpr, NamedArg, SymbolExpr, ComptimeWhile, MacroSdlStmt
 } from "@cxy-core/src/syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, DefTable, ItemTree, ItemSpans } from "./items.cxy"
@@ -84,6 +84,7 @@ pub class BodyResult {
     exprTypes = HashMap[u32, TypeId]();
     resolutions = HashMap[u32, DefId]();
     callTypeArgs = HashMap[u32, Vector[TypeId]]();
+    callArgOrder = HashMap[u32, Vector[i32]]();
     streamSinkCalls = HashMap[u32, bool]();
     instantiations = Vector[InstantiationReq]();
     diags = Diagnostics();
@@ -119,6 +120,19 @@ pub class BodyResult {
         if !args.empty() {
             callTypeArgs.insert(astIdx, &&args)
         }
+    }
+
+    func setCallArgOrder(astIdx: u32, order: Vector[i32]): void {
+        if !recording { return }
+        if !order.empty() {
+            callArgOrder.insert(astIdx, &&order)
+        }
+    }
+
+    const func callArgOrderOf(astIdx: u32): Vector[i32]? {
+        var f = callArgOrder.[astIdx]
+        if f { return @copy *f }
+        return null
     }
 
     func setStreamSinkCall(astIdx: u32): void {
@@ -4050,6 +4064,13 @@ pub class BodyChecker[E] {
                 }
                 return _types.tAuto
             }
+            case SyntaxKind.NamedArg => {
+                var na = *expr.to[NamedArg]()
+                if na.value() {
+                    return checkExpr(*na.value(), expected)
+                }
+                return _types.tError
+            }
             case SyntaxKind.SpreadExpr => {
                 var sp = *expr.to[SpreadExpr]()
                 if sp.inner() {
@@ -7698,6 +7719,226 @@ pub class BodyChecker[E] {
         return matchOverloadPass(candidates, ownerArgs, argTypes, true, requireConst, false)
     }
 
+    - func editDistSmall(a: strview, b: strview): i32 {
+        var la = <i32>a.size()
+        var lb = <i32>b.size()
+        if la > 32 || lb > 32 { return 99 }
+        var diff = la > lb ? la - lb : lb - la
+        if diff > 2 { return 99 }
+        var prev: [i32, 33] = [0]
+        var curr: [i32, 33] = [0]
+        var j = 0.i32
+        while j <= lb { prev.[j] = j; j += 1 }
+        var i = 1.i32
+        while i <= la {
+            curr.[0] = i
+            j = 1
+            while j <= lb {
+                var cost = a.[<u64>(i - 1)] == b.[<u64>(j - 1)] ? 0.i32 : 1.i32
+                var del = prev.[j] + 1
+                var ins = curr.[j - 1] + 1
+                var sub = prev.[j - 1] + cost
+                var best = del < ins ? del : ins
+                if sub < best { best = sub }
+                curr.[j] = best
+                j += 1
+            }
+            j = 0
+            while j <= lb { prev.[j] = curr.[j]; j += 1 }
+            i += 1
+        }
+        return prev.[lb]
+    }
+
+    - func unwrapArgExpr(a: Expr): Expr {
+        if a.kind() == SyntaxKind.NamedArg {
+            var na = *a.to[NamedArg]()
+            if na.value() { return *na.value() }
+        }
+        return a
+    }
+
+    - func bindCallArgs(
+        fs: &const FuncSig,
+        argNodes: &const Vector[Expr],
+        emitErrors: bool,
+        callSpan: TextRange
+    ): (bool, Vector[i32]) {
+        var order = Vector[i32]()
+        var pi = 0.u64
+        while pi < fs.params.size() {
+            order.push(-1.i32)
+            pi += 1
+        }
+        if fs.isExtern {
+            if emitErrors {
+                _out.diags.error(callSpan, String("named arguments are not supported on extern functions"))
+            }
+            return (false, &&order)
+        }
+        var ok = true
+        var seenNamed = false
+        var hasVariadic = !fs.params.empty() && fs.params.[<i32>(fs.params.size() - 1)].isVariadic
+        var ai = 0.u64
+        while ai < argNodes.size() {
+            var a = @copy argNodes.[<i32>ai]
+            if a.kind() == SyntaxKind.NamedArg {
+                seenNamed = true
+                var na = *a.to[NamedArg]()
+                if !na.name() {
+                    ok = false
+                    ai += 1
+                    continue
+                }
+                var nTok = *na.name()
+                var nTxt = nTok.text()
+                var nNm = _names.intern(nTxt)
+                var foundIdx = -1.i32
+                var j = 0.u64
+                while j < fs.params.size() {
+                    if fs.params.[<i32>j].name == nNm {
+                        foundIdx = <i32>j
+                        break
+                    }
+                    j += 1
+                }
+                if foundIdx < 0 {
+                    if emitErrors {
+                        var bestName = "".s
+                        var bestDist = 3.i32
+                        for (const ps, _: fs.params) {
+                            if ps.name != 0 && !ps.isVariadic {
+                                var pStr = _names.lookup(ps.name)
+                                var d = editDistSmall(nTxt, pStr)
+                                if d < bestDist {
+                                    bestDist = d
+                                    bestName = pStr
+                                }
+                            }
+                        }
+                        var fnStr = _names.lookup(fs.name)
+                        if !bestName.empty() {
+                            _out.diags.error(nTok.span(), f"unknown named argument '{nTxt}' in call to '{fnStr}'; did you mean '{bestName}'?")
+                        } else {
+                            _out.diags.error(nTok.span(), f"unknown named argument '{nTxt}' in call to '{fnStr}'")
+                        }
+                    }
+                    ok = false
+                } else if fs.params.[foundIdx].isVariadic {
+                    if emitErrors {
+                        _out.diags.error(nTok.span(), f"named argument '{nTxt}' cannot bind variadic parameter")
+                    }
+                    ok = false
+                } else if order.[foundIdx] != -1 {
+                    if emitErrors {
+                        _out.diags.error(nTok.span(), f"parameter '{nTxt}' specified more than once")
+                    }
+                    ok = false
+                } else {
+                    order.[foundIdx] = <i32>ai
+                }
+            } else {
+                if seenNamed {
+                    if emitErrors {
+                        _out.diags.error(a.span(), String("positional argument cannot follow a named argument"))
+                    }
+                    ok = false
+                } else if ai >= fs.params.size() {
+                    if !hasVariadic {
+                        if emitErrors {
+                            _out.diags.error(a.span(), f"too many arguments: expected at most {fs.params.size()}")
+                        }
+                        ok = false
+                    }
+                } else if !fs.params.[<i32>ai].isVariadic {
+                    order.[<i32>ai] = <i32>ai
+                }
+            }
+            ai += 1
+        }
+        var ri = 0.u64
+        while ri < fs.params.size() {
+            if order.[<i32>ri] == -1 && !fs.params.[<i32>ri].hasDefault && !fs.params.[<i32>ri].isVariadic {
+                if emitErrors {
+                    var pNm = fs.params.[<i32>ri].name != 0 ? _names.lookup(fs.params.[<i32>ri].name) : "_".s
+                    _out.diags.error(callSpan, f"missing required argument '{pNm}'")
+                }
+                ok = false
+            }
+            ri += 1
+        }
+        return (ok, &&order)
+    }
+
+    - func matchOverloadNamedPass(
+        candidates: &const Vector[(DefId, DefKind, DefId)],
+        ownerArgs: &const Vector[TypeId],
+        argNodes: &const Vector[Expr],
+        argTypes: &const Vector[TypeId],
+        allowImplicit: bool,
+        requireConst: bool,
+        preferNonConst: bool,
+        callSpan: TextRange
+    ): (DefId, FuncSig, Vector[TypeId], Vector[i32])? {
+        for (const cand, _: candidates) {
+            if cand.1 != DefKind.Func { continue }
+            var fsOpt = lookupFuncSig(cand.0)
+            if !fsOpt { continue }
+            var fs = *fsOpt
+            if requireConst && fs.isMethod && !fs.isConst { continue }
+            if preferNonConst && fs.isMethod && fs.isConst { continue }
+            var bound = bindCallArgs(&fs, argNodes, false, callSpan)
+            if !bound.0 { continue }
+            var order = &&bound.1
+            var subParams = Vector[TypeId]()
+            var okMatch = true
+            var i = 0.u64
+            while i < fs.params.size() {
+                var pTy = _types.substitute(fs.params.[<i32>i].typeId, cand.2, ownerArgs)
+                subParams.push(pTy)
+                var aIdx = order.[<i32>i]
+                if aIdx >= 0 && <u64>aIdx < argTypes.size() {
+                    var aTy = argTypes.[aIdx]
+                    if _types.get(_types.stripRef(pTy)).kind != TypeKind.TypeVar &&
+                       _types.get(_types.stripRef(aTy)).kind != TypeKind.TypeVar {
+                        var okArg = isAssignable(pTy, aTy) ||
+                                    (allowImplicit && isImplicitlyConstructible(pTy, aTy))
+                        if !okArg {
+                            okMatch = false
+                            break
+                        }
+                    }
+                }
+                i += 1
+            }
+            if okMatch {
+                return (cand.0, &&fs, &&subParams, &&order)
+            }
+        }
+        return null
+    }
+
+    - func matchOverloadNamed(
+        candidates: &const Vector[(DefId, DefKind, DefId)],
+        ownerArgs: &const Vector[TypeId],
+        argNodes: &const Vector[Expr],
+        argTypes: &const Vector[TypeId],
+        callSpan: TextRange,
+        requireConst: bool = false
+    ): (DefId, FuncSig, Vector[TypeId], Vector[i32])? {
+        if !requireConst {
+            var exactMut = matchOverloadNamedPass(candidates, ownerArgs, argNodes, argTypes, false, false, true, callSpan)
+            if exactMut { return exactMut }
+        }
+        var exact = matchOverloadNamedPass(candidates, ownerArgs, argNodes, argTypes, false, requireConst, false, callSpan)
+        if exact { return exact }
+        if !requireConst {
+            var impMut = matchOverloadNamedPass(candidates, ownerArgs, argNodes, argTypes, true, false, true, callSpan)
+            if impMut { return impMut }
+        }
+        return matchOverloadNamedPass(candidates, ownerArgs, argNodes, argTypes, true, requireConst, false, callSpan)
+    }
+
     // ---- Stream-sink call resolution: `os << fn(args...)` -> `fn(&os, args...)`
 
     - func isOutputStreamType(ty: TypeId): bool {
@@ -8021,71 +8262,161 @@ pub class BodyChecker[E] {
         return false
     }
 
+    - func argNeedsHint(e: Expr): bool {
+        var v = unwrapArgExpr(e)
+        return closureHasUntypedParam(v) || v.kind() == SyntaxKind.ImplicitMemberExpr
+    }
+
+    - func buildPerArgHintsForSig(
+        fs: &const FuncSig,
+        rawParams: &const Vector[TypeId],
+        calleeDef: DefId,
+        argNodes: &const Vector[Expr],
+        argTypes: &const Vector[TypeId],
+        hasNamed: bool,
+        callSpan: TextRange
+    ): Vector[TypeId] {
+        var perArg = Vector[TypeId]()
+        var ai0 = 0.u64
+        while ai0 < argNodes.size() { perArg.push(NO_TYPE); ai0 += 1 }
+        var order = Vector[i32]()
+        if hasNamed {
+            var b = bindCallArgs(fs, argNodes, false, callSpan)
+            order = &&b.1
+        } else {
+            var pi = 0.u64
+            while pi < fs.params.size() {
+                order.push(pi < argNodes.size() ? <i32>pi : -1.i32)
+                pi += 1
+            }
+        }
+        var subParams = cloneTypeIds(rawParams)
+        if calleeDef != NO_DEF && !fs.genericParams.empty() {
+            var nGen = fs.genericParams.size()
+            var inferred = Vector[TypeId]()
+            var gi = 0.u64
+            while gi < nGen { inferred.push(NO_TYPE); gi += 1 }
+            var pi = 0.u64
+            while pi < subParams.size() && pi < order.size() {
+                var aIdx = order.[<i32>pi]
+                if aIdx >= 0 && <u64>aIdx < argTypes.size() && argTypes.[aIdx] != NO_TYPE {
+                    unifyTypeVar(calleeDef, subParams.[<i32>pi], argTypes.[aIdx], &inferred)
+                }
+                pi += 1
+            }
+            gi = 0
+            while gi < nGen {
+                if inferred.[<i32>gi] == NO_TYPE {
+                    inferred.[<i32>gi] = _types.typeVar(calleeDef, <u32>gi, fs.genericParams.[<i32>gi].name)
+                }
+                gi += 1
+            }
+            pi = 0
+            while pi < subParams.size() {
+                subParams.[<i32>pi] = _types.substitute(subParams.[<i32>pi], calleeDef, &inferred)
+                pi += 1
+            }
+        }
+        var pi2 = 0.u64
+        while pi2 < subParams.size() && pi2 < order.size() {
+            var aIdx = order.[<i32>pi2]
+            if aIdx >= 0 && <u64>aIdx < perArg.size() {
+                perArg.[aIdx] = subParams.[<i32>pi2]
+            }
+            pi2 += 1
+        }
+        return &&perArg
+    }
+
     - func computeCallParamHints(
         calleeTy: TypeId,
         calleeDef: DefId,
         savedRecvTy: TypeId,
         savedMemName: Name,
         argNodes: &const Vector[Expr],
-        argTypes: &const Vector[TypeId]
+        argTypes: &const Vector[TypeId],
+        hasNamed: bool,
+        callSpan: TextRange
     ): Vector[TypeId] {
-        var hints = Vector[TypeId]()
+        var empty = Vector[TypeId]()
         if calleeTy == NO_TYPE || calleeTy == _types.tError || calleeTy == _types.tAuto {
-            return &&hints
+            return &&empty
         }
         var cd = _types.get(_types.stripRef(resolveNarrowed(calleeTy)))
         if cd.kind == TypeKind.Func {
-            var rawParams = cloneTypeIds(&cd.elems)
-            // If calleeDef has generic parameters, unify them from the already-checked non-closure arguments
-            if calleeDef != NO_DEF {
-                var fsOpt = lookupFuncSig(calleeDef)
-                if fsOpt && !(*fsOpt).genericParams.empty() {
-                    var nGen = (*fsOpt).genericParams.size()
-                    var inferred = Vector[TypeId]()
-                    var gi = 0.u64
-                    while gi < nGen { inferred.push(NO_TYPE); gi += 1 }
-                    var ai = 0.u64
-                    while ai < rawParams.size() && ai < argTypes.size() {
-                        if argTypes.[<i32>ai] != NO_TYPE {
-                            unifyTypeVar(calleeDef, rawParams.[<i32>ai], argTypes.[<i32>ai], &inferred)
+            // Check overloaded methods/free funcs first when named args are present so the right overload supplies hints
+            if hasNamed && savedRecvTy != NO_TYPE && savedMemName != 0 {
+                var rd = _types.get(_types.stripRef(savedRecvTy))
+                if rd.kind == TypeKind.Nominal {
+                    var cands = findAllMembersInHierarchy(rd.defId, savedMemName)
+                    for (const c, _: cands) {
+                        var fsOpt = lookupFuncSig(c.0)
+                        if !fsOpt { continue }
+                        var fs = *fsOpt
+                        if bindCallArgs(&fs, argNodes, false, callSpan).0 {
+                            var rp = Vector[TypeId]()
+                            for (const ps, _: fs.params) {
+                                rp.push(_types.substitute(ps.typeId, rd.defId, &rd.elems))
+                            }
+                            return buildPerArgHintsForSig(&fs, &rp, c.0, argNodes, argTypes, true, callSpan)
                         }
-                        ai += 1
                     }
-                    // Replace any still-NO_TYPE generic slots with their original TypeVar so partial substitution works
-                    gi = 0
-                    while gi < nGen {
-                        if inferred.[<i32>gi] == NO_TYPE {
-                            inferred.[<i32>gi] = _types.typeVar(calleeDef, <u32>gi, (*fsOpt).genericParams.[<i32>gi].name)
-                        }
-                        gi += 1
-                    }
-                    var pi = 0.u64
-                    while pi < rawParams.size() {
-                        hints.push(_types.substitute(rawParams.[<i32>pi], calleeDef, &inferred))
-                        pi += 1
-                    }
-                    return &&hints
                 }
             }
-            return &&rawParams
+            if hasNamed && savedRecvTy == NO_TYPE && calleeDef != NO_DEF {
+                var cInfo = _defs.info(calleeDef)
+                if cInfo && (*cInfo).kind == DefKind.Func && (*cInfo).parent == NO_DEF {
+                    var topFuncs = _env.getTopFuncs((*cInfo).file, (*cInfo).name) catch Vector[DefId]()
+                    for (const fDef, _: topFuncs) {
+                        var fsOpt = lookupFuncSig(fDef)
+                        if !fsOpt { continue }
+                        var fs = *fsOpt
+                        if bindCallArgs(&fs, argNodes, false, callSpan).0 {
+                            var rp = Vector[TypeId]()
+                            for (const ps, _: fs.params) { rp.push(ps.typeId) }
+                            return buildPerArgHintsForSig(&fs, &rp, fDef, argNodes, argTypes, true, callSpan)
+                        }
+                    }
+                }
+            }
+            if calleeDef != NO_DEF {
+                var fsOpt = lookupFuncSig(calleeDef)
+                if fsOpt {
+                    var fs = *fsOpt
+                    return buildPerArgHintsForSig(&fs, &cd.elems, calleeDef, argNodes, argTypes, hasNamed, callSpan)
+                }
+            }
+            return cloneTypeIds(&cd.elems)
         }
-        // Constructor call (`MyStruct(cb)`)
+        // Constructor or Exception call (`MyStruct(...)`, `IoErr(...)`)
         if cd.kind == TypeKind.Nominal {
+            var info = _defs.info(cd.defId)
+            if info && (*info).kind == DefKind.Exception {
+                var exOpt = lookupFuncSig(cd.defId)
+                if exOpt {
+                    var exFs = *exOpt
+                    var rp = Vector[TypeId]()
+                    for (const ps, _: exFs.params) { rp.push(ps.typeId) }
+                    return buildPerArgHintsForSig(&exFs, &rp, cd.defId, argNodes, argTypes, hasNamed, callSpan)
+                }
+            }
             var initName = symName(Sym.Init)
             var cands = findAllMembersInHierarchy(cd.defId, initName)
             for (const c, _: cands) {
                 var fsOpt = lookupFuncSig(c.0)
                 if !fsOpt { continue }
                 var fs = *fsOpt
-                if fs.params.size() >= argNodes.size() {
+                var okCand = hasNamed ? bindCallArgs(&fs, argNodes, false, callSpan).0 : (fs.params.size() >= argNodes.size())
+                if okCand {
+                    var rp = Vector[TypeId]()
                     for (const ps, _: fs.params) {
-                        hints.push(_types.substitute(ps.typeId, cd.defId, &cd.elems))
+                        rp.push(_types.substitute(ps.typeId, cd.defId, &cd.elems))
                     }
-                    return &&hints
+                    return buildPerArgHintsForSig(&fs, &rp, c.0, argNodes, argTypes, hasNamed, callSpan)
                 }
             }
         }
-        return &&hints
+        return &&empty
     }
 
     - func checkCallExpr(ce: CallExpr, expected: TypeId): TypeId {
@@ -8106,15 +8437,19 @@ pub class BodyChecker[E] {
 
         var argTypes = Vector[TypeId]()
         var argNodes = Vector[Expr]()
-        var hasUntypedClosure = false
+        var hasNeedsHint = false
+        var hasNamedArgs = false
         if ce.args() {
             for (const a, _: (*ce.args()).args()) {
                 argNodes.push(a)
-                if closureHasUntypedParam(a) {
-                    hasUntypedClosure = true
+                if a.kind() == SyntaxKind.NamedArg {
+                    hasNamedArgs = true
+                }
+                if argNeedsHint(a) {
+                    hasNeedsHint = true
                 }
             }
-            if !hasUntypedClosure {
+            if !hasNeedsHint {
                 var ai0 = 0.u64
                 while ai0 < argNodes.size() {
                     var a0 = @copy argNodes.[<i32>ai0]
@@ -8122,19 +8457,22 @@ pub class BodyChecker[E] {
                     ai0 += 1
                 }
             } else {
-                // Pass 1: check non-closure arguments first so generic type vars unify before checking untyped closures
+                // Pass 1: check non-hint arguments first so generic type vars unify before checking untyped closures / enum shorthands
                 var ai1 = 0.u64
                 while ai1 < argNodes.size() {
                     var a1 = @copy argNodes.[<i32>ai1]
-                    if closureHasUntypedParam(a1) {
+                    if argNeedsHint(a1) {
                         argTypes.push(NO_TYPE)
                     } else {
                         argTypes.push(unwrapResultIfThrowing(checkExpr(a1, NO_TYPE)))
                     }
                     ai1 += 1
                 }
-                var hints = computeCallParamHints(calleeTy, calleeDef, savedRecvTy, savedMemName, &argNodes, &argTypes)
-                // Pass 2: check untyped closure arguments with their contextual parameter type hints
+                var hints = computeCallParamHints(
+                    calleeTy, calleeDef, savedRecvTy, savedMemName,
+                    &argNodes, &argTypes, hasNamedArgs, ce.span()
+                )
+                // Pass 2: check hint-dependent arguments with their contextual parameter type hints
                 var ai = 0.u64
                 while ai < argNodes.size() {
                     if argTypes.[<i32>ai] == NO_TYPE {
@@ -8196,7 +8534,7 @@ pub class BodyChecker[E] {
                     if exSigOpt {
                         var exParams = Vector[TypeId]()
                         for (const ps, _: (*exSigOpt).params) { exParams.push(ps.typeId) }
-                        checkCallArgs(ce.span(), *exSigOpt, &exParams, &argNodes, &argTypes)
+                        checkCallArgs(ce.span(), *exSigOpt, &exParams, &argNodes, &argTypes, ce.rawIndex(), hasNamedArgs)
                     }
                     return calleeTy
                 }
@@ -8254,18 +8592,35 @@ pub class BodyChecker[E] {
                     }
                     return calleeTy
                 }
-                var matched = matchOverload(&cands, &cd.elems, &argTypes)
-                if matched {
-                    _out.setResolution(ce.rawIndex(), (*matched).0)
-                    warnIfDeprecated(ce.span(), (*matched).0, DefKind.Func)
-                    var ctorInfo = _defs.info((*matched).0)
-                    var ctorOwner = ctorInfo ? (*ctorInfo).parent : cd.defId
-                    if (*matched).1.isPrivate && _speculativeDepth == 0 && !canAccessPrivateMember(ctorOwner) {
-                        var tyFmt = _types.format(calleeTy, _names, _defs)
-                        _out.diags.error(ce.span(), f"cannot call private constructor of '{tyFmt}'")
+                if hasNamedArgs {
+                    var matchedN = matchOverloadNamed(&cands, &cd.elems, &argNodes, &argTypes, ce.span())
+                    if matchedN {
+                        _out.setResolution(ce.rawIndex(), (*matchedN).0)
+                        _out.setCallArgOrder(ce.rawIndex(), @copy (*matchedN).3)
+                        warnIfDeprecated(ce.span(), (*matchedN).0, DefKind.Func)
+                        var ctorInfo = _defs.info((*matchedN).0)
+                        var ctorOwner = ctorInfo ? (*ctorInfo).parent : cd.defId
+                        if (*matchedN).1.isPrivate && _speculativeDepth == 0 && !canAccessPrivateMember(ctorOwner) {
+                            var tyFmt = _types.format(calleeTy, _names, _defs)
+                            _out.diags.error(ce.span(), f"cannot call private constructor of '{tyFmt}'")
+                        }
+                        checkMatchedNoCopyOrdered(&(*matchedN).1, cd.defId, &cd.elems, &argNodes, &argTypes, &(*matchedN).3)
+                        return calleeTy
                     }
-                    checkMatchedNoCopy(&(*matched).1, cd.defId, &cd.elems, &argNodes, &argTypes)
-                    return calleeTy
+                } else {
+                    var matched = matchOverload(&cands, &cd.elems, &argTypes)
+                    if matched {
+                        _out.setResolution(ce.rawIndex(), (*matched).0)
+                        warnIfDeprecated(ce.span(), (*matched).0, DefKind.Func)
+                        var ctorInfo = _defs.info((*matched).0)
+                        var ctorOwner = ctorInfo ? (*ctorInfo).parent : cd.defId
+                        if (*matched).1.isPrivate && _speculativeDepth == 0 && !canAccessPrivateMember(ctorOwner) {
+                            var tyFmt = _types.format(calleeTy, _names, _defs)
+                            _out.diags.error(ce.span(), f"cannot call private constructor of '{tyFmt}'")
+                        }
+                        checkMatchedNoCopy(&(*matched).1, cd.defId, &cd.elems, &argNodes, &argTypes)
+                        return calleeTy
+                    }
                 }
                 var fsOpt = lookupFuncSig(cands.[0].0)
                 if fsOpt {
@@ -8274,7 +8629,7 @@ pub class BodyChecker[E] {
                     for (const ps, _: fs.params) {
                         subParams.push(_types.substitute(ps.typeId, cd.defId, &cd.elems))
                     }
-                    checkCallArgs(ce.span(), fs, &subParams, &argNodes, &argTypes)
+                    checkCallArgs(ce.span(), fs, &subParams, &argNodes, &argTypes, ce.rawIndex(), hasNamedArgs)
                 }
                 return calleeTy
             }
@@ -8283,14 +8638,27 @@ pub class BodyChecker[E] {
             var callOpName = symName(Sym.RawOpCall)
             var callCands = findAllMembersInHierarchy(cd.defId, callOpName)
             if !callCands.empty() {
-                var matched = matchOverload(&callCands, &cd.elems, &argTypes)
-                if matched {
-                    _out.setResolution(ce.rawIndex(), (*matched).0)
-                    var fs = (*matched).1
-                    var retTy = _types.substitute(fs.retType, (*matched).0, &cd.elems)
-                    retTy = _types.substitute(retTy, cd.defId, &cd.elems)
-                    if fs.isThrows { return _types.result(retTy) }
-                    return retTy
+                if hasNamedArgs {
+                    var matchedN = matchOverloadNamed(&callCands, &cd.elems, &argNodes, &argTypes, ce.span())
+                    if matchedN {
+                        _out.setResolution(ce.rawIndex(), (*matchedN).0)
+                        _out.setCallArgOrder(ce.rawIndex(), @copy (*matchedN).3)
+                        var fs = (*matchedN).1
+                        var retTy = _types.substitute(fs.retType, (*matchedN).0, &cd.elems)
+                        retTy = _types.substitute(retTy, cd.defId, &cd.elems)
+                        if fs.isThrows { return _types.result(retTy) }
+                        return retTy
+                    }
+                } else {
+                    var matched = matchOverload(&callCands, &cd.elems, &argTypes)
+                    if matched {
+                        _out.setResolution(ce.rawIndex(), (*matched).0)
+                        var fs = (*matched).1
+                        var retTy = _types.substitute(fs.retType, (*matched).0, &cd.elems)
+                        retTy = _types.substitute(retTy, cd.defId, &cd.elems)
+                        if fs.isThrows { return _types.result(retTy) }
+                        return retTy
+                    }
                 }
                 var fsOpt = lookupFuncSig(callCands.[0].0)
                 if fsOpt {
@@ -8343,28 +8711,55 @@ pub class BodyChecker[E] {
             if rd.kind == TypeKind.Nominal {
                 var cands = findAllMembersInHierarchy(rd.defId, savedMemName)
                 if cands.size() > 1 {
-                    var matched = matchOverload(&cands, &rd.elems, &argTypes, isRecvConst)
-                    if matched {
-                        calleeDef = (*matched).0
-                        _out.setResolution(ce.rawIndex(), calleeDef)
-                        warnIfDeprecated(callee.span(), calleeDef, DefKind.Func)
-                        var fs = (*matched).1
-                        if fs.isPrivate && _speculativeDepth == 0 {
-                            var mInfo = _defs.info(calleeDef)
-                            var mOwner = mInfo ? (*mInfo).parent : rd.defId
-                            if !canAccessPrivateMember(mOwner) {
-                                var oInfo = _defs.info(mOwner)
-                                var ownerNm = oInfo ? _names.lookup((*oInfo).name) : "".s
-                                _out.diags.error(callee.span(), f"cannot access private member '{_names.lookup(fs.name)}' of '{ownerNm}'")
+                    if hasNamedArgs {
+                        var matchedN = matchOverloadNamed(&cands, &rd.elems, &argNodes, &argTypes, ce.span(), isRecvConst)
+                        if matchedN {
+                            calleeDef = (*matchedN).0
+                            _out.setResolution(ce.rawIndex(), calleeDef)
+                            _out.setCallArgOrder(ce.rawIndex(), @copy (*matchedN).3)
+                            warnIfDeprecated(callee.span(), calleeDef, DefKind.Func)
+                            var fs = (*matchedN).1
+                            if fs.isPrivate && _speculativeDepth == 0 {
+                                var mInfo = _defs.info(calleeDef)
+                                var mOwner = mInfo ? (*mInfo).parent : rd.defId
+                                if !canAccessPrivateMember(mOwner) {
+                                    var oInfo = _defs.info(mOwner)
+                                    var ownerNm = oInfo ? _names.lookup((*oInfo).name) : "".s
+                                    _out.diags.error(callee.span(), f"cannot access private member '{_names.lookup(fs.name)}' of '{ownerNm}'")
+                                }
                             }
+                            checkMatchedNoCopyOrdered(&fs, rd.defId, &rd.elems, &argNodes, &argTypes, &(*matchedN).3)
+                            var retTy = _types.substitute(fs.retType, rd.defId, &rd.elems)
+                            if isOptCall && retTy != _types.tError && _types.get(retTy).kind != TypeKind.Optional {
+                                retTy = _types.optional(retTy)
+                            }
+                            if fs.isThrows { return _types.result(retTy) }
+                            return retTy
                         }
-                        checkMatchedNoCopy(&fs, rd.defId, &rd.elems, &argNodes, &argTypes)
-                        var retTy = _types.substitute(fs.retType, rd.defId, &rd.elems)
-                        if isOptCall && retTy != _types.tError && _types.get(retTy).kind != TypeKind.Optional {
-                            retTy = _types.optional(retTy)
+                    } else {
+                        var matched = matchOverload(&cands, &rd.elems, &argTypes, isRecvConst)
+                        if matched {
+                            calleeDef = (*matched).0
+                            _out.setResolution(ce.rawIndex(), calleeDef)
+                            warnIfDeprecated(callee.span(), calleeDef, DefKind.Func)
+                            var fs = (*matched).1
+                            if fs.isPrivate && _speculativeDepth == 0 {
+                                var mInfo = _defs.info(calleeDef)
+                                var mOwner = mInfo ? (*mInfo).parent : rd.defId
+                                if !canAccessPrivateMember(mOwner) {
+                                    var oInfo = _defs.info(mOwner)
+                                    var ownerNm = oInfo ? _names.lookup((*oInfo).name) : "".s
+                                    _out.diags.error(callee.span(), f"cannot access private member '{_names.lookup(fs.name)}' of '{ownerNm}'")
+                                }
+                            }
+                            checkMatchedNoCopy(&fs, rd.defId, &rd.elems, &argNodes, &argTypes)
+                            var retTy = _types.substitute(fs.retType, rd.defId, &rd.elems)
+                            if isOptCall && retTy != _types.tError && _types.get(retTy).kind != TypeKind.Optional {
+                                retTy = _types.optional(retTy)
+                            }
+                            if fs.isThrows { return _types.result(retTy) }
+                            return retTy
                         }
-                        if fs.isThrows { return _types.result(retTy) }
-                        return retTy
                     }
                     if isRecvConst && _speculativeDepth == 0 {
                         var mutMatch = matchOverload(&cands, &rd.elems, &argTypes, false)
@@ -8400,15 +8795,29 @@ pub class BodyChecker[E] {
                         cands.push((fDef, DefKind.Func, NO_DEF))
                     }
                     var emptyOwner = Vector[TypeId]()
-                    var matched = matchOverload(&cands, &emptyOwner, &argTypes)
-                    if matched {
-                        calleeDef = (*matched).0
-                        _out.setResolution(ce.rawIndex(), calleeDef)
-                        warnIfDeprecated(callee.span(), calleeDef, DefKind.Func)
-                        var fs = (*matched).1
-                        checkMatchedNoCopy(&fs, NO_DEF, &emptyOwner, &argNodes, &argTypes)
-                        if fs.isThrows { return _types.result(fs.retType) }
-                        return fs.retType
+                    if hasNamedArgs {
+                        var matchedN = matchOverloadNamed(&cands, &emptyOwner, &argNodes, &argTypes, ce.span())
+                        if matchedN {
+                            calleeDef = (*matchedN).0
+                            _out.setResolution(ce.rawIndex(), calleeDef)
+                            _out.setCallArgOrder(ce.rawIndex(), @copy (*matchedN).3)
+                            warnIfDeprecated(callee.span(), calleeDef, DefKind.Func)
+                            var fs = (*matchedN).1
+                            checkMatchedNoCopyOrdered(&fs, NO_DEF, &emptyOwner, &argNodes, &argTypes, &(*matchedN).3)
+                            if fs.isThrows { return _types.result(fs.retType) }
+                            return fs.retType
+                        }
+                    } else {
+                        var matched = matchOverload(&cands, &emptyOwner, &argTypes)
+                        if matched {
+                            calleeDef = (*matched).0
+                            _out.setResolution(ce.rawIndex(), calleeDef)
+                            warnIfDeprecated(callee.span(), calleeDef, DefKind.Func)
+                            var fs = (*matched).1
+                            checkMatchedNoCopy(&fs, NO_DEF, &emptyOwner, &argNodes, &argTypes)
+                            if fs.isThrows { return _types.result(fs.retType) }
+                            return fs.retType
+                        }
                     }
                 }
             }
@@ -8470,10 +8879,22 @@ pub class BodyChecker[E] {
                     inferred.[<i32>ei] = expArgs.[<i32>ei]
                     ei += 1
                 }
-                var k = 0.u64
-                while k < cd.elems.size() && k < argTypes.size() {
-                    unifyTypeVar(calleeDef, cd.elems.[<i32>k], argTypes.[<i32>k], &inferred)
-                    k += 1
+                if hasNamedArgs {
+                    var bound = bindCallArgs(&fs, &argNodes, false, ce.span())
+                    var k = 0.u64
+                    while k < cd.elems.size() && k < bound.1.size() {
+                        var aIdx = bound.1.[<i32>k]
+                        if aIdx >= 0 && <u64>aIdx < argTypes.size() {
+                            unifyTypeVar(calleeDef, cd.elems.[<i32>k], argTypes.[aIdx], &inferred)
+                        }
+                        k += 1
+                    }
+                } else {
+                    var k = 0.u64
+                    while k < cd.elems.size() && k < argTypes.size() {
+                        unifyTypeVar(calleeDef, cd.elems.[<i32>k], argTypes.[<i32>k], &inferred)
+                        k += 1
+                    }
                 }
                 // Fill omitted trailing generic params from their declared defaults (including literal defaults)
                 var di = 0.u64
@@ -8487,7 +8908,7 @@ pub class BodyChecker[E] {
                 for (const pTy, _: cd.elems) {
                     subParams.push(_types.substitute(pTy, calleeDef, &inferred))
                 }
-                checkCallArgs(ce.span(), fs, &subParams, &argNodes, &argTypes)
+                checkCallArgs(ce.span(), fs, &subParams, &argNodes, &argTypes, ce.rawIndex(), hasNamedArgs)
                 _out.setCallTypeArgs(ce.rawIndex(), cloneTypeIds(&inferred))
                 var ownerArgs = Vector[TypeId]()
                 if savedRecvTy != NO_TYPE {
@@ -8497,7 +8918,7 @@ pub class BodyChecker[E] {
                 recordInstantiation(calleeDef, &fs, &ownerArgs, &inferred, &argTypes, ce.span())
                 retTy = _types.substitute(retTy, calleeDef, &inferred)
             } else {
-                checkCallArgs(ce.span(), fs, &cd.elems, &argNodes, &argTypes)
+                checkCallArgs(ce.span(), fs, &cd.elems, &argNodes, &argTypes, ce.rawIndex(), hasNamedArgs)
                 var ownerArgs = Vector[TypeId]()
                 if savedRecvTy != NO_TYPE {
                     var rtd = _types.get(_types.stripRef(savedRecvTy))
@@ -8513,6 +8934,9 @@ pub class BodyChecker[E] {
             return retTy
         }
 
+        if hasNamedArgs && _speculativeDepth == 0 {
+            _out.diags.error(ce.span(), String("named arguments are not supported on indirect function or closure calls"))
+        }
         var fallbackRet = cd.inner
         if isOptCall && fallbackRet != _types.tError && _types.get(fallbackRet).kind != TypeKind.Optional {
             fallbackRet = _types.optional(fallbackRet)
@@ -8617,13 +9041,70 @@ pub class BodyChecker[E] {
         }
     }
 
+    - func checkMatchedNoCopyOrdered(
+        fs: &const FuncSig,
+        ownerDef: DefId,
+        ownerArgs: &const Vector[TypeId],
+        argNodes: &const Vector[Expr],
+        argTypes: &const Vector[TypeId],
+        order: &const Vector[i32]
+    ): void {
+        var i = 0.u64
+        while i < fs.params.size() && i < order.size() {
+            var aIdx = order.[<i32>i]
+            if aIdx >= 0 && <u64>aIdx < argTypes.size() {
+                var pTy = fs.params.[<i32>i].typeId
+                if ownerDef != NO_DEF && !ownerArgs.empty() {
+                    pTy = _types.substitute(pTy, ownerDef, ownerArgs)
+                }
+                var aExpr = unwrapArgExpr(@copy argNodes.[aIdx])
+                checkNotNoCopy(aExpr.span(), aExpr, argTypes.[aIdx], pTy)
+            }
+            i += 1
+        }
+    }
+
     - func checkCallArgs(
         callSpan: TextRange,
         fs: FuncSig,
         paramTypes: &const Vector[TypeId],
         argNodes: &const Vector[Expr],
-        argTypes: &const Vector[TypeId]
+        argTypes: &const Vector[TypeId],
+        callIdx: u32 = 0,
+        hasNamedArgs: bool = false
     ): void {
+        if hasNamedArgs {
+            var bound = bindCallArgs(&fs, argNodes, _speculativeDepth == 0, callSpan)
+            if callIdx != 0 {
+                _out.setCallArgOrder(callIdx, @copy bound.1)
+            }
+            if !bound.0 { return }
+            var order = &&bound.1
+            var pi = 0.u64
+            while pi < paramTypes.size() && pi < order.size() {
+                var aIdx = order.[<i32>pi]
+                if aIdx >= 0 && <u64>aIdx < argTypes.size() {
+                    var pTy = paramTypes.[<i32>pi]
+                    var aTy = argTypes.[aIdx]
+                    var aExpr = unwrapArgExpr(@copy argNodes.[aIdx])
+                    var pd = _types.get(pTy)
+                    var ad = _types.get(aTy)
+                    if pd.kind == TypeKind.Reference && !pd.flag &&
+                       ad.kind != TypeKind.Reference && ad.kind != TypeKind.Error && ad.kind != TypeKind.Primitive &&
+                       _speculativeDepth == 0 && isExprConst(aExpr) {
+                        _out.diags.error(aExpr.span(), String("cannot pass const value to mutable reference parameter"))
+                    } else if !isAssignable(pTy, aTy) && !isImplicitlyConstructible(pTy, aTy) {
+                        reportTypeMismatch(aExpr.span(), pTy, aTy, "argument type mismatch")
+                    }
+                    checkNotNoCopy(aExpr.span(), aExpr, aTy, pTy)
+                    if pi < fs.params.size() && fs.params.[<i32>pi].isEscaping {
+                        checkNotNonEscapingClosure(aExpr, "pass".s)
+                    }
+                }
+                pi += 1
+            }
+            return
+        }
         var hasSpread = false
         for (const an, _: argNodes) {
             if an.kind() == SyntaxKind.SpreadExpr { hasSpread = true; break }

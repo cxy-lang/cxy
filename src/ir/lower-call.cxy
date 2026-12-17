@@ -11,7 +11,7 @@ import { SyntaxKind, demangleOpName } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     SyntaxNode, Expr, TypeNode, BlockStmt, FuncDecl, ExceptionDecl, ParamList, PathExpr, MemberExpr, ImplicitMemberExpr, CallExpr, CatchExpr,
-    CaseClause, PrefixExpr, SpreadExpr, MacroCallExpr, ModulePathExpr, Literal, GenericArgList, PathType
+    CaseClause, PrefixExpr, SpreadExpr, NamedArg, MacroCallExpr, ModulePathExpr, Literal, GenericArgList, PathType
 } from "@cxy-core/src/syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
 import { BindingKind, ModuleExports } from "../sema/scope.cxy"
@@ -745,6 +745,86 @@ func lowerCallArgList(
                 pHasDef.push(p.hasDefault)
             }
         }
+    }
+
+    var argOrderOpt = ctx.curBody.callArgOrderOf(ce.rawIndex())
+    if argOrderOpt && ce.args() {
+        var order = *argOrderOpt
+        var rawArgs = Vector[Expr]()
+        for (const a, _: (*ce.args()).args()) {
+            var aExpr = Expr.of(a.rawTree(), a.rawIndex())
+            if aExpr.kind() == SyntaxKind.NamedArg {
+                var na = *aExpr.to[NamedArg]()
+                if na.value() { aExpr = *na.value() }
+            }
+            rawArgs.push(aExpr)
+        }
+        var argToParam = Vector[i32]()
+        var ri = 0.u64
+        while ri < rawArgs.size() { argToParam.push(-1.i32); ri += 1 }
+        var pi0 = 0.u64
+        while pi0 < order.size() {
+            var aIdx = order.[<i32>pi0]
+            if aIdx >= 0 && <u64>aIdx < argToParam.size() {
+                argToParam.[aIdx] = <i32>pi0
+            }
+            pi0 += 1
+        }
+        // Pass 1: evaluate explicit arguments strictly left-to-right in call-site order
+        var spills = Vector[(IrVarId, IrTypeId, bool)]()
+        var ci = 0.u64
+        while ci < rawArgs.size() {
+            var aExpr = @copy rawArgs.[<i32>ci]
+            var dstP = argToParam.[<i32>ci]
+            var hintTy = (dstP >= 0 && <u64>dstP < pSigs.size()) ? pSigs.[dstP] : varElemTy
+            var isRef = (dstP >= 0 && <u64>dstP < pRefs.size()) ? pRefs.[dstP] : false
+            var aVal = NO_IR_ID
+            var aTy = NO_TYPE
+            if aExpr.kind() == SyntaxKind.ImplicitMemberExpr && hintTy != NO_TYPE {
+                var res = ctx.resolveImplicitEnumIndexHook(*aExpr.to[ImplicitMemberExpr](), hintTy)
+                aTy = res.1 != NO_TYPE ? res.1 : hintTy
+                var resIr = ctx.lowerTypeHook(aTy)
+                aVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: resIr, intVal: res.0})
+            } else {
+                aVal = ctx.lowerExprHook(aExpr, false)
+                aTy = ctx.resolveExprCxyType(aExpr.rawIndex(), ctx.lastExprCxyType)
+            }
+            if aVal != NO_IR_ID {
+                if hintTy != NO_TYPE {
+                    aVal = ctx.wrapForExpectedHook(aVal, aTy, hintTy, isRef)
+                }
+                var vIr = ctx.b.exprType(aVal)
+                if hintTy != NO_TYPE && (vIr == NO_IR_TYPE || vIr == ctx.mod.types.tVoid) {
+                    vIr = ctx.lowerTypeHook(hintTy)
+                }
+                var tv = ctx.b.initTemp(vIr, aVal)
+                if isRef {
+                    ctx.b.fn.vars.[<i32>tv].isRefParam = true
+                }
+                spills.push((tv, vIr, isRef))
+            } else {
+                spills.push((NO_IR_ID, NO_IR_TYPE, false))
+            }
+            ci += 1
+        }
+        // Pass 2: assemble outArgs in parameter declaration order (filling defaults for -1 slots)
+        var pi = 0.u64
+        while pi < pSigs.size() {
+            var aIdx = pi < order.size() ? order.[<i32>pi] : -1.i32
+            if aIdx >= 0 && <u64>aIdx < spills.size() && spills.[aIdx].0 != NO_IR_ID {
+                var sp = spills.[aIdx]
+                var ref = ctx.b.varRef(sp.0, sp.1)
+                if !sp.2 && (ctx.mod.types.isDestructible(sp.1) || ctx.mod.types.needsCopy(sp.1)) {
+                    outArgs.push(ctx.b.move(ref, sp.1))
+                } else {
+                    outArgs.push(ref)
+                }
+            } else if pHasDef.[<i32>pi] {
+                outArgs.push(lowerDefaultParamValue(ctx, fnDef, pi, pSigs.[<i32>pi]))
+            }
+            pi += 1
+        }
+        return
     }
 
     var ai = 0.u64
@@ -1519,40 +1599,110 @@ func lowerConstructorCall(
         ctx.b.assign(nameMem, ctx.b.strConst(exName), true)
         var exTd = ctx.lookupTypeDefSig(td.defId)
         if exTd {
-            var ai = 0.u64
-            if ce.args() {
+            var exOrderOpt = ctx.curBody.callArgOrderOf(ce.rawIndex())
+            if exOrderOpt && ce.args() {
+                var order = *exOrderOpt
+                var rawArgs = Vector[Expr]()
                 for (const a, _: (*ce.args()).args()) {
-                    if ai < (*exTd).fields.size() {
-                        var fSig = &(*exTd).fields.[<i32>ai]
-                        var aExpr = Expr.of(a.rawTree(), a.rawIndex())
-                        var aVal = ctx.wrapForExpectedHook(
-                            ctx.lowerExprHook(aExpr, false),
-                            ctx.exprType(aExpr.rawIndex()),
-                            fSig.typeId,
-                            false
-                        )
+                    var aExpr = Expr.of(a.rawTree(), a.rawIndex())
+                    if aExpr.kind() == SyntaxKind.NamedArg {
+                        var na = *aExpr.to[NamedArg]()
+                        if na.value() { aExpr = *na.value() }
+                    }
+                    rawArgs.push(aExpr)
+                }
+                var argToField = Vector[i32]()
+                var ri = 0.u64
+                while ri < rawArgs.size() { argToField.push(-1.i32); ri += 1 }
+                var fi0 = 0.u64
+                while fi0 < order.size() {
+                    var aIdx = order.[<i32>fi0]
+                    if aIdx >= 0 && <u64>aIdx < argToField.size() { argToField.[aIdx] = <i32>fi0 }
+                    fi0 += 1
+                }
+                // Evaluate left-to-right in call-site order
+                var spills = Vector[(IrVarId, IrTypeId)]()
+                var ci = 0.u64
+                while ci < rawArgs.size() {
+                    var aExpr = @copy rawArgs.[<i32>ci]
+                    var dstF = argToField.[<i32>ci]
+                    var fTy = (dstF >= 0 && <u64>dstF < (*exTd).fields.size()) ? (*exTd).fields.[dstF].typeId : NO_TYPE
+                    var aVal = NO_IR_ID
+                    var aTy = NO_TYPE
+                    if aExpr.kind() == SyntaxKind.ImplicitMemberExpr && fTy != NO_TYPE {
+                        var res = ctx.resolveImplicitEnumIndexHook(*aExpr.to[ImplicitMemberExpr](), fTy)
+                        aTy = res.1 != NO_TYPE ? res.1 : fTy
+                        aVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.lowerTypeHook(aTy), intVal: res.0})
+                    } else {
+                        aVal = ctx.lowerExprHook(aExpr, false)
+                        aTy = ctx.resolveExprCxyType(aExpr.rawIndex(), ctx.lastExprCxyType)
+                    }
+                    if aVal != NO_IR_ID && fTy != NO_TYPE {
+                        aVal = ctx.wrapForExpectedHook(aVal, aTy, fTy, false)
+                    }
+                    if aVal != NO_IR_ID {
+                        var vIr = fTy != NO_TYPE ? ctx.lowerTypeHook(fTy) : ctx.b.exprType(aVal)
+                        var tv = ctx.b.initTemp(vIr, aVal)
+                        spills.push((tv, vIr))
+                    } else {
+                        spills.push((NO_IR_ID, NO_IR_TYPE))
+                    }
+                    ci += 1
+                }
+                // Assign fields in declaration order (with defaults for -1 slots)
+                var fi = 0.u64
+                while fi < (*exTd).fields.size() {
+                    var fSig = &(*exTd).fields.[<i32>fi]
+                    var aIdx = fi < order.size() ? order.[<i32>fi] : -1.i32
+                    var fMem = ctx.b.member(ctx.b.varRef(objVar, irTy), fSig.name, ctx.lowerTypeHook(fSig.typeId))
+                    if aIdx >= 0 && <u64>aIdx < spills.size() && spills.[aIdx].0 != NO_IR_ID {
+                        var sp = spills.[aIdx]
+                        var ref = ctx.b.varRef(sp.0, sp.1)
+                        var val = (ctx.mod.types.isDestructible(sp.1) || ctx.mod.types.needsCopy(sp.1))
+                            ? ctx.b.move(ref, sp.1) : ref
+                        ctx.b.assign(fMem, val, true)
+                    } else if fSig.hasDefault {
+                        var defVal = lowerDefaultParamValue(ctx, td.defId, fi, fSig.typeId)
+                        ctx.b.assign(fMem, defVal, true)
+                    }
+                    fi += 1
+                }
+            } else {
+                var ai = 0.u64
+                if ce.args() {
+                    for (const a, _: (*ce.args()).args()) {
+                        if ai < (*exTd).fields.size() {
+                            var fSig = &(*exTd).fields.[<i32>ai]
+                            var aExpr = Expr.of(a.rawTree(), a.rawIndex())
+                            var aVal = ctx.wrapForExpectedHook(
+                                ctx.lowerExprHook(aExpr, false),
+                                ctx.exprType(aExpr.rawIndex()),
+                                fSig.typeId,
+                                false
+                            )
+                            var fMem = ctx.b.member(
+                                ctx.b.varRef(objVar, irTy),
+                                fSig.name,
+                                ctx.lowerTypeHook(fSig.typeId)
+                            )
+                            ctx.b.assign(fMem, aVal, true)
+                        }
+                        ai += 1
+                    }
+                }
+                while ai < (*exTd).fields.size() {
+                    var fSig = &(*exTd).fields.[<i32>ai]
+                    if fSig.hasDefault {
+                        var defVal = lowerDefaultParamValue(ctx, td.defId, ai, fSig.typeId)
                         var fMem = ctx.b.member(
                             ctx.b.varRef(objVar, irTy),
                             fSig.name,
                             ctx.lowerTypeHook(fSig.typeId)
                         )
-                        ctx.b.assign(fMem, aVal, true)
+                        ctx.b.assign(fMem, defVal, true)
                     }
                     ai += 1
                 }
-            }
-            while ai < (*exTd).fields.size() {
-                var fSig = &(*exTd).fields.[<i32>ai]
-                if fSig.hasDefault {
-                    var defVal = lowerDefaultParamValue(ctx, td.defId, ai, fSig.typeId)
-                    var fMem = ctx.b.member(
-                        ctx.b.varRef(objVar, irTy),
-                        fSig.name,
-                        ctx.lowerTypeHook(fSig.typeId)
-                    )
-                    ctx.b.assign(fMem, defVal, true)
-                }
-                ai += 1
             }
         }
     } else {
