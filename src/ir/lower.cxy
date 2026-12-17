@@ -7208,7 +7208,7 @@ pub class IrLowerer : LowerCtx {
                         })
                     }
                     nFields = fieldDefs.size()
-                    if useDesignated {
+                    if useDesignated && sx.spreads().empty() {
                         var dArgs = Vector[IrExprId]()
                         var dNames = Vector[Name]()
                         for (const init, _: sx.fields()) {
@@ -7242,6 +7242,119 @@ pub class IrLowerer : LowerCtx {
                     }
                 }
             }
+        }
+        var spreads = sx.spreads()
+        if !spreads.empty() {
+            // Struct update syntax: evaluate explicit fields and `...base` in exact source order
+            var explicitByIdx = Vector[IrExprId]()
+            var ei = 0.u64
+            while ei < nFields { explicitByIdx.push(NO_IR_ID); ei += 1 }
+            var baseVar = NO_IR_ID
+            var baseVarIr = irTy
+            var baseIsLval = false
+            var ch = curTree.firstChild(sx.rawIndex())
+            while ch != NO_ELEMENT {
+                var ck = curTree.kind(ch)
+                if ck == SyntaxKind.SpreadExpr {
+                    var sp = SpreadExpr.of(curTree, ch)
+                    if sp.expr() && baseVar == NO_IR_ID {
+                        var spExpr = *sp.expr()
+                        var spVal = lowerExpr(spExpr, false)
+                        if spVal != NO_IR_ID {
+                            var spUnw = spExpr
+                            while spUnw.kind() == SyntaxKind.ParenExpr && (*spUnw.to[ParenExpr]()).expr() {
+                                spUnw = *(*spUnw.to[ParenExpr]()).expr()
+                            }
+                            var spk = spUnw.kind()
+                            baseIsLval = spk == SyntaxKind.PathExpr || spk == SyntaxKind.MemberExpr || spk == SyntaxKind.IndexExpr ||
+                                (spk == SyntaxKind.PrefixExpr && (*spUnw.to[PrefixExpr]()).op() &&
+                                 (*(*spUnw.to[PrefixExpr]()).op()).kind() == SyntaxKind.Mult)
+                            var spIr = b.exprType(spVal)
+                            if spIr == NO_IR_TYPE || spIr == mod.types.tVoid { spIr = irTy }
+                            if baseIsLval && mod.types.get(spIr).tag != IrTypeTag.Pointer {
+                                baseVarIr = mod.types.pointer(spIr)
+                                baseVar = b.initTemp(baseVarIr, b.addrOf(spVal, baseVarIr))
+                                b.fn.vars.[<i32>baseVar].isRefParam = true
+                            } else {
+                                baseVarIr = spIr
+                                baseVar = b.initTemp(spIr, spVal)
+                                if baseIsLval {
+                                    b.fn.vars.[<i32>baseVar].isRefParam = true
+                                }
+                            }
+                        }
+                    }
+                } else if ck == SyntaxKind.FieldInit {
+                    var init = FieldInit.of(curTree, ch)
+                    if init.name() {
+                        var inNm = (*init.name()).text()
+                        var fi2 = 0.u64
+                        while fi2 < nFields {
+                            if db.names.lookup(fieldDefs.[<i32>fi2].name) == inNm {
+                                var fTy2 = fieldDefs.[<i32>fi2].typeId
+                                if td.kind == TypeKind.Nominal && !td.elems.empty() {
+                                    fTy2 = db.types.substitute(fTy2, td.defId, &td.elems)
+                                }
+                                var fVal2 = lowerFieldInitValue(init, fTy2)
+                                if fVal2 != NO_IR_ID {
+                                    var fIr2 = lowerType(fTy2)
+                                    var tmpF = b.initTemp(fIr2, fVal2)
+                                    var tmpRef = b.varRef(tmpF, fIr2)
+                                    if mod.types.isDestructible(fIr2) || mod.types.needsCopy(fIr2) {
+                                        tmpRef = b.move(tmpRef, fIr2)
+                                    }
+                                    explicitByIdx.[<i32>fi2] = tmpRef
+                                }
+                                break
+                            }
+                            fi2 += 1
+                        }
+                    }
+                }
+                ch = curTree.nextSibling(ch)
+            }
+            var uArgs = Vector[IrExprId]()
+            var movedFields = Vector[(Name, IrTypeId)]()
+            var fi3 = 0.u64
+            while fi3 < nFields {
+                if explicitByIdx.[<i32>fi3] != NO_IR_ID {
+                    uArgs.push(explicitByIdx.[<i32>fi3])
+                } else if baseVar != NO_IR_ID {
+                    var fTy3 = fieldDefs.[<i32>fi3].typeId
+                    if td.kind == TypeKind.Nominal && !td.elems.empty() {
+                        fTy3 = db.types.substitute(fTy3, td.defId, &td.elems)
+                    }
+                    var fIr3 = lowerType(fTy3)
+                    var mem = b.member(b.varRef(baseVar, baseVarIr), fieldDefs.[<i32>fi3].name, fIr3)
+                    if !baseIsLval && (mod.types.isDestructible(fIr3) || mod.types.needsCopy(fIr3)) {
+                        uArgs.push(b.move(mem, fIr3))
+                        movedFields.push((fieldDefs.[<i32>fi3].name, fIr3))
+                    } else {
+                        uArgs.push(mem)
+                    }
+                } else {
+                    var fTy3 = fieldDefs.[<i32>fi3].typeId
+                    if td.kind == TypeKind.Nominal && !td.elems.empty() {
+                        fTy3 = db.types.substitute(fTy3, td.defId, &td.elems)
+                    }
+                    uArgs.push(b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: lowerType(fTy3), intVal: 0}))
+                }
+                fi3 += 1
+            }
+            var uA = b.fn.allocArgs(&uArgs)
+            var structVal = b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: irTy, args: uA.0, argsLen: uA.1})
+            if !movedFields.empty() && baseVar != NO_IR_ID {
+                var outTmp = b.initTemp(irTy, structVal)
+                for (const mf, _: movedFields) {
+                    var zMem = b.member(b.varRef(baseVar, baseVarIr), mf.0, mf.1)
+                    var zVal = mod.types.get(mf.1).tag == IrTypeTag.Pointer
+                        ? b.nullConst(mf.1)
+                        : b.zeroStruct(mf.1)
+                    b.assign(zMem, zVal, true)
+                }
+                return b.move(b.varRef(outTmp, irTy), irTy)
+            }
+            return structVal
         }
         var args = Vector[IrExprId]()
         var fi = 0.u64

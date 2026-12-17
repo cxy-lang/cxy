@@ -762,14 +762,102 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
     var sid = ctx.b.scopeId
 
     if !vd.names() { return }
-    var idents = (*vd.names()).idents()
+    var vnl = *vd.names()
     var td = ctx.db.types.get(ctx.db.types.stripRef(ty))
-    if idents.size() > 1 && td.kind == TypeKind.Tuple && vd.init() {
-        var initVal = ctx.lowerExprHook(*vd.init(), false)
-        var tmpV = ctx.b.fn.freshTemp(irTy, sid)
-        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: tmpV, scopeId: sid})
-        var tmpRef = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tmpV})
-        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: tmpRef, rhs: initVal})
+    if vnl.isStructDestructure() && vd.init() {
+        var initExpr = *vd.init()
+        var initVal = ctx.lowerExprHook(initExpr, false)
+        if initVal == NO_IR_ID { return }
+        var initIr = ctx.b.exprType(initVal)
+        if initIr == NO_IR_TYPE || initIr == ctx.mod.types.tVoid { initIr = irTy }
+        // Determine whether the RHS expression is an lvalue (borrow) vs rvalue/move (owned temp)
+        var unwrappedInit = initExpr
+        while unwrappedInit.kind() == SyntaxKind.ParenExpr && (*unwrappedInit.to[ParenExpr]()).expr() {
+            unwrappedInit = *(*unwrappedInit.to[ParenExpr]()).expr()
+        }
+        var uk = unwrappedInit.kind()
+        var isLvalSrc = uk == SyntaxKind.PathExpr || uk == SyntaxKind.MemberExpr || uk == SyntaxKind.IndexExpr ||
+            (uk == SyntaxKind.PrefixExpr && (*unwrappedInit.to[PrefixExpr]()).op() &&
+             (*(*unwrappedInit.to[PrefixExpr]()).op()).kind() == SyntaxKind.Mult)
+        var srcIr = initIr
+        var srcVar = NO_IR_ID
+        if isLvalSrc && !ctx.mod.types.isClassHandle(initIr) && ctx.mod.types.get(initIr).tag != IrTypeTag.Pointer {
+            srcIr = ctx.mod.types.pointer(initIr)
+            srcVar = ctx.b.initTemp(srcIr, ctx.b.addrOf(initVal, srcIr))
+            ctx.b.fn.vars.[<i32>srcVar].isRefParam = true
+        } else {
+            srcVar = ctx.b.initTemp(initIr, initVal)
+            if isLvalSrc {
+                ctx.b.fn.vars.[<i32>srcVar].isRefParam = true
+            }
+        }
+        for (const fi, _: vnl.fields()) {
+            if !fi.name() { continue }
+            var fieldTok = *fi.name()
+            var bindTok = fi.bindingName() ?? fieldTok
+            if bindTok.text() == "_".s { continue }
+            var fieldNm = ctx.db.names.intern(fieldTok.text())
+            var bindNm = ctx.db.names.intern(bindTok.text())
+            var localTy = ctx.substType(ctx.exprType(fi.rawIndex()))
+            var localBaseTy = ctx.db.types.stripRef(localTy)
+            var localIr = ctx.lowerTypeHook(localTy)
+            var localBaseIr = ctx.lowerTypeHook(localBaseTy)
+            var isRefBind = ctx.db.types.get(localTy).kind == TypeKind.Reference
+            var vid = ctx.b.fn.addLocal(bindNm, localIr, sid, true)
+            if isRefBind {
+                ctx.b.fn.vars.[<i32>vid].isRefParam = true
+            }
+            ctx.bindLocal(bindNm, vid, localTy)
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: vid, scopeId: sid})
+            var mem = ctx.b.member(ctx.b.varRef(srcVar, srcIr), fieldNm, localBaseIr)
+            var rhs = mem
+            var movedOut = false
+            if isRefBind {
+                if !ctx.mod.types.isClassHandle(localBaseIr) {
+                    rhs = ctx.b.addrOf(mem, localIr)
+                }
+            } else if !isLvalSrc && (ctx.mod.types.isDestructible(localIr) || ctx.mod.types.needsCopy(localIr)) {
+                rhs = ctx.b.move(mem, localIr)
+                movedOut = true
+            }
+            ctx.b.assignVar(vid, rhs)
+            if movedOut {
+                var zeroMem = ctx.b.member(ctx.b.varRef(srcVar, srcIr), fieldNm, localBaseIr)
+                var zVal = ctx.mod.types.get(localBaseIr).tag == IrTypeTag.Pointer
+                    ? ctx.b.nullConst(localBaseIr)
+                    : ctx.b.zeroStruct(localBaseIr)
+                ctx.b.assign(zeroMem, zVal, true)
+            }
+        }
+        return
+    }
+    var idents = vnl.idents()
+    if (idents.size() > 1 || vnl.isTupleParens()) && td.kind == TypeKind.Tuple && vd.init() {
+        var initExpr = *vd.init()
+        var initVal = ctx.lowerExprHook(initExpr, false)
+        if initVal == NO_IR_ID { return }
+        var initIr = ctx.b.exprType(initVal)
+        if initIr == NO_IR_TYPE || initIr == ctx.mod.types.tVoid { initIr = irTy }
+        var unwrappedInit = initExpr
+        while unwrappedInit.kind() == SyntaxKind.ParenExpr && (*unwrappedInit.to[ParenExpr]()).expr() {
+            unwrappedInit = *(*unwrappedInit.to[ParenExpr]()).expr()
+        }
+        var uk = unwrappedInit.kind()
+        var isLvalTup = uk == SyntaxKind.PathExpr || uk == SyntaxKind.MemberExpr || uk == SyntaxKind.IndexExpr ||
+            (uk == SyntaxKind.PrefixExpr && (*unwrappedInit.to[PrefixExpr]()).op() &&
+             (*(*unwrappedInit.to[PrefixExpr]()).op()).kind() == SyntaxKind.Mult)
+        var srcIr = initIr
+        var srcVar = NO_IR_ID
+        if isLvalTup && ctx.mod.types.get(initIr).tag != IrTypeTag.Pointer {
+            srcIr = ctx.mod.types.pointer(initIr)
+            srcVar = ctx.b.initTemp(srcIr, ctx.b.addrOf(initVal, srcIr))
+            ctx.b.fn.vars.[<i32>srcVar].isRefParam = true
+        } else {
+            srcVar = ctx.b.initTemp(initIr, initVal)
+            if isLvalTup {
+                ctx.b.fn.vars.[<i32>srcVar].isRefParam = true
+            }
+        }
         var k = 0.u32
         for (const tok, _: idents) {
             if tok.text() == "_".s {
@@ -777,20 +865,50 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
                 continue
             }
             var elemTy = k < <u32>td.elems.size() ? td.elems.[<i32>k] : ctx.db.types.tI32
-            var elemIr = ctx.lowerTypeHook(elemTy)
+            var localTy = ctx.substType(ctx.exprType(tok.rawIndex()))
+            if !ctx.isValidCxyType(localTy) || localTy == ctx.db.types.tAuto { localTy = elemTy }
+            var localBaseTy = ctx.db.types.stripRef(localTy)
+            var localIr = ctx.lowerTypeHook(localTy)
+            var localBaseIr = ctx.lowerTypeHook(localBaseTy)
+            var isRefBind = ctx.db.types.get(localTy).kind == TypeKind.Reference
             var nm = ctx.db.names.intern(tok.text())
-            var vid = ctx.b.fn.addLocal(nm, elemIr, sid, true)
-            ctx.bindLocal(nm, vid, elemTy)
+            var vid = ctx.b.fn.addLocal(nm, localIr, sid, true)
+            if isRefBind {
+                ctx.b.fn.vars.[<i32>vid].isRefParam = true
+            }
+            ctx.bindLocal(nm, vid, localTy)
             ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: vid, scopeId: sid})
-            var lhs = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: elemIr, varId: vid})
-            var rhs = ctx.b.fn.emitExpr(IrExpr{
+            var mem = ctx.b.fn.emitExpr(IrExpr{
                 tag: IrExprTag.Member,
-                typeId: elemIr,
-                lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: irTy, varId: tmpV}),
+                typeId: localBaseIr,
+                lhs: ctx.b.varRef(srcVar, srcIr),
                 memberIdx: k,
                 memberName: tupleFieldName(&ctx.db.names, k)
             })
-            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: rhs})
+            var rhs = mem
+            var movedOut = false
+            if isRefBind {
+                if !ctx.mod.types.isClassHandle(localBaseIr) {
+                    rhs = ctx.b.addrOf(mem, localIr)
+                }
+            } else if !isLvalTup && (ctx.mod.types.isDestructible(localIr) || ctx.mod.types.needsCopy(localIr)) {
+                rhs = ctx.b.move(mem, localIr)
+                movedOut = true
+            }
+            ctx.b.assignVar(vid, rhs)
+            if movedOut {
+                var zeroMem = ctx.b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: localBaseIr,
+                    lhs: ctx.b.varRef(srcVar, srcIr),
+                    memberIdx: k,
+                    memberName: tupleFieldName(&ctx.db.names, k)
+                })
+                var zVal = ctx.mod.types.get(localBaseIr).tag == IrTypeTag.Pointer
+                    ? ctx.b.nullConst(localBaseIr)
+                    : ctx.b.zeroStruct(localBaseIr)
+                ctx.b.assign(zeroMem, zVal, true)
+            }
             k += 1
         }
         return
@@ -1475,7 +1593,48 @@ func lowerCollectionFor(ctx: &LowerCtx, fs: ForStmt, iterExpr: Expr): void {
         }
         var idxBind = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ctx.mod.types.tI64, varId: iv})
         var hasSingleBinding = fs.binding() && (*fs.binding()).names().size() == 1
-        if (isVector || isStrView) && hasSingleBinding {
+        var isTupleUnpack = fs.binding() && (*fs.binding()).isTupleParens() &&
+            ctx.db.types.get(ctx.db.types.stripRef(elemCxyTy)).kind == TypeKind.Tuple
+        if isTupleUnpack {
+            var tupD = ctx.db.types.get(ctx.db.types.stripRef(elemCxyTy))
+            // Borrow element by pointer so `@nocopy` / RAII tuple elements aren't copied as a whole tuple
+            var tupPtrIr = ctx.mod.types.pointer(elemIr)
+            var tupPtrVar = ctx.b.initTemp(tupPtrIr, ctx.b.addrOf(rawElem, tupPtrIr))
+            ctx.b.fn.vars.[<i32>tupPtrVar].isRefParam = true
+            var ti = 0.u32
+            for (const tok, _: (*fs.binding()).names()) {
+                if tok.text() == "_".s {
+                    ti += 1
+                    continue
+                }
+                var eTy = <u64>ti < tupD.elems.size() ? tupD.elems.[<i32>ti] : ctx.db.types.tI32
+                var localTy = ctx.substType(ctx.exprType(tok.rawIndex()))
+                if !ctx.isValidCxyType(localTy) || localTy == ctx.db.types.tAuto { localTy = eTy }
+                var localBaseTy = ctx.db.types.stripRef(localTy)
+                var localIr = ctx.lowerTypeHook(localTy)
+                var localBaseIr = ctx.lowerTypeHook(localBaseTy)
+                var isRefBind = ctx.db.types.get(localTy).kind == TypeKind.Reference
+                var eMem = ctx.b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: localBaseIr,
+                    lhs: ctx.b.varRef(tupPtrVar, tupPtrIr),
+                    memberIdx: ti,
+                    memberName: tupleFieldName(&ctx.db.names, ti)
+                })
+                if isRefBind {
+                    var nm = ctx.db.names.intern(tok.text())
+                    var lv = ctx.b.fn.addLocal(nm, localIr, iterSid, true)
+                    ctx.b.fn.vars.[<i32>lv].isRefParam = true
+                    ctx.bindLocal(nm, lv, localTy)
+                    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: lv, scopeId: iterSid})
+                    var refRhs = ctx.mod.types.isClassHandle(localBaseIr) ? eMem : ctx.b.addrOf(eMem, localIr)
+                    ctx.b.assignVar(lv, refRhs)
+                } else {
+                    bindSingleForVar(ctx, tok.text(), eMem, localTy, iterSid)
+                }
+                ti += 1
+            }
+        } else if (isVector || isStrView) && hasSingleBinding {
             var idxTy = isStrView ? ctx.db.types.tI32 : ctx.db.types.tI64
             var idxVal = isStrView ? ctx.b.cast(idxBind, ctx.mod.types.tI32) : idxBind
             var elems = Vector[TypeId]()
