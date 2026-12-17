@@ -10,7 +10,7 @@ import { SyntaxKind } from "@cxy-core/src/syntax/kinds.cxy"
 import { NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     SyntaxNode, Stmt, Expr, VarDecl, BlockStmt, ExprStmt, IfStmt, WhileStmt,
-    ForStmt, BreakStmt, ContinueStmt, SwitchStmt, MatchStmt, CaseClause, DeferStmt, ReturnStmt, RaiseStmt, YieldStmt,
+    ForStmt, BreakStmt, ContinueStmt, SwitchStmt, MatchStmt, CaseClause, EnumPattern, EnumPatternArg, PathType, DeferStmt, ReturnStmt, RaiseStmt, YieldStmt,
     AsmStmt, AsmOperand, AttributeList,
     Literal, TypedExpr, ParenExpr, PrefixExpr, BinaryExpr, CastExpr, MemberExpr,
     ImplicitMemberExpr, RangeExpr, ComptimeIf, ComptimeFor, ComptimeWhile, ComptimeBlock, MacroSdlStmt
@@ -2584,12 +2584,396 @@ func lowerMatchItems(
     }
 }
 
+func isCxyTypeNoCopy(ctx: &LowerCtx, ty: TypeId, depth: u32): bool {
+    if ty == NO_TYPE || depth > 12 { return false }
+    var base = ctx.db.types.stripRef(ty)
+    var d = ctx.db.types.get(base)
+    switch (d.kind) {
+        case TypeKind.Array, TypeKind.Optional, TypeKind.Result => return isCxyTypeNoCopy(ctx, d.inner, depth + 1)
+        case TypeKind.Tuple, TypeKind.Union => {
+            for (const el, _: d.elems) {
+                if isCxyTypeNoCopy(ctx, el, depth + 1) { return true }
+            }
+            return false
+        }
+        case TypeKind.Nominal => {
+            var du = ctx.distinctUnderlying(base)
+            if du != NO_TYPE { return isCxyTypeNoCopy(ctx, du, depth + 1) }
+            var info = ctx.db.defs.info(d.defId)
+            if !info { return false }
+            var sg = ctx.db.signatures((*info).file) catch ModuleSignatures((*info).file)
+            if (*info).kind == DefKind.Enum {
+                var esOpt = sg.getEnum(d.defId)
+                if esOpt && (*esOpt).isPayload {
+                    for (const opt, _: (*esOpt).options) {
+                        for (const pf, _: opt.fields) {
+                            var ft = d.elems.empty() ? pf.typeId : ctx.db.types.substitute(pf.typeId, d.defId, &d.elems)
+                            if isCxyTypeNoCopy(ctx, ft, depth + 1) { return true }
+                        }
+                    }
+                }
+                return false
+            }
+            var tdOpt = sg.getTypeDef(d.defId)
+            if !tdOpt { return false }
+            if (*tdOpt).isNoCopy { return true }
+            if (*tdOpt).kind == DefKind.Struct {
+                for (const f, _: (*tdOpt).fields) {
+                    var ft = d.elems.empty() ? f.typeId : ctx.db.types.substitute(f.typeId, d.defId, &d.elems)
+                    if isCxyTypeNoCopy(ctx, ft, depth + 1) { return true }
+                }
+            }
+            return false
+        }
+        ... => return false
+    }
+    return false
+}
+
+func lowerPayloadEnumMatchImpl(
+    ctx: &LowerCtx,
+    ms: MatchStmt,
+    scrutBaseTy: TypeId,
+    enumDefId: DefId,
+    enumArgs: &const Vector[TypeId],
+    outVar: IrVarId,
+    outTy: TypeId
+): void {
+    var mc = *ms.cond()
+    var eInfo = ctx.db.defs.info(enumDefId)
+    if !eInfo { return }
+    var eSg = ctx.db.signatures((*eInfo).file) catch ModuleSignatures((*eInfo).file)
+    var esOpt = eSg.getEnum(enumDefId)
+    if !esOpt { return }
+    var es = *esOpt
+
+    var isMoveScrut = false
+    var scrutExprNode = mc
+    if mc.kind() == SyntaxKind.PrefixExpr {
+        var px = *mc.to[PrefixExpr]()
+        if px.op() && (*px.op()).kind() == SyntaxKind.LAnd && px.operand() {
+            isMoveScrut = true
+            scrutExprNode = *px.operand()
+        }
+    }
+
+    var scrutTy = ctx.substType(ctx.exprType(scrutExprNode.rawIndex()))
+    var scrutBaseIr = ctx.lowerTypeHook(scrutBaseTy)
+
+    // Determine whether the AST scrutinee is a true lvalue (not a rvalue call/expr temp!)
+    var effScrut = scrutExprNode
+    while effScrut.kind() == SyntaxKind.ParenExpr && (*effScrut.to[ParenExpr]()).expr() {
+        effScrut = *(*effScrut.to[ParenExpr]()).expr()
+    }
+    var astIsLval = effScrut.kind() == SyntaxKind.PathExpr ||
+                    effScrut.kind() == SyntaxKind.MemberExpr ||
+                    effScrut.kind() == SyntaxKind.IndexExpr ||
+                    (effScrut.kind() == SyntaxKind.PrefixExpr &&
+                     (*effScrut.to[PrefixExpr]()).op() &&
+                     (*(*effScrut.to[PrefixExpr]()).op()).kind() == SyntaxKind.Mult)
+
+    var pushedScrutScope = false
+    var matchSid = 0.u32
+    if !astIsLval {
+        ctx.b.fn.nextScopeId += 1
+        matchSid = ctx.b.fn.nextScopeId
+        ctx.pushScope(matchSid)
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: matchSid})
+        pushedScrutScope = true
+    }
+
+    var scrutVal = ctx.lowerExprHook(scrutExprNode, false)
+    var scrutValIr = ctx.b.exprType(scrutVal)
+    if scrutValIr == NO_IR_TYPE { scrutValIr = ctx.lowerTypeHook(scrutTy) }
+
+    var scrutIsLval = false
+    if astIsLval && scrutVal != NO_IR_ID && <u64>scrutVal < ctx.b.fn.exprs.size() {
+        var st = ctx.b.fn.exprs.[<i32>scrutVal].tag
+        if st == IrExprTag.VarRef || st == IrExprTag.GlobalRef || st == IrExprTag.Member || st == IrExprTag.Index || st == IrExprTag.Deref {
+            scrutIsLval = true
+        }
+    }
+    var tmpIr = scrutValIr
+    var tmpRhs = scrutVal
+    if scrutIsLval && ctx.mod.types.get(scrutValIr).tag != IrTypeTag.Pointer {
+        tmpIr = ctx.mod.types.pointer(scrutValIr)
+        tmpRhs = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: tmpIr, lhs: scrutVal})
+    } else if !scrutIsLval && ctx.mod.types.get(scrutValIr).tag != IrTypeTag.Pointer {
+        if scrutVal != NO_IR_ID && <u64>scrutVal < ctx.b.fn.exprs.size() &&
+           ctx.b.fn.exprs.[<i32>scrutVal].tag == IrExprTag.VarRef &&
+           (ctx.mod.types.isDestructible(scrutValIr) || ctx.mod.types.needsCopy(scrutValIr)) {
+            tmpRhs = ctx.b.move(scrutVal, scrutValIr)
+        }
+    }
+
+    var tmpSid = pushedScrutScope ? matchSid : ctx.b.scopeId
+    var tmpV = ctx.b.fn.freshTemp(tmpIr, tmpSid)
+    if tmpIr != scrutValIr || scrutIsLval || ctx.mod.types.get(tmpIr).tag == IrTypeTag.Pointer {
+        ctx.b.fn.vars.[<i32>tmpV].isRefParam = true
+    }
+    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: tmpV, scopeId: tmpSid})
+    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+        tag: IrStmtTag.Assign,
+        lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: tmpIr, varId: tmpV}),
+        rhs: tmpRhs
+    })
+
+    var scrutBaseData = ctx.mod.types.get(scrutBaseIr)
+    var tagIr = scrutBaseData.fields.[0].typeId
+    var unionFieldIr = scrutBaseData.fields.[1].typeId
+    var tagVal = ctx.b.fn.emitExpr(IrExpr{
+        tag: IrExprTag.Member,
+        typeId: tagIr,
+        lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: tmpIr, varId: tmpV}),
+        memberIdx: 0,
+        memberName: symName(Sym.Tag)
+    })
+
+    var headerBB = ctx.b.bb
+    var mergeBB = ctx.b.fn.addBlock(BlockLabel.MatchEnd)
+    var defaultBB = mergeBB
+    var cases = Vector[IrSwitchCase]()
+
+    var allCases = Vector[CaseClause]()
+    for (const c, _: ms.cases()) { allCases.push(c) }
+
+    var ci = 0.u64
+    while ci < allCases.size() {
+        var bodyIdx = ci
+        while bodyIdx < allCases.size() && !allCases.[<i32>bodyIdx].body() {
+            bodyIdx += 1
+        }
+        if bodyIdx >= allCases.size() { break }
+
+        var armBB = ctx.b.fn.addBlock(BlockLabel.MatchCase)
+        var armIsDefault = false
+        var primaryOptIdx = -1.i32
+        var primaryCase = allCases.[<i32>ci]
+
+        var j = ci
+        while j <= bodyIdx {
+            var cj = allCases.[<i32>j]
+            if cj.isDefault() {
+                armIsDefault = true
+                defaultBB = armBB
+            } else {
+                var optIdx = -1.i32
+                var resOpt = ctx.curBody.resolutionOf(cj.rawIndex())
+                if resOpt {
+                    var oi = 0.u64
+                    while oi < es.options.size() {
+                        if es.options.[<i32>oi].defId == *resOpt { optIdx = <i32>oi; break }
+                        oi += 1
+                    }
+                }
+                if optIdx < 0 {
+                    var vNm = 0.u32
+                    if cj.enumPattern() {
+                        var ep = *cj.enumPattern()
+                        if ep.isImplicit() && ep.variantName() {
+                            vNm = (*ep.variantName()).interned(ctx.db.names)
+                        } else if ep.typePath() {
+                            var segs = (*ep.typePath()).segments()
+                            if !segs.empty() && segs.[<i32>(segs.size() - 1)].name() {
+                                vNm = (*segs.[<i32>(segs.size() - 1)].name()).interned(ctx.db.names)
+                            }
+                        }
+                    } else if cj.typeNode() && (*cj.typeNode()).kind() == SyntaxKind.PathType {
+                        var segs = (*(*cj.typeNode()).to[PathType]()).segments()
+                        if !segs.empty() && segs.[<i32>(segs.size() - 1)].name() {
+                            vNm = (*segs.[<i32>(segs.size() - 1)].name()).interned(ctx.db.names)
+                        }
+                    }
+                    if vNm != 0 {
+                        var oi = 0.u64
+                        while oi < es.options.size() {
+                            if es.options.[<i32>oi].name == vNm { optIdx = <i32>oi; break }
+                            oi += 1
+                        }
+                    }
+                }
+                if optIdx >= 0 {
+                    cases.push(IrSwitchCase{value: <i64>(optIdx + 1), target: armBB})
+                    if primaryOptIdx < 0 {
+                        primaryOptIdx = optIdx
+                        primaryCase = cj
+                    }
+                }
+            }
+            j += 1
+        }
+
+        ctx.b.bb = armBB
+        ctx.b.fn.nextScopeId += 1
+        var armSid = ctx.b.fn.nextScopeId
+        ctx.pushScope(armSid)
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: armSid})
+
+        if !armIsDefault && primaryOptIdx >= 0 {
+            var opt = &es.options.[primaryOptIdx]
+            var slotIdx = <u32>(primaryOptIdx + 1)
+            var slotIr = ctx.mod.types.get(unionFieldIr).fields.[<i32>slotIdx].typeId
+
+            // Map each field index -> binding Name (0 = ignored / `_`)
+            var fieldBinds = Vector[Name]()
+            var fi0 = 0.u64
+            while fi0 < opt.fields.size() { fieldBinds.push(0.u32); fi0 += 1 }
+            if primaryCase.enumPattern() {
+                var ep = *primaryCase.enumPattern()
+                var posIdx = 0.u64
+                for (const pa, _: ep.args()) {
+                    if pa.hasFieldName() && pa.fieldName() && pa.binding() {
+                        var fNm = (*pa.fieldName()).interned(ctx.db.names)
+                        var bNm = (*pa.binding()).interned(ctx.db.names)
+                        var k = 0.u64
+                        while k < opt.fields.size() {
+                            if opt.fields.[<i32>k].name == fNm {
+                                fieldBinds.[<i32>k] = bNm
+                                break
+                            }
+                            k += 1
+                        }
+                    } else if pa.binding() {
+                        if posIdx < fieldBinds.size() {
+                            fieldBinds.[<i32>posIdx] = (*pa.binding()).interned(ctx.db.names)
+                        }
+                        posIdx += 1
+                    }
+                }
+            }
+
+            if opt.hasPayload && !opt.fields.empty() {
+                var valUnion = ctx.b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: unionFieldIr,
+                    lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: tmpIr, varId: tmpV}),
+                    memberIdx: 1,
+                    memberName: symName(Sym.Val)
+                })
+                var slotExpr = ctx.b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: slotIr,
+                    lhs: valUnion,
+                    memberIdx: slotIdx,
+                    memberName: tupleFieldName(&ctx.db.names, slotIdx)
+                })
+
+                var fi = 0.u64
+                while fi < opt.fields.size() {
+                    var rawFTy = opt.fields.[<i32>fi].typeId
+                    var fTy = enumArgs.empty() ? rawFTy : ctx.db.types.substitute(rawFTy, enumDefId, enumArgs)
+                    var fIr = ctx.lowerTypeHook(fTy)
+                    var fieldExpr = opt.fields.size() == 1
+                        ? slotExpr
+                        : ctx.b.fn.emitExpr(IrExpr{
+                              tag: IrExprTag.Member,
+                              typeId: fIr,
+                              lhs: slotExpr,
+                              memberIdx: <u32>fi,
+                              memberName: tupleFieldName(&ctx.db.names, <u32>fi)
+                          })
+                    var bNm = fieldBinds.[<i32>fi]
+                    if bNm != 0 && bNm != symName(Sym.Underscore) {
+                        if isMoveScrut {
+                            var bv = ctx.b.fn.addLocal(bNm, fIr, armSid, true)
+                            ctx.bindLocal(bNm, bv, fTy)
+                            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: bv, scopeId: armSid})
+                            var mvRhs = (ctx.mod.types.isDestructible(fIr) || ctx.mod.types.needsCopy(fIr))
+                                ? ctx.b.move(fieldExpr, fIr)
+                                : fieldExpr
+                            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                                tag: IrStmtTag.Assign,
+                                lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: fIr, varId: bv}),
+                                rhs: mvRhs
+                            })
+                        } else if isCxyTypeNoCopy(ctx, fTy, 0) {
+                            var refIr = ctx.mod.types.pointer(fIr)
+                            var bv = ctx.b.fn.addLocal(bNm, refIr, armSid, true)
+                            ctx.b.fn.vars.[<i32>bv].isRefParam = true
+                            ctx.bindLocal(bNm, bv, ctx.db.types.reference(fTy, true))
+                            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: bv, scopeId: armSid})
+                            var addrE = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: refIr, lhs: fieldExpr})
+                            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                                tag: IrStmtTag.Assign,
+                                lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: refIr, varId: bv}),
+                                rhs: addrE
+                            })
+                        } else {
+                            var bv = ctx.b.fn.addLocal(bNm, fIr, armSid, true)
+                            ctx.bindLocal(bNm, bv, fTy)
+                            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: bv, scopeId: armSid})
+                            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                                tag: IrStmtTag.Assign,
+                                lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: fIr, varId: bv}),
+                                rhs: fieldExpr
+                            })
+                        }
+                    } else if isMoveScrut && ctx.mod.types.isDestructible(fIr) {
+                        // Move ignored destructible payload into arm-scoped temp so mm.cxy drops it cleanly
+                        var dropV = ctx.b.fn.freshTemp(fIr, armSid)
+                        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: dropV, scopeId: armSid})
+                        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                            tag: IrStmtTag.Assign,
+                            lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: fIr, varId: dropV}),
+                            rhs: ctx.b.move(fieldExpr, fIr)
+                        })
+                    }
+                    fi += 1
+                }
+            }
+
+            if isMoveScrut {
+                // Zero tag of moved-from scrutinee so outer scope destructor is a guaranteed no-op
+                var tagLhs = ctx.b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: tagIr,
+                    lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: tmpIr, varId: tmpV}),
+                    memberIdx: 0,
+                    memberName: symName(Sym.Tag)
+                })
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                    tag: IrStmtTag.Assign,
+                    lhs: tagLhs,
+                    rhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: tagIr, intVal: 0})
+                })
+            }
+        }
+
+        var bodyCase = allCases.[<i32>bodyIdx]
+        var armExitDepth = ctx.scopes.size() - 1
+        if bodyCase.body() {
+            lowerExprArmBody(ctx, *bodyCase.body(), outVar, outTy, mergeBB, armExitDepth)
+        }
+        if !ctx.b.fn.blockHasTerminator(ctx.b.bb) {
+            emitScopeDefers(ctx, ctx.scopes.size() - 1)
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: armSid})
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
+        }
+        ctx.popScope()
+        ci = bodyIdx + 1
+    }
+
+    var mC = ctx.b.fn.allocCases(&cases)
+    ctx.b.fn.emitStmt(headerBB, IrStmt{tag: IrStmtTag.Switch, cond: tagVal, cases: mC.0, casesLen: mC.1, target: defaultBB})
+    ctx.b.bb = mergeBB
+    if pushedScrutScope {
+        emitScopeDefers(ctx, ctx.scopes.size() - 1)
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: matchSid})
+        ctx.popScope()
+    }
+}
+
 func lowerMatchStmtImpl(ctx: &LowerCtx, ms: MatchStmt, outVar: IrVarId, outTy: TypeId): void {
     if !ms.cond() { return }
     var scrutTy = ctx.substType(ctx.exprType((*ms.cond()).rawIndex()))
     var scrutBaseTy = ctx.db.types.stripRef(scrutTy)
     if ctx.db.types.get(scrutBaseTy).kind == TypeKind.Pointer {
         scrutBaseTy = ctx.db.types.get(scrutBaseTy).inner
+    }
+    var sbD = ctx.db.types.get(scrutBaseTy)
+    if sbD.kind == TypeKind.Nominal && ctx.isPayloadEnumDef(sbD.defId) {
+        lowerPayloadEnumMatchImpl(ctx, ms, scrutBaseTy, sbD.defId, &sbD.elems, outVar, outTy)
+        return
     }
     var scrutIr = ctx.lowerTypeHook(scrutTy)
     var scrutBaseIr = ctx.lowerTypeHook(scrutBaseTy)
@@ -2679,10 +3063,14 @@ pub func enumOptionIndex(ctx: &LowerCtx, rDef: DefId, parentDef: DefId): i64 {
 }
 
 pub func resolveImplicitEnumIndex(ctx: &LowerCtx, ime: ImplicitMemberExpr, hintTy: TypeId): (i64, TypeId) {
-    var ty = ctx.exprType(ime.rawIndex())
-    if ty == NO_TYPE || ty == ctx.db.types.tAuto || ty == ctx.db.types.tError { ty = hintTy }
+    var ty = ctx.substType(ctx.exprType(ime.rawIndex()))
+    if ty == NO_TYPE || ty == ctx.db.types.tAuto || ty == ctx.db.types.tError { ty = ctx.substType(hintTy) }
     var baseTy = ctx.db.types.stripRef(ty)
     var d = ctx.db.types.get(baseTy)
+    if d.kind == TypeKind.Optional || d.kind == TypeKind.Result {
+        baseTy = d.inner
+        d = ctx.db.types.get(baseTy)
+    }
     if d.kind == TypeKind.Nominal && ime.name() {
         var nm = (*ime.name()).interned(ctx.db.names)
         var pInfo = ctx.db.defs.info(d.defId)

@@ -10,7 +10,7 @@ import { Name, Sym, symName } from "@cxy-core/src/base/interner.cxy"
 import { SyntaxKind, demangleOpName } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
-    SyntaxNode, Expr, TypeNode, BlockStmt, FuncDecl, ExceptionDecl, ParamList, PathExpr, MemberExpr, ImplicitMemberExpr, CallExpr, CatchExpr,
+    SyntaxNode, Expr, TypeNode, BlockStmt, FuncDecl, EnumDecl, EnumOption, ExceptionDecl, ParamList, PathExpr, MemberExpr, ImplicitMemberExpr, CallExpr, CatchExpr,
     CaseClause, PrefixExpr, SpreadExpr, NamedArg, MacroCallExpr, ModulePathExpr, Literal, GenericArgList, PathType
 } from "@cxy-core/src/syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
@@ -781,10 +781,9 @@ func lowerCallArgList(
             var aVal = NO_IR_ID
             var aTy = NO_TYPE
             if aExpr.kind() == SyntaxKind.ImplicitMemberExpr && hintTy != NO_TYPE {
-                var res = ctx.resolveImplicitEnumIndexHook(*aExpr.to[ImplicitMemberExpr](), hintTy)
+                var res = ctx.emitImplicitEnumExprHook(*aExpr.to[ImplicitMemberExpr](), hintTy)
+                aVal = res.0
                 aTy = res.1 != NO_TYPE ? res.1 : hintTy
-                var resIr = ctx.lowerTypeHook(aTy)
-                aVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: resIr, intVal: res.0})
             } else {
                 aVal = ctx.lowerExprHook(aExpr, false)
                 aTy = ctx.resolveExprCxyType(aExpr.rawIndex(), ctx.lastExprCxyType)
@@ -862,11 +861,9 @@ func lowerCallArgList(
             if aExpr.kind() == SyntaxKind.ImplicitMemberExpr {
                 var hintTy = ai < pSigs.size() ? pSigs.[<i32>ai] : varElemTy
                 if hintTy != NO_TYPE {
-                    var res = ctx.resolveImplicitEnumIndexHook(*aExpr.to[ImplicitMemberExpr](), hintTy)
+                    var res = ctx.emitImplicitEnumExprHook(*aExpr.to[ImplicitMemberExpr](), hintTy)
                     var resTy = res.1 != NO_TYPE ? res.1 : hintTy
-                    var resIr = ctx.lowerTypeHook(resTy)
-                    var aVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: resIr, intVal: res.0})
-                    ai = appendLoweredCallArg(ctx, aVal, resTy, ai, isExternFn, varElemTy, &pSigs, &pRefs, outArgs, outVarTypes)
+                    ai = appendLoweredCallArg(ctx, res.0, resTy, ai, isExternFn, varElemTy, &pSigs, &pRefs, outArgs, outVarTypes)
                     continue
                 }
             }
@@ -1630,9 +1627,9 @@ func lowerConstructorCall(
                     var aVal = NO_IR_ID
                     var aTy = NO_TYPE
                     if aExpr.kind() == SyntaxKind.ImplicitMemberExpr && fTy != NO_TYPE {
-                        var res = ctx.resolveImplicitEnumIndexHook(*aExpr.to[ImplicitMemberExpr](), fTy)
+                        var res = ctx.emitImplicitEnumExprHook(*aExpr.to[ImplicitMemberExpr](), fTy)
+                        aVal = res.0
                         aTy = res.1 != NO_TYPE ? res.1 : fTy
-                        aVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.lowerTypeHook(aTy), intVal: res.0})
                     } else {
                         aVal = ctx.lowerExprHook(aExpr, false)
                         aTy = ctx.resolveExprCxyType(aExpr.rawIndex(), ctx.lastExprCxyType)
@@ -2742,6 +2739,10 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
         if synthRes { return *synthRes }
     }
 
+    // 2e. Payload enum variant constructor call (`Token.Int(42)`, `Token.Error(line: 12, msg: "bad".S)`, `.Ok(1)`)
+    var optCallRes = tryLowerPayloadEnumVariantCall(ctx, ce, ty)
+    if optCallRes { return *optCallRes }
+
     // 3. Constructor call `Class(args)` / `Struct(args)` / `Exception(args)` / `DistinctType(arg)`
     var td = ctx.db.types.get(ty)
     var distUnder = ctx.distinctUnderlying(ty)
@@ -2847,4 +2848,188 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
 
     // 7. Indirect / closure call
     return lowerIndirectOrClosureCall(ctx, ce, callee, calleeTy, ty, irTy)
+}
+
+func lowerEnumFieldDefault(ctx: &LowerCtx, optDef: DefId, fieldIdx: u64, fieldTy: TypeId): IrExprId {
+    var info = ctx.db.defs.info(optDef)
+    if !info { return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.lowerTypeHook(fieldTy), intVal: 0}) }
+    var dFile = (*info).file
+    var dTree = ctx.db.parse(dFile) catch {
+        return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.lowerTypeHook(fieldTy), intVal: 0})
+    }
+    var dSpans = ctx.db.itemSpans(dFile) catch {
+        return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.lowerTypeHook(fieldTy), intVal: 0})
+    }
+    var sp = dSpans.getDef(optDef)
+    if !sp { return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.lowerTypeHook(fieldTy), intVal: 0}) }
+    var optOpt = EnumOption.cast(dTree, (*sp).astIndex)
+    if !optOpt || !(*optOpt).params() {
+        return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.lowerTypeHook(fieldTy), intVal: 0})
+    }
+    var ps = (*(*optOpt).params()).params()
+    if fieldIdx >= ps.size() || !ps.[<i32>fieldIdx].defaultExpr() {
+        return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.lowerTypeHook(fieldTy), intVal: 0})
+    }
+    var saved = ctx.pushFileCtx(dFile, dTree, dSpans)
+    var v = ctx.lowerExprHook(*ps.[<i32>fieldIdx].defaultExpr(), false)
+    var vTy = ctx.resolveExprCxyType((*ps.[<i32>fieldIdx].defaultExpr()).rawIndex(), ctx.lastExprCxyType)
+    ctx.popFileCtx(&&saved)
+    return ctx.wrapForExpectedHook(v, vTy, fieldTy, false)
+}
+
+func tryLowerPayloadEnumVariantCall(ctx: &LowerCtx, ce: CallExpr, ty: TypeId): IrExprId? {
+    var optDefOpt = ctx.curBody.resolutionOf(ce.rawIndex())
+    if !optDefOpt && ce.callee() {
+        optDefOpt = ctx.curBody.resolutionOf((*ce.callee()).rawIndex())
+    }
+    if !optDefOpt { return null }
+    var optDef = *optDefOpt
+    var optInfo = ctx.db.defs.info(optDef)
+    if !optInfo || (*optInfo).kind != DefKind.EnumOption || (*optInfo).parent == NO_DEF {
+        return null
+    }
+    var enumDef = (*optInfo).parent
+    var eInfo = ctx.db.defs.info(enumDef)
+    if !eInfo { return null }
+    var eSg = ctx.db.signatures((*eInfo).file) catch ModuleSignatures((*eInfo).file)
+    var esOpt = eSg.getEnum(enumDef)
+    if !esOpt || !(*esOpt).isPayload { return null }
+    var es = *esOpt
+
+    var optIdx = -1.i32
+    var oi = 0.u64
+    while oi < es.options.size() {
+        if es.options.[<i32>oi].defId == optDef { optIdx = <i32>oi; break }
+        oi += 1
+    }
+    if optIdx < 0 { return null }
+    var opt = &es.options.[optIdx]
+
+    var enumTy = ctx.substType(ty)
+    var ed = ctx.db.types.get(ctx.db.types.stripRef(enumTy))
+    var enumArgs = ed.kind == TypeKind.Nominal ? cloneTypeIds(&ed.elems) : Vector[TypeId]()
+    var unIr = ctx.lowerTypeHook(enumTy)
+    var ud = ctx.mod.types.get(unIr)
+    var tagIr = ud.fields.[0].typeId
+    var unionFieldIr = ud.fields.[1].typeId
+    var slotIdx = <u32>(optIdx + 1)
+    var slotIr = ctx.mod.types.get(unionFieldIr).fields.[<i32>slotIdx].typeId
+
+    var fieldTys = Vector[TypeId]()
+    for (const pf, _: opt.fields) {
+        var ft = enumArgs.empty() ? pf.typeId : ctx.db.types.substitute(pf.typeId, enumDef, &enumArgs)
+        fieldTys.push(ft)
+    }
+
+    var rawArgs = Vector[Expr]()
+    if ce.args() {
+        for (const a, _: (*ce.args()).args()) {
+            var ae = Expr.of(a.rawTree(), a.rawIndex())
+            if ae.kind() == SyntaxKind.NamedArg && (*ae.to[NamedArg]()).value() {
+                rawArgs.push(*(*ae.to[NamedArg]()).value())
+            } else {
+                rawArgs.push(ae)
+            }
+        }
+    }
+
+    var ordOpt = ctx.curBody.callArgOrderOf(ce.rawIndex())
+    var order = Vector[i32]()
+    if ordOpt {
+        order = @copy *ordOpt
+    } else {
+        var fi0 = 0.u64
+        while fi0 < opt.fields.size() {
+            order.push(fi0 < rawArgs.size() ? <i32>fi0 : -1.i32)
+            fi0 += 1
+        }
+    }
+    var argToField = Vector[i32]()
+    var ci0 = 0.u64
+    while ci0 < rawArgs.size() { argToField.push(-1.i32); ci0 += 1 }
+    var fi1 = 0.u64
+    while fi1 < order.size() {
+        var aIdx = order.[<i32>fi1]
+        if aIdx >= 0 && <u64>aIdx < argToField.size() { argToField.[aIdx] = <i32>fi1 }
+        fi1 += 1
+    }
+
+    // Pass 1: evaluate explicit call arguments strictly left-to-right into temporaries
+    var spills = Vector[(IrVarId, IrTypeId)]()
+    var ci = 0.u64
+    while ci < rawArgs.size() {
+        var aExpr = @copy rawArgs.[<i32>ci]
+        var dstF = argToField.[<i32>ci]
+        var fTy = (dstF >= 0 && <u64>dstF < fieldTys.size()) ? fieldTys.[dstF] : NO_TYPE
+        var aVal = NO_IR_ID
+        var aTy = NO_TYPE
+        if aExpr.kind() == SyntaxKind.ImplicitMemberExpr && fTy != NO_TYPE {
+            var res = ctx.emitImplicitEnumExprHook(*aExpr.to[ImplicitMemberExpr](), fTy)
+            aVal = res.0
+            aTy = res.1 != NO_TYPE ? res.1 : fTy
+        } else {
+            aVal = ctx.lowerExprHook(aExpr, false)
+            aTy = ctx.resolveExprCxyType(aExpr.rawIndex(), ctx.lastExprCxyType)
+        }
+        if aVal != NO_IR_ID && fTy != NO_TYPE {
+            aVal = ctx.wrapForExpectedHook(aVal, aTy, fTy, false)
+        }
+        if aVal != NO_IR_ID {
+            var vIr = fTy != NO_TYPE ? ctx.lowerTypeHook(fTy) : ctx.b.exprType(aVal)
+            var tv = ctx.b.initTemp(vIr, aVal)
+            spills.push((tv, vIr))
+        } else {
+            spills.push((NO_IR_ID, NO_IR_TYPE))
+        }
+        ci += 1
+    }
+
+    // Pass 2: assemble field values in declaration order (moving owned temps, filling defaults)
+    var orderedVals = Vector[IrExprId]()
+    var fi = 0.u64
+    while fi < opt.fields.size() {
+        var aIdx = fi < order.size() ? order.[<i32>fi] : -1.i32
+        if aIdx >= 0 && <u64>aIdx < spills.size() && spills.[aIdx].0 != NO_IR_ID {
+            var sp = spills.[aIdx]
+            var ref = ctx.b.varRef(sp.0, sp.1)
+            if ctx.mod.types.isDestructible(sp.1) || ctx.mod.types.needsCopy(sp.1) {
+                orderedVals.push(ctx.b.move(ref, sp.1))
+            } else {
+                orderedVals.push(ref)
+            }
+        } else {
+            orderedVals.push(lowerEnumFieldDefault(ctx, optDef, fi, fieldTys.[<i32>fi]))
+        }
+        fi += 1
+    }
+
+    var payloadVal = NO_IR_ID
+    if orderedVals.size() == 1 {
+        payloadVal = orderedVals.[0]
+    } else if orderedVals.size() > 1 {
+        var tupA = ctx.b.fn.allocArgs(&orderedVals)
+        payloadVal = ctx.b.fn.emitExpr(IrExpr{
+            tag: IrExprTag.StructConst,
+            typeId: slotIr,
+            args: tupA.0,
+            argsLen: tupA.1
+        })
+    } else {
+        payloadVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.mod.types.tU8, intVal: 0})
+    }
+
+    var uA = ctx.b.fn.allocArgs1(payloadVal)
+    var uInit = ctx.b.fn.emitExpr(IrExpr{
+        tag: IrExprTag.StructConst,
+        typeId: unionFieldIr,
+        memberIdx: slotIdx,
+        args: uA.0,
+        argsLen: uA.1
+    })
+    var sA = ctx.b.fn.allocArgs2(
+        ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: tagIr, intVal: <i64>slotIdx}),
+        uInit
+    )
+    ctx.lastExprCxyType = enumTy
+    return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: unIr, args: sA.0, argsLen: sA.1})
 }

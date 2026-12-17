@@ -15,8 +15,8 @@ import { SyntaxKind, mangleOpName, demangleOpName, compoundAssignOpNames } from 
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     SyntaxNode, SyntaxToken, SourceFile, Item, Member, MemberList, Stmt, Expr, TypeNode,
-    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, ExceptionDecl, TypeAlias, FieldDecl, TestDecl, BlockStmt, ExprStmt,
-    IfStmt, ForStmt, WhileStmt, BreakStmt, ContinueStmt, SwitchStmt, MatchStmt, CaseClause, DeferStmt,
+    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl, EnumOption, ExceptionDecl, TypeAlias, FieldDecl, TestDecl, BlockStmt, ExprStmt,
+    IfStmt, ForStmt, WhileStmt, BreakStmt, ContinueStmt, SwitchStmt, MatchStmt, CaseClause, EnumPattern, EnumPatternArg, DeferStmt,
     AsmStmt, AsmOperand, ReturnStmt, RaiseStmt, YieldStmt, VarDecl, Literal, SuffixExpr, TypedExpr,
     FStringExpr, PathExpr, PathSegment, ParenExpr, TupleExpr, ArrayExpr,
     StructExpr, FieldInit, PrefixExpr, PostfixExpr, BinaryExpr, AssignExpr,
@@ -25,7 +25,7 @@ import {
     ArgList, ClosureExpr, CatchExpr, RangeExpr, CopyExpr, AttributedExpr,
     IteratorExpr, IteratorMethod,
     LaunchExpr, AsyncExpr, AsyncTaskExpr, ModulePathExpr,
-    SpreadExpr, NamedArg, SymbolExpr, ComptimeWhile, MacroSdlStmt
+    SpreadExpr, NamedArg, SymbolExpr, ComptimeWhile, MacroSdlStmt, PathType
 } from "@cxy-core/src/syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, DefTable, ItemTree, ItemSpans } from "./items.cxy"
@@ -35,7 +35,7 @@ import {
     isIntPrim, isSignedIntPrim, isUnsignedIntPrim, isFloatPrim, primBitWidth, cloneTypeIds
 } from "./types.cxy"
 import {
-    ModuleSignatures, FuncSig, TypeDefSig, EnumSig, FieldSig, VarSig,
+    ModuleSignatures, FuncSig, ParamSig, TypeDefSig, EnumSig, FieldSig, VarSig,
     SIG_FUNC_ATTR_NODISCARD, SIG_FUNC_ATTR_EXPLICIT, SIG_FUNC_ATTR_TESTONLY,
     SIG_FUNC_ATTR_CALLSITE, SIG_FUNC_ATTR_PROPERTY,
     TypeResolver, hasAttrSym, extractAlignAttr
@@ -399,6 +399,16 @@ pub class BodyChecker[E] {
                 _typeRes.pushFrame(parentDef, (*tdOpt).selfType, &(*tdOpt).genericParams)
                 _comptime.addGenericFrame(parentDef, (*tdOpt).selfType, &(*tdOpt).genericParams)
                 pushedOwner = true
+            } else {
+                var esOpt = _sigs.getEnum(parentDef)
+                if esOpt {
+                    pushedAncestors = pushAncestorTypeFrames(parentDef)
+                    var eSelf = (*esOpt).selfType != NO_TYPE ? (*esOpt).selfType : _types.nominal(parentDef)
+                    _enclosingType = eSelf
+                    _typeRes.pushFrame(parentDef, eSelf, &(*esOpt).genericParams)
+                    _comptime.addGenericFrame(parentDef, eSelf, &(*esOpt).genericParams)
+                    pushedOwner = true
+                }
             }
         }
 
@@ -560,6 +570,18 @@ pub class BodyChecker[E] {
                     }
                 }
                 pushedOwner = true
+            } else {
+                var esOpt = _sigs.getEnum(parentDef)
+                if esOpt {
+                    pushedAncestors = pushAncestorTypeFrames(parentDef)
+                    var eSelf = !ownerTypeArgs.empty()
+                        ? _types.nominal(parentDef, cloneTypeIds(ownerTypeArgs))
+                        : ((*esOpt).selfType != NO_TYPE ? (*esOpt).selfType : _types.nominal(parentDef))
+                    _enclosingType = eSelf
+                    _typeRes.pushInstantiatedFrame(parentDef, eSelf, &(*esOpt).genericParams, ownerTypeArgs)
+                    _comptime.addInstantiatedGenericFrame(parentDef, eSelf, &(*esOpt).genericParams, ownerTypeArgs)
+                    pushedOwner = true
+                }
             }
         }
 
@@ -1327,13 +1349,22 @@ pub class BodyChecker[E] {
         return false
     }
 
+    - func isPayloadEnumDef(defId: DefId): bool {
+        var info = _defs.info(defId)
+        if !info || (*info).kind != DefKind.Enum { return false }
+        var es = lookupEnumSig(defId)
+        return !!es && (*es).isPayload
+    }
+
     - func isNumericWithNarrowing(ty: TypeId): bool {
         var base = resolveNarrowed(_types.stripRef(ty))
         if _types.isNumeric(base) { return true }
         var bd = _types.get(base)
         if bd.kind == TypeKind.Nominal {
             var info = _defs.info(bd.defId)
-            if info && (*info).kind == DefKind.Enum { return true }
+            if info && (*info).kind == DefKind.Enum {
+                return !isPayloadEnumDef(bd.defId)
+            }
         }
         return isIntTV(base) || isFloatTV(base)
     }
@@ -1544,12 +1575,12 @@ pub class BodyChecker[E] {
             return true
         }
 
-        // Enum -> base integer type
+        // Enum -> base integer type (plain integer enums only; payload enums are not integer types)
         if sd.kind == TypeKind.Nominal && dd.kind == TypeKind.Primitive {
             var info = _defs.info(sd.defId)
             if info && (*info).kind == DefKind.Enum {
                 var es = lookupEnumSig(sd.defId)
-                if es { return isAssignable(dst, (*es).baseType) }
+                if es && !(*es).isPayload { return isAssignable(dst, (*es).baseType) }
             }
         }
 
@@ -1688,6 +1719,26 @@ pub class BodyChecker[E] {
         var srcTy = c.expr() ? unwrapResultIfThrowing(checkExpr(*c.expr(), NO_TYPE)) : _types.tError
         var dstTy = c.typeNode() ? _typeRes.resolveTypeNode(*c.typeNode()) : _types.tError
         if dstTy == NO_TYPE || dstTy == _types.tError { return _types.tError }
+        if !c.isBitCast() && srcTy != NO_TYPE && srcTy != _types.tError && srcTy != _types.tAuto && dstTy != _types.tAuto {
+            var sb0 = _types.stripRef(resolveNarrowed(srcTy))
+            var db0 = _types.stripRef(dstTy)
+            var sd0 = _types.get(sb0)
+            var dd0 = _types.get(db0)
+            if sd0.kind == TypeKind.Nominal && isPayloadEnumDef(sd0.defId) && dd0.kind == TypeKind.Primitive {
+                if _speculativeDepth == 0 {
+                    var eFmt = _types.format(sb0, _names, _defs)
+                    _out.diags.error(c.span(), f"payload enum '{eFmt}' is not an integer type")
+                }
+                return _types.tError
+            }
+            if dd0.kind == TypeKind.Nominal && isPayloadEnumDef(dd0.defId) && sd0.kind == TypeKind.Primitive {
+                if _speculativeDepth == 0 {
+                    var eFmt = _types.format(db0, _names, _defs)
+                    _out.diags.error(c.span(), f"payload enum '{eFmt}' is not an integer type")
+                }
+                return _types.tError
+            }
+        }
         if c.isBitCast() || c.isPrefixCast() {
             return dstTy
         }
@@ -3027,6 +3078,19 @@ pub class BodyChecker[E] {
         var unionElems = Vector[TypeId]()
         if unwrapped != NO_TYPE && unwrapped != _types.tError && unwrapped != _types.tAuto {
             var ud = _types.get(unwrapped)
+            if ud.kind == TypeKind.Nominal && isPayloadEnumDef(ud.defId) {
+                var isMoveScrut = false
+                if ms.cond() {
+                    var mc0 = *ms.cond()
+                    if mc0.kind() == SyntaxKind.PrefixExpr {
+                        var px = *mc0.to[PrefixExpr]()
+                        if px.op() && (*px.op()).kind() == SyntaxKind.LAnd {
+                            isMoveScrut = true
+                        }
+                    }
+                }
+                return checkPayloadEnumMatch(ms, ud.defId, &ud.elems, isCondConst, isMoveScrut, isExpr, expected)
+            }
             if ud.kind == TypeKind.Union {
                 isUnionScrut = true
                 unionElems = cloneTypeIds(&ud.elems)
@@ -3034,7 +3098,7 @@ pub class BodyChecker[E] {
                 var tyFmt = _types.format(unwrapped, _names, _defs)
                 _out.diags.error(
                     scrutSpan,
-                    f"expression of type '{tyFmt}' cannot be used on a match statement, expecting a union typed expression"
+                    f"expression of type '{tyFmt}' cannot be used on a match statement, expecting a union or payload enum expression"
                 )
             }
         }
@@ -3137,6 +3201,260 @@ pub class BodyChecker[E] {
                         _out.diags.warning(ms.span(), &&msg)
                     }
                 }
+            }
+        }
+        if !isExpr { return _types.tVoid }
+        var outTy = resTy != NO_TYPE ? concretizeLiteral(resTy) : (expected != NO_TYPE ? expected : _types.tVoid)
+        _out.setExprType(ms.rawIndex(), outTy)
+        return outTy
+    }
+
+    - func checkPayloadEnumMatch(
+        ms: MatchStmt,
+        enumDefId: DefId,
+        enumArgs: &const Vector[TypeId],
+        isCondConst: bool,
+        isMoveScrut: bool,
+        isExpr: bool,
+        expected: TypeId
+    ): TypeId {
+        var esOpt = lookupEnumSig(enumDefId)
+        if !esOpt { return isExpr ? _types.tError : _types.tVoid }
+        var es = *esOpt
+        var enumNm = _names.lookup(es.name)
+        var hasDefault = false
+        var covered = Vector[bool]()
+        var oi0 = 0.u64
+        while oi0 < es.options.size() { covered.push(false); oi0 += 1 }
+        var resTy = (isExpr && expected != NO_TYPE && expected != _types.tAuto) ? expected : NO_TYPE
+
+        for (const c, _: ms.cases()) {
+            pushLocals()
+            if c.isDefault() {
+                if hasDefault {
+                    _out.diags.error(c.span(), String("duplicate default case in match statement"))
+                }
+                hasDefault = true
+            } else {
+                var varName = 0.u32
+                var varSpan = c.span()
+                var hasParens = false
+                var patArgs = Vector[EnumPatternArg]()
+                var qualOk = true
+
+                if c.enumPattern() {
+                    var ep = *c.enumPattern()
+                    hasParens = ep.hasParens()
+                    for (const a, _: ep.args()) { patArgs.push(a) }
+                    if ep.isImplicit() {
+                        if ep.variantName() {
+                            var vt = *ep.variantName()
+                            varName = _names.intern(vt.text())
+                            varSpan = vt.span()
+                        }
+                    } else if ep.typePath() {
+                        var pt = *ep.typePath()
+                        var segs = pt.segments()
+                        if segs.size() >= 2 && segs.[<i32>(segs.size() - 1)].name() {
+                            var lastTok = *segs.[<i32>(segs.size() - 1)].name()
+                            varName = _names.intern(lastTok.text())
+                            varSpan = lastTok.span()
+                            // Verify qualifier matches scrutinee enum when simple 2-segment `Enum.Variant`
+                            if segs.size() == 2 && segs.[0].name() {
+                                var qTok = *segs.[0].name()
+                                var qNm = _names.intern(qTok.text())
+                                var qSc = _scope.get(qNm)
+                                if qSc && (*qSc).defId != enumDefId && (*qSc).defKind == DefKind.Enum {
+                                    _out.diags.error(
+                                        qTok.span(),
+                                        f"match pattern enum '{qTok.text()}' does not match scrutinee enum '{enumNm}'"
+                                    )
+                                    qualOk = false
+                                }
+                            }
+                        } else {
+                            _out.diags.error(c.span(), f"expected variant pattern for payload enum '{enumNm}'")
+                            qualOk = false
+                        }
+                    }
+                } else if c.typeNode() {
+                    // Qualified unit variant without parens: `Token.Eof => ...`
+                    var tn = *c.typeNode()
+                    if tn.kind() == SyntaxKind.PathType {
+                        var pt = *tn.to[PathType]()
+                        var segs = pt.segments()
+                        if segs.size() >= 2 && segs.[<i32>(segs.size() - 1)].name() {
+                            var lastTok = *segs.[<i32>(segs.size() - 1)].name()
+                            varName = _names.intern(lastTok.text())
+                            varSpan = lastTok.span()
+                            if segs.size() == 2 && segs.[0].name() {
+                                var qTok = *segs.[0].name()
+                                var qNm = _names.intern(qTok.text())
+                                var qSc = _scope.get(qNm)
+                                if qSc && (*qSc).defId != enumDefId && (*qSc).defKind == DefKind.Enum {
+                                    _out.diags.error(
+                                        qTok.span(),
+                                        f"match pattern enum '{qTok.text()}' does not match scrutinee enum '{enumNm}'"
+                                    )
+                                    qualOk = false
+                                }
+                            }
+                        } else {
+                            _out.diags.error(tn.span(), f"expected variant pattern (e.g. '.Variant') for payload enum '{enumNm}'")
+                            qualOk = false
+                        }
+                    } else {
+                        _out.diags.error(tn.span(), f"expected variant pattern (e.g. '.Variant') for payload enum '{enumNm}'")
+                        qualOk = false
+                    }
+                }
+
+                if qualOk && varName != 0 {
+                    var foundIdx = -1.i32
+                    var oi = 0.u64
+                    while oi < es.options.size() {
+                        if es.options.[<i32>oi].name == varName {
+                            foundIdx = <i32>oi
+                            break
+                        }
+                        oi += 1
+                    }
+                    if foundIdx < 0 {
+                        _out.diags.error(varSpan, f"enum '{enumNm}' has no variant '{_names.lookup(varName)}'")
+                    } else {
+                        var opt = &es.options.[foundIdx]
+                        _out.setResolution(c.rawIndex(), opt.defId)
+                        if covered.[foundIdx] {
+                            _out.diags.error(c.span(), f"duplicate match arm for variant '{enumNm}.{_names.lookup(varName)}'")
+                        } else {
+                            covered.[foundIdx] = true
+                        }
+                        if !opt.hasPayload {
+                            if hasParens {
+                                _out.diags.error(c.span(), f"unit variant '{enumNm}.{_names.lookup(varName)}' has no payload")
+                            }
+                        } else if !hasParens {
+                            _out.diags.error(
+                                c.span(),
+                                f"payload variant '{enumNm}.{_names.lookup(varName)}' requires bindings in '(...)'"
+                            )
+                        } else {
+                            var anyNamed = false
+                            var anyPos = false
+                            for (const pa, _: patArgs) {
+                                if pa.hasFieldName() { anyNamed = true } else { anyPos = true }
+                            }
+                            if anyNamed && anyPos {
+                                _out.diags.error(c.span(), String("cannot mix positional and named bindings in enum pattern"))
+                            } else if !anyNamed {
+                                if patArgs.size() != opt.fields.size() {
+                                    _out.diags.error(
+                                        c.span(),
+                                        f"variant '{enumNm}.{_names.lookup(varName)}' has {opt.fields.size()} payload field(s), got {patArgs.size()} binding(s)"
+                                    )
+                                }
+                                var seenBinds = Vector[Name]()
+                                var fi = 0.u64
+                                while fi < patArgs.size() && fi < opt.fields.size() {
+                                    var bTokOpt = patArgs.[<i32>fi].binding()
+                                    if bTokOpt {
+                                        var bTok = *bTokOpt
+                                        var bNm = _names.intern(bTok.text())
+                                        if bNm != symName(Sym.Underscore) {
+                                            var dupB = false
+                                            for (const sb, _: seenBinds) { if sb == bNm { dupB = true; break } }
+                                            if dupB {
+                                                _out.diags.error(bTok.span(), f"duplicate binding '{bTok.text()}' in enum pattern")
+                                            } else {
+                                                seenBinds.push(bNm)
+                                                var rawFTy = opt.fields.[<i32>fi].typeId
+                                                var fTy = enumArgs.empty() ? rawFTy : _types.substitute(rawFTy, enumDefId, enumArgs)
+                                                var bindTy = (!isMoveScrut && isTypeNoCopy(fTy, 0))
+                                                    ? _types.reference(fTy, true)
+                                                    : fTy
+                                                addLocal(bNm, bindTy, NO_DEF, !isMoveScrut)
+                                            }
+                                        }
+                                    }
+                                    fi += 1
+                                }
+                            } else {
+                                var boundFields = Vector[bool]()
+                                var bfi = 0.u64
+                                while bfi < opt.fields.size() { boundFields.push(false); bfi += 1 }
+                                var seenBinds = Vector[Name]()
+                                for (const pa, _: patArgs) {
+                                    var fnTokOpt = pa.fieldName()
+                                    var bTokOpt = pa.binding()
+                                    if !fnTokOpt || !bTokOpt { continue }
+                                    var fnTok = *fnTokOpt
+                                    var bTok = *bTokOpt
+                                    var fnNm = _names.intern(fnTok.text())
+                                    var matchFi = -1.i32
+                                    var fi2 = 0.u64
+                                    while fi2 < opt.fields.size() {
+                                        if opt.fields.[<i32>fi2].name == fnNm { matchFi = <i32>fi2; break }
+                                        fi2 += 1
+                                    }
+                                    if matchFi < 0 {
+                                        _out.diags.error(
+                                            fnTok.span(),
+                                            f"variant '{enumNm}.{_names.lookup(varName)}' has no payload field named '{fnTok.text()}'"
+                                        )
+                                        continue
+                                    }
+                                    if boundFields.[matchFi] {
+                                        _out.diags.error(fnTok.span(), f"duplicate field '{fnTok.text()}' in enum pattern")
+                                        continue
+                                    }
+                                    boundFields.[matchFi] = true
+                                    var bNm = _names.intern(bTok.text())
+                                    if bNm != symName(Sym.Underscore) {
+                                        var dupB = false
+                                        for (const sb, _: seenBinds) { if sb == bNm { dupB = true; break } }
+                                        if dupB {
+                                            _out.diags.error(bTok.span(), f"duplicate binding '{bTok.text()}' in enum pattern")
+                                        } else {
+                                            seenBinds.push(bNm)
+                                            var rawFTy = opt.fields.[matchFi].typeId
+                                            var fTy = enumArgs.empty() ? rawFTy : _types.substitute(rawFTy, enumDefId, enumArgs)
+                                            var bindTy = (!isMoveScrut && isTypeNoCopy(fTy, 0))
+                                                ? _types.reference(fTy, true)
+                                                : fTy
+                                            addLocal(bNm, bindTy, NO_DEF, !isMoveScrut)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if c.body() {
+                if isExpr {
+                    resTy = checkExprArmBody(*c.body(), expected, resTy, "match arm type mismatch")
+                } else {
+                    checkStmt(*c.body())
+                }
+            }
+            popLocals()
+        }
+
+        if !hasDefault {
+            var missing = String()
+            var mi = 0.u64
+            while mi < es.options.size() {
+                if !covered.[<i32>mi] {
+                    if !missing.empty() { missing << ", " }
+                    missing << "." << _names.lookup(es.options.[<i32>mi].name)
+                }
+                mi += 1
+            }
+            if !missing.empty() {
+                _out.diags.error(
+                    ms.span(),
+                    f"non-exhaustive match on enum '{enumNm}': missing variant(s) {missing}"
+                )
             }
         }
         if !isExpr { return _types.tVoid }
@@ -4127,7 +4445,8 @@ pub class BodyChecker[E] {
         var ek = expr.kind()
         var preserveCtx = ek == SyntaxKind.PathExpr || ek == SyntaxKind.MemberExpr ||
                           ek == SyntaxKind.ParenExpr || ek == SyntaxKind.ModulePathExpr ||
-                          ek == SyntaxKind.AttributedExpr || ek == SyntaxKind.PrefixExpr
+                          ek == SyntaxKind.AttributedExpr || ek == SyntaxKind.PrefixExpr ||
+                          ek == SyntaxKind.ImplicitMemberExpr
         var savedLhs = _inAssignLhs
         var savedCallee = _inDirectCallee
         if !preserveCtx {
@@ -4340,6 +4659,34 @@ pub class BodyChecker[E] {
                     var bd = _types.get(base)
                     if bd.kind == TypeKind.Optional || bd.kind == TypeKind.Result {
                         base = bd.inner
+                        bd = _types.get(base)
+                    }
+                    if bd.kind == TypeKind.Nominal {
+                        var bInfo = _defs.info(bd.defId)
+                        if bInfo && (*bInfo).kind == DefKind.Enum {
+                            var esOpt = lookupEnumSig(bd.defId)
+                            if esOpt {
+                                var vNm = _names.intern((*ime.name()).text())
+                                var foundOpt = false
+                                for (const opt, _: (*esOpt).options) {
+                                    if opt.name == vNm {
+                                        foundOpt = true
+                                        _out.setResolution(ime.rawIndex(), opt.defId)
+                                        if !_inDirectCallee && (*esOpt).isPayload && opt.hasPayload && _speculativeDepth == 0 {
+                                            var eNm = _names.lookup((*esOpt).name)
+                                            _out.diags.error(ime.span(), f"payload enum variant '{eNm}.{(*ime.name()).text()}' requires arguments")
+                                            return _types.tError
+                                        }
+                                        break
+                                    }
+                                }
+                                if !foundOpt && _speculativeDepth == 0 {
+                                    var eNm = _names.lookup((*esOpt).name)
+                                    _out.diags.error(ime.span(), f"enum '{eNm}' has no variant '{(*ime.name()).text()}'")
+                                    return _types.tError
+                                }
+                            }
+                        }
                     }
                     return base
                 }
@@ -5331,6 +5678,7 @@ pub class BodyChecker[E] {
             var info = _defs.info(d.defId)
             if info && (*info).kind == DefKind.Enum {
                 var es = lookupEnumSig(d.defId)
+                if es && (*es).isPayload { return ty }
                 if es && (*es).baseType != NO_TYPE { return (*es).baseType }
                 return _types.tI32
             }
@@ -5653,6 +6001,10 @@ pub class BodyChecker[E] {
                     var lInfo = _defs.info(lCmpD.defId)
                     if lInfo && (*lInfo).kind == DefKind.Struct && !isStringLike(lVal) {
                         _out.diags.error(b.span(), f"struct '{_types.format(lVal, _names, _defs)}' does not overload '{(*opTok).text()}' binary operator")
+                        return _types.tError
+                    }
+                    if lInfo && (*lInfo).kind == DefKind.Enum && isPayloadEnumDef(lCmpD.defId) {
+                        _out.diags.error(b.span(), f"payload enum '{_types.format(lVal, _names, _defs)}' does not overload '{(*opTok).text()}' binary operator")
                         return _types.tError
                     }
                 }
@@ -7651,6 +8003,19 @@ pub class BodyChecker[E] {
             case TypeKind.Nominal => {
                 var dUnder = distinctUnderlying(base)
                 if dUnder != NO_TYPE { return isTypeNoCopy(dUnder, depth + 1) }
+                var info0 = _defs.info(d.defId)
+                if info0 && (*info0).kind == DefKind.Enum {
+                    var esOpt = lookupEnumSig(d.defId)
+                    if esOpt && (*esOpt).isPayload {
+                        for (const opt, _: (*esOpt).options) {
+                            for (const f, _: opt.fields) {
+                                var ft = d.elems.empty() ? f.typeId : _types.substitute(f.typeId, d.defId, &d.elems)
+                                if isTypeNoCopy(ft, depth + 1) { return true }
+                            }
+                        }
+                    }
+                    return false
+                }
                 var tdOpt = lookupTypeDefSig(d.defId)
                 if !tdOpt { return false }
                 var td = *tdOpt
@@ -7781,7 +8146,7 @@ pub class BodyChecker[E] {
                     return _types.tError
                 }
             }
-            if explicitArgs.size() < minParams {
+            if explicitArgs.size() < minParams && !(kind == DefKind.Enum && explicitArgs.empty()) {
                 _out.diags.error(span, f"missing generic arguments for '{nm}': expected at least {minParams}, got {explicitArgs.size()}")
                 return _types.tError
             }
@@ -7985,6 +8350,19 @@ pub class BodyChecker[E] {
             }
         }
         if memKind == DefKind.EnumOption {
+            if !_inDirectCallee && _speculativeDepth == 0 {
+                var esOpt = lookupEnumSig(ownerDef)
+                if esOpt && (*esOpt).isPayload {
+                    for (const opt, _: (*esOpt).options) {
+                        if opt.defId == memDef && opt.hasPayload {
+                            var eNm = _names.lookup((*esOpt).name)
+                            var vNm = _names.lookup(opt.name)
+                            _out.diags.error(span, f"payload enum variant '{eNm}.{vNm}' requires arguments")
+                            return (_types.tError, memDef)
+                        }
+                    }
+                }
+            }
             return (base, memDef)
         }
         if memKind == DefKind.Struct || memKind == DefKind.Class ||
@@ -8136,6 +8514,18 @@ pub class BodyChecker[E] {
                 if !info { return false }
                 if (*info).kind == DefKind.Class || (*info).kind == DefKind.Exception {
                     return true
+                }
+                if (*info).kind == DefKind.Enum {
+                    var esOpt = lookupEnumSig(d.defId)
+                    if esOpt && (*esOpt).isPayload {
+                        for (const opt, _: (*esOpt).options) {
+                            for (const f, _: opt.fields) {
+                                var fTy = d.elems.empty() ? f.typeId : _types.substitute(f.typeId, d.defId, &d.elems)
+                                if isTypeDestructibleLocal(fTy, depth + 1) { return true }
+                            }
+                        }
+                    }
+                    return false
                 }
                 if (*info).kind == DefKind.Struct {
                     var tdOpt = lookupTypeDefSig(d.defId)
@@ -8879,7 +9269,16 @@ pub class BodyChecker[E] {
 
     - func argNeedsHint(e: Expr): bool {
         var v = unwrapArgExpr(e)
-        return closureHasUntypedParam(v) || v.kind() == SyntaxKind.ImplicitMemberExpr
+        if closureHasUntypedParam(v) || v.kind() == SyntaxKind.ImplicitMemberExpr {
+            return true
+        }
+        if v.kind() == SyntaxKind.CallExpr {
+            var ce = *v.to[CallExpr]()
+            if ce.callee() && (*ce.callee()).kind() == SyntaxKind.ImplicitMemberExpr {
+                return true
+            }
+        }
+        return false
     }
 
     - func buildPerArgHintsForSig(
@@ -8956,6 +9355,27 @@ pub class BodyChecker[E] {
         var empty = Vector[TypeId]()
         if calleeTy == NO_TYPE || calleeTy == _types.tError || calleeTy == _types.tAuto {
             return &&empty
+        }
+        if calleeDef != NO_DEF {
+            var cInfo0 = _defs.info(calleeDef)
+            if cInfo0 && (*cInfo0).kind == DefKind.EnumOption && (*cInfo0).parent != NO_DEF {
+                var esOpt0 = lookupEnumSig((*cInfo0).parent)
+                if esOpt0 && (*esOpt0).isPayload {
+                    var cd0 = _types.get(_types.stripRef(resolveNarrowed(calleeTy)))
+                    for (const opt, _: (*esOpt0).options) {
+                        if opt.defId == calleeDef && opt.hasPayload {
+                            var tmpFs = FuncSig{defId: opt.defId, name: opt.name, params: Vector[ParamSig]()}
+                            var rp = Vector[TypeId]()
+                            for (const pf, _: opt.fields) {
+                                tmpFs.params.push(ParamSig{name: pf.name, typeId: pf.typeId, hasDefault: pf.hasDefault, isVariadic: pf.isVariadic, isConst: pf.isConst})
+                                var pt = cd0.elems.empty() ? pf.typeId : _types.substitute(pf.typeId, (*esOpt0).defId, &cd0.elems)
+                                rp.push(pt)
+                            }
+                            return buildPerArgHintsForSig(&tmpFs, &rp, NO_DEF, argNodes, argTypes, hasNamed, callSpan)
+                        }
+                    }
+                }
+            }
         }
         var cd = _types.get(_types.stripRef(resolveNarrowed(calleeTy)))
         if cd.kind == TypeKind.Func {
@@ -9042,7 +9462,8 @@ pub class BodyChecker[E] {
         _out.lastResolution = NO_DEF
         var savedDirectCallee = _inDirectCallee
         _inDirectCallee = true
-        var calleeTy = checkExpr(callee, NO_TYPE)
+        var calleeExp = callee.kind() == SyntaxKind.ImplicitMemberExpr ? expected : NO_TYPE
+        var calleeTy = checkExpr(callee, calleeExp)
         _inDirectCallee = savedDirectCallee
         var savedRecvTy = _lastRecvType
         var savedMemName = _lastMemberName
@@ -9124,8 +9545,121 @@ pub class BodyChecker[E] {
             return _types.optional(cd.inner)
         }
 
-        // Constructor call (`Point(1, 2)`, `module.Point(1, 2)`) or `()` operator overload (`Hasher{}(k)`)
+        // Constructor call (`Point(1, 2)`, `module.Point(1, 2)`) or payload enum variant call (`Token.Int(42)`, `.Error(...)`) or `()` operator overload
         if cd.kind == TypeKind.Nominal {
+            if calleeDef != NO_DEF {
+                var optInfo = _defs.info(calleeDef)
+                if optInfo && (*optInfo).kind == DefKind.EnumOption && (*optInfo).parent != NO_DEF {
+                    var enumDef = (*optInfo).parent
+                    var esOpt = lookupEnumSig(enumDef)
+                    if esOpt {
+                        var es = *esOpt
+                        var foundIdx = -1.i32
+                        var oi = 0.u64
+                        while oi < es.options.size() {
+                            if es.options.[<i32>oi].defId == calleeDef { foundIdx = <i32>oi; break }
+                            oi += 1
+                        }
+                        if foundIdx >= 0 {
+                            var opt = &es.options.[foundIdx]
+                            var eNm = _names.lookup(es.name)
+                            var vNm = _names.lookup(opt.name)
+                            if !es.isPayload || !opt.hasPayload {
+                                if _speculativeDepth == 0 {
+                                    _out.diags.error(ce.span(), f"unit enum variant '{eNm}.{vNm}' does not take arguments")
+                                }
+                                return _types.tError
+                            }
+                            var enumArgs = cloneTypeIds(&cd.elems)
+                            if !es.genericParams.empty() && enumArgs.size() < es.genericParams.size() {
+                                var inferred = Vector[TypeId]()
+                                var gi = 0.u64
+                                while gi < es.genericParams.size() {
+                                    inferred.push(gi < enumArgs.size() ? enumArgs.[<i32>gi] : NO_TYPE)
+                                    gi += 1
+                                }
+                                // Unify from explicit call arguments
+                                var tmpFs0 = FuncSig{defId: opt.defId, name: opt.name, params: Vector[ParamSig]()}
+                                for (const pf, _: opt.fields) { tmpFs0.params.push(ParamSig{name: pf.name, typeId: pf.typeId, hasDefault: pf.hasDefault, isVariadic: pf.isVariadic, isConst: pf.isConst}) }
+                                var order0 = Vector[i32]()
+                                if hasNamedArgs {
+                                    order0 = &&bindCallArgs(&tmpFs0, &argNodes, false, ce.span()).1
+                                } else {
+                                    var pi0 = 0.u64
+                                    while pi0 < opt.fields.size() {
+                                        order0.push(pi0 < argNodes.size() ? <i32>pi0 : -1.i32)
+                                        pi0 += 1
+                                    }
+                                }
+                                var pi1 = 0.u64
+                                while pi1 < opt.fields.size() && pi1 < order0.size() {
+                                    var aIdx = order0.[<i32>pi1]
+                                    if aIdx >= 0 && <u64>aIdx < argTypes.size() && argTypes.[aIdx] != NO_TYPE {
+                                        unifyTypeVar(enumDef, opt.fields.[<i32>pi1].typeId, concretizeLiteral(argTypes.[aIdx]), &inferred)
+                                    }
+                                    pi1 += 1
+                                }
+                                // Fill any remaining generic params from expected type (e.g. `var o: Outcome[i32, String] = Outcome.Ok(42)`)
+                                if expected != NO_TYPE && expected != _types.tAuto && expected != _types.tError {
+                                    var expBase = _types.stripRef(resolveNarrowed(expected))
+                                    var expD = _types.get(expBase)
+                                    if expD.kind == TypeKind.Optional || expD.kind == TypeKind.Result {
+                                        expBase = expD.inner
+                                        expD = _types.get(expBase)
+                                    }
+                                    if expD.kind == TypeKind.Nominal && expD.defId == enumDef {
+                                        var ei = 0.u64
+                                        while ei < inferred.size() && ei < expD.elems.size() {
+                                            if inferred.[<i32>ei] == NO_TYPE {
+                                                inferred.[<i32>ei] = expD.elems.[<i32>ei]
+                                            }
+                                            ei += 1
+                                        }
+                                    }
+                                }
+                                var missingGen = false
+                                var mi = 0.u64
+                                while mi < inferred.size() {
+                                    if inferred.[<i32>mi] == NO_TYPE {
+                                        if es.genericParams.[<i32>mi].defaultType != NO_TYPE {
+                                            inferred.[<i32>mi] = _types.substitute(es.genericParams.[<i32>mi].defaultType, enumDef, &inferred)
+                                        } else {
+                                            missingGen = true
+                                        }
+                                    }
+                                    mi += 1
+                                }
+                                if missingGen {
+                                    if _speculativeDepth == 0 {
+                                        _out.diags.error(
+                                            ce.span(),
+                                            f"cannot infer type arguments for generic enum '{eNm}'; specify them explicitly as '{eNm}[...].{vNm}(...)'"
+                                        )
+                                    }
+                                    return _types.tError
+                                }
+                                enumArgs = &&inferred
+                            }
+                            var resEnumTy = _types.nominal(enumDef, cloneTypeIds(&enumArgs))
+                            var vFs = FuncSig{defId: opt.defId, name: opt.name, params: Vector[ParamSig]()}
+                            var vParams = Vector[TypeId]()
+                            for (const pf, _: opt.fields) {
+                                vFs.params.push(ParamSig{name: pf.name, typeId: pf.typeId, hasDefault: pf.hasDefault, isVariadic: pf.isVariadic, isConst: pf.isConst})
+                                vParams.push(enumArgs.empty() ? pf.typeId : _types.substitute(pf.typeId, enumDef, &enumArgs))
+                            }
+                            checkCallArgs(ce.span(), vFs, &vParams, &argNodes, &argTypes, ce.rawIndex(), hasNamedArgs)
+                            var ordOpt = _out.callArgOrderOf(ce.rawIndex())
+                            if ordOpt {
+                                checkMatchedNoCopyOrdered(&vFs, enumDef, &enumArgs, &argNodes, &argTypes, &(*ordOpt))
+                            } else {
+                                checkMatchedNoCopy(&vFs, enumDef, &enumArgs, &argNodes, &argTypes)
+                            }
+                            _out.setResolution(ce.rawIndex(), opt.defId)
+                            return resEnumTy
+                        }
+                    }
+                }
+            }
             var isTypeCtor = false
             if effCallee.kind() == SyntaxKind.PathExpr {
                 var defInfo = calleeDef != NO_DEF ? _defs.info(calleeDef) : null

@@ -14,7 +14,7 @@ import { SyntaxKind } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     SyntaxNode, SyntaxToken, SourceFile, Item, Member, MemberList, ImportDecl,
-    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl, ExceptionDecl, FieldDecl, TestDecl,
+    FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl, EnumOption, ExceptionDecl, FieldDecl, TestDecl,
     AttributeList, TypeAlias, VarDecl, Param, GenericParam, GenericParamList, InheritanceList,
     RetType, TypeNode, PrimitiveType, PathType, TupleType, ArrayType, FuncType,
     PointerType, ReferenceType, OptionalType, ResultType, UnionType, WeakType,
@@ -188,13 +188,20 @@ pub struct EnumOptionSig {
     name: Name = 0
     hasValue: bool = false
     value: i64 = 0
+    hasPayload: bool = false
+    fields: Vector[ParamSig] = Vector[ParamSig]()
 }
 
 pub struct EnumSig {
     defId: DefId = NO_DEF
     name: Name = 0
     baseType: TypeId = NO_TYPE
+    hasExplicitBase: bool = false
+    isPayload: bool = false
+    selfType: TypeId = NO_TYPE
+    genericParams: Vector[GenericParamSig] = Vector[GenericParamSig]()
     options: Vector[EnumOptionSig] = Vector[EnumOptionSig]()
+    methods: Vector[DefId] = Vector[DefId]()
 }
 
 pub struct TypeAliasSig {
@@ -2799,32 +2806,126 @@ pub class SignatureBuilder[E] {
         var defId = defForAst(e.rawIndex())
         if defId == NO_DEF { return }
         var nm = e.name() ? _names.intern((*e.name()).text()) : 0.u32
-        var baseTy = e.baseType() ? _res.resolveTypeNode(*e.baseType()) : _types.tI32
-        var opts = Vector[EnumOptionSig]()
+
+        var inh = _res.inheritEnclosingGenericParams(defId)
+        var gps = &&inh.0
+        var remaps = &&inh.1
+        var ownGps = _res.resolveGenericParams(defId, e.genericParams(), <u32>gps.size())
+        for (const og, _: ownGps) {
+            gps.push(cloneGenericParamSig(og))
+        }
+        var selfArgs = Vector[TypeId]()
+        for (const gp, _: gps) {
+            selfArgs.push(gp.typeVar)
+        }
+        var selfTy = _types.nominal(defId, &&selfArgs)
+        _res.pushFrame(defId, selfTy, &gps, &&remaps)
+
+        var isPayload = false
         if e.members() {
-            var nextVal = 0.i64
-            for (const o, _: (*e.members()).options()) {
-                var oDef = defForAst(o.rawIndex())
-                var oName = o.name() ? _names.intern((*o.name()).text()) : 0.u32
-                var optVal = nextVal
-                if o.value() {
-                    var ev = _res.evalConstI64Expr(*o.value())
-                    if ev { optVal = *ev }
+            for (const m, _: (*e.members()).members()) {
+                if m.kind() == SyntaxKind.EnumOption {
+                    var o = *m.to[EnumOption]()
+                    if o.params() {
+                        isPayload = true
+                        break
+                    }
                 }
-                opts.push(EnumOptionSig{
-                    defId: oDef,
-                    name: oName,
-                    hasValue: !!o.value(),
-                    value: optVal
-                })
-                nextVal = optVal + 1
             }
         }
+        if !gps.empty() {
+            isPayload = true
+        }
+
+        var hasExplicitBase = !!e.baseType()
+        var baseTy = e.baseType() ? _res.resolveTypeNode(*e.baseType()) : (isPayload ? _types.tU32 : _types.tI32)
+        if isPayload && hasExplicitBase && baseTy != _types.tError {
+            var bd = _types.get(baseTy)
+            var isIntTag = bd.kind == TypeKind.Primitive &&
+                (bd.prim == PrimKind.U8 || bd.prim == PrimKind.U16 || bd.prim == PrimKind.U32 || bd.prim == PrimKind.U64 ||
+                 bd.prim == PrimKind.I8 || bd.prim == PrimKind.I16 || bd.prim == PrimKind.I32 || bd.prim == PrimKind.I64)
+            if !isIntTag {
+                _out.diags.error(
+                    (*e.baseType()).span(),
+                    f"payload enum '{_names.lookup(nm)}' tag type must be an integer type"
+                )
+                baseTy = _types.tU32
+            }
+        }
+
+        var opts = Vector[EnumOptionSig]()
+        var methods = Vector[DefId]()
+        if e.members() {
+            var nextVal = 0.i64
+            for (const m, _: (*e.members()).members()) {
+                switch (m.kind()) {
+                    case SyntaxKind.EnumOption => {
+                        var o = *m.to[EnumOption]()
+                        var oDef = defForAst(o.rawIndex())
+                        var oName = o.name() ? _names.intern((*o.name()).text()) : 0.u32
+                        var optVal = nextVal
+                        if o.value() {
+                            if isPayload {
+                                _out.diags.error(
+                                    o.span(),
+                                    f"payload enum variant '{_names.lookup(nm)}.{_names.lookup(oName)}' cannot have an explicit integer value"
+                                )
+                            } else {
+                                var ev = _res.evalConstI64Expr(*o.value())
+                                if ev { optVal = *ev }
+                            }
+                        }
+                        var fields = Vector[ParamSig]()
+                        var hasPay = false
+                        if o.params() {
+                            hasPay = true
+                            for (const pm, _: (*o.params()).params()) {
+                                var fName = pm.name() ? _names.intern((*pm.name()).text()) : 0.u32
+                                var fTy = pm.typeNode() ? _res.resolveTypeNode(*pm.typeNode()) : _types.tError
+                                fields.push(ParamSig{
+                                    name: fName,
+                                    typeId: fTy,
+                                    hasDefault: !!pm.defaultExpr(),
+                                    isVariadic: false,
+                                    isConst: pm.isConst()
+                                })
+                            }
+                        }
+                        opts.push(EnumOptionSig{
+                            defId: oDef,
+                            name: oName,
+                            hasValue: !!o.value(),
+                            value: optVal,
+                            hasPayload: hasPay,
+                            fields: &&fields
+                        })
+                        nextVal = optVal + 1
+                    }
+                    case SyntaxKind.FuncDecl => {
+                        var fd = *m.to[FuncDecl]()
+                        var mDef = defForAst(fd.rawIndex())
+                        if mDef != NO_DEF { methods.push(mDef) }
+                        buildFunc(fd, true)
+                    }
+                    case SyntaxKind.TypeAlias => {
+                        buildTypeAlias(*m.to[TypeAlias]())
+                    }
+                    ... => {}
+                }
+            }
+        }
+        _res.popFrame()
+
         _out.addEnum(EnumSig{
             defId: defId,
             name: nm,
             baseType: baseTy,
-            options: &&opts
+            hasExplicitBase: hasExplicitBase,
+            isPayload: isPayload,
+            selfType: selfTy,
+            genericParams: &&gps,
+            options: &&opts,
+            methods: &&methods
         })
     }
 

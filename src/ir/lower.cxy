@@ -217,6 +217,43 @@ pub class IrLowerer : LowerCtx {
     }
     func resolveImplicitEnumIndexHook(ime: ImplicitMemberExpr, hintTy: TypeId): (i64, TypeId) =>
         resolveImplicitEnumIndex(this, ime, hintTy)
+    func emitImplicitEnumExprHook(ime: ImplicitMemberExpr, hintTy: TypeId): (IrExprId, TypeId) {
+        var res = resolveImplicitEnumIndex(this, ime, hintTy)
+        var resTy = res.1 != NO_TYPE ? res.1 : hintTy
+        var rd = db.types.get(db.types.stripRef(resTy))
+        if rd.kind == TypeKind.Nominal && isPayloadEnumDef(rd.defId) {
+            return (emitPayloadEnumUnit(resTy, <u32>res.0), resTy)
+        }
+        var resIr = lowerType(resTy)
+        return (b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: resIr, intVal: res.0}), resTy)
+    }
+    func emitEnumOptionExprHook(enumDef: DefId, optDef: DefId, enumTy: TypeId): IrExprId {
+        var optVal = enumOptionIndex(this, optDef, enumDef)
+        if isPayloadEnumDef(enumDef) {
+            var eTy = isValidCxyType(enumTy) ? enumTy : db.types.nominal(enumDef)
+            return emitPayloadEnumUnit(eTy, <u32>optVal)
+        }
+        return b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: lowerType(enumTy), intVal: optVal})
+    }
+
+    func emitPayloadEnumUnit(enumTy: TypeId, variantIdx: u32): IrExprId {
+        var unIr = lowerType(db.types.stripRef(enumTy))
+        var ud = mod.types.get(unIr)
+        var tagIr = ud.fields.[0].typeId
+        var unionFieldIr = ud.fields.[1].typeId
+        var tagVal = <i64>(variantIdx + 1)
+        var zeroU8 = b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU8, intVal: 0})
+        var uA = b.fn.allocArgs1(zeroU8)
+        var uInit = b.fn.emitExpr(IrExpr{
+            tag: IrExprTag.StructConst,
+            typeId: unionFieldIr,
+            memberIdx: variantIdx + 1,
+            args: uA.0,
+            argsLen: uA.1
+        })
+        var sA = b.fn.allocArgs2(b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: tagIr, intVal: tagVal}), uInit)
+        return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: unIr, args: sA.0, argsLen: sA.1})
+    }
     func resolvePathPrefixTypeHook(pe: PathExpr, count: u64): TypeId => resolvePathPrefixType(pe, count)
     func lowerPathPrefixHook(pe: PathExpr, count: u64, fullTy: TypeId): (IrExprId, TypeId) =>
         lowerPathPrefix(pe, count, fullTy)
@@ -900,6 +937,48 @@ pub class IrLowerer : LowerCtx {
         }
         if info.kind == DefKind.Enum {
             var esOpt = sigs.getEnum(defId)
+            if esOpt && (*esOpt).isPayload {
+                var es = *esOpt
+                var aggId = mod.types.declareAggregate(
+                    IrTypeTag.Struct, IrTypeCategory.Union, cNameId, false, false, false, 0, true
+                )
+                typeCache.insert(ty, aggId)
+                var tagIr = lowerType(es.baseType)
+                var ufs = Vector[IrField]()
+                // Slot 0 reserved for tag 0 = moved-from / zero-initialized (no dtor/copy!)
+                ufs.push(IrField{name: tupleFieldName(&db.names, 0), typeId: mod.types.tU8, index: 0})
+                var oi = 0.u32
+                for (const opt, _: es.options) {
+                    var slotIr = mod.types.tU8
+                    if opt.hasPayload && opt.fields.size() == 1 {
+                        var fTy = typeArgs.empty() ? opt.fields.[0].typeId : db.types.substitute(opt.fields.[0].typeId, defId, typeArgs)
+                        slotIr = lowerType(fTy)
+                    } else if opt.hasPayload && opt.fields.size() > 1 {
+                        var tupElems = Vector[TypeId]()
+                        for (const pf, _: opt.fields) {
+                            var fTy = typeArgs.empty() ? pf.typeId : db.types.substitute(pf.typeId, defId, typeArgs)
+                            tupElems.push(fTy)
+                        }
+                        slotIr = lowerType(db.types.tuple(&&tupElems))
+                    }
+                    var slotIdx = oi + 1
+                    ufs.push(IrField{name: tupleFieldName(&db.names, slotIdx), typeId: slotIr, index: slotIdx})
+                    oi += 1
+                }
+                var unm = f"__cxy_u_{cName.view()}"
+                var uTy = mod.types.internUnion(db.names.intern(unm.view()), &&ufs)
+                var fs = Vector[IrField]()
+                fs.push(IrField{name: symName(Sym.Tag), typeId: tagIr, index: 0})
+                fs.push(IrField{name: symName(Sym.Val), typeId: uTy, index: 1})
+                mod.types.setFields(aggId, &&fs)
+                if mod.types.get(aggId).dtorFunc == NO_IR_ID {
+                    synthesizeUnionDtorIfNeeded(aggId, uTy)
+                }
+                if mod.types.get(aggId).copyFunc == NO_IR_ID {
+                    synthesizeUnionCopyIfNeeded(aggId, uTy)
+                }
+                return aggId
+            }
             var baseIr = mod.types.tI32
             var opts = Vector[IrEnumOption]()
             if esOpt {
@@ -1577,9 +1656,10 @@ pub class IrLowerer : LowerCtx {
         dfn.entryBlock = entryBB
         dfn.exitBlock = exitBB
 
+        var tagIrD = td.fields.size() > 0 ? td.fields.[0].typeId : mod.types.tU32
         var tagE = dfn.emitExpr(IrExpr{
             tag: IrExprTag.Member,
-            typeId: mod.types.tU32,
+            typeId: tagIrD,
             lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: pSelf}),
             memberIdx: 0,
             memberName: symName(Sym.Tag)
@@ -1634,9 +1714,10 @@ pub class IrLowerer : LowerCtx {
             lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: optIr, varId: resVar}),
             rhs: derefSrc
         })
+        var tagIrC = td.fields.size() > 0 ? td.fields.[0].typeId : mod.types.tU32
         var tagE = cfn.emitExpr(IrExpr{
             tag: IrExprTag.Member,
-            typeId: mod.types.tU32,
+            typeId: tagIrC,
             lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcPtrTy, varId: pSrc}),
             memberIdx: 0,
             memberName: symName(Sym.Tag)
@@ -1724,9 +1805,10 @@ pub class IrLowerer : LowerCtx {
             }
             ai += 1
         }
+        var tagIrD = td.fields.size() > 0 ? td.fields.[0].typeId : mod.types.tU32
         var tagE = dfn.emitExpr(IrExpr{
             tag: IrExprTag.Member,
-            typeId: mod.types.tU32,
+            typeId: tagIrD,
             lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: pSelf}),
             memberIdx: 0,
             memberName: symName(Sym.Tag)
@@ -1812,9 +1894,10 @@ pub class IrLowerer : LowerCtx {
             }
             ai += 1
         }
+        var tagIrC = td.fields.size() > 0 ? td.fields.[0].typeId : mod.types.tU32
         var tagE = cfn.emitExpr(IrExpr{
             tag: IrExprTag.Member,
-            typeId: mod.types.tU32,
+            typeId: tagIrC,
             lhs: cfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcPtrTy, varId: pSrc}),
             memberIdx: 0,
             memberName: symName(Sym.Tag)
@@ -4067,9 +4150,7 @@ pub class IrLowerer : LowerCtx {
             case SyntaxKind.MatchStmt => return lowerMatchExpr(this, *e.to[MatchStmt](), ty, irTy)
             case SyntaxKind.PathExpr => return lowerPathExpr(*e.to[PathExpr](), ty, irTy)
             case SyntaxKind.ImplicitMemberExpr => {
-                var res = resolveImplicitEnumIndex(this, *e.to[ImplicitMemberExpr](), ty)
-                var resIr = res.1 != NO_TYPE ? lowerType(res.1) : irTy
-                return b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: resIr, intVal: res.0})
+                return emitImplicitEnumExprHook(*e.to[ImplicitMemberExpr](), ty).0
             }
             case SyntaxKind.MemberExpr => return lowerMemberExpr(*e.to[MemberExpr](), ty, irTy)
             case SyntaxKind.IndexExpr => {
@@ -5186,8 +5267,7 @@ pub class IrLowerer : LowerCtx {
                         return (b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, typeId: irTy, funcId: fid}), fullTy)
                     }
                     if (*rInfo).kind == DefKind.EnumOption && (*rInfo).parent != NO_DEF {
-                        var optIdx = enumOptionIndex(this, rDef, (*rInfo).parent)
-                        return (b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: irTy, intVal: optIdx}), fullTy)
+                        return (emitEnumOptionExprHook((*rInfo).parent, rDef, fullTy), fullTy)
                     }
                     if (*rInfo).kind == DefKind.Var && (*rInfo).parent == NO_DEF {
                         var gid = ensureGlobal(rDef)
@@ -5272,8 +5352,8 @@ pub class IrLowerer : LowerCtx {
                         var optNm = (*segs.[1].name()).interned(db.names)
                         for (const opt, _: (*esOpt).options) {
                             if opt.name == optNm {
-                                var eTy = db.types.nominal(scb.defId)
-                                return (b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: lowerType(eTy), intVal: opt.value}), eTy)
+                                var eTy = isValidCxyType(fullTy) ? fullTy : db.types.nominal(scb.defId)
+                                return (emitEnumOptionExprHook(scb.defId, opt.defId, eTy), eTy)
                             }
                         }
                     }
@@ -5341,8 +5421,8 @@ pub class IrLowerer : LowerCtx {
                                     var optNm = (*segs.[<i32>(si + 1)].name()).interned(db.names)
                                     for (const opt, _: (*esOpt).options) {
                                         if opt.name == optNm {
-                                            var eTy = db.types.nominal(resolvedDefId)
-                                            return (b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: lowerType(eTy), intVal: opt.value}), eTy)
+                                            var eTy = isValidCxyType(fullTy) ? fullTy : db.types.nominal(resolvedDefId)
+                                            return (emitEnumOptionExprHook(resolvedDefId, opt.defId, eTy), eTy)
                                         }
                                     }
                                 }
@@ -5350,9 +5430,8 @@ pub class IrLowerer : LowerCtx {
                         } else if nb.defKind == DefKind.EnumOption && si + 1 == count {
                             var eoInfo = db.defs.info(nb.defId)
                             if eoInfo && (*eoInfo).parent != NO_DEF {
-                                var optVal = enumOptionIndex(this, nb.defId, (*eoInfo).parent)
-                                var eTy = db.types.nominal((*eoInfo).parent)
-                                return (b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: lowerType(eTy), intVal: optVal}), eTy)
+                                var eTy = isValidCxyType(fullTy) ? fullTy : db.types.nominal((*eoInfo).parent)
+                                return (emitEnumOptionExprHook((*eoInfo).parent, nb.defId, eTy), eTy)
                             }
                         } else if nb.defKind == DefKind.Var {
                             var vInfo = db.defs.info(nb.defId)
@@ -5506,9 +5585,9 @@ pub class IrLowerer : LowerCtx {
                             var optNm = names.[<i32>(ni + 1)]
                             for (const opt, _: (*esOpt).options) {
                                 if opt.name == optNm {
-                                    var eTy = db.types.nominal(resolvedDefId)
+                                    var eTy = isValidCxyType(fullTy) ? fullTy : db.types.nominal(resolvedDefId)
                                     lastExprCxyType = eTy
-                                    return b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: lowerType(eTy), intVal: opt.value})
+                                    return emitEnumOptionExprHook(resolvedDefId, opt.defId, eTy)
                                 }
                             }
                         }
@@ -5516,10 +5595,9 @@ pub class IrLowerer : LowerCtx {
                 } else if nb.defKind == DefKind.EnumOption && ni + 1 == names.size() {
                     var eoInfo = db.defs.info(nb.defId)
                     if eoInfo && (*eoInfo).parent != NO_DEF {
-                        var optVal = enumOptionIndex(this, nb.defId, (*eoInfo).parent)
-                        var eTy = db.types.nominal((*eoInfo).parent)
+                        var eTy = isValidCxyType(fullTy) ? fullTy : db.types.nominal((*eoInfo).parent)
                         lastExprCxyType = eTy
-                        return b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: lowerType(eTy), intVal: optVal})
+                        return emitEnumOptionExprHook((*eoInfo).parent, nb.defId, eTy)
                     }
                 } else if nb.defKind == DefKind.Var && ni + 1 == names.size() {
                     var vInfo = db.defs.info(nb.defId)

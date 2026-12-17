@@ -639,7 +639,8 @@ extend strview {
 | **Phase 4** (Data & lambdas) | Struct/tuple destructuring, `...base` update, contextual closure inference | `cxy-core`, `bodies.cxy`, `lower*.cxy` | Done (`a995839`) |
 | **Phase 5** (Call ergonomics) | Named call arguments (`fn(a, flag: true)`) | `cxy-core`, `bodies.cxy`, `lower-call.cxy` | Done (`3ee8d3d`) |
 | **Phase 6** (Properties & flow) | `@property` getters/setters, labeled `break`/`continue`, `todo!()`/`unreachable!()` | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done (`e5ad5bd`) |
-| **Phase 7** (Literals & exprs) | Raw strings (`r"..."`), dedented `"""..."""` / `f"""..."""`, expression `if`, optional indexing (`?.[i]`), `@distinct` newtypes | `cxy-core` (lexer+grammar), `bodies.cxy`, `lower*.cxy` | Done |
-| **Phase 8** (ADTs & extensions) | Named payload `enum` (ADTs + `match` patterns), `extend` extension methods | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Planned |
+| **Phase 7** (Literals & exprs) | Raw strings (`r"..."`), dedented `"""..."""` / `f"""..."""`, expression `if`, optional indexing (`?.[i]`), `@distinct` newtypes | `cxy-core` (lexer+grammar), `bodies.cxy`, `lower*.cxy` | Done (`f051950`) |
+| **Phase 8A** (Payload ADTs) | Named payload `enum` (unit/positional/named variants, compact tags, generics, methods, `match` patterns, RAII) | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done |
+| **Phase 8B** (Extensions) | `extend` extension methods (`extend Type { ... }`, `extend[T] Vector[T] { ... }`) | `cxy-core`, `scope.cxy`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Planned |
 
 Every phase updates `cxy fmt` and adds end-to-end runtime (`[run]` + `[memtrace]` with 0 leaks) and sema diagnostic snapshot tests under `tests/lang/sugar/`.
