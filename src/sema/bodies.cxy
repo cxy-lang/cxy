@@ -35,7 +35,7 @@ import {
     isIntPrim, isSignedIntPrim, isUnsignedIntPrim, isFloatPrim, primBitWidth, cloneTypeIds
 } from "./types.cxy"
 import {
-    ModuleSignatures, FuncSig, ParamSig, TypeDefSig, EnumSig, FieldSig, VarSig,
+    ModuleSignatures, FuncSig, ParamSig, TypeDefSig, EnumSig, ExtendSig, FieldSig, VarSig,
     SIG_FUNC_ATTR_NODISCARD, SIG_FUNC_ATTR_EXPLICIT, SIG_FUNC_ATTR_TESTONLY,
     SIG_FUNC_ATTR_CALLSITE, SIG_FUNC_ATTR_PROPERTY,
     TypeResolver, hasAttrSym, extractAlignAttr
@@ -260,6 +260,8 @@ pub class BodyChecker[E] {
     - _lastCallCallee: Expr? = null;
     - _lastRecvType: TypeId = NO_TYPE;
     - _lastMemberName: Name = 0;
+    - _lastExtendArgs = Vector[TypeId]();
+    - _inExtendMethod: bool = false;
     - _cenv = ComptimeEnv();
     - _comptime: ComptimeEvaluator[E];
     - _expander: MacroExpander;
@@ -408,6 +410,15 @@ pub class BodyChecker[E] {
                     _typeRes.pushFrame(parentDef, eSelf, &(*esOpt).genericParams)
                     _comptime.addGenericFrame(parentDef, eSelf, &(*esOpt).genericParams)
                     pushedOwner = true
+                } else {
+                    var exOpt = _sigs.getExtend(parentDef)
+                    if exOpt {
+                        _enclosingType = (*exOpt).targetType
+                        _inExtendMethod = true
+                        _typeRes.pushFrame(parentDef, (*exOpt).targetType, &(*exOpt).genericParams)
+                        _comptime.addGenericFrame(parentDef, (*exOpt).targetType, &(*exOpt).genericParams)
+                        pushedOwner = true
+                    }
                 }
             }
         }
@@ -581,6 +592,18 @@ pub class BodyChecker[E] {
                     _typeRes.pushInstantiatedFrame(parentDef, eSelf, &(*esOpt).genericParams, ownerTypeArgs)
                     _comptime.addInstantiatedGenericFrame(parentDef, eSelf, &(*esOpt).genericParams, ownerTypeArgs)
                     pushedOwner = true
+                } else {
+                    var exOpt = _sigs.getExtend(parentDef)
+                    if exOpt {
+                        var exTarget = !ownerTypeArgs.empty()
+                            ? _types.substitute((*exOpt).targetType, parentDef, ownerTypeArgs)
+                            : (*exOpt).targetType
+                        _enclosingType = exTarget
+                        _inExtendMethod = true
+                        _typeRes.pushInstantiatedFrame(parentDef, exTarget, &(*exOpt).genericParams, ownerTypeArgs)
+                        _comptime.addInstantiatedGenericFrame(parentDef, exTarget, &(*exOpt).genericParams, ownerTypeArgs)
+                        pushedOwner = true
+                    }
                 }
             }
         }
@@ -1916,6 +1939,35 @@ pub class BodyChecker[E] {
             return fs
         }
         return sigOpt
+    }
+
+    - func lookupExtendSig(defId: DefId): ExtendSig? {
+        if defId == NO_DEF { return null }
+        var f = _env.defFile(defId)
+        if f == _file { return _sigs.getExtend(defId) }
+        var sigsOpt: ModuleSignatures? = _env.getSignatures(f) catch null
+        if !sigsOpt { return null }
+        return (*sigsOpt).getExtend(defId)
+    }
+
+    - func matchExtendTarget(ext: &const ExtendSig, recvBase: TypeId): (bool, Vector[TypeId]) {
+        var empty = Vector[TypeId]()
+        if ext.targetType == NO_TYPE || ext.targetType == _types.tError { return (false, &&empty) }
+        var targetBase = _types.stripRef(ext.targetType)
+        if ext.genericParams.empty() {
+            return (recvBase == targetBase, &&empty)
+        }
+        var inferred = Vector[TypeId]()
+        var gi = 0.u64
+        while gi < ext.genericParams.size() { inferred.push(NO_TYPE); gi += 1 }
+        unifyTypeVar(ext.defId, targetBase, recvBase, &inferred)
+        gi = 0
+        while gi < inferred.size() {
+            if inferred.[<i32>gi] == NO_TYPE { return (false, Vector[TypeId]()) }
+            gi += 1
+        }
+        var sub = _types.substitute(targetBase, ext.defId, &inferred)
+        return (sub == recvBase, &&inferred)
     }
 
     - func lookupEnumSig(defId: DefId): EnumSig? {
@@ -7532,7 +7584,7 @@ pub class BodyChecker[E] {
         if ownerInfo && ((*ownerInfo).file == _file || isCompanionSpecFile(_file, (*ownerInfo).file)) {
             return true
         }
-        if _enclosingType != NO_TYPE {
+        if !_inExtendMethod && _enclosingType != NO_TYPE {
             var cur = _types.get(_enclosingType).defId
             var guard = 0
             while cur != NO_DEF && guard < 16 {
@@ -8266,9 +8318,10 @@ pub class BodyChecker[E] {
         var base = _types.stripRef(unwrapResultIfThrowing(resolveNarrowed(recvTy)))
         if base == _types.tAuto { return (_types.tAuto, NO_DEF) }
         var d = _types.get(base)
+        var targetBase = base
         if d.kind == TypeKind.Optional || d.kind == TypeKind.Pointer {
-            var innerTy = d.inner
-            d = _types.get(innerTy)
+            targetBase = d.inner
+            d = _types.get(targetBase)
         }
         if d.kind == TypeKind.TypeVar {
             return (_types.tAuto, NO_DEF)
@@ -8281,12 +8334,21 @@ pub class BodyChecker[E] {
                 }
                 ai += 1
             }
+            var extResA = resolveExtensionMember(targetBase, memberName, span, explicitArgs, segRawIdx, isFinalSeg, recvConst, isOptChain, isTypeRef)
+            if extResA.0 { return (extResA.1, extResA.2) }
             var rawMem = _names.lookup(memberName)
             var typeFmt = _types.format(base, _names, _defs)
             _out.diags.error(span, f"no member `{rawMem}` on `{typeFmt}`", "E0412".s)
             return (_types.tError, NO_DEF)
         }
         if d.kind != TypeKind.Nominal {
+            var extResP = resolveExtensionMember(targetBase, memberName, span, explicitArgs, segRawIdx, isFinalSeg, recvConst, isOptChain, isTypeRef)
+            if extResP.0 { return (extResP.1, extResP.2) }
+            var rawMemP = _names.lookup(memberName)
+            var typeFmtP = _types.format(targetBase, _names, _defs)
+            if _speculativeDepth == 0 {
+                _out.diags.error(span, f"no member `{rawMemP}` on `{typeFmtP}`", "E0412".s)
+            }
             return (_types.tError, NO_DEF)
         }
         var mOpt = findMemberInHierarchy(d.defId, memberName, &d.elems)
@@ -8313,6 +8375,8 @@ pub class BodyChecker[E] {
                     }
                 }
             }
+            var extResN = resolveExtensionMember(targetBase, memberName, span, explicitArgs, segRawIdx, isFinalSeg, recvConst, isOptChain, isTypeRef)
+            if extResN.0 { return (extResN.1, extResN.2) }
             var typeFmt = _types.format(base, _names, _defs)
             var suggestion = suggestNearestMember(d.defId, rawMem)
             if !suggestion.empty() {
@@ -8483,6 +8547,7 @@ pub class BodyChecker[E] {
             }
             _lastRecvType = base
             _lastMemberName = memberName
+            _lastExtendArgs = Vector[TypeId]()
             var fsOpt = lookupFuncSig(memDef)
             if fsOpt {
                 var ty = _types.substitute((*fsOpt).funcType, ownerDef, &ownerArgs)
@@ -8493,6 +8558,151 @@ pub class BodyChecker[E] {
             }
         }
         return (_types.tError, memDef)
+    }
+
+    - func resolveExtensionMember(
+        targetBase: TypeId,
+        memberName: Name,
+        span: TextRange,
+        explicitArgs: &const Vector[TypeId],
+        segRawIdx: u32,
+        isFinalSeg: bool,
+        recvConst: bool,
+        isOptChain: bool,
+        isTypeRef: bool
+    ): (bool, TypeId, DefId) {
+        if _scope.extensions.empty() { return (false, NO_TYPE, NO_DEF) }
+        var matchedExtDef = NO_DEF
+        var matchedExtArgs = Vector[TypeId]()
+        var matchedMethods = Vector[DefId]()
+        var ambiguous = false
+
+        for (const extDef, _: _scope.extensions) {
+            var exOpt = lookupExtendSig(extDef)
+            if !exOpt { continue }
+            var ex = *exOpt
+            var m = matchExtendTarget(&ex, targetBase)
+            if !m.0 { continue }
+            var extFile = _env.defFile(extDef)
+            var foundHere = false
+            for (const mDef, _: ex.methods) {
+                var mFs = lookupFuncSig(mDef)
+                if !mFs || (*mFs).name != memberName { continue }
+                if (*mFs).isPrivate && extFile != _file { continue }
+                if matchedExtDef != NO_DEF && matchedExtDef != extDef {
+                    ambiguous = true
+                    break
+                }
+                if !foundHere {
+                    foundHere = true
+                    matchedExtDef = extDef
+                    matchedExtArgs = cloneTypeIds(&m.1)
+                }
+                matchedMethods.push(mDef)
+            }
+            if ambiguous { break }
+        }
+        if matchedMethods.empty() { return (false, NO_TYPE, NO_DEF) }
+        if ambiguous {
+            if _speculativeDepth == 0 {
+                var tyFmt = _types.format(targetBase, _names, _defs)
+                _out.diags.error(span, f"ambiguous extension method '{_names.lookup(memberName)}' for type '{tyFmt}'")
+            }
+            return (true, _types.tError, NO_DEF)
+        }
+
+        // Check @property getter/setter on matched extension
+        var isProp = false
+        var propGetter = NO_DEF
+        var propSetter = NO_DEF
+        for (const mDef, _: matchedMethods) {
+            var mFs = lookupFuncSig(mDef)
+            if !mFs || (((*mFs).funcAttrs & SIG_FUNC_ATTR_PROPERTY) == 0) { continue }
+            isProp = true
+            if (*mFs).params.size() == 0 && propGetter == NO_DEF { propGetter = mDef }
+            else if (*mFs).params.size() == 1 && propSetter == NO_DEF { propSetter = mDef }
+        }
+        if isProp {
+            if isTypeRef && _speculativeDepth == 0 {
+                _out.diags.error(
+                    span,
+                    f"property '{_names.lookup(memberName)}' is not static and cannot be accessed through a type"
+                )
+                return (true, _types.tError, NO_DEF)
+            }
+            if isFinalSeg && _inAssignLhs {
+                _lhsPropActive = true
+                _lhsPropGetter = propGetter
+                _lhsPropGetterOwner = matchedExtDef
+                _lhsPropGetterArgs = cloneTypeIds(&matchedExtArgs)
+                _lhsPropSetter = propSetter
+                _lhsPropSetterOwner = matchedExtDef
+                _lhsPropSetterArgs = cloneTypeIds(&matchedExtArgs)
+                _lhsPropRecvConst = recvConst
+                _lhsPropName = memberName
+                _lhsPropSegIdx = segRawIdx
+                _lhsPropIsOptChain = isOptChain
+                if propGetter != NO_DEF {
+                    var gFsOpt = lookupFuncSig(propGetter)
+                    if gFsOpt {
+                        var gRet = (*gFsOpt).retType
+                        if gRet == NO_TYPE || gRet == _types.tAuto { gRet = _env.getInferredRet(propGetter) }
+                        return (true, _types.substitute(gRet, matchedExtDef, &matchedExtArgs), NO_DEF)
+                    }
+                }
+                if propSetter != NO_DEF {
+                    var sFsOpt = lookupFuncSig(propSetter)
+                    if sFsOpt && !(*sFsOpt).params.empty() {
+                        return (true, _types.substitute((*sFsOpt).params.[0].typeId, matchedExtDef, &matchedExtArgs), NO_DEF)
+                    }
+                }
+                return (true, _types.tError, NO_DEF)
+            }
+            if propGetter == NO_DEF {
+                if _speculativeDepth == 0 {
+                    _out.diags.error(span, f"property '{_names.lookup(memberName)}' is write-only")
+                }
+                return (true, _types.tError, NO_DEF)
+            }
+            var gFsOpt = lookupFuncSig(propGetter)
+            if !gFsOpt { return (true, _types.tError, NO_DEF) }
+            var gFs = *gFsOpt
+            if recvConst && !gFs.isConst && _speculativeDepth == 0 {
+                _out.diags.error(span, f"cannot read non-const property '{_names.lookup(memberName)}' on a const receiver")
+            }
+            var gRet = gFs.retType
+            if gRet == NO_TYPE || gRet == _types.tAuto { gRet = _env.getInferredRet(propGetter) }
+            gRet = _types.substitute(gRet, matchedExtDef, &matchedExtArgs)
+            if gFs.isThrows { gRet = _types.result(gRet) }
+            if isFinalSeg && _inDirectCallee && !isCallableType(gRet) {
+                if _speculativeDepth == 0 {
+                    _out.diags.error(span, f"'{_names.lookup(memberName)}' is a @property; access it without '()'")
+                }
+                return (true, _types.tError, NO_DEF)
+            }
+            warnIfDeprecated(span, propGetter, DefKind.Func)
+            _out.setPropertyRead(segRawIdx, propGetter)
+            if !matchedExtArgs.empty() && _speculativeDepth == 0 {
+                var emptyT = Vector[TypeId]()
+                var emptyA = Vector[TypeId]()
+                recordInstantiation(propGetter, &gFs, &matchedExtArgs, &emptyT, &emptyA, span)
+            }
+            return (true, gRet, NO_DEF)
+        }
+
+        var firstDef = matchedMethods.[0]
+        _lastRecvType = targetBase
+        _lastMemberName = memberName
+        _lastExtendArgs = cloneTypeIds(&matchedExtArgs)
+        var fsOpt = lookupFuncSig(firstDef)
+        if fsOpt {
+            var ty = _types.substitute((*fsOpt).funcType, matchedExtDef, &matchedExtArgs)
+            if !explicitArgs.empty() {
+                ty = _types.substitute(ty, firstDef, explicitArgs)
+            }
+            return (true, ty, firstDef)
+        }
+        return (true, _types.tError, firstDef)
     }
 
     - func isTypeDestructibleLocal(ty: TypeId, depth: u32): bool {
@@ -9459,6 +9669,7 @@ pub class BodyChecker[E] {
         var callee = *ce.callee()
         _lastRecvType = NO_TYPE
         _lastMemberName = 0
+        _lastExtendArgs = Vector[TypeId]()
         _out.lastResolution = NO_DEF
         var savedDirectCallee = _inDirectCallee
         _inDirectCallee = true
@@ -9467,6 +9678,7 @@ pub class BodyChecker[E] {
         _inDirectCallee = savedDirectCallee
         var savedRecvTy = _lastRecvType
         var savedMemName = _lastMemberName
+        var savedExtendArgs = cloneTypeIds(&_lastExtendArgs)
         var calleeDef = _out.recording
             ? (_out.resolutionOf(callee.rawIndex()) ?? _out.lastResolution)
             : _out.lastResolution
@@ -10078,7 +10290,11 @@ pub class BodyChecker[E] {
                 checkCallArgs(ce.span(), fs, &subParams, &argNodes, &argTypes, ce.rawIndex(), hasNamedArgs)
                 _out.setCallTypeArgs(ce.rawIndex(), cloneTypeIds(&inferred))
                 var ownerArgs = Vector[TypeId]()
-                if savedRecvTy != NO_TYPE {
+                var cInfO = _defs.info(calleeDef)
+                if cInfO && (*cInfO).parent != NO_DEF && _defs.info((*cInfO).parent) &&
+                   (*_defs.info((*cInfO).parent)).kind == DefKind.Extend {
+                    ownerArgs = cloneTypeIds(&savedExtendArgs)
+                } else if savedRecvTy != NO_TYPE {
                     var rtd = _types.get(_types.stripRef(savedRecvTy))
                     if rtd.kind == TypeKind.Nominal { ownerArgs = cloneTypeIds(&rtd.elems) }
                 }
@@ -10087,7 +10303,11 @@ pub class BodyChecker[E] {
             } else {
                 checkCallArgs(ce.span(), fs, &cd.elems, &argNodes, &argTypes, ce.rawIndex(), hasNamedArgs)
                 var ownerArgs = Vector[TypeId]()
-                if savedRecvTy != NO_TYPE {
+                var cInfO = _defs.info(calleeDef)
+                if cInfO && (*cInfO).parent != NO_DEF && _defs.info((*cInfO).parent) &&
+                   (*_defs.info((*cInfO).parent)).kind == DefKind.Extend {
+                    ownerArgs = cloneTypeIds(&savedExtendArgs)
+                } else if savedRecvTy != NO_TYPE {
                     var rtd = _types.get(_types.stripRef(savedRecvTy))
                     if rtd.kind == TypeKind.Nominal { ownerArgs = cloneTypeIds(&rtd.elems) }
                 }
