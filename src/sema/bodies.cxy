@@ -315,7 +315,7 @@ pub class BodyChecker[E] {
         _out = BodyResult(defId, file)
         _typeRes = TypeResolver[E](file, names, types, scope, env, _out.diags)
         for (const k, al: sigs.aliases) {
-            _typeRes.addLocalAlias(k, al.target)
+            _typeRes.addLocalAlias(k, al.isDistinct ? _types.nominal(k) : al.target)
         }
         initHostDefines(_cenv, names)
         for (const k, v: defines) {
@@ -1670,6 +1670,20 @@ pub class BodyChecker[E] {
         return (*info).kind == DefKind.Class || (*info).kind == DefKind.Exception
     }
 
+    - func distinctUnderlying(ty: TypeId): TypeId {
+        if ty == NO_TYPE || ty == _types.tError || ty == _types.tAuto { return NO_TYPE }
+        var base = _types.stripRef(ty)
+        var d = _types.get(base)
+        if d.kind != TypeKind.Nominal { return NO_TYPE }
+        var info = _defs.info(d.defId)
+        if !info || (*info).kind != DefKind.TypeAlias { return NO_TYPE }
+        var sigsOpt: ModuleSignatures? = (*info).file == _file ? _sigs : (_env.getSignatures((*info).file) catch null)
+        if !sigsOpt { return NO_TYPE }
+        var al = (*sigsOpt).getAlias(d.defId)
+        if al && (*al).isDistinct { return (*al).target }
+        return NO_TYPE
+    }
+
     - func checkCastExpr(c: CastExpr): TypeId {
         var srcTy = c.expr() ? unwrapResultIfThrowing(checkExpr(*c.expr(), NO_TYPE)) : _types.tError
         var dstTy = c.typeNode() ? _typeRes.resolveTypeNode(*c.typeNode()) : _types.tError
@@ -1685,6 +1699,18 @@ pub class BodyChecker[E] {
         var dstBase = _types.stripRef(dstTy)
         var sd = _types.get(srcBase)
         var dd = _types.get(dstBase)
+
+        // Allow explicit `as` cast between a `distinct` newtype and its underlying type
+        var srcUnder = distinctUnderlying(srcBase)
+        var dstUnder = distinctUnderlying(dstBase)
+        if srcUnder != NO_TYPE || dstUnder != NO_TYPE {
+            var effSrc = srcUnder != NO_TYPE ? srcUnder : srcBase
+            var effDst = dstUnder != NO_TYPE ? dstUnder : dstBase
+            if effSrc == effDst || isAssignable(effDst, effSrc) ||
+               (_types.isNumeric(effSrc) && _types.isNumeric(effDst)) {
+                return dstTy
+            }
+        }
 
         if sd.kind == TypeKind.Nominal && !isAssignable(dstTy, srcTy) {
             var isClassSrc = isClassDefId(sd.defId)
@@ -2084,6 +2110,42 @@ pub class BodyChecker[E] {
         }
         checkStmt(body)
         return curResultTy
+    }
+
+    - func checkIfExpr(ifs: IfStmt, expected: TypeId): TypeId {
+        pushLocals()
+        if ifs.cond() {
+            var cn = *ifs.cond()
+            if cn.kind() == SyntaxKind.VarDecl {
+                checkVarDecl(*cn.to[VarDecl]())
+            } else if Expr.canCast(cn.kind()) {
+                checkExpr(*Expr.castNode(&cn), NO_TYPE)
+            }
+        }
+        var resTy = (expected != NO_TYPE && expected != _types.tAuto) ? expected : NO_TYPE
+        if ifs.thenBranch() {
+            resTy = checkExprArmBody(*ifs.thenBranch(), expected, resTy, "if expression branch type mismatch")
+        }
+        popLocals()
+        if !ifs.elseBranch() {
+            if _speculativeDepth == 0 {
+                _out.diags.error(ifs.span(), String("if expression requires an 'else' branch"))
+            }
+            return _types.tError
+        }
+        var eb = *ifs.elseBranch()
+        if eb.kind() == SyntaxKind.IfStmt {
+            var armExp = (expected != NO_TYPE && expected != _types.tAuto)
+                ? expected
+                : (resTy != NO_TYPE ? resTy : NO_TYPE)
+            var elseTy = checkIfExpr(*eb.to[IfStmt](), armExp)
+            resTy = unifyBranchType(resTy, elseTy, eb.span(), "if expression branch type mismatch")
+        } else {
+            resTy = checkExprArmBody(eb, expected, resTy, "if expression branch type mismatch")
+        }
+        var outTy = resTy != NO_TYPE ? concretizeLiteral(resTy) : (expected != NO_TYPE ? expected : _types.tVoid)
+        _out.setExprType(ifs.rawIndex(), outTy)
+        return outTy
     }
 
     - func checkSwitchStmt(sw: SwitchStmt, isExpr: bool = false, expected: TypeId = NO_TYPE): TypeId {
@@ -4065,7 +4127,7 @@ pub class BodyChecker[E] {
         var ek = expr.kind()
         var preserveCtx = ek == SyntaxKind.PathExpr || ek == SyntaxKind.MemberExpr ||
                           ek == SyntaxKind.ParenExpr || ek == SyntaxKind.ModulePathExpr ||
-                          ek == SyntaxKind.AttributedExpr
+                          ek == SyntaxKind.AttributedExpr || ek == SyntaxKind.PrefixExpr
         var savedLhs = _inAssignLhs
         var savedCallee = _inDirectCallee
         if !preserveCtx {
@@ -4233,6 +4295,7 @@ pub class BodyChecker[E] {
             case SyntaxKind.TernaryExpr => return checkTernaryExpr(*expr.to[TernaryExpr](), expected)
             case SyntaxKind.IndexExpr => return checkIndexExpr(*expr.to[IndexExpr]())
             case SyntaxKind.CatchExpr => return checkCatchExpr(*expr.to[CatchExpr](), expected)
+            case SyntaxKind.IfStmt => return checkIfExpr(*expr.to[IfStmt](), expected)
             case SyntaxKind.SwitchStmt => return checkSwitchStmt(*expr.to[SwitchStmt](), true, expected)
             case SyntaxKind.MatchStmt => return checkMatchStmt(*expr.to[MatchStmt](), true, expected)
             case SyntaxKind.ClosureExpr => return checkClosureExpr(*expr.to[ClosureExpr](), expected)
@@ -5094,6 +5157,17 @@ pub class BodyChecker[E] {
 
     - func checkPrefixExpr(p: PrefixExpr, expected: TypeId): TypeId {
         if !p.operand() { return _types.tError }
+        var wasAssignLhs = _inAssignLhs
+        var savedCallee = _inDirectCallee
+        _inAssignLhs = false
+        _inDirectCallee = false
+        var res = checkPrefixExprBody(p, expected, wasAssignLhs)
+        _inAssignLhs = wasAssignLhs
+        _inDirectCallee = savedCallee
+        return res
+    }
+
+    - func checkPrefixExprBody(p: PrefixExpr, expected: TypeId, wasAssignLhs: bool): TypeId {
         var op = p.op() ? (*p.op()).kind() : SyntaxKind.Tombstone
         if op == SyntaxKind.BAnd {
             var opExpr = *p.operand()
@@ -5145,7 +5219,7 @@ pub class BodyChecker[E] {
             if d.kind != TypeKind.Error {
                 if isRefOperand {
                     var innerFmt = _types.format(inner, _names, _defs)
-                    if _inAssignLhs {
+                    if wasAssignLhs {
                         _out.diags.error(
                             p.span(),
                             f"cannot dereference `&{innerFmt}` to assign; a `&T` parameter is used without `*` (assign directly or return a struct instead)",
@@ -5543,6 +5617,25 @@ pub class BodyChecker[E] {
                     return _types.tBool
                 }
                 var lCmpD = _types.get(lVal)
+                // Same distinct newtype comparison (`uid1 == uid2`, `e1 == e2`, `uid1 < uid2`)
+                var lUnder = distinctUnderlying(lVal)
+                if lUnder != NO_TYPE && lVal == rVal {
+                    var luD = _types.get(_types.stripRef(lUnder))
+                    if luD.kind == TypeKind.Nominal && opTok {
+                        var opNm = _names.intern((*opTok).text())
+                        var cands = findAllMembersInHierarchy(luD.defId, opNm)
+                        if !cands.empty() {
+                            var rArgs = Vector[TypeId]()
+                            rArgs.push(lUnder)
+                            var matched = matchOverload(&cands, &luD.elems, &rArgs)
+                            if matched {
+                                _out.setResolution(b.rawIndex(), (*matched).0)
+                                return _types.tBool
+                            }
+                        }
+                    }
+                    return _types.tBool
+                }
                 if lCmpD.kind == TypeKind.Nominal && opTok {
                     var opNm = _names.intern((*opTok).text())
                     var cands = findAllMembersInHierarchy(lCmpD.defId, opNm)
@@ -6282,6 +6375,12 @@ pub class BodyChecker[E] {
         // 1. Index assignment on a nominal container (`a.[i] = v` or value-indexed `a.[i] += v`)
         if lhsExpr.kind() == SyntaxKind.IndexExpr {
             var ix = *lhsExpr.to[IndexExpr]()
+            if ix.isOptional() {
+                if _speculativeDepth == 0 {
+                    _out.diags.error(a.span(), String("cannot assign to optional index expression"))
+                }
+                return _types.tError
+            }
             if ix.base() && ix.index() {
                 var bTy = _out.typeOf((*ix.base()).rawIndex()) ?? NO_TYPE
                 var iTy = _out.typeOf((*ix.index()).rawIndex()) ?? NO_TYPE
@@ -6912,7 +7011,15 @@ pub class BodyChecker[E] {
 
     - func checkIndexExpr(idx: IndexExpr): TypeId {
         if !idx.base() { return _types.tError }
-        var baseTy = _types.stripRef(unwrapResultIfThrowing(checkExpr(*idx.base(), NO_TYPE)))
+        var rawBaseTy = _types.stripRef(unwrapResultIfThrowing(checkExpr(*idx.base(), NO_TYPE)))
+        var isOptIdx = idx.isOptional()
+        var baseTy = rawBaseTy
+        if isOptIdx && baseTy != _types.tError && baseTy != _types.tAuto {
+            var optD = _types.get(baseTy)
+            if optD.kind == TypeKind.Optional {
+                baseTy = _types.stripRef(optD.inner)
+            }
+        }
         if baseTy == _types.tAuto {
             if idx.index() { checkExpr(*idx.index(), _types.tI64) }
             return _types.tAuto
@@ -6929,30 +7036,30 @@ pub class BodyChecker[E] {
             }
             checkExpr(ie, bd.kind == TypeKind.Nominal ? NO_TYPE : _types.tI64)
         }
+        var resTy = _types.tError
         if isSlice {
             if bd.kind == TypeKind.Array || bd.kind == TypeKind.Slice {
-                return _types.sliceType(bd.inner)
-            }
-            if bd.kind == TypeKind.Nominal {
+                resTy = _types.sliceType(bd.inner)
+            } else if bd.kind == TypeKind.Nominal {
                 var cands = findAllMembersInHierarchy(bd.defId, symName(Sym.RawOpSlice))
                 if !cands.empty() {
                     var opDef = cands.[0].0
                     _out.setResolution(idx.rawIndex(), opDef)
                     var fsOpt = lookupFuncSig(opDef)
                     if fsOpt {
-                        return _types.substitute((*fsOpt).retType, bd.defId, &bd.elems)
+                        resTy = _types.substitute((*fsOpt).retType, bd.defId, &bd.elems)
                     }
+                } else {
+                    resTy = baseTy
                 }
+            } else {
+                resTy = baseTy
             }
-            return baseTy
-        }
-        if bd.kind == TypeKind.Array || bd.kind == TypeKind.Slice || bd.kind == TypeKind.Pointer {
-            return bd.inner
-        }
-        if bd.kind == TypeKind.Primitive && bd.prim == PrimKind.String {
-            return _types.tChar
-        }
-        if bd.kind == TypeKind.Nominal {
+        } else if bd.kind == TypeKind.Array || bd.kind == TypeKind.Slice || bd.kind == TypeKind.Pointer {
+            resTy = bd.inner
+        } else if bd.kind == TypeKind.Primitive && bd.prim == PrimKind.String {
+            resTy = _types.tChar
+        } else if bd.kind == TypeKind.Nominal {
             var info = _defs.info(bd.defId)
             var opNm = symName(Sym.RawOpIndex)
             var cands = findAllMembersInHierarchy(bd.defId, opNm)
@@ -6981,24 +7088,31 @@ pub class BodyChecker[E] {
                     if (*matched).1.isConst && _types.get(ret).kind == TypeKind.Reference {
                         ret = _types.reference(_types.stripRef(ret), true)
                     }
-                    return ret
+                    resTy = ret
                 }
             }
-            if info {
+            if resTy == _types.tError && info {
                 switch (asSym((*info).name)) {
                     case Sym.Vector, Sym.AstList => {
-                        if bd.elems.size() >= 1 { return bd.elems.[0] }
+                        if bd.elems.size() >= 1 { resTy = bd.elems.[0] }
                     }
                     case Sym.HashMap => {
                         if bd.elems.size() >= 2 {
-                            return _types.optional(_types.reference(bd.elems.[1], false))
+                            resTy = _types.optional(_types.reference(bd.elems.[1], false))
                         }
                     }
                     ... => {}
                 }
             }
         }
-        return _types.tError
+        if isOptIdx && resTy != _types.tError && resTy != _types.tAuto {
+            var rStrip = _types.stripRef(resTy)
+            if _types.get(rStrip).kind != TypeKind.Optional {
+                return _types.optional(rStrip)
+            }
+            return rStrip
+        }
+        return resTy
     }
 
     - func checkArrayExpr(arr: ArrayExpr, expected: TypeId): TypeId {
@@ -7535,6 +7649,8 @@ pub class BodyChecker[E] {
                 return false
             }
             case TypeKind.Nominal => {
+                var dUnder = distinctUnderlying(base)
+                if dUnder != NO_TYPE { return isTypeNoCopy(dUnder, depth + 1) }
                 var tdOpt = lookupTypeDefSig(d.defId)
                 if !tdOpt { return false }
                 var td = *tdOpt
@@ -8014,6 +8130,8 @@ pub class BodyChecker[E] {
                 return false
             }
             case TypeKind.Nominal => {
+                var dUnder = distinctUnderlying(base)
+                if dUnder != NO_TYPE { return isTypeDestructibleLocal(dUnder, depth + 1) }
                 var info = _defs.info(d.defId)
                 if !info { return false }
                 if (*info).kind == DefKind.Class || (*info).kind == DefKind.Exception {
@@ -9025,6 +9143,24 @@ pub class BodyChecker[E] {
                 }
             }
             if isTypeCtor {
+                var distUnder = distinctUnderlying(calleeTy)
+                if distUnder != NO_TYPE {
+                    if argTypes.size() != 1 {
+                        if _speculativeDepth == 0 {
+                            var tyFmt = _types.format(calleeTy, _names, _defs)
+                            _out.diags.error(ce.span(), f"distinct type '{tyFmt}' constructor expects 1 argument, got {argTypes.size()}")
+                        }
+                        return calleeTy
+                    }
+                    var aTy = argTypes.[0]
+                    if distUnder != _types.tError && aTy != _types.tError &&
+                       !isAssignable(distUnder, aTy) && !isStrviewFromString(distUnder, aTy) &&
+                       !isImplicitlyConstructible(distUnder, aTy) {
+                        reportTypeMismatch(argNodes.[0].span(), distUnder, aTy, "distinct type constructor argument mismatch")
+                    }
+                    checkNotNoCopy(ce.span(), @copy argNodes.[0], aTy, distUnder)
+                    return calleeTy
+                }
                 var info = _defs.info(cd.defId)
                 if info && (*info).kind == DefKind.Exception {
                     var exSigOpt = lookupFuncSig(cd.defId)

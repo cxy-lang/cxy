@@ -522,7 +522,7 @@ var html = f"""
 
 ---
 
-### 7.5 Expression `if`, Optional Indexing (`?.[i]`), & `distinct` Newtypes
+### 7.5 Expression `if`, Optional Indexing (`?.[i]`), & `@distinct` Newtypes
 
 1. **Expression `if`**:
    ```cxy
@@ -538,9 +538,9 @@ var html = f"""
 2. **Optional indexing (`arr?.[i]`, `map?.[key]`)**:
    - Grammar: `?.[` (`OptionalDotLBracket` or `OptionalDot` + `LBracket`) parallel to `?.` and `.[i]`.
    - Evaluates receiver once; if `null`, evaluates to `null` (of type `Elem?`); otherwise indexes and wraps result in `Optional`.
-3. **`distinct` Newtypes (`distinct type UserId = u64`)**:
-   - Zero-cost compile-time nominal wrapper around any underlying type.
-   - Not implicitly interchangeable with `u64` or `OrgId` (`distinct type OrgId = u64`), preventing swapped-ID bugs at compile time.
+3. **`@distinct` Newtypes (`@distinct type UserId = u64`, `@distinct pub type OrgId = u64`)**:
+   - Zero-cost compile-time nominal wrapper around any underlying type (no new keyword; uses standard `@distinct` attribute).
+   - Not implicitly interchangeable with `u64` or `OrgId`, preventing swapped-ID bugs at compile time.
    - Explicit conversion via `<u64>uid` and `UserId(raw)`; optionally supports methods attached to the distinct type.
 
 ---
@@ -638,8 +638,8 @@ extend strview {
 | **Phase 3** (Blocks & cleanup) | Expression `switch`/`match`, `defer!`, block `catch`, typed `catch match` (`switch tid` + shadow check) | `cxy-core`, `bodies.cxy`, `lower*.cxy` | Done (`e76128b`) |
 | **Phase 4** (Data & lambdas) | Struct/tuple destructuring, `...base` update, contextual closure inference | `cxy-core`, `bodies.cxy`, `lower*.cxy` | Done (`a995839`) |
 | **Phase 5** (Call ergonomics) | Named call arguments (`fn(a, flag: true)`) | `cxy-core`, `bodies.cxy`, `lower-call.cxy` | Done (`3ee8d3d`) |
-| **Phase 6** (Properties & flow) | `@property` getters/setters, labeled `break`/`continue`, `todo!()`/`unreachable!()` | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done |
-| **Phase 7** (Literals & exprs) | Raw strings (`r"..."`), dedented `"""..."""` / `f"""..."""`, expression `if`, optional indexing (`?.[i]`), `distinct` newtypes | `cxy-core` (lexer+grammar), `bodies.cxy`, `lower*.cxy` | Planned |
+| **Phase 6** (Properties & flow) | `@property` getters/setters, labeled `break`/`continue`, `todo!()`/`unreachable!()` | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done (`e5ad5bd`) |
+| **Phase 7** (Literals & exprs) | Raw strings (`r"..."`), dedented `"""..."""` / `f"""..."""`, expression `if`, optional indexing (`?.[i]`), `@distinct` newtypes | `cxy-core` (lexer+grammar), `bodies.cxy`, `lower*.cxy` | Done |
 | **Phase 8** (ADTs & extensions) | Named payload `enum` (ADTs + `match` patterns), `extend` extension methods | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Planned |
 
 Every phase updates `cxy fmt` and adds end-to-end runtime (`[run]` + `[memtrace]` with 0 leaks) and sema diagnostic snapshot tests under `tests/lang/sugar/`.
