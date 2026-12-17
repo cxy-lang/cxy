@@ -1,6 +1,6 @@
 # Cxy Syntactic Sugar & Ergonomics Design (`cxy-cxy` Only)
 
-> **Status**: Exploratory design — no implementation yet.
+> **Status**: Phases 1–3 implemented in `cxy-cxy` + `@cxy-core`; Phases 4–5 planned.
 > **Scope**: `cxy-cxy` (and `@cxy-core`'s lossless CST parser where new grammar forms are needed). **Not** backported to Stage 0.
 
 ---
@@ -425,12 +425,12 @@ var opts = makeClient("https://api.example.com", followRedirects: true)
 
 If we move forward after resolving the open questions above, a clean incremental sequence is:
 
-| Phase | Features | Touches |
-|---|---|---|
-| **Phase 1** (Zero/tiny grammar) | Zero-cost `StringLiteral` → `strview` + wider implicit construction, `Struct{ x, y }` punning, `??=` | `cxy-core` (tiny), `bodies.cxy`, `lower.cxy` |
-| **Phase 2** (Control-flow wins) | `?? return/break/continue/raise`, `catch return/...`, `x in (.A, .B)` / `!in` | `cxy-core`, `bodies.cxy`, `lower.cxy` |
-| **Phase 3** (Blocks & cleanup) | Expression `switch`/`match`, `defer!`, block `catch`, typed `catch match` | `cxy-core`, `bodies.cxy`, `lower*.cxy` |
-| **Phase 4** (Data & lambdas) | Struct destructuring, `...base` update, contextual closure inference | `cxy-core`, `bodies.cxy`, `lower*.cxy` |
-| **Phase 5** (Call ergonomics) | Named call arguments (`fn(a, flag: true)`) | `cxy-core`, `bodies.cxy`, `lower-call.cxy` |
+| Phase | Features | Touches | Status |
+|---|---|---|---|
+| **Phase 1** (Zero/tiny grammar) | Zero-cost `StringLiteral` → `strview` + wider implicit construction, `Struct{ x, y }` punning, `??=` | `cxy-core` (tiny), `bodies.cxy`, `lower.cxy` | Done (`8df548e`) |
+| **Phase 2** (Control-flow wins) | `?? return/break/continue/raise`, `catch return/...`, `x in (.A, .B)` / `!in` | `cxy-core`, `bodies.cxy`, `lower.cxy` | Done (`792c702`) |
+| **Phase 3** (Blocks & cleanup) | Expression `switch`/`match`, `defer!`, block `catch`, typed `catch match` | `cxy-core`, `bodies.cxy`, `lower*.cxy` | Done |
+| **Phase 4** (Data & lambdas) | Struct destructuring, `...base` update, contextual closure inference | `cxy-core`, `bodies.cxy`, `lower*.cxy` | Planned |
+| **Phase 5** (Call ergonomics) | Named call arguments (`fn(a, flag: true)`) | `cxy-core`, `bodies.cxy`, `lower-call.cxy` | Planned |
 
 Every phase updates `cxy fmt` and adds end-to-end runtime + `--memory-trace` + `verifyIrMemory` tests in `src/ir/lower.spec.cxy`.

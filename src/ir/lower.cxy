@@ -37,7 +37,7 @@ import {
 import {
     ModuleSignatures, FuncSig, TypeDefSig, EnumSig, FieldSig, VarSig, ConstValKind,
     SIG_FUNC_ATTR_USED, SIG_FUNC_ATTR_MODULE_INIT, SIG_FUNC_ATTR_MODULE_FINI,
-    SIG_FUNC_ATTR_NORETURN, SIG_FUNC_ATTR_CALLSITE
+    SIG_FUNC_ATTR_NORETURN, SIG_FUNC_ATTR_CALLSITE, SIG_FUNC_ATTR_EXPLICIT
 } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
 import {
@@ -91,7 +91,7 @@ import {
 import {
     wrapTruthyCond, wrapThrowsOk, emitScopeDefers, emitScopeExitsDownTo,
     ensureEnumStrFn, lowerBlockStmt, lowerBlockExpr, lowerStmt, enumOptionIndex,
-    resolveImplicitEnumIndex
+    resolveImplicitEnumIndex, lowerSwitchExpr, lowerMatchExpr, lowerExprArmBody
 } from "./lower-stmt.cxy"
 
 pub class IrLowerer : LowerCtx {
@@ -204,7 +204,18 @@ pub class IrLowerer : LowerCtx {
     func ensureEnumStrFnHook(enumDef: DefId, enumIr: IrTypeId): IrFuncId => ensureEnumStrFn(this, enumDef, enumIr)
     func ensureGlobalHook(defId: DefId): IrGlobalId => ensureGlobal(defId)
     func lowerLiteralHook(lit: Literal, irTy: IrTypeId): IrExprId => lowerLiteral(lit, irTy)
-    func emitScopeExitsDownToHook(minDepth: u64): void { emitScopeExitsDownTo(this, minDepth) }
+    func emitScopeExitsDownToHook(minDepth: u64, isError: bool = false): void { emitScopeExitsDownTo(this, minDepth, isError) }
+    func emitClassIsaCheckHook(srcPtrVid: IrVarId, srcClassIr: IrTypeId, targetTy: TypeId): IrExprId =>
+        emitClassIsaCheck(srcPtrVid, srcClassIr, targetTy)
+    func emitClassTidReadHook(srcPtrVid: IrVarId, srcClassIr: IrTypeId): IrExprId =>
+        emitClassTidRead(srcPtrVid, srcClassIr)
+    func classTypeTidHook(targetTy: TypeId): (bool, i64) =>
+        classTypeTid(targetTy)
+    func lowerExprArmBodyHook(body: Stmt, outVar: IrVarId, outTy: TypeId, mergeBB: IrBlockId, exitScopeDepth: u64 = 0): void {
+        lowerExprArmBody(this, body, outVar, outTy, mergeBB, exitScopeDepth)
+    }
+    func resolveImplicitEnumIndexHook(ime: ImplicitMemberExpr, hintTy: TypeId): (i64, TypeId) =>
+        resolveImplicitEnumIndex(this, ime, hintTy)
     func resolvePathPrefixTypeHook(pe: PathExpr, count: u64): TypeId => resolvePathPrefixType(pe, count)
     func lowerPathPrefixHook(pe: PathExpr, count: u64, fullTy: TypeId): (IrExprId, TypeId) =>
         lowerPathPrefix(pe, count, fullTy)
@@ -3786,6 +3797,74 @@ pub class IrLowerer : LowerCtx {
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: clIr, args: clA.0, argsLen: clA.1})
             }
         }
+        // General implicit single-argument constructor conversion (matches sema `isImplicitlyConstructible`)
+        if dd.kind == TypeKind.Nominal && dstBase != srcBase && !sameCxyType(dstBase, srcBase) {
+            var dInfo = db.defs.info(dd.defId)
+            if dInfo && ((*dInfo).kind == DefKind.Struct || (*dInfo).kind == DefKind.Class) {
+                var sg = db.signatures((*dInfo).file) catch ModuleSignatures((*dInfo).file)
+                var tdOpt = sg.getTypeDef(dd.defId)
+                var initNm = symName(Sym.Init)
+                var matchedInit = NO_DEF
+                var matchedP0 = NO_TYPE
+                if tdOpt {
+                    for (const md, _: (*tdOpt).methods) {
+                        var mi = db.defs.info(md)
+                        if !mi || (*mi).name != initNm { continue }
+                        var fsOpt = sg.getFunc(md)
+                        if !fsOpt { continue }
+                        var fs = *fsOpt
+                        if (fs.funcAttrs & SIG_FUNC_ATTR_EXPLICIT) != 0 { continue }
+                        if fs.params.size() != 1 { continue }
+                        var p0 = db.types.substitute(fs.params.[0].typeId, dd.defId, &dd.elems)
+                        var p0Base = db.types.stripRef(p0)
+                        var p0d = db.types.get(p0Base)
+                        var okArg = sameCxyType(p0Base, srcBase) ||
+                            (sd.kind == TypeKind.Primitive && p0d.kind == TypeKind.Primitive &&
+                             ((sd.prim == PrimKind.UntypedInt && isIntPrim(p0d.prim)) ||
+                              (sd.prim == PrimKind.UntypedFloat && (p0d.prim == PrimKind.F32 || p0d.prim == PrimKind.F64)) ||
+                              (isIntPrim(sd.prim) && isIntPrim(p0d.prim))))
+                        if okArg {
+                            matchedInit = md
+                            matchedP0 = p0
+                            break
+                        }
+                    }
+                }
+                if matchedInit != NO_DEF {
+                    var dstIr = lowerType(dstBase)
+                    var isCls = (*dInfo).kind == DefKind.Class
+                    var objVar = NO_IR_ID
+                    var thisArg = NO_IR_ID
+                    if isCls {
+                        objVar = allocClassInstance(dd.defId, &dd.elems, dstIr, true)
+                        thisArg = b.varRef(objVar, dstIr)
+                    } else {
+                        objVar = b.initTemp(dstIr, b.zeroStruct(dstIr))
+                        var defInitId = ensureDefaultsInit(dd.defId, &dd.elems, dstIr, false)
+                        if defInitId != NO_IR_ID {
+                            var thisPtrD = b.addrOf(b.varRef(objVar, dstIr), mod.types.pointer(dstIr))
+                            b.eval(b.call1(defInitId, thisPtrD, mod.types.tVoid))
+                        }
+                        thisArg = b.addrOf(b.varRef(objVar, dstIr), mod.types.pointer(dstIr))
+                    }
+                    var initIr = enqueueFunc(matchedInit, cloneTypeIds(&dd.elems))
+                    var arg0 = wrapForExpected(val, srcTy, matchedP0, db.types.get(matchedP0).kind == TypeKind.Reference)
+                    var p0Ir = lowerType(matchedP0)
+                    if b.exprType(arg0) != p0Ir && mod.types.get(p0Ir).tag != IrTypeTag.Struct {
+                        arg0 = b.cast(arg0, p0Ir)
+                    }
+                    var cArgs = Vector[IrExprId]()
+                    cArgs.push(thisArg)
+                    cArgs.push(arg0)
+                    b.eval(b.call(initIr, &&cArgs, mod.types.tVoid))
+                    var outRef = b.varRef(objVar, dstIr)
+                    if mod.types.isDestructible(dstIr) || mod.types.needsCopy(dstIr) {
+                        return b.move(outRef, dstIr)
+                    }
+                    return outRef
+                }
+            }
+        }
         return val
     }
 
@@ -3937,6 +4016,8 @@ pub class IrLowerer : LowerCtx {
             }
             case SyntaxKind.CastExpr => return lowerCastExpr(*e.to[CastExpr](), ty, irTy)
             case SyntaxKind.CatchExpr => return lowerCatchExpr(*e.to[CatchExpr](), ty, irTy)
+            case SyntaxKind.SwitchStmt => return lowerSwitchExpr(this, *e.to[SwitchStmt](), ty, irTy)
+            case SyntaxKind.MatchStmt => return lowerMatchExpr(this, *e.to[MatchStmt](), ty, irTy)
             case SyntaxKind.PathExpr => return lowerPathExpr(*e.to[PathExpr](), ty, irTy)
             case SyntaxKind.ImplicitMemberExpr => {
                 var res = resolveImplicitEnumIndex(this, *e.to[ImplicitMemberExpr](), ty)
@@ -5803,6 +5884,32 @@ pub class IrLowerer : LowerCtx {
 
         b.bb = endBB
         return b.varRef(outV, mod.types.tBool)
+    }
+
+    func emitClassTidRead(srcPtrVid: IrVarId, srcClassIr: IrTypeId): IrExprId {
+        var srcAgg = mod.types.get(srcClassIr).inner
+        var vtStructOpt = vtableTypeByAgg.[srcAgg]
+        if !vtStructOpt { return NO_IR_ID }
+        var vtPtrIr = mod.types.pointer(*vtStructOpt)
+        var vptr = b.member(b.varRef(srcPtrVid, srcClassIr), symName(Sym.Vptr), vtPtrIr, 0)
+        return b.member(vptr, symName(Sym.Tid), mod.types.tU64, 0)
+    }
+
+    func classTypeTid(targetClassTy: TypeId): (bool, i64) {
+        var base = db.types.stripRef(targetClassTy)
+        var d = db.types.get(base)
+        if d.kind != TypeKind.Nominal || d.defId == NO_DEF { return (false, 0.i64) }
+        var info = db.defs.info(d.defId)
+        if !info { return (false, 0.i64) }
+        var isLeaf = (*info).kind == DefKind.Exception
+        if !isLeaf && (*info).kind == DefKind.Class {
+            var sg = db.signatures((*info).file) catch ModuleSignatures((*info).file)
+            var tdOpt = sg.getTypeDef(d.defId)
+            if tdOpt && (*tdOpt).isFinal { isLeaf = true }
+        }
+        var targetIr = lowerType(base)
+        var targetAgg = mod.types.get(targetIr).inner
+        return (isLeaf, <i64>targetAgg)
     }
 
     @private

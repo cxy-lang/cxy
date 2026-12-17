@@ -227,6 +227,7 @@ pub class BodyChecker[E] {
     - _inCatchBlock: bool = false;
     - _inCatchHandler: bool = false;
     - _catchExpectedTy: TypeId = NO_TYPE;
+    - _yieldInferredTy: TypeId = NO_TYPE;
     - _inTestContext: bool = false;
     - _narrowStack = Vector[NarrowFrame]();
     - _inAssignLhs: bool = false;
@@ -1089,6 +1090,16 @@ pub class BodyChecker[E] {
         return false
     }
 
+    - func isExceptionSubtype(subDef: DefId, superDef: DefId): bool {
+        if subDef == superDef { return true }
+        var baseExSc = _scope.get(symName(Sym.Exception))
+        if baseExSc && superDef == (*baseExSc).defId {
+            var sInfo = _defs.info(subDef)
+            if sInfo && (*sInfo).kind == DefKind.Exception { return true }
+        }
+        return isNominalSubtype(subDef, superDef)
+    }
+
     - func validateIteratorTypeDef(span: TextRange, typeDefId: DefId, selfTy: TypeId): void {
         var callCands = findAllMembersInHierarchy(typeDefId, symName(Sym.RawOpCall))
         var hasValidCall = false
@@ -1896,7 +1907,102 @@ pub class BodyChecker[E] {
         return null
     }
 
-    - func checkSwitchStmt(sw: SwitchStmt): void {
+    - func blockAlwaysDiverges(blk: BlockStmt): bool {
+        var lastKind = SyntaxKind.Tombstone
+        var lastNode = NO_ELEMENT
+        for (const st, _: blk.stmts()) {
+            lastKind = st.kind()
+            lastNode = st.rawIndex()
+        }
+        if lastKind == SyntaxKind.ReturnStmt || lastKind == SyntaxKind.RaiseStmt ||
+           lastKind == SyntaxKind.BreakStmt || lastKind == SyntaxKind.ContinueStmt {
+            return true
+        }
+        if lastKind == SyntaxKind.IfStmt && lastNode != NO_ELEMENT {
+            var ifs = IfStmt.of(_tree, lastNode)
+            if ifs.thenBranch() && ifs.elseBranch() {
+                var tb = *ifs.thenBranch()
+                var eb = *ifs.elseBranch()
+                var tExits = tb.kind() == SyntaxKind.ReturnStmt || tb.kind() == SyntaxKind.RaiseStmt ||
+                    tb.kind() == SyntaxKind.BreakStmt || tb.kind() == SyntaxKind.ContinueStmt ||
+                    (tb.kind() == SyntaxKind.BlockStmt && blockAlwaysDiverges(*tb.to[BlockStmt]()))
+                var eExits = eb.kind() == SyntaxKind.ReturnStmt || eb.kind() == SyntaxKind.RaiseStmt ||
+                    eb.kind() == SyntaxKind.BreakStmt || eb.kind() == SyntaxKind.ContinueStmt ||
+                    (eb.kind() == SyntaxKind.BlockStmt && blockAlwaysDiverges(*eb.to[BlockStmt]()))
+                return tExits && eExits
+            }
+        }
+        return false
+    }
+
+    - func unifyBranchType(curTy: TypeId, armTy: TypeId, span: TextRange, ctxMsg: string): TypeId {
+        if armTy == NO_TYPE || armTy == _types.tAuto || armTy == _types.tError { return curTy }
+        if curTy == NO_TYPE || curTy == _types.tAuto {
+            return armTy
+        }
+        if curTy == _types.tError { return curTy }
+        if armTy == _types.tNull {
+            if _types.get(curTy).kind != TypeKind.Optional {
+                return _types.optional(curTy)
+            }
+            return curTy
+        }
+        if curTy == _types.tNull {
+            return _types.get(armTy).kind == TypeKind.Optional ? armTy : _types.optional(armTy)
+        }
+        if !isAssignable(curTy, armTy) && !isStrviewFromString(curTy, armTy) && !isImplicitlyConstructible(curTy, armTy) {
+            if isAssignable(armTy, curTy) || isStrviewFromString(armTy, curTy) || isImplicitlyConstructible(armTy, curTy) {
+                return armTy
+            }
+            reportTypeMismatch(span, curTy, armTy, ctxMsg)
+        }
+        return curTy
+    }
+
+    - func checkExprArmBody(body: Stmt, expected: TypeId, curResultTy: TypeId, ctxMsg: string): TypeId {
+        var armExp = (expected != NO_TYPE && expected != _types.tAuto)
+            ? expected
+            : (curResultTy != NO_TYPE ? curResultTy : NO_TYPE)
+        var bk = body.kind()
+        if bk == SyntaxKind.ReturnStmt || bk == SyntaxKind.RaiseStmt ||
+           bk == SyntaxKind.BreakStmt || bk == SyntaxKind.ContinueStmt {
+            checkStmt(body)
+            return curResultTy
+        }
+        if bk == SyntaxKind.ExprStmt {
+            var es = *body.to[ExprStmt]()
+            if es.expr() {
+                var ex = *es.expr()
+                var eTy = unwrapResultIfThrowing(checkExpr(ex, armExp))
+                return unifyBranchType(curResultTy, eTy, ex.span(), ctxMsg)
+            }
+            return curResultTy
+        }
+        if bk == SyntaxKind.BlockStmt {
+            var blk = *body.to[BlockStmt]()
+            var savedInCatch = _inCatchBlock
+            var savedCatchTy = _catchExpectedTy
+            var savedYieldTy = _yieldInferredTy
+            _inCatchBlock = true
+            _catchExpectedTy = armExp
+            _yieldInferredTy = NO_TYPE
+            checkBlock(blk)
+            var yielded = _yieldInferredTy
+            _inCatchBlock = savedInCatch
+            _catchExpectedTy = savedCatchTy
+            _yieldInferredTy = savedYieldTy
+            if yielded != NO_TYPE {
+                return unifyBranchType(curResultTy, yielded, blk.span(), ctxMsg)
+            } else if !blockAlwaysDiverges(blk) && armExp != _types.tVoid && _speculativeDepth == 0 {
+                _out.diags.error(blk.span(), String("block arm in expression must 'yield' a value or diverge"))
+            }
+            return curResultTy
+        }
+        checkStmt(body)
+        return curResultTy
+    }
+
+    - func checkSwitchStmt(sw: SwitchStmt, isExpr: bool = false, expected: TypeId = NO_TYPE): TypeId {
         var condTy = sw.cond() ? unwrapResultIfThrowing(checkExpr(*sw.cond(), NO_TYPE)) : _types.tError
         var condVal = _types.stripRef(resolveNarrowed(condTy))
         var isValidCond = condVal == _types.tError || condVal == _types.tAuto || isStringLike(condVal) || isEnumNominal(condVal)
@@ -1921,6 +2027,7 @@ pub class BodyChecker[E] {
         var seenStrs = Vector[Name]()
         var hasDefault = false
 
+        var resTy = (isExpr && expected != NO_TYPE && expected != _types.tAuto) ? expected : NO_TYPE
         for (const c, _: sw.cases()) {
             if c.isDefault() {
                 if hasDefault && _speculativeDepth == 0 {
@@ -2012,10 +2119,16 @@ pub class BodyChecker[E] {
                     }
                 }
             }
-            if c.body() { checkStmt(*c.body()) }
+            if c.body() {
+                if isExpr {
+                    resTy = checkExprArmBody(*c.body(), expected, resTy, "switch arm type mismatch")
+                } else {
+                    checkStmt(*c.body())
+                }
+            }
         }
 
-        // Enum exhaustiveness warning when no default/`...` case is present
+        // Enum / bool / expression exhaustiveness check when no default/`...` case is present
         var hasComptimeCases = false
         var swCh = _tree.firstChild(sw.rawIndex())
         while swCh != NO_ELEMENT {
@@ -2026,26 +2139,49 @@ pub class BodyChecker[E] {
             }
             swCh = _tree.nextSibling(swCh)
         }
-        if !hasDefault && !hasComptimeCases && _speculativeDepth == 0 && isEnumNominal(condVal) {
-            var cd = _types.get(condVal)
-            var esOpt = lookupEnumSig(cd.defId)
-            if esOpt {
-                for (const opt, _: (*esOpt).options) {
-                    var found = false
+        if !hasDefault && !hasComptimeCases && _speculativeDepth == 0 {
+            if isEnumNominal(condVal) {
+                var cd = _types.get(condVal)
+                var esOpt = lookupEnumSig(cd.defId)
+                if esOpt {
+                    for (const opt, _: (*esOpt).options) {
+                        var found = false
+                        for (const rng, _: seenRanges) {
+                            if opt.value >= rng.0 && opt.value <= rng.1 { found = true; break }
+                        }
+                        if !found {
+                            var eFmt = _types.format(condVal, _names, _defs)
+                            var msg = f"switch on enum '{eFmt}' is not exhaustive (missing '{_names.lookup(opt.name)}')"
+                            if isExpr {
+                                _out.diags.error(sw.span(), &&msg)
+                            } else {
+                                _out.diags.warning(sw.span(), &&msg)
+                            }
+                            break
+                        }
+                    }
+                }
+            } else if isExpr {
+                var cd = _types.get(condVal)
+                if cd.kind == TypeKind.Primitive && cd.prim == PrimKind.Bool {
+                    var hasFalse = false
+                    var hasTrue = false
                     for (const rng, _: seenRanges) {
-                        if opt.value >= rng.0 && opt.value <= rng.1 { found = true; break }
+                        if 0 >= rng.0 && 0 <= rng.1 { hasFalse = true }
+                        if 1 >= rng.0 && 1 <= rng.1 { hasTrue = true }
                     }
-                    if !found {
-                        var eFmt = _types.format(condVal, _names, _defs)
-                        _out.diags.warning(
-                            sw.span(),
-                            f"switch on enum '{eFmt}' is not exhaustive (missing '{_names.lookup(opt.name)}')"
-                        )
-                        break
+                    if !hasFalse || !hasTrue {
+                        _out.diags.error(sw.span(), String("non-exhaustive switch expression on 'bool'"))
                     }
+                } else {
+                    _out.diags.error(sw.span(), String("non-exhaustive switch expression requires a '...' default arm"))
                 }
             }
         }
+        if !isExpr { return _types.tVoid }
+        var outTy = resTy != NO_TYPE ? concretizeLiteral(resTy) : (expected != NO_TYPE ? expected : _types.tVoid)
+        _out.setExprType(sw.rawIndex(), outTy)
+        return outTy
     }
 
     - func checkBlock(blk: BlockStmt): void {
@@ -2340,23 +2476,33 @@ pub class BodyChecker[E] {
             case SyntaxKind.YieldStmt => {
                 var ys = *st.to[YieldStmt]()
                 if !_inCatchBlock {
-                    _out.diags.error(ys.span(), String("yield statement only allowed in catch blocks"))
+                    _out.diags.error(ys.span(), String("yield statement only allowed in catch or switch/match expression blocks"))
                     if ys.expr() { checkExpr(*ys.expr(), NO_TYPE) }
                 } else if _catchExpectedTy == _types.tVoid {
                     _out.diags.error(ys.span(), String("yield statement not allowed in catch for expressions that return void"))
                     if ys.expr() { checkExpr(*ys.expr(), NO_TYPE) }
                 } else if ys.expr() {
                     var yExpr = *ys.expr()
-                    var yTy = checkExpr(yExpr, _catchExpectedTy)
+                    var yTy = unwrapResultIfThrowing(checkExpr(yExpr, _catchExpectedTy))
+                    var expD = _types.get(_catchExpectedTy)
+                    var expIsUntyped = expD.kind == TypeKind.Primitive &&
+                        (expD.prim == PrimKind.UntypedInt || expD.prim == PrimKind.UntypedFloat)
                     if _catchExpectedTy != NO_TYPE && _catchExpectedTy != _types.tAuto &&
                        _catchExpectedTy != _types.tError && yTy != _types.tError &&
-                       !isAssignable(_catchExpectedTy, yTy) && !isStrviewFromString(_catchExpectedTy, yTy) {
-                        reportTypeMismatch(yExpr.span(), _catchExpectedTy, yTy, "catch yield value type mismatch")
+                       !isAssignable(_catchExpectedTy, yTy) &&
+                       !(expIsUntyped && isAssignable(yTy, _catchExpectedTy)) &&
+                       !isStrviewFromString(_catchExpectedTy, yTy) &&
+                       !isImplicitlyConstructible(_catchExpectedTy, yTy) {
+                        reportTypeMismatch(yExpr.span(), _catchExpectedTy, yTy, "yield value type mismatch")
                     }
+                    _yieldInferredTy = unifyBranchType(_yieldInferredTy, yTy, yExpr.span(), "yield value type mismatch")
                 }
             }
             case SyntaxKind.DeferStmt => {
                 var ds = *st.to[DeferStmt]()
+                if ds.isErrDefer() && !_retIsThrows && !_inCatchHandler {
+                    _out.diags.error(ds.span(), String("'defer!' is only allowed in throwing functions or catch blocks"))
+                }
                 if ds.expr() { checkExpr(*ds.expr(), NO_TYPE) }
             }
             case SyntaxKind.AsmStmt => {
@@ -2611,134 +2757,10 @@ pub class BodyChecker[E] {
                 popLocals()
             }
             case SyntaxKind.SwitchStmt => {
-                checkSwitchStmt(*st.to[SwitchStmt]())
+                checkSwitchStmt(*st.to[SwitchStmt](), false, NO_TYPE)
             }
             case SyntaxKind.MatchStmt => {
-                var ms = *st.to[MatchStmt]()
-                var isCondConst = false
-                var scrutTy = NO_TYPE
-                var scrutSpan = ms.span()
-                if ms.cond() {
-                    var mc = *ms.cond()
-                    scrutSpan = mc.span()
-                    scrutTy = unwrapResultIfThrowing(resolveNarrowed(checkExpr(mc, NO_TYPE)))
-                    isCondConst = isExprConst(mc)
-                }
-                var unwrapped = scrutTy
-                if unwrapped != NO_TYPE && unwrapped != _types.tError && unwrapped != _types.tAuto {
-                    var ud = _types.get(unwrapped)
-                    if ud.kind == TypeKind.Reference || ud.kind == TypeKind.Pointer {
-                        unwrapped = resolveNarrowed(ud.inner)
-                    }
-                }
-                var isUnionScrut = false
-                var unionElems = Vector[TypeId]()
-                if unwrapped != NO_TYPE && unwrapped != _types.tError && unwrapped != _types.tAuto {
-                    var ud = _types.get(unwrapped)
-                    if ud.kind == TypeKind.Union {
-                        isUnionScrut = true
-                        unionElems = cloneTypeIds(&ud.elems)
-                    } else if ud.kind != TypeKind.TypeVar {
-                        var tyFmt = _types.format(unwrapped, _names, _defs)
-                        _out.diags.error(
-                            scrutSpan,
-                            f"expression of type '{tyFmt}' cannot be used on a match statement, expecting a union typed expression"
-                        )
-                    }
-                }
-
-                var hasDefault = false
-                var covered = Vector[bool]()
-                var ui = 0.u64
-                while ui < unionElems.size() { covered.push(false); ui += 1 }
-                var seenCaseTypes = Vector[TypeId]()
-
-                for (const c, _: ms.cases()) {
-                    pushLocals()
-                    var caseTy = _types.tAuto
-                    if c.isDefault() {
-                        if hasDefault {
-                            _out.diags.error(c.span(), String("duplicate default case in match statement"))
-                        }
-                        hasDefault = true
-                    } else if c.typeNode() {
-                        var tn = *c.typeNode()
-                        caseTy = _typeRes.resolveTypeNode(tn)
-                        if isUnionScrut && caseTy != _types.tError && caseTy != _types.tAuto {
-                            var matchIdx = -1.i32
-                            var ei = 0.u64
-                            while ei < unionElems.size() {
-                                if unionElems.[<i32>ei] == caseTy {
-                                    matchIdx = <i32>ei
-                                    break
-                                }
-                                ei += 1
-                            }
-                            if matchIdx < 0 {
-                                var cFmt = _types.format(caseTy, _names, _defs)
-                                var uFmt = _types.format(unwrapped, _names, _defs)
-                                _out.diags.error(tn.span(), f"type '{cFmt}' is not a union member of '{uFmt}'")
-                            } else if covered.[matchIdx] {
-                                var cFmt = _types.format(caseTy, _names, _defs)
-                                _out.diags.error(c.span(), f"duplicate case type '{cFmt}' in match statement")
-                            } else {
-                                covered.[matchIdx] = true
-                            }
-                        } else if caseTy != _types.tError && caseTy != _types.tAuto {
-                            var dupSeen = false
-                            for (const prev, _: seenCaseTypes) {
-                                if prev == caseTy { dupSeen = true; break }
-                            }
-                            if dupSeen {
-                                var cFmt = _types.format(caseTy, _names, _defs)
-                                _out.diags.error(c.span(), f"duplicate case type '{cFmt}' in match statement")
-                            } else {
-                                seenCaseTypes.push(caseTy)
-                            }
-                        }
-                    }
-                    _out.setExprType(c.rawIndex(), caseTy)
-                    if c.binding() {
-                        var bTok = *c.binding()
-                        addLocal(_names.intern(bTok.text()), caseTy, NO_DEF, isCondConst)
-                    }
-                    if c.body() { checkStmt(*c.body()) }
-                    popLocals()
-                }
-
-                // Exhaustiveness check when matching a concrete union without a default (`...`) arm
-                if isUnionScrut && !hasDefault {
-                    // Skip if the match contains comptime `#if`/`#for` arms
-                    var hasComptimeArm = false
-                    var mCh = _tree.firstChild(ms.rawIndex())
-                    while mCh != NO_ELEMENT {
-                        var mk = _tree.kind(mCh)
-                        if mk == SyntaxKind.ComptimeIf || mk == SyntaxKind.ComptimeFor {
-                            hasComptimeArm = true
-                            break
-                        }
-                        mCh = _tree.nextSibling(mCh)
-                    }
-                    if !hasComptimeArm {
-                        var missing = String()
-                        var mi = 0.u64
-                        while mi < unionElems.size() {
-                            if !covered.[<i32>mi] {
-                                if !missing.empty() { missing << ", " }
-                                var mFmt = _types.format(unionElems.[<i32>mi], _names, _defs)
-                                missing << mFmt
-                            }
-                            mi += 1
-                        }
-                        if !missing.empty() {
-                            var uFmt = _types.format(unwrapped, _names, _defs)
-                            _out.diags.warning(
-                                ms.span(),
-                                f"non-exhaustive match on union '{uFmt}': missing case(s) for {missing}"
-                            )
-                        }
-                    }
-                }
+                checkMatchStmt(*st.to[MatchStmt](), false, NO_TYPE)
             }
             case SyntaxKind.FuncDecl => {
                 var fn = *st.to[FuncDecl]()
@@ -2749,6 +2771,145 @@ pub class BodyChecker[E] {
             }
             ... => {}
         }
+    }
+
+    - func checkMatchStmt(ms: MatchStmt, isExpr: bool = false, expected: TypeId = NO_TYPE): TypeId {
+        var isCondConst = false
+        var scrutTy = NO_TYPE
+        var scrutSpan = ms.span()
+        if ms.cond() {
+            var mc = *ms.cond()
+            scrutSpan = mc.span()
+            scrutTy = unwrapResultIfThrowing(resolveNarrowed(checkExpr(mc, NO_TYPE)))
+            isCondConst = isExprConst(mc)
+        }
+        var unwrapped = scrutTy
+        if unwrapped != NO_TYPE && unwrapped != _types.tError && unwrapped != _types.tAuto {
+            var ud = _types.get(unwrapped)
+            if ud.kind == TypeKind.Reference || ud.kind == TypeKind.Pointer {
+                unwrapped = resolveNarrowed(ud.inner)
+            }
+        }
+        var isUnionScrut = false
+        var unionElems = Vector[TypeId]()
+        if unwrapped != NO_TYPE && unwrapped != _types.tError && unwrapped != _types.tAuto {
+            var ud = _types.get(unwrapped)
+            if ud.kind == TypeKind.Union {
+                isUnionScrut = true
+                unionElems = cloneTypeIds(&ud.elems)
+            } else if ud.kind != TypeKind.TypeVar {
+                var tyFmt = _types.format(unwrapped, _names, _defs)
+                _out.diags.error(
+                    scrutSpan,
+                    f"expression of type '{tyFmt}' cannot be used on a match statement, expecting a union typed expression"
+                )
+            }
+        }
+
+        var hasDefault = false
+        var covered = Vector[bool]()
+        var ui = 0.u64
+        while ui < unionElems.size() { covered.push(false); ui += 1 }
+        var seenCaseTypes = Vector[TypeId]()
+        var resTy = (isExpr && expected != NO_TYPE && expected != _types.tAuto) ? expected : NO_TYPE
+
+        for (const c, _: ms.cases()) {
+            pushLocals()
+            var caseTy = _types.tAuto
+            if c.isDefault() {
+                if hasDefault {
+                    _out.diags.error(c.span(), String("duplicate default case in match statement"))
+                }
+                hasDefault = true
+            } else if c.typeNode() {
+                var tn = *c.typeNode()
+                caseTy = _typeRes.resolveTypeNode(tn)
+                if isUnionScrut && caseTy != _types.tError && caseTy != _types.tAuto {
+                    var matchIdx = -1.i32
+                    var ei = 0.u64
+                    while ei < unionElems.size() {
+                        if unionElems.[<i32>ei] == caseTy {
+                            matchIdx = <i32>ei
+                            break
+                        }
+                        ei += 1
+                    }
+                    if matchIdx < 0 {
+                        var cFmt = _types.format(caseTy, _names, _defs)
+                        var uFmt = _types.format(unwrapped, _names, _defs)
+                        _out.diags.error(tn.span(), f"type '{cFmt}' is not a union member of '{uFmt}'")
+                    } else if covered.[matchIdx] {
+                        var cFmt = _types.format(caseTy, _names, _defs)
+                        _out.diags.error(c.span(), f"duplicate case type '{cFmt}' in match statement")
+                    } else {
+                        covered.[matchIdx] = true
+                    }
+                } else if caseTy != _types.tError && caseTy != _types.tAuto {
+                    var dupSeen = false
+                    for (const prev, _: seenCaseTypes) {
+                        if prev == caseTy { dupSeen = true; break }
+                    }
+                    if dupSeen {
+                        var cFmt = _types.format(caseTy, _names, _defs)
+                        _out.diags.error(c.span(), f"duplicate case type '{cFmt}' in match statement")
+                    } else {
+                        seenCaseTypes.push(caseTy)
+                    }
+                }
+            }
+            _out.setExprType(c.rawIndex(), caseTy)
+            if c.binding() {
+                var bTok = *c.binding()
+                addLocal(_names.intern(bTok.text()), caseTy, NO_DEF, isCondConst)
+            }
+            if c.body() {
+                if isExpr {
+                    resTy = checkExprArmBody(*c.body(), expected, resTy, "match arm type mismatch")
+                } else {
+                    checkStmt(*c.body())
+                }
+            }
+            popLocals()
+        }
+
+        // Exhaustiveness check when matching a concrete union without a default (`...`) arm
+        if isUnionScrut && !hasDefault {
+            var hasComptimeArm = false
+            var mCh = _tree.firstChild(ms.rawIndex())
+            while mCh != NO_ELEMENT {
+                var mk = _tree.kind(mCh)
+                if mk == SyntaxKind.ComptimeIf || mk == SyntaxKind.ComptimeFor {
+                    hasComptimeArm = true
+                    break
+                }
+                mCh = _tree.nextSibling(mCh)
+            }
+            if !hasComptimeArm {
+                var missing = String()
+                var mi = 0.u64
+                while mi < unionElems.size() {
+                    if !covered.[<i32>mi] {
+                        if !missing.empty() { missing << ", " }
+                        var mFmt = _types.format(unionElems.[<i32>mi], _names, _defs)
+                        missing << mFmt
+                    }
+                    mi += 1
+                }
+                if !missing.empty() {
+                    var uFmt = _types.format(unwrapped, _names, _defs)
+                    var msg = f"non-exhaustive match on union '{uFmt}': missing case(s) for {missing}"
+                    if isExpr {
+                        _out.diags.error(ms.span(), &&msg)
+                    } else {
+                        _out.diags.warning(ms.span(), &&msg)
+                    }
+                }
+            }
+        }
+        if !isExpr { return _types.tVoid }
+        var outTy = resTy != NO_TYPE ? concretizeLiteral(resTy) : (expected != NO_TYPE ? expected : _types.tVoid)
+        _out.setExprType(ms.rawIndex(), outTy)
+        return outTy
     }
 
     - func findMemberInHierarchy(
@@ -3426,7 +3587,8 @@ pub class BodyChecker[E] {
 
     - func stmtContainsYield(nodeIdx: u32): bool {
         var k = _tree.kind(nodeIdx)
-        if k == SyntaxKind.CatchExpr || k == SyntaxKind.ClosureExpr || k == SyntaxKind.FuncDecl {
+        if k == SyntaxKind.CatchExpr || k == SyntaxKind.ClosureExpr || k == SyntaxKind.FuncDecl ||
+           k == SyntaxKind.SwitchStmt || k == SyntaxKind.MatchStmt {
             return false
         }
         if k == SyntaxKind.YieldStmt { return true }
@@ -3633,6 +3795,8 @@ pub class BodyChecker[E] {
             case SyntaxKind.TernaryExpr => return checkTernaryExpr(*expr.to[TernaryExpr](), expected)
             case SyntaxKind.IndexExpr => return checkIndexExpr(*expr.to[IndexExpr]())
             case SyntaxKind.CatchExpr => return checkCatchExpr(*expr.to[CatchExpr](), expected)
+            case SyntaxKind.SwitchStmt => return checkSwitchStmt(*expr.to[SwitchStmt](), true, expected)
+            case SyntaxKind.MatchStmt => return checkMatchStmt(*expr.to[MatchStmt](), true, expected)
             case SyntaxKind.ClosureExpr => return checkClosureExpr(*expr.to[ClosureExpr](), expected)
             case SyntaxKind.IteratorExpr => return checkIteratorExpr(*expr.to[IteratorExpr]())
             case SyntaxKind.AsyncExpr => return checkAsyncExpr(*expr.to[AsyncExpr]())
@@ -5672,10 +5836,109 @@ pub class BodyChecker[E] {
     }
 
     - func checkCatchExpr(c: CatchExpr, expected: TypeId): TypeId {
-        var exprTy = c.expr() ? checkExpr(*c.expr(), expected) : _types.tError
-        var ed = _types.get(exprTy)
-        var okTy = ed.kind == TypeKind.Result ? ed.inner : exprTy
+        var okTy = _types.tError
+        if c.expr() {
+            var targetExpr = *c.expr()
+            if targetExpr.kind() == SyntaxKind.BlockStmt {
+                var tryBlk = *targetExpr.to[BlockStmt]()
+                var savedThrows = _retIsThrows
+                var savedInCatch = _inCatchBlock
+                var savedCatchTy = _catchExpectedTy
+                var savedYieldTy = _yieldInferredTy
+                _retIsThrows = true
+                _inCatchBlock = true
+                _catchExpectedTy = (expected != NO_TYPE && expected != _types.tVoid && expected != _types.tAuto)
+                    ? expected
+                    : NO_TYPE
+                _yieldInferredTy = NO_TYPE
+                checkBlock(tryBlk)
+                var yielded = _yieldInferredTy
+                _retIsThrows = savedThrows
+                _inCatchBlock = savedInCatch
+                _catchExpectedTy = savedCatchTy
+                _yieldInferredTy = savedYieldTy
+                okTy = yielded != NO_TYPE ? concretizeLiteral(yielded) : _types.tVoid
+                _out.setExprType(tryBlk.rawIndex(), okTy)
+            } else {
+                var exprTy = checkExpr(targetExpr, expected)
+                var ed = _types.get(exprTy)
+                okTy = ed.kind == TypeKind.Result ? ed.inner : exprTy
+            }
+        }
         if c.isDiscard() { return okTy }
+        if c.isMatch() {
+            var isStmtCtx = c.parent() && (*c.parent()).kind() == SyntaxKind.ExprStmt
+            var hasDefault = false
+            var seenArmDefs = Vector[(DefId, TypeId)]()
+            var matchResTy = (okTy != _types.tVoid && okTy != _types.tAuto) ? okTy : NO_TYPE
+            for (const arm, _: c.cases()) {
+                pushLocals()
+                var armTy = _types.tAuto
+                if arm.isDefault() {
+                    if hasDefault && _speculativeDepth == 0 {
+                        _out.diags.error(arm.span(), String("duplicate default arm in catch match"))
+                    }
+                    hasDefault = true
+                } else if arm.typeNode() {
+                    var tn = *arm.typeNode()
+                    armTy = _typeRes.resolveTypeNode(tn)
+                    if armTy != _types.tError && armTy != _types.tAuto {
+                        if !isExceptionType(armTy) {
+                            if _speculativeDepth == 0 {
+                                _out.diags.error(tn.span(), String("catch match arm type must inherit from 'Exception'"))
+                            }
+                        } else {
+                            var aBase = _types.stripRef(armTy)
+                            var ad = _types.get(aBase)
+                            if ad.kind == TypeKind.Nominal && ad.defId != NO_DEF {
+                                if _speculativeDepth == 0 {
+                                    for (const prev, _: seenArmDefs) {
+                                        if prev.0 == ad.defId {
+                                            var curFmt = _types.format(aBase, _names, _defs)
+                                            _out.diags.error(tn.span(), f"duplicate catch match arm for '{curFmt}'")
+                                            break
+                                        }
+                                        if isExceptionSubtype(ad.defId, prev.0) {
+                                            var curFmt = _types.format(aBase, _names, _defs)
+                                            var prevFmt = _types.format(prev.1, _names, _defs)
+                                            _out.diags.error(
+                                                tn.span(),
+                                                f"catch match arm '{curFmt}' is unreachable because it is shadowed by earlier base type '{prevFmt}'"
+                                            )
+                                            break
+                                        }
+                                    }
+                                }
+                                seenArmDefs.push((ad.defId, aBase))
+                            }
+                        }
+                    }
+                }
+                _out.setExprType(arm.rawIndex(), armTy)
+                if arm.binding() {
+                    var bTok = *arm.binding()
+                    addLocal(_names.intern(bTok.text()), armTy, NO_DEF, false)
+                }
+                if arm.body() {
+                    var savedInCatchH = _inCatchHandler
+                    _inCatchHandler = true
+                    if okTy != _types.tVoid && !isStmtCtx {
+                        matchResTy = checkExprArmBody(*arm.body(), okTy, matchResTy, "catch match arm type mismatch")
+                    } else {
+                        checkStmt(*arm.body())
+                    }
+                    _inCatchHandler = savedInCatchH
+                }
+                popLocals()
+            }
+            if !hasDefault && !_retIsThrows && _speculativeDepth == 0 {
+                _out.diags.error(
+                    c.span(),
+                    String("non-exhaustive 'catch match' in non-throwing function requires a '...' default arm")
+                )
+            }
+            return okTy != _types.tAuto ? okTy : (matchResTy != NO_TYPE ? matchResTy : _types.tVoid)
+        }
         pushLocals()
         if c.binding() {
             var tok = *c.binding()
@@ -5691,12 +5954,15 @@ pub class BodyChecker[E] {
             if h.kind() == SyntaxKind.BlockStmt {
                 var savedInCatch = _inCatchBlock
                 var savedCatchTy = _catchExpectedTy
+                var savedYieldTy = _yieldInferredTy
                 _inCatchBlock = true
                 _catchExpectedTy = okTy
+                _yieldInferredTy = NO_TYPE
                 var hBlk = *h.to[BlockStmt]()
                 checkBlock(hBlk)
                 _inCatchBlock = savedInCatch
                 _catchExpectedTy = savedCatchTy
+                _yieldInferredTy = savedYieldTy
                 var isDiscardCatchStmt = c.parent() && (*c.parent()).kind() == SyntaxKind.ExprStmt
                 if _speculativeDepth == 0 && !isDiscardCatchStmt &&
                    okTy != _types.tVoid && okTy != _types.tError && okTy != _types.tAuto &&
@@ -5714,7 +5980,8 @@ pub class BodyChecker[E] {
                     popLocals()
                     return hTy == _types.tNull ? _types.tAuto : hTy
                 }
-                if okTy != _types.tVoid && !isAssignable(okTy, hTy) {
+                if okTy != _types.tVoid && !isAssignable(okTy, hTy) && !isStrviewFromString(okTy, hTy) &&
+                   !isImplicitlyConstructible(okTy, hTy) {
                     reportTypeMismatch(h.span(), okTy, hTy, "catch handler type mismatch")
                 }
             }

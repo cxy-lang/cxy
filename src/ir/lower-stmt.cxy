@@ -193,13 +193,16 @@ pub func wrapThrowsOk(ctx: &LowerCtx, val: IrExprId, isThrows: bool, retIrTy: Ir
     return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: retIrTy, args: sA.0, argsLen: sA.1})
 }
 
-pub func emitScopeDefers(ctx: &LowerCtx, scopeIdx: u64): void {
+pub func emitScopeDefers(ctx: &LowerCtx, scopeIdx: u64, isError: bool = false): void {
     if scopeIdx >= ctx.scopes.size() || scopeIdx < ctx.curDeferGuard { return }
     var savedGuard = ctx.curDeferGuard
     ctx.curDeferGuard = scopeIdx + 1
     var i = ctx.scopes.[<i32>scopeIdx].defers.size()
     while i > 0 {
         i -= 1
+        if !isError && ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].onlyOnError {
+            continue
+        }
         var dExpr = @copy ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].expr
         var dFile = ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].file
         var dTree = ctx.scopes.[<i32>scopeIdx].defers.[<i32>i].tree
@@ -233,11 +236,11 @@ pub func emitScopeDefers(ctx: &LowerCtx, scopeIdx: u64): void {
     ctx.curDeferGuard = savedGuard
 }
 
-pub func emitScopeExitsDownTo(ctx: &LowerCtx, targetDepth: u64): void {
+pub func emitScopeExitsDownTo(ctx: &LowerCtx, targetDepth: u64, isError: bool = false): void {
     var i = ctx.scopes.size()
     while i > targetDepth {
         i -= 1
-        emitScopeDefers(ctx, i)
+        emitScopeDefers(ctx, i, isError)
         if i > 0 {
             var sid = ctx.scopes.[<i32>i].scopeId
             ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: sid})
@@ -445,7 +448,8 @@ pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
                     tree: ctx.curTree,
                     spans: ctx.curSpans,
                     body: ctx.curBody,
-                    macroFrames: &&savedMacros
+                    macroFrames: &&savedMacros,
+                    onlyOnError: ds.isErrDefer()
                 })
             }
         }
@@ -505,7 +509,8 @@ pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
         }
         case SyntaxKind.RaiseStmt => {
             var rz = *st.to[RaiseStmt]()
-            if ctx.curRetIsThrows && ctx.curRetVar != NO_IR_ID {
+            var inTryCatch = ctx.tryCatchErrBB != NO_IR_ID && ctx.tryCatchResVar != NO_IR_ID
+            if inTryCatch || (ctx.curRetIsThrows && ctx.curRetVar != NO_IR_ID) {
                 var errVal = NO_IR_ID
                 if rz.expr() {
                     errVal = ctx.lowerExprHook(*rz.expr(), false)
@@ -542,7 +547,9 @@ pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
                 if rz.expr() {
                     ctx.emitExceptionTracePush(ctx.b.varRef(errTmp, ctx.mod.types.tVoidPtr), rz.span())
                 }
-                var rd = ctx.mod.types.get(ctx.b.fn.retType)
+                var targetResIr = inTryCatch ? ctx.tryCatchResIr : ctx.b.fn.retType
+                var targetResVar = inTryCatch ? ctx.tryCatchResVar : ctx.curRetVar
+                var rd = ctx.mod.types.get(targetResIr)
                 var unionFieldIr = rd.fields.[1].typeId
                 var uA = ctx.b.fn.allocArgs1(ctx.b.varRef(errTmp, ctx.mod.types.tVoidPtr))
                 var uInit = ctx.b.fn.emitExpr(IrExpr{
@@ -558,19 +565,24 @@ pub func lowerStmt(ctx: &LowerCtx, st: Stmt): void {
                 )
                 var resStruct = ctx.b.fn.emitExpr(IrExpr{
                     tag: IrExprTag.StructConst,
-                    typeId: ctx.b.fn.retType,
+                    typeId: targetResIr,
                     args: sA.0,
                     argsLen: sA.1
                 })
                 var lhs = ctx.b.fn.emitExpr(IrExpr{
                     tag: IrExprTag.VarRef,
-                    typeId: ctx.b.fn.retType,
-                    varId: ctx.curRetVar
+                    typeId: targetResIr,
+                    varId: targetResVar
                 })
                 ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Assign, lhs: lhs, rhs: resStruct})
             }
-            emitScopeExitsDownTo(ctx, 0)
-            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: ctx.b.fn.exitBlock})
+            if inTryCatch {
+                emitScopeExitsDownTo(ctx, ctx.tryCatchScopeDepth, true)
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: ctx.tryCatchErrBB})
+            } else {
+                emitScopeExitsDownTo(ctx, 0, true)
+                ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: ctx.b.fn.exitBlock})
+            }
         }
         case SyntaxKind.IfStmt => lowerIfStmt(ctx, *st.to[IfStmt]())
         case SyntaxKind.WhileStmt => lowerWhileStmt(ctx, *st.to[WhileStmt]())
@@ -1807,11 +1819,69 @@ func lowerNumericRangeFor(ctx: &LowerCtx, fs: ForStmt, startVal: IrExprId, endVa
 
 // ---- Switch, match, and compile-time integer / enum constants
 
+pub func lowerExprArmBody(
+    ctx: &LowerCtx,
+    body: Stmt,
+    outVar: IrVarId,
+    outTy: TypeId,
+    mergeBB: IrBlockId,
+    exitScopeDepth: u64 = 0
+): void {
+    if outVar == NO_IR_ID {
+        lowerStmt(ctx, body)
+        return
+    }
+    var bk = body.kind()
+    if bk == SyntaxKind.ExprStmt {
+        var es = *body.to[ExprStmt]()
+        if es.expr() {
+            var ex = *es.expr()
+            var val = ctx.lowerExprHook(ex, true)
+            if val != NO_IR_ID {
+                var vTy = ctx.resolveExprCxyType(ex.rawIndex(), ctx.lastExprCxyType)
+                if ctx.b.fn.exprs.[<i32>val].tag == IrExprTag.VarRef &&
+                   ctx.db.types.get(vTy).kind != TypeKind.Reference {
+                    var vid = ctx.b.fn.exprs.[<i32>val].varId
+                    if <u64>vid < ctx.b.fn.vars.size() &&
+                       !ctx.b.fn.vars.[<i32>vid].isParam &&
+                       !ctx.b.fn.vars.[<i32>vid].isRefParam &&
+                       (ctx.mod.types.isDestructible(ctx.b.fn.vars.[<i32>vid].typeId) ||
+                        ctx.mod.types.needsCopy(ctx.b.fn.vars.[<i32>vid].typeId)) {
+                        val = ctx.b.move(val, ctx.b.fn.vars.[<i32>vid].typeId)
+                    }
+                }
+                val = ctx.wrapForExpectedHook(val, vTy, outTy, false)
+                ctx.b.assignVar(outVar, val)
+            }
+        }
+        return
+    }
+    if bk == SyntaxKind.BlockStmt {
+        var prevOut = ctx.curCatchOutVar
+        var prevTy = ctx.curCatchOutType
+        var prevMerge = ctx.curCatchMergeBB
+        var prevDepth = ctx.curCatchScopeDepth
+        ctx.curCatchOutVar = outVar
+        ctx.curCatchOutType = outTy
+        ctx.curCatchMergeBB = mergeBB
+        ctx.curCatchScopeDepth = exitScopeDepth > 0 ? exitScopeDepth : ctx.scopes.size()
+        lowerBlockStmt(ctx, *body.to[BlockStmt](), true)
+        ctx.curCatchOutVar = prevOut
+        ctx.curCatchOutType = prevTy
+        ctx.curCatchMergeBB = prevMerge
+        ctx.curCatchScopeDepth = prevDepth
+        return
+    }
+    lowerStmt(ctx, body)
+}
+
 struct SwitchBuild {
     cases = Vector[IrSwitchCase]()
     ranges = Vector[(i64, i64, IrBlockId)]()
     strCases = Vector[(Name, IrBlockId)]()
     defaultBB: IrBlockId = 0
+    outVar: IrVarId = NO_IR_ID
+    outTy: TypeId = NO_TYPE
 }
 
 func collectSwitchChildren(ctx: &LowerCtx, parentIdx: u32): Vector[SyntaxNode] {
@@ -1911,7 +1981,7 @@ func lowerSwitchItems(
                 }
                 ctx.b.bb = cbb
                 var bc = *items.[<i32>bodyIdx].to[CaseClause]()
-                if bc.body() { lowerStmt(ctx, *bc.body()) }
+                if bc.body() { lowerExprArmBody(ctx, *bc.body(), sb.outVar, sb.outTy, mergeBB, ctx.scopes.size()) }
                 if !ctx.b.fn.blockHasTerminator(ctx.b.bb) {
                     ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: mergeBB})
                 }
@@ -1986,7 +2056,7 @@ func lowerSwitchItems(
     }
 }
 
-func lowerSwitchStmt(ctx: &LowerCtx, sw: SwitchStmt): void {
+func lowerSwitchStmtImpl(ctx: &LowerCtx, sw: SwitchStmt, outVar: IrVarId, outTy: TypeId): void {
     var condVal = sw.cond() ?
         ctx.lowerExprHook(*sw.cond(), false) :
         ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.mod.types.tI32, intVal: 0})
@@ -2003,7 +2073,7 @@ func lowerSwitchStmt(ctx: &LowerCtx, sw: SwitchStmt): void {
     var swCondTy = sw.cond() ? ctx.substType(ctx.exprType((*sw.cond()).rawIndex())) : NO_TYPE
     var headerBB = ctx.b.bb
     var mergeBB = ctx.b.fn.addBlock(BlockLabel.SwEnd)
-    var sb = SwitchBuild{defaultBB: mergeBB}
+    var sb = SwitchBuild{defaultBB: mergeBB, outVar: outVar, outTy: outTy}
 
     var topItems = collectSwitchChildren(ctx, sw.rawIndex())
     lowerSwitchItems(ctx, &topItems, swCondTy, mergeBB, &sb)
@@ -2064,6 +2134,22 @@ func lowerSwitchStmt(ctx: &LowerCtx, sw: SwitchStmt): void {
     ctx.b.bb = mergeBB
 }
 
+func lowerSwitchStmt(ctx: &LowerCtx, sw: SwitchStmt): void {
+    lowerSwitchStmtImpl(ctx, sw, NO_IR_ID, NO_TYPE)
+}
+
+pub func lowerSwitchExpr(ctx: &LowerCtx, sw: SwitchStmt, ty: TypeId, irTy: IrTypeId): IrExprId {
+    var outVar = irTy != ctx.mod.types.tVoid ? ctx.b.declTemp(irTy) : NO_IR_ID
+    lowerSwitchStmtImpl(ctx, sw, outVar, ty)
+    ctx.lastExprCxyType = ty
+    if outVar == NO_IR_ID { return NO_IR_ID }
+    var resRef = ctx.b.varRef(outVar, irTy)
+    if ctx.mod.types.isDestructible(irTy) || ctx.mod.types.needsCopy(irTy) {
+        return ctx.b.move(resRef, irTy)
+    }
+    return resRef
+}
+
 struct MatchBuild {
     cases = Vector[IrSwitchCase]()
     defaultBB: IrBlockId = 0
@@ -2072,6 +2158,8 @@ struct MatchBuild {
     scrutIr: IrTypeId = NO_IR_TYPE
     scrutBaseIr: IrTypeId = NO_IR_TYPE
     mergeBB: IrBlockId = 0
+    outVar: IrVarId = NO_IR_ID
+    outTy: TypeId = NO_TYPE
 }
 
 func resolveMatchCaseType(ctx: &LowerCtx, c: CaseClause): TypeId {
@@ -2174,10 +2262,11 @@ func lowerMatchItems(
                         rhs: payload
                     })
                 }
-                if mBc.body() { lowerStmt(ctx, *mBc.body()) }
+                var armExitDepth = pushedBindScope ? ctx.scopes.size() - 1 : ctx.scopes.size()
+                if mBc.body() { lowerExprArmBody(ctx, *mBc.body(), mb.outVar, mb.outTy, mb.mergeBB, armExitDepth) }
                 if pushedBindScope {
                     if !ctx.b.fn.blockHasTerminator(ctx.b.bb) {
-                        emitScopeDefers(ctx, armSid)
+                        emitScopeDefers(ctx, ctx.scopes.size() - 1)
                         ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: armSid})
                     }
                     ctx.popScope()
@@ -2256,7 +2345,7 @@ func lowerMatchItems(
     }
 }
 
-func lowerMatchStmt(ctx: &LowerCtx, ms: MatchStmt): void {
+func lowerMatchStmtImpl(ctx: &LowerCtx, ms: MatchStmt, outVar: IrVarId, outTy: TypeId): void {
     if !ms.cond() { return }
     var scrutTy = ctx.substType(ctx.exprType((*ms.cond()).rawIndex()))
     var scrutBaseTy = ctx.db.types.stripRef(scrutTy)
@@ -2308,7 +2397,9 @@ func lowerMatchStmt(ctx: &LowerCtx, ms: MatchStmt): void {
         scrutBaseTy: scrutBaseTy,
         scrutIr: tmpIr,
         scrutBaseIr: scrutBaseIr,
-        mergeBB: mergeBB
+        mergeBB: mergeBB,
+        outVar: outVar,
+        outTy: outTy
     }
 
     var topItems = collectSwitchChildren(ctx, ms.rawIndex())
@@ -2316,6 +2407,22 @@ func lowerMatchStmt(ctx: &LowerCtx, ms: MatchStmt): void {
     var mC = ctx.b.fn.allocCases(&mb.cases)
     ctx.b.fn.emitStmt(headerBB, IrStmt{tag: IrStmtTag.Switch, cond: tagVal, cases: mC.0, casesLen: mC.1, target: mb.defaultBB})
     ctx.b.bb = mergeBB
+}
+
+func lowerMatchStmt(ctx: &LowerCtx, ms: MatchStmt): void {
+    lowerMatchStmtImpl(ctx, ms, NO_IR_ID, NO_TYPE)
+}
+
+pub func lowerMatchExpr(ctx: &LowerCtx, ms: MatchStmt, ty: TypeId, irTy: IrTypeId): IrExprId {
+    var outVar = irTy != ctx.mod.types.tVoid ? ctx.b.declTemp(irTy) : NO_IR_ID
+    lowerMatchStmtImpl(ctx, ms, outVar, ty)
+    ctx.lastExprCxyType = ty
+    if outVar == NO_IR_ID { return NO_IR_ID }
+    var resRef = ctx.b.varRef(outVar, irTy)
+    if ctx.mod.types.isDestructible(irTy) || ctx.mod.types.needsCopy(irTy) {
+        return ctx.b.move(resRef, irTy)
+    }
+    return resRef
 }
 
 pub func enumOptionIndex(ctx: &LowerCtx, rDef: DefId, parentDef: DefId): i64 {

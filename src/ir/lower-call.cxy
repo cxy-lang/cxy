@@ -10,8 +10,8 @@ import { Name, Sym, symName } from "@cxy-core/src/base/interner.cxy"
 import { SyntaxKind, demangleOpName } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
-    SyntaxNode, Expr, TypeNode, BlockStmt, FuncDecl, ExceptionDecl, ParamList, PathExpr, MemberExpr, CallExpr, CatchExpr,
-    PrefixExpr, SpreadExpr, MacroCallExpr, ModulePathExpr, Literal, GenericArgList, PathType
+    SyntaxNode, Expr, TypeNode, BlockStmt, FuncDecl, ExceptionDecl, ParamList, PathExpr, MemberExpr, ImplicitMemberExpr, CallExpr, CatchExpr,
+    CaseClause, PrefixExpr, SpreadExpr, MacroCallExpr, ModulePathExpr, Literal, GenericArgList, PathType
 } from "@cxy-core/src/syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
 import { BindingKind, ModuleExports } from "../sema/scope.cxy"
@@ -19,7 +19,7 @@ import { TypeId, NO_TYPE, PrimKind, TypeKind, TypeData, cloneTypeIds } from "../
 import { ModuleSignatures, decodeGenericArgLiteral } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
-import { IrExprId, IrVarId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr, IrStmtTag, IrStmt, BlockLabel } from "./ir.cxy"
+import { IrExprId, IrVarId, IrBlockId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr, IrStmtTag, IrStmt, IrSwitchCase, BlockLabel } from "./ir.cxy"
 import { ComptimeKind, ComptimeVal } from "../sema/comptime.cxy"
 import { ScopeFrame, ClosureCaptureInfo, LowerCtx } from "./lower-ctx.cxy"
 import { evalCtExpr, findCtVar } from "./lower-comptime.cxy"
@@ -91,7 +91,8 @@ pub func maybeUnwrapThrows(
     okIrTy: IrTypeId,
     callSpan: TextRange = TextRange{}
 ): IrExprId {
-    if !isThrowsCallee || ctx.suppressThrowsUnwrap || !ctx.curRetIsThrows || ctx.curRetVar == NO_IR_ID {
+    var inTryCatch = ctx.tryCatchErrBB != NO_IR_ID && ctx.tryCatchResVar != NO_IR_ID
+    if !isThrowsCallee || ctx.suppressThrowsUnwrap || (!inTryCatch && (!ctx.curRetIsThrows || ctx.curRetVar == NO_IR_ID)) {
         ctx.lastExprCxyType = isThrowsCallee ? ctx.db.types.result(okTy) : okTy
         return callId
     }
@@ -113,15 +114,22 @@ pub func maybeUnwrapThrows(
     ctx.b.assign(errTagSlot, ctx.b.u32Const(2))
     ctx.emitExceptionTracePush(ctx.b.varRef(errTmp, ctx.mod.types.tVoidPtr), callSpan)
 
-    var retUnionIr = ctx.mod.types.get(ctx.b.fn.retType).fields.[1].typeId
+    var targetResIr = inTryCatch ? ctx.tryCatchResIr : ctx.b.fn.retType
+    var targetResVar = inTryCatch ? ctx.tryCatchResVar : ctx.curRetVar
+    var retUnionIr = ctx.mod.types.get(targetResIr).fields.[1].typeId
     var ruA = ctx.b.fn.allocArgs1(ctx.b.varRef(errTmp, ctx.mod.types.tVoidPtr))
     var ruInit = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: retUnionIr, memberIdx: 1, args: ruA.0, argsLen: ruA.1})
     var rsArgs = Vector[IrExprId]()
     rsArgs.push(ctx.b.u32Const(1))
     rsArgs.push(ruInit)
-    ctx.b.assignVar(ctx.curRetVar, ctx.b.structConst(ctx.b.fn.retType, &&rsArgs))
-    ctx.emitScopeExitsDownToHook(0)
-    ctx.b.branch(ctx.b.fn.exitBlock)
+    ctx.b.assignVar(targetResVar, ctx.b.structConst(targetResIr, &&rsArgs))
+    if inTryCatch {
+        ctx.emitScopeExitsDownToHook(ctx.tryCatchScopeDepth, true)
+        ctx.b.branch(ctx.tryCatchErrBB)
+    } else {
+        ctx.emitScopeExitsDownToHook(0, true)
+        ctx.b.branch(ctx.b.fn.exitBlock)
+    }
 
     ctx.b.bb = okBB
     ctx.lastExprCxyType = okTy
@@ -134,66 +142,311 @@ pub func maybeUnwrapThrows(
     return ctx.b.varRef(okTmp, okIrTy)
 }
 
+func emitReraiseCaughtEx(ctx: &LowerCtx, exTmp: IrVarId): void {
+    var inOuterTry = ctx.tryCatchErrBB != NO_IR_ID && ctx.tryCatchResVar != NO_IR_ID
+    if !inOuterTry && (!ctx.curRetIsThrows || ctx.curRetVar == NO_IR_ID) {
+        return
+    }
+    var getFnId = NO_IR_ID
+    var existingGet = ctx.mod.findFunction(symName(Sym.SmartPtrGet))
+    if existingGet {
+        getFnId = *existingGet
+    } else {
+        getFnId = ctx.mod.addFunction(symName(Sym.SmartPtrGet), ctx.mod.types.tVoidPtr)
+        var gfn = ctx.mod.getFunction(getFnId)
+        gfn.isExtern = true
+        gfn.isHint = true
+        gfn.addParam(symName(Sym.PtrVar), ctx.mod.types.tVoidPtr)
+    }
+    var retained = ctx.b.call1(getFnId, ctx.b.varRef(exTmp, ctx.mod.types.tVoidPtr), ctx.mod.types.tVoidPtr)
+    var errTmp = ctx.b.initTemp(ctx.mod.types.tVoidPtr, retained)
+    var targetResIr = inOuterTry ? ctx.tryCatchResIr : ctx.b.fn.retType
+    var targetResVar = inOuterTry ? ctx.tryCatchResVar : ctx.curRetVar
+    var rd = ctx.mod.types.get(targetResIr)
+    var unionFieldIr = rd.fields.[1].typeId
+    var uA = ctx.b.fn.allocArgs1(ctx.b.varRef(errTmp, ctx.mod.types.tVoidPtr))
+    var uInit = ctx.b.fn.emitExpr(IrExpr{
+        tag: IrExprTag.StructConst,
+        typeId: unionFieldIr,
+        memberIdx: 1,
+        args: uA.0,
+        argsLen: uA.1
+    })
+    var rsArgs = Vector[IrExprId]()
+    rsArgs.push(ctx.b.u32Const(1))
+    rsArgs.push(uInit)
+    ctx.b.assignVar(targetResVar, ctx.b.structConst(targetResIr, &&rsArgs))
+    if inOuterTry {
+        ctx.emitScopeExitsDownToHook(ctx.tryCatchScopeDepth, true)
+        ctx.b.branch(ctx.tryCatchErrBB)
+    } else {
+        ctx.emitScopeExitsDownToHook(0, true)
+        ctx.b.branch(ctx.b.fn.exitBlock)
+    }
+}
+
+func emitCatchMatchArmBody(
+    ctx: &LowerCtx,
+    arm: CaseClause,
+    armTy: TypeId,
+    exBaseVar: IrVarId,
+    exBaseIr: IrTypeId,
+    outVar: IrVarId,
+    ty: TypeId,
+    mergeBB: IrBlockId
+): void {
+    var pushedBindScope = false
+    var armSid = 0.u32
+    if arm.binding() {
+        var bTok = *arm.binding()
+        var bNm = ctx.db.names.intern(bTok.text())
+        var armIr = ctx.lowerTypeHook(armTy)
+        ctx.b.fn.nextScopeId += 1
+        armSid = ctx.b.fn.nextScopeId
+        ctx.pushScope(armSid)
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: armSid})
+        var bindVar = ctx.b.fn.addLocal(bNm, armIr, armSid, true)
+        ctx.b.fn.vars.[<i32>bindVar].isRefParam = true
+        ctx.bindLocal(bNm, bindVar, armTy)
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: bindVar, scopeId: armSid})
+        ctx.b.assignVar(bindVar, ctx.b.cast(ctx.b.varRef(exBaseVar, exBaseIr), armIr))
+        pushedBindScope = true
+    }
+    if arm.body() {
+        var armExitDepth = pushedBindScope ? ctx.scopes.size() - 1 : ctx.scopes.size()
+        ctx.lowerExprArmBodyHook(*arm.body(), outVar, ty, mergeBB, armExitDepth)
+        if pushedBindScope {
+            if !ctx.b.fn.blockHasTerminator(ctx.b.bb) {
+                ctx.emitScopeExitsDownToHook(armExitDepth, false)
+            }
+            ctx.popScope()
+        }
+    } else if pushedBindScope {
+        ctx.emitScopeExitsDownToHook(ctx.scopes.size() - 1, false)
+        ctx.popScope()
+    }
+    ctx.b.branchIfOpen(mergeBB)
+}
+
+func lowerCatchMatchHandler(
+    ctx: &LowerCtx,
+    c: CatchExpr,
+    exTmp: IrVarId,
+    outVar: IrVarId,
+    ty: TypeId,
+    mergeBB: IrBlockId
+): void {
+    var exCxyTy = ctx.db.types.tString
+    var exSc = ctx.curScope.get(symName(Sym.Exception))
+    if exSc { exCxyTy = ctx.db.types.nominal((*exSc).defId) }
+    var exBaseIr = ctx.lowerTypeHook(exCxyTy)
+    var exBaseVar = ctx.b.initTemp(exBaseIr, ctx.b.cast(ctx.b.varRef(exTmp, ctx.mod.types.tVoidPtr), exBaseIr))
+    ctx.b.fn.vars.[<i32>exBaseVar].isRefParam = true
+
+    var leafArms = Vector[(CaseClause, TypeId, i64, IrBlockId)]()
+    var isaArms = Vector[(CaseClause, TypeId)]()
+    var defaultArm: CaseClause? = null
+    for (const arm, _: c.cases()) {
+        if arm.isDefault() {
+            defaultArm = arm
+            continue
+        }
+        var armTy = ctx.substType(ctx.exprType(arm.rawIndex()))
+        if (!ctx.isValidCxyType(armTy) || armTy == ctx.db.types.tAuto) && arm.typeNode() {
+            armTy = ctx.resolveAstTypeNodeCtHook(*arm.typeNode())
+        }
+        if ctx.isValidCxyType(armTy) {
+            var tidInfo = ctx.classTypeTidHook(armTy)
+            if tidInfo.0 {
+                leafArms.push((arm, armTy, tidInfo.1, ctx.b.addBlock(BlockLabel.MatchCase)))
+                continue
+            }
+        }
+        isaArms.push((arm, armTy))
+    }
+
+    // O(1) `switch (ex->__vptr->__tid)` dispatch for all leaf exception / @final class arms.
+    // Sound with `is-a` because sema rejects any base-class arm appearing before a derived arm.
+    if !leafArms.empty() {
+        var swBB = ctx.b.addBlock(BlockLabel.SwCase)
+        var fallbackBB = ctx.b.addBlock(BlockLabel.MatchCase)
+        var nonNull = ctx.b.cmp(IrBinaryOp.Neq, ctx.b.varRef(exBaseVar, exBaseIr), ctx.b.nullConst(exBaseIr))
+        ctx.b.branchIf(nonNull, swBB, fallbackBB)
+
+        ctx.b.bb = swBB
+        var tidVal = ctx.emitClassTidReadHook(exBaseVar, exBaseIr)
+        if tidVal != NO_IR_ID {
+            var swCases = Vector[IrSwitchCase]()
+            for (const la, _: leafArms) {
+                swCases.push(IrSwitchCase{value: la.2, target: la.3})
+            }
+            var swC = ctx.b.fn.allocCases(&swCases)
+            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
+                tag: IrStmtTag.Switch,
+                cond: tidVal,
+                cases: swC.0,
+                casesLen: swC.1,
+                target: fallbackBB
+            })
+            for (const la, _: leafArms) {
+                ctx.b.bb = la.3
+                emitCatchMatchArmBody(ctx, la.0, la.1, exBaseVar, exBaseIr, outVar, ty, mergeBB)
+            }
+            ctx.b.bb = fallbackBB
+        } else {
+            ctx.b.branch(fallbackBB)
+            ctx.b.bb = fallbackBB
+            for (const la, _: leafArms) {
+                isaArms.push((la.0, la.1))
+            }
+        }
+    }
+
+    // `__cxy_isa` fallback chain for non-final base exception classes (preserves source order)
+    for (const ia, _: isaArms) {
+        var isaCond = ctx.isValidCxyType(ia.1)
+            ? ctx.emitClassIsaCheckHook(exBaseVar, exBaseIr, ia.1)
+            : ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: ctx.mod.types.tBool, boolVal: false})
+        var armBB = ctx.b.addBlock(BlockLabel.MatchCase)
+        var nextBB = ctx.b.addBlock(BlockLabel.MatchCase)
+        ctx.b.branchIf(isaCond, armBB, nextBB)
+
+        ctx.b.bb = armBB
+        emitCatchMatchArmBody(ctx, ia.0, ia.1, exBaseVar, exBaseIr, outVar, ty, mergeBB)
+        ctx.b.bb = nextBB
+    }
+
+    if defaultArm {
+        var dArm = *defaultArm
+        if dArm.body() {
+            ctx.lowerExprArmBodyHook(*dArm.body(), outVar, ty, mergeBB, ctx.scopes.size())
+        }
+        ctx.b.branchIfOpen(mergeBB)
+    } else {
+        emitReraiseCaughtEx(ctx, exTmp)
+        ctx.b.branchIfOpen(mergeBB)
+    }
+}
+
 pub func lowerCatchExpr(ctx: &LowerCtx, c: CatchExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
     if !c.expr() { return NO_IR_ID }
     var exprNode = *c.expr()
-    var prevSuppress = ctx.suppressThrowsUnwrap
-    ctx.suppressThrowsUnwrap = true
-    var callVal = ctx.lowerExprHook(exprNode, true)
-    ctx.suppressThrowsUnwrap = prevSuppress
 
-    var okInnerTy = ty
-    if (!ctx.isValidCxyType(ty) || ty == ctx.db.types.tVoid || ty == ctx.db.types.tNull) &&
-       ctx.isValidCxyType(ctx.lastExprCxyType) {
-        var lc = ctx.lastExprCxyType
-        okInnerTy = ctx.db.types.get(lc).kind == TypeKind.Result ? ctx.db.types.get(lc).inner : lc
-        if c.handler() && (*c.handler()).kind() != SyntaxKind.BlockStmt &&
-           ctx.exprType((*c.handler()).rawIndex()) == ctx.db.types.tNull &&
-           !ctx.isClassType(okInnerTy) && ctx.db.types.get(okInnerTy).kind != TypeKind.Optional &&
-           ctx.db.types.get(okInnerTy).kind != TypeKind.Pointer {
-            ty = ctx.db.types.optional(okInnerTy)
-        } else {
-            ty = okInnerTy
+    var outVar = NO_IR_ID
+    var errBB = NO_IR_ID
+    var mergeBB = NO_IR_ID
+    var exTmp = NO_IR_ID
+
+    if exprNode.kind() == SyntaxKind.BlockStmt {
+        var tryBlk = *exprNode.to[BlockStmt]()
+        if (!ctx.isValidCxyType(ty) || ty == ctx.db.types.tAuto) && ctx.isValidCxyType(ctx.exprType(tryBlk.rawIndex())) {
+            ty = ctx.exprType(tryBlk.rawIndex())
+            irTy = ctx.lowerTypeHook(ty)
         }
-        irTy = ctx.lowerTypeHook(ty)
-    }
+        var tryResIr = ctx.lowerTypeHook(ctx.db.types.result(ctx.db.types.tVoid))
+        var tryResVar = ctx.b.initTemp(tryResIr, ctx.b.zeroStruct(tryResIr))
+        outVar = irTy != ctx.mod.types.tVoid ? ctx.b.declTemp(irTy) : NO_IR_ID
+        errBB = ctx.b.addBlock(BlockLabel.CatchErr)
+        mergeBB = ctx.b.addBlock(BlockLabel.CatchEnd)
 
-    var callIr = callVal != NO_IR_ID ? ctx.b.fn.exprs.[<i32>callVal].typeId : NO_IR_TYPE
-    var resIr = (callIr != NO_IR_TYPE && ctx.mod.types.get(callIr).category == IrTypeCategory.Result)
-        ? callIr
-        : ctx.lowerTypeHook(ctx.db.types.result(okInnerTy))
+        var prevTryResVar = ctx.tryCatchResVar
+        var prevTryResIr = ctx.tryCatchResIr
+        var prevTryErrBB = ctx.tryCatchErrBB
+        var prevTryDepth = ctx.tryCatchScopeDepth
+        var prevSuppress = ctx.suppressThrowsUnwrap
+        var prevCatchOutVar = ctx.curCatchOutVar
+        var prevCatchOutType = ctx.curCatchOutType
+        var prevCatchMergeBB = ctx.curCatchMergeBB
+        var prevCatchScopeDepth = ctx.curCatchScopeDepth
 
-    var resVar = ctx.b.initTemp(resIr, callVal)
-    var outVar = irTy != ctx.mod.types.tVoid ? ctx.b.declTemp(irTy) : NO_IR_ID
-    var unionFieldIr = ctx.mod.types.get(resIr).fields.[1].typeId
+        ctx.tryCatchResVar = tryResVar
+        ctx.tryCatchResIr = tryResIr
+        ctx.tryCatchErrBB = errBB
+        ctx.tryCatchScopeDepth = ctx.scopes.size()
+        ctx.suppressThrowsUnwrap = false
+        ctx.curCatchOutVar = outVar
+        ctx.curCatchOutType = ty
+        ctx.curCatchMergeBB = mergeBB
+        ctx.curCatchScopeDepth = ctx.scopes.size()
 
-    var tag = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Tag), ctx.mod.types.tU32, 0)
-    var isOk = ctx.b.cmp(IrBinaryOp.Eq, tag, ctx.b.u32Const(0))
+        ctx.lowerBlockStmtHook(tryBlk, true)
 
-    var okBB = ctx.b.addBlock(BlockLabel.CatchOk)
-    var errBB = ctx.b.addBlock(BlockLabel.CatchErr)
-    var mergeBB = ctx.b.addBlock(BlockLabel.CatchEnd)
-    ctx.b.branchIf(isOk, okBB, errBB)
+        ctx.tryCatchResVar = prevTryResVar
+        ctx.tryCatchResIr = prevTryResIr
+        ctx.tryCatchErrBB = prevTryErrBB
+        ctx.tryCatchScopeDepth = prevTryDepth
+        ctx.suppressThrowsUnwrap = prevSuppress
+        ctx.curCatchOutVar = prevCatchOutVar
+        ctx.curCatchOutType = prevCatchOutType
+        ctx.curCatchMergeBB = prevCatchMergeBB
+        ctx.curCatchScopeDepth = prevCatchScopeDepth
 
-    ctx.b.bb = okBB
-    if outVar != NO_IR_ID {
-        var valU = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Val), unionFieldIr, 1)
-        var okPayload = ctx.b.member(valU, symName(Sym.Tuple0), ctx.lowerTypeHook(okInnerTy), 0)
-        if okInnerTy != ty {
-            okPayload = ctx.wrapForExpectedHook(okPayload, okInnerTy, ty, false)
-            ctx.b.assignVar(outVar, okPayload)
-        } else {
-            ctx.b.assignVar(outVar, ctx.b.move(okPayload, ctx.lowerTypeHook(okInnerTy)))
-            var okTagSlot = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Tag), ctx.mod.types.tU32, 0)
-            ctx.b.assign(okTagSlot, ctx.b.u32Const(2))
+        ctx.b.branchIfOpen(mergeBB)
+
+        ctx.b.bb = errBB
+        var tryUnionIr = ctx.mod.types.get(tryResIr).fields.[1].typeId
+        var errValU = ctx.b.member(ctx.b.varRef(tryResVar, tryResIr), symName(Sym.Val), tryUnionIr, 1)
+        var errPtr = ctx.b.member(errValU, symName(Sym.Tuple1), ctx.mod.types.tVoidPtr, 1)
+        exTmp = ctx.b.initTemp(ctx.mod.types.tVoidPtr, errPtr)
+    } else {
+        var prevSuppress = ctx.suppressThrowsUnwrap
+        ctx.suppressThrowsUnwrap = true
+        var callVal = ctx.lowerExprHook(exprNode, true)
+        ctx.suppressThrowsUnwrap = prevSuppress
+
+        var okInnerTy = ty
+        if (!ctx.isValidCxyType(ty) || ty == ctx.db.types.tVoid || ty == ctx.db.types.tNull) &&
+           ctx.isValidCxyType(ctx.lastExprCxyType) {
+            var lc = ctx.lastExprCxyType
+            okInnerTy = ctx.db.types.get(lc).kind == TypeKind.Result ? ctx.db.types.get(lc).inner : lc
+            if c.handler() && (*c.handler()).kind() != SyntaxKind.BlockStmt &&
+               ctx.exprType((*c.handler()).rawIndex()) == ctx.db.types.tNull &&
+               !ctx.isClassType(okInnerTy) && ctx.db.types.get(okInnerTy).kind != TypeKind.Optional &&
+               ctx.db.types.get(okInnerTy).kind != TypeKind.Pointer {
+                ty = ctx.db.types.optional(okInnerTy)
+            } else {
+                ty = okInnerTy
+            }
+            irTy = ctx.lowerTypeHook(ty)
         }
-    }
-    ctx.b.branch(mergeBB)
 
-    ctx.b.bb = errBB
-    var errValU = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Val), unionFieldIr, 1)
-    var errPtr = ctx.b.member(errValU, symName(Sym.Tuple1), ctx.mod.types.tVoidPtr, 1)
-    var exTmp = ctx.b.initTemp(ctx.mod.types.tVoidPtr, errPtr)
+        var callIr = callVal != NO_IR_ID ? ctx.b.fn.exprs.[<i32>callVal].typeId : NO_IR_TYPE
+        var resIr = (callIr != NO_IR_TYPE && ctx.mod.types.get(callIr).category == IrTypeCategory.Result)
+            ? callIr
+            : ctx.lowerTypeHook(ctx.db.types.result(okInnerTy))
+
+        var resVar = ctx.b.initTemp(resIr, callVal)
+        outVar = irTy != ctx.mod.types.tVoid ? ctx.b.declTemp(irTy) : NO_IR_ID
+        var unionFieldIr = ctx.mod.types.get(resIr).fields.[1].typeId
+
+        var tag = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Tag), ctx.mod.types.tU32, 0)
+        var isOk = ctx.b.cmp(IrBinaryOp.Eq, tag, ctx.b.u32Const(0))
+
+        var okBB = ctx.b.addBlock(BlockLabel.CatchOk)
+        errBB = ctx.b.addBlock(BlockLabel.CatchErr)
+        mergeBB = ctx.b.addBlock(BlockLabel.CatchEnd)
+        ctx.b.branchIf(isOk, okBB, errBB)
+
+        ctx.b.bb = okBB
+        if outVar != NO_IR_ID {
+            var valU = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Val), unionFieldIr, 1)
+            var okPayload = ctx.b.member(valU, symName(Sym.Tuple0), ctx.lowerTypeHook(okInnerTy), 0)
+            if okInnerTy != ty {
+                okPayload = ctx.wrapForExpectedHook(okPayload, okInnerTy, ty, false)
+                ctx.b.assignVar(outVar, okPayload)
+            } else {
+                ctx.b.assignVar(outVar, ctx.b.move(okPayload, ctx.lowerTypeHook(okInnerTy)))
+                var okTagSlot = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Tag), ctx.mod.types.tU32, 0)
+                ctx.b.assign(okTagSlot, ctx.b.u32Const(2))
+            }
+        }
+        ctx.b.branch(mergeBB)
+
+        ctx.b.bb = errBB
+        var errValU = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Val), unionFieldIr, 1)
+        var errPtr = ctx.b.member(errValU, symName(Sym.Tuple1), ctx.mod.types.tVoidPtr, 1)
+        exTmp = ctx.b.initTemp(ctx.mod.types.tVoidPtr, errPtr)
+    }
 
     var prevExVar = ctx.curCatchExVar
     var prevCatchOutVar = ctx.curCatchOutVar
@@ -205,42 +458,48 @@ pub func lowerCatchExpr(ctx: &LowerCtx, c: CatchExpr, ty: TypeId, irTy: IrTypeId
     ctx.curCatchOutType = ty
     ctx.curCatchMergeBB = mergeBB
     ctx.curCatchScopeDepth = ctx.scopes.size()
-    var pushedBindScope = false
-    if c.binding() {
-        var bTok = *c.binding()
-        var bNm = ctx.db.names.intern(bTok.text())
-        var exCxyTy = ctx.db.types.tString
-        var exSc = ctx.curScope.get(symName(Sym.Exception))
-        if exSc { exCxyTy = ctx.db.types.nominal((*exSc).defId) }
-        var exIrTy = ctx.lowerTypeHook(exCxyTy)
-        var castEx = ctx.b.cast(ctx.b.varRef(exTmp, ctx.mod.types.tVoidPtr), exIrTy)
-        var bindVar = ctx.b.initTemp(exIrTy, castEx)
-        ctx.b.fn.vars.[<i32>bindVar].isRefParam = true
-        ctx.b.fn.nextScopeId += 1
-        ctx.pushScope(ctx.b.fn.nextScopeId)
-        ctx.bindLocal(bNm, bindVar, exCxyTy)
-        pushedBindScope = true
-    }
-    if c.handler() {
-        var h = *c.handler()
-        if h.kind() == SyntaxKind.BlockStmt {
-            ctx.lowerBlockStmtHook(*h.to[BlockStmt](), true)
-        } else {
-            var hVal = ctx.wrapForExpectedHook(ctx.lowerExprHook(h, true), ctx.exprType(h.rawIndex()), ty, false)
-            if outVar != NO_IR_ID && hVal != NO_IR_ID {
-                ctx.b.assignVar(outVar, hVal)
-            }
+
+    if c.isMatch() {
+        lowerCatchMatchHandler(ctx, c, exTmp, outVar, ty, mergeBB)
+    } else {
+        var pushedBindScope = false
+        if c.binding() {
+            var bTok = *c.binding()
+            var bNm = ctx.db.names.intern(bTok.text())
+            var exCxyTy = ctx.db.types.tString
+            var exSc = ctx.curScope.get(symName(Sym.Exception))
+            if exSc { exCxyTy = ctx.db.types.nominal((*exSc).defId) }
+            var exIrTy = ctx.lowerTypeHook(exCxyTy)
+            var castEx = ctx.b.cast(ctx.b.varRef(exTmp, ctx.mod.types.tVoidPtr), exIrTy)
+            var bindVar = ctx.b.initTemp(exIrTy, castEx)
+            ctx.b.fn.vars.[<i32>bindVar].isRefParam = true
+            ctx.b.fn.nextScopeId += 1
+            ctx.pushScope(ctx.b.fn.nextScopeId)
+            ctx.bindLocal(bNm, bindVar, exCxyTy)
+            pushedBindScope = true
         }
-    } else if c.handlerStmt() {
-        ctx.lowerStmtHook(*c.handlerStmt())
+        if c.handler() {
+            var h = *c.handler()
+            if h.kind() == SyntaxKind.BlockStmt {
+                ctx.lowerBlockStmtHook(*h.to[BlockStmt](), true)
+            } else {
+                var hVal = ctx.wrapForExpectedHook(ctx.lowerExprHook(h, true), ctx.exprType(h.rawIndex()), ty, false)
+                if outVar != NO_IR_ID && hVal != NO_IR_ID {
+                    ctx.b.assignVar(outVar, hVal)
+                }
+            }
+        } else if c.handlerStmt() {
+            ctx.lowerStmtHook(*c.handlerStmt())
+        }
+        if pushedBindScope { ctx.popScope() }
+        ctx.b.branchIfOpen(mergeBB)
     }
-    if pushedBindScope { ctx.popScope() }
+
     ctx.curCatchExVar = prevExVar
     ctx.curCatchOutVar = prevCatchOutVar
     ctx.curCatchOutType = prevCatchOutType
     ctx.curCatchMergeBB = prevCatchMergeBB
     ctx.curCatchScopeDepth = prevCatchScopeDepth
-    ctx.b.branchIfOpen(mergeBB)
 
     ctx.b.bb = mergeBB
     ctx.lastExprCxyType = ty
@@ -517,6 +776,17 @@ func lowerCallArgList(
                 )
                 if nextAi {
                     ai = *nextAi
+                    continue
+                }
+            }
+            if aExpr.kind() == SyntaxKind.ImplicitMemberExpr {
+                var hintTy = ai < pSigs.size() ? pSigs.[<i32>ai] : varElemTy
+                if hintTy != NO_TYPE {
+                    var res = ctx.resolveImplicitEnumIndexHook(*aExpr.to[ImplicitMemberExpr](), hintTy)
+                    var resTy = res.1 != NO_TYPE ? res.1 : hintTy
+                    var resIr = ctx.lowerTypeHook(resTy)
+                    var aVal = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: resIr, intVal: res.0})
+                    ai = appendLoweredCallArg(ctx, aVal, resTy, ai, isExternFn, varElemTy, &pSigs, &pRefs, outArgs, outVarTypes)
                     continue
                 }
             }
