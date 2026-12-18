@@ -15,12 +15,13 @@ import { Diagnostics } from "@cxy-core/src/base/diagnostics.cxy"
 import { SyntaxKind, mangleOpName, demangleOpName } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
-    SyntaxNode, Expr, TypeNode, Literal, SuffixExpr, TypedExpr, BinaryExpr,
-    PrefixExpr, ParenExpr, TernaryExpr, CastExpr, CallExpr, MacroCallExpr,
+    SyntaxNode, Expr, Stmt, TypeNode, Literal, SuffixExpr, TypedExpr, BinaryExpr,
+    PrefixExpr, PostfixExpr, ParenExpr, TernaryExpr, CastExpr, CallExpr, NamedArg, MacroCallExpr,
     MemberExpr, PathExpr, PathSegment, ArrayExpr, TupleExpr, DefinedExpr,
     TypeinfoExpr, SubstituteExpr, SymbolExpr, AssignExpr, FStringExpr, IndexExpr, RangeExpr,
     PathType, XformType, StructDecl, ClassDecl, EnumDecl, InterfaceDecl, TypeAlias, FuncDecl, FieldDecl, VarDecl, AttributeList, MemberList,
-    MacroDecl, ComptimeIf, ComptimeBlock, ExprStmt, IfStmt, BlockStmt, YieldStmt
+    MacroDecl, ComptimeIf, ComptimeBlock, ExprStmt, IfStmt, WhileStmt, ForStmt, SwitchStmt, CaseClause,
+    ReturnStmt, BreakStmt, ContinueStmt, BlockStmt, YieldStmt
 } from "@cxy-core/src/syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, DefTable, ItemSpans } from "./items.cxy"
@@ -469,6 +470,15 @@ pub func initHostDefines(env: ComptimeEnv, names: Interner): void {
     }
 }
 
+const COMPTIME_MAX_STEPS: u64 = 100000
+const COMPTIME_MAX_DEPTH: u32 = 64
+
+const CT_FLOW_NONE: u8 = 0
+const CT_FLOW_RETURN: u8 = 1
+const CT_FLOW_BREAK: u8 = 2
+const CT_FLOW_CONTINUE: u8 = 3
+const CT_FLOW_ERROR: u8 = 4
+
 pub class ComptimeEvaluator[E] {
     - _file: FileId;
     - _names: Interner;
@@ -488,6 +498,11 @@ pub class ComptimeEvaluator[E] {
     - _hasLocOverride: bool = false;
     - _curFuncDef: DefId = NO_DEF;
     - _macroHook: ComptimeMacroHook = null;
+    - _steps: u64 = 0;
+    - _callDepth: u32 = 0;
+    - _lastError: String = String("");
+    - _hasError: bool = false;
+    - _callerScope: ModuleScope = null;
 
     func `init`(
         file: FileId,
@@ -556,6 +571,42 @@ pub class ComptimeEvaluator[E] {
 
     func setMacroHook(hook: ComptimeMacroHook): void {
         _macroHook = hook
+    }
+
+    func hasError(): bool => _hasError
+
+    func takeLastError(): String {
+        var s = &&_lastError
+        _lastError = String("")
+        _hasError = false
+        return &&s
+    }
+
+    func clearError(): void {
+        _hasError = false
+        _lastError = String("")
+    }
+
+    @private
+    func failComptime(msg: String): ComptimeVal {
+        if !_hasError {
+            _hasError = true
+            _lastError = &&msg
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func tickStep(): bool {
+        _steps += 1
+        if _steps > COMPTIME_MAX_STEPS {
+            if !_hasError {
+                _hasError = true
+                _lastError = f"compile-time evaluation exceeded step limit ({COMPTIME_MAX_STEPS})"
+            }
+            return false
+        }
+        return true
     }
 
     func resolveTypeNode(tn: TypeNode): TypeId {
@@ -651,9 +702,15 @@ pub class ComptimeEvaluator[E] {
             }
             case SyntaxKind.TypeinfoExpr => return evalTypeinfo(*expr.to[TypeinfoExpr]())
             case SyntaxKind.PrefixExpr => return evalPrefix(*expr.to[PrefixExpr]())
+            case SyntaxKind.PostfixExpr => return evalPostfix(*expr.to[PostfixExpr]())
+            case SyntaxKind.AssignExpr => return evalAssign(*expr.to[AssignExpr]())
             case SyntaxKind.BinaryExpr => return evalBinary(*expr.to[BinaryExpr]())
             case SyntaxKind.TernaryExpr => return evalTernary(*expr.to[TernaryExpr]())
             case SyntaxKind.IfStmt => return evalIfExpr(*expr.to[IfStmt]())
+            case SyntaxKind.SwitchStmt => {
+                var flow = CT_FLOW_NONE
+                return evalSwitchStmt(*expr.to[SwitchStmt](), ptrof flow)
+            }
             case SyntaxKind.FStringExpr => return evalFString(*expr.to[FStringExpr]())
             case SyntaxKind.CastExpr => {
                 var c = *expr.to[CastExpr]()
@@ -663,7 +720,25 @@ pub class ComptimeEvaluator[E] {
             case SyntaxKind.PathExpr => return evalPath(*expr.to[PathExpr]())
             case SyntaxKind.MemberExpr => return evalMember(*expr.to[MemberExpr]())
             case SyntaxKind.IndexExpr => return evalIndex(*expr.to[IndexExpr]())
+            case SyntaxKind.CallExpr => return evalCallExpr(*expr.to[CallExpr]())
             case SyntaxKind.MacroCallExpr => return evalMacroCall(*expr.to[MacroCallExpr]())
+            case SyntaxKind.RangeExpr => {
+                var r = *expr.to[RangeExpr]()
+                if r.end() {
+                    var ev = unwrapLiteralType(evalExpr(*r.end()))
+                    if ev.kind == ComptimeKind.Int {
+                        var items = Vector[ComptimeVal]()
+                        var cur = 0.i64
+                        while cur < ev.intVal {
+                            if !tickStep() { return ComptimeVal.makeError() }
+                            items.push(ComptimeVal.makeInt(cur))
+                            cur += 1
+                        }
+                        return ComptimeVal.makeArray(&&items)
+                    }
+                }
+                return ComptimeVal.makeError()
+            }
             case SyntaxKind.ArrayExpr => {
                 var a = *expr.to[ArrayExpr]()
                 var items = Vector[ComptimeVal]()
@@ -765,7 +840,51 @@ pub class ComptimeEvaluator[E] {
     @private
     func evalTypeinfo(ti: TypeinfoExpr): ComptimeVal {
         if ti.typeNode() {
-            var rt = resolveTypeNodeOrExpr(*ti.typeNode())
+            var tn = *ti.typeNode()
+            if tn.kind() == SyntaxKind.PathType {
+                var pt = *tn.to[PathType]()
+                if !pt.path() {
+                    var segs = pt.segments()
+                    if segs.size() >= 2 && segs.[0].name() {
+                        var tok0 = *segs.[0].name()
+                        var nm0 = tok0.interned(_names)
+                        var cur = ComptimeVal.makeError()
+                        var startIdx = 1.u64
+                        var cvOpt = _cenv.get(nm0)
+                        if cvOpt && !segs.[0].genericArgs() {
+                            cur = *cvOpt
+                        } else {
+                            var gv = _typeRes.lookupGenericVar(nm0)
+                            if gv && !segs.[0].genericArgs() {
+                                cur = ComptimeVal.makeType(*gv)
+                            } else {
+                                var primOpt = _types.primFromName(tok0.text())
+                                if primOpt && !segs.[0].genericArgs() {
+                                    cur = ComptimeVal.makeType(*primOpt)
+                                } else {
+                                    var pref = _typeRes.tryResolvePathTypePrefixAsType(pt)
+                                    if pref.0 != NO_TYPE {
+                                        cur = ComptimeVal.makeType(pref.0)
+                                        startIdx = pref.1
+                                    }
+                                }
+                            }
+                        }
+                        if cur.kind != ComptimeKind.Error {
+                            var pi = startIdx
+                            while pi < segs.size() {
+                                if !segs.[<i32>pi].name() { return ComptimeVal.makeError() }
+                                var prop = (*segs.[<i32>pi].name()).interned(_names)
+                                cur = evalProperty(cur, prop)
+                                if cur.kind == ComptimeKind.Error { return cur }
+                                pi += 1
+                            }
+                            return cur
+                        }
+                    }
+                }
+            }
+            var rt = resolveTypeNodeOrExpr(tn)
             if rt != NO_TYPE && rt != _types.tError {
                 return ComptimeVal.makeType(rt)
             }
@@ -788,6 +907,20 @@ pub class ComptimeEvaluator[E] {
             var ty = _typeRes.tryResolveExprPathAsType(pe)
             if ty != NO_TYPE {
                 return ComptimeVal.makeType(ty)
+            }
+            if segs.size() >= 2 {
+                var pref = _typeRes.tryResolveExprPathPrefixAsType(pe)
+                if pref.0 != NO_TYPE && pref.1 < segs.size() {
+                    var cur = ComptimeVal.makeType(pref.0)
+                    var pi = pref.1
+                    while pi < segs.size() {
+                        if !segs.[<i32>pi].name() { return ComptimeVal.makeError() }
+                        cur = evalProperty(cur, (*segs.[<i32>pi].name()).interned(_names))
+                        if cur.kind == ComptimeKind.Error { return cur }
+                        pi += 1
+                    }
+                    return cur
+                }
             }
             // Fallback: check generic var
             if segs.size() == 1 && segs.[0].name() {
@@ -827,9 +960,27 @@ pub class ComptimeEvaluator[E] {
     @private
     func evalPrefix(p: PrefixExpr): ComptimeVal {
         if !p.operand() { return ComptimeVal.makeError() }
+        var op = p.op() ? (*p.op()).kind() : SyntaxKind.Tombstone
+        if op == SyntaxKind.PlusPlus || op == SyntaxKind.MinusMinus {
+            var opNode = *p.operand()
+            if opNode.kind() == SyntaxKind.PathExpr {
+                var segs = (*opNode.to[PathExpr]()).segments()
+                if segs.size() == 1 && segs.[0].name() {
+                    var nm = (*segs.[0].name()).interned(_names)
+                    var curOpt = _cenv.get(nm)
+                    if curOpt && (*curOpt).kind == ComptimeKind.Int {
+                        var nextVal = op == SyntaxKind.PlusPlus ? (*curOpt).intVal + 1 : (*curOpt).intVal - 1
+                        var nv = ComptimeVal.makeInt(nextVal)
+                        _cenv.updateLocal(nm, @copy nv)
+                        _typeRes.setComptimeInt(nm, nextVal)
+                        return nv
+                    }
+                }
+            }
+            return ComptimeVal.makeError()
+        }
         var v = unwrapLiteralType(evalExpr(*p.operand()))
         if v.kind == ComptimeKind.Error { return v }
-        var op = p.op() ? (*p.op()).kind() : SyntaxKind.Tombstone
         switch (op) {
             case SyntaxKind.LNot => return ComptimeVal.makeBool(!v.isTruthy())
             case SyntaxKind.Minus => {
@@ -843,6 +994,109 @@ pub class ComptimeEvaluator[E] {
             ... => {}
         }
         return ComptimeVal.makeError()
+    }
+
+    @private
+    func evalPostfix(p: PostfixExpr): ComptimeVal {
+        if !p.operand() { return ComptimeVal.makeError() }
+        var op = p.op() ? (*p.op()).kind() : SyntaxKind.Tombstone
+        if op == SyntaxKind.PlusPlus || op == SyntaxKind.MinusMinus {
+            var opNode = *p.operand()
+            if opNode.kind() == SyntaxKind.PathExpr {
+                var segs = (*opNode.to[PathExpr]()).segments()
+                if segs.size() == 1 && segs.[0].name() {
+                    var nm = (*segs.[0].name()).interned(_names)
+                    var curOpt = _cenv.get(nm)
+                    if curOpt && (*curOpt).kind == ComptimeKind.Int {
+                        var oldVal = (*curOpt).intVal
+                        var nextVal = op == SyntaxKind.PlusPlus ? oldVal + 1 : oldVal - 1
+                        _cenv.updateLocal(nm, ComptimeVal.makeInt(nextVal))
+                        _typeRes.setComptimeInt(nm, nextVal)
+                        return ComptimeVal.makeInt(oldVal)
+                    }
+                }
+            }
+        }
+        return ComptimeVal.makeError()
+    }
+
+    @private
+    func evalAssign(ax: AssignExpr): ComptimeVal {
+        if !ax.lhs() || !ax.rhs() { return ComptimeVal.makeError() }
+        var lhs = *ax.lhs()
+        if lhs.kind() != SyntaxKind.PathExpr { return ComptimeVal.makeError() }
+        var lSegs = (*lhs.to[PathExpr]()).segments()
+        if lSegs.size() != 1 || !lSegs.[0].name() { return ComptimeVal.makeError() }
+        var nm = (*lSegs.[0].name()).interned(_names)
+        var opOpt = ax.op()
+        var opK = opOpt ? (*opOpt).kind() : SyntaxKind.Assign
+        if opK == SyntaxKind.CoalesceEqual {
+            var curOpt = _cenv.get(nm)
+            if curOpt && (*curOpt).kind != ComptimeKind.Void && (*curOpt).kind != ComptimeKind.Error {
+                return *curOpt
+            }
+            var rv = evalExpr(*ax.rhs())
+            if rv.kind == ComptimeKind.Error { return rv }
+            _cenv.updateLocal(nm, @copy rv)
+            if rv.kind == ComptimeKind.Type { _typeRes.setComptimeType(nm, rv.typeVal) }
+            else if rv.kind == ComptimeKind.Int { _typeRes.setComptimeInt(nm, rv.intVal) }
+            return rv
+        }
+        var rv = evalExpr(*ax.rhs())
+        if rv.kind == ComptimeKind.Error { return rv }
+        if opK != SyntaxKind.Assign {
+            var curOpt = _cenv.get(nm)
+            if !curOpt { return ComptimeVal.makeError() }
+            var lv = unwrapLiteralType(@copy *curOpt)
+            var rvu = unwrapLiteralType(@copy rv)
+            if lv.kind == ComptimeKind.Int && rvu.kind == ComptimeKind.Int {
+                var a = lv.intVal
+                var b = rvu.intVal
+                var resInt = b
+                switch (opK) {
+                    case SyntaxKind.PlusEqual => resInt = a + b
+                    case SyntaxKind.MinusEqual => resInt = a - b
+                    case SyntaxKind.MultEqual => resInt = a * b
+                    case SyntaxKind.DivEqual => {
+                        if b == 0 { return failComptime(String("division by zero in compile-time evaluation")) }
+                        resInt = a / b
+                    }
+                    case SyntaxKind.ModEqual => {
+                        if b == 0 { return failComptime(String("modulo by zero in compile-time evaluation")) }
+                        resInt = a % b
+                    }
+                    case SyntaxKind.BAndEqual => resInt = a & b
+                    case SyntaxKind.BOrEqual => resInt = a | b
+                    case SyntaxKind.BXorEqual => resInt = a ^ b
+                    case SyntaxKind.ShlEqual => resInt = a << b
+                    case SyntaxKind.ShrEqual => resInt = a >> b
+                    ... => return ComptimeVal.makeError()
+                }
+                rv = ComptimeVal.makeInt(resInt)
+            } else if lv.kind == ComptimeKind.Float && (rvu.kind == ComptimeKind.Float || rvu.kind == ComptimeKind.Int) {
+                var a = lv.floatVal
+                var b = rvu.kind == ComptimeKind.Float ? rvu.floatVal : <f64>rvu.intVal
+                var resF = b
+                switch (opK) {
+                    case SyntaxKind.PlusEqual => resF = a + b
+                    case SyntaxKind.MinusEqual => resF = a - b
+                    case SyntaxKind.MultEqual => resF = a * b
+                    case SyntaxKind.DivEqual => resF = a / b
+                    ... => return ComptimeVal.makeError()
+                }
+                rv = ComptimeVal.makeFloat(resF)
+            } else if lv.kind == ComptimeKind.Str && rvu.kind == ComptimeKind.Str && opK == SyntaxKind.PlusEqual {
+                var out = String(_names.lookup(lv.strVal))
+                out << _names.lookup(rvu.strVal)
+                rv = ComptimeVal.makeStr(_names.intern(out.view()))
+            } else {
+                return ComptimeVal.makeError()
+            }
+        }
+        _cenv.updateLocal(nm, @copy rv)
+        if rv.kind == ComptimeKind.Type { _typeRes.setComptimeType(nm, rv.typeVal) }
+        else if rv.kind == ComptimeKind.Int { _typeRes.setComptimeInt(nm, rv.intVal) }
+        return rv
     }
 
     @private
@@ -866,6 +1120,14 @@ pub class ComptimeEvaluator[E] {
             if r.kind != ComptimeKind.Error && r.isTruthy() { return ComptimeVal.makeBool(true) }
             if l.kind == ComptimeKind.Error || r.kind == ComptimeKind.Error { return ComptimeVal.makeError() }
             return ComptimeVal.makeBool(l.isTruthy() || r.isTruthy())
+        }
+        if op == SyntaxKind.Coalesce {
+            var l = unwrapLiteralType(evalExpr(*b.lhs()))
+            if _hasError { return ComptimeVal.makeError() }
+            if l.kind != ComptimeKind.Void && l.kind != ComptimeKind.Error {
+                return l
+            }
+            return evalExpr(*b.rhs())
         }
 
         // Comptime membership: `x in rhs` / `x !in rhs`
@@ -957,10 +1219,33 @@ pub class ComptimeEvaluator[E] {
             var cur = l.intVal
             var endVal = op == SyntaxKind.DotDotEqual ? r.intVal + 1 : r.intVal
             while cur < endVal {
+                if !tickStep() { return ComptimeVal.makeError() }
                 items.push(ComptimeVal.makeInt(cur))
                 cur += 1
             }
             return ComptimeVal.makeArray(&&items)
+        }
+
+        // Float arithmetic & comparisons
+        if (l.kind == ComptimeKind.Float || r.kind == ComptimeKind.Float) &&
+           (l.kind == ComptimeKind.Float || l.kind == ComptimeKind.Int) &&
+           (r.kind == ComptimeKind.Float || r.kind == ComptimeKind.Int) {
+            var fa = l.kind == ComptimeKind.Float ? l.floatVal : <f64>l.intVal
+            var fc = r.kind == ComptimeKind.Float ? r.floatVal : <f64>r.intVal
+            switch (op) {
+                case SyntaxKind.Plus => return ComptimeVal.makeFloat(fa + fc)
+                case SyntaxKind.Minus => return ComptimeVal.makeFloat(fa - fc)
+                case SyntaxKind.Mult => return ComptimeVal.makeFloat(fa * fc)
+                case SyntaxKind.Div => return ComptimeVal.makeFloat(fa / fc)
+                case SyntaxKind.Equal => return ComptimeVal.makeBool(fa == fc)
+                case SyntaxKind.NotEqual => return ComptimeVal.makeBool(fa != fc)
+                case SyntaxKind.Less => return ComptimeVal.makeBool(fa < fc)
+                case SyntaxKind.LessEqual => return ComptimeVal.makeBool(fa <= fc)
+                case SyntaxKind.Greater => return ComptimeVal.makeBool(fa > fc)
+                case SyntaxKind.GreaterEqual => return ComptimeVal.makeBool(fa >= fc)
+                ... => {}
+            }
+            return ComptimeVal.makeError()
         }
 
         // Integer arithmetic & comparisons
@@ -2702,9 +2987,26 @@ pub class ComptimeEvaluator[E] {
                     }
                 }
             }
-            // Also check in-scope `extend` blocks matching `baseTy`
+            // Also check in-scope `extend` blocks matching `baseTy` (defining + caller scope)
             if !found {
                 for (const exDef, _: _scope.extensions) {
+                    var exOpt = lookupExtendSig(exDef)
+                    if !exOpt { continue }
+                    var mRes = matchExtendTarget(&(*exOpt), baseTy)
+                    if !mRes.0 { continue }
+                    for (const emDef, _: (*exOpt).methods) {
+                        var emOpt = lookupFuncSig(emDef)
+                        if emOpt && (*emOpt).name == imSig.name &&
+                           funcSigSatisfiesIfaceMethod(&(*emOpt), exDef, &mRes.1, &imSig, id.defId, &id.elems) {
+                            found = true
+                            break
+                        }
+                    }
+                    if found { break }
+                }
+            }
+            if !found && _callerScope != null && _callerScope != _scope {
+                for (const exDef, _: _callerScope.extensions) {
                     var exOpt = lookupExtendSig(exDef)
                     if !exOpt { continue }
                     var mRes = matchExtendTarget(&(*exOpt), baseTy)
@@ -3001,7 +3303,7 @@ pub class ComptimeEvaluator[E] {
                                 }
                             }
                         }
-                        // Fallback: check in-scope `extend` blocks matching `baseTy`
+                        // Fallback: check in-scope `extend` blocks matching `baseTy` (defining + caller scope)
                         for (const exDef, _: _scope.extensions) {
                             var exOpt = lookupExtendSig(exDef)
                             if !exOpt { continue }
@@ -3015,6 +3317,24 @@ pub class ComptimeEvaluator[E] {
                                 var fsOpt = lookupFuncSig(emDef)
                                 if fsOpt && funcSigMatches(&(*fsOpt), exDef, &mRes.1, hasSig, sigTy) {
                                     return ComptimeVal.makeBool(true)
+                                }
+                            }
+                        }
+                        if _callerScope != null && _callerScope != _scope {
+                            for (const exDef, _: _callerScope.extensions) {
+                                var exOpt = lookupExtendSig(exDef)
+                                if !exOpt { continue }
+                                var mRes = matchExtendTarget(&(*exOpt), baseTy)
+                                if !mRes.0 { continue }
+                                for (const emDef, _: (*exOpt).methods) {
+                                    var emInfo = _defs.info(emDef)
+                                    if !emInfo { continue }
+                                    var mn = _names.lookup((*emInfo).name)
+                                    if mn != rawName && (!demOpt || mn != *demOpt) { continue }
+                                    var fsOpt = lookupFuncSig(emDef)
+                                    if fsOpt && funcSigMatches(&(*fsOpt), exDef, &mRes.1, hasSig, sigTy) {
+                                        return ComptimeVal.makeBool(true)
+                                    }
                                 }
                             }
                         }
@@ -3637,6 +3957,10 @@ pub class ComptimeEvaluator[E] {
 
     func evalTypeExpr(expr: Expr): TypeId? {
         var v = evalExpr(expr)
+        if _hasError {
+            _diags.error(expr.span(), takeLastError())
+            return _types.tError
+        }
         if v.kind == ComptimeKind.Type && v.typeVal != NO_TYPE && v.typeVal != _types.tAuto && v.typeVal != _types.tError {
             return v.typeVal
         }
@@ -3645,8 +3969,662 @@ pub class ComptimeEvaluator[E] {
 
     func evalIntExpr(expr: Expr): i64? {
         var v = unwrapLiteralType(evalExpr(expr))
+        if _hasError {
+            _diags.error(expr.span(), takeLastError())
+            return null
+        }
         if v.kind == ComptimeKind.Int { return v.intVal }
         return null
+    }
+
+    @private
+    func exprMentionsTypeVar(tree: SyntaxTree, idx: u32): bool {
+        if idx == NO_ELEMENT { return false }
+        var k = tree.kind(idx)
+        if k == SyntaxKind.Ident {
+            var nm = _names.intern(tree.textOf(idx))
+            var gv = _typeRes.lookupGenericVar(nm)
+            if gv && _types.get(_types.stripRef(*gv)).kind == TypeKind.TypeVar {
+                return true
+            }
+        }
+        var ch = tree.firstChild(idx)
+        while ch != NO_ELEMENT {
+            if exprMentionsTypeVar(tree, ch) { return true }
+            ch = tree.nextSibling(ch)
+        }
+        return false
+    }
+
+    // ======================================================================
+    // `@comptime func` resolution & interpreter (Phase 9B)
+    // ======================================================================
+
+    @private
+    func resolveComptimeCallee(callee: Expr): DefId {
+        if callee.kind() == SyntaxKind.PathExpr {
+            var pe = *callee.to[PathExpr]()
+            var segs = pe.segments()
+            if segs.size() == 1 && segs.[0].name() {
+                var nm = (*segs.[0].name()).interned(_names)
+                var bOpt = _scope.get(nm)
+                if bOpt && (*bOpt).kind == BindingKind.Def && (*bOpt).defKind == DefKind.Func {
+                    return (*bOpt).defId
+                }
+            } else if segs.size() == 2 && segs.[0].name() && segs.[1].name() {
+                var nm0 = (*segs.[0].name()).interned(_names)
+                var nm1 = (*segs.[1].name()).interned(_names)
+                var b0 = _scope.get(nm0)
+                if b0 {
+                    if (*b0).kind == BindingKind.ModuleNs {
+                        var expsOpt: ModuleExports? = _env.getExports((*b0).file) catch null
+                        var b1 = expsOpt ? (*expsOpt).get(nm1) : null
+                        if b1 && (*b1).kind == BindingKind.Def && (*b1).defKind == DefKind.Func {
+                            return (*b1).defId
+                        }
+                    } else if (*b0).kind == BindingKind.Def {
+                        var mOpt: ScopeBinding? = _env.getMember(_env.defFile((*b0).defId), (*b0).defId, nm1) catch null
+                        if mOpt && (*mOpt).defKind == DefKind.Func {
+                            return (*mOpt).defId
+                        }
+                    }
+                }
+            }
+        } else if callee.kind() == SyntaxKind.MemberExpr {
+            var me = *callee.to[MemberExpr]()
+            if me.base() && (*me.base()).kind() == SyntaxKind.PathExpr {
+                var bSegs = (*(*me.base()).to[PathExpr]()).segments()
+                if bSegs.size() == 1 && bSegs.[0].name() {
+                    var nm0 = (*bSegs.[0].name()).interned(_names)
+                    var nm1 = 0.u32
+                    if me.attr() { nm1 = (*me.attr()).interned(_names) }
+                    else if me.member() {
+                        var mSegs = (*me.member()).segments()
+                        if mSegs.size() == 1 && mSegs.[0].name() {
+                            nm1 = (*mSegs.[0].name()).interned(_names)
+                        }
+                    }
+                    if nm1 != 0 {
+                        var b0 = _scope.get(nm0)
+                        if b0 {
+                            if (*b0).kind == BindingKind.ModuleNs {
+                                var expsOpt: ModuleExports? = _env.getExports((*b0).file) catch null
+                                var b1 = expsOpt ? (*expsOpt).get(nm1) : null
+                                if b1 && (*b1).kind == BindingKind.Def && (*b1).defKind == DefKind.Func {
+                                    return (*b1).defId
+                                }
+                            } else if (*b0).kind == BindingKind.Def {
+                                var mOpt: ScopeBinding? = _env.getMember(_env.defFile((*b0).defId), (*b0).defId, nm1) catch null
+                                if mOpt && (*mOpt).defKind == DefKind.Func {
+                                    return (*mOpt).defId
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return NO_DEF
+    }
+
+    @private
+    func evalCallExpr(ce: CallExpr): ComptimeVal {
+        if !ce.callee() { return ComptimeVal.makeError() }
+        var fnDef = resolveComptimeCallee(*ce.callee())
+        if fnDef == NO_DEF {
+            if _callDepth > 0 {
+                return failComptime(f"cannot call '{(*ce.callee()).text()}' at compile time")
+            }
+            return ComptimeVal.makeError()
+        }
+        var fsOpt = lookupFuncSig(fnDef)
+        if !fsOpt { return ComptimeVal.makeError() }
+        if !(*fsOpt).isComptime {
+            if _callDepth > 0 {
+                return failComptime(f"cannot call non-@comptime function '{_names.lookup((*fsOpt).name)}' at compile time")
+            }
+            return ComptimeVal.makeError()
+        }
+
+        var posArgs = Vector[ComptimeVal]()
+        var namedArgs = Vector[(Name, ComptimeVal)]()
+        if ce.args() {
+            var ai = 0.u64
+            for (const arg, _: (*ce.args()).args()) {
+                if arg.kind() == SyntaxKind.NamedArg {
+                    var na = *arg.to[NamedArg]()
+                    if !na.name() || !na.value() { return ComptimeVal.makeError() }
+                    var av = evalExpr(*na.value())
+                    if av.kind == ComptimeKind.Error {
+                        if _hasError { return av }
+                        if exprMentionsTypeVar((*na.value()).rawTree(), (*na.value()).rawIndex()) {
+                            return ComptimeVal.makeError()
+                        }
+                        return failComptime(
+                            f"argument '{(*na.name()).text()}' to @comptime function '{_names.lookup((*fsOpt).name)}' must be known at compile time"
+                        )
+                    }
+                    namedArgs.push(((*na.name()).interned(_names), &&av))
+                } else {
+                    var av = evalExpr(arg)
+                    if av.kind == ComptimeKind.Error {
+                        if _hasError { return av }
+                        if exprMentionsTypeVar(arg.rawTree(), arg.rawIndex()) {
+                            return ComptimeVal.makeError()
+                        }
+                        return failComptime(
+                            f"argument {ai + 1} to @comptime function '{_names.lookup((*fsOpt).name)}' must be known at compile time"
+                        )
+                    }
+                    posArgs.push(&&av)
+                }
+                ai += 1
+            }
+        }
+        return callComptimeFuncWithNamed(fnDef, &posArgs, &namedArgs)
+    }
+
+    func callComptimeFunc(fnDef: DefId, posArgs: &const Vector[ComptimeVal]): ComptimeVal {
+        var emptyNamed = Vector[(Name, ComptimeVal)]()
+        return callComptimeFuncWithNamed(fnDef, posArgs, &emptyNamed)
+    }
+
+    func callComptimeFuncWithNamed(
+        fnDef: DefId,
+        posArgs: &const Vector[ComptimeVal],
+        namedArgs: &const Vector[(Name, ComptimeVal)]
+    ): ComptimeVal {
+        var fsOpt = lookupFuncSig(fnDef)
+        if !fsOpt || !(*fsOpt).isComptime {
+            return ComptimeVal.makeError()
+        }
+        for (const pa, _: posArgs) {
+            if pa.kind == ComptimeKind.Type && pa.typeVal != NO_TYPE &&
+               _types.get(_types.stripRef(pa.typeVal)).kind == TypeKind.TypeVar {
+                return ComptimeVal.makeError()
+            }
+        }
+        for (const na, _: namedArgs) {
+            if na.1.kind == ComptimeKind.Type && na.1.typeVal != NO_TYPE &&
+               _types.get(_types.stripRef(na.1.typeVal)).kind == TypeKind.TypeVar {
+                return ComptimeVal.makeError()
+            }
+        }
+        var fnName = _names.lookup((*fsOpt).name)
+        if _callDepth == 0 {
+            _steps = 0
+        }
+        if _callDepth >= COMPTIME_MAX_DEPTH {
+            return failComptime(f"compile-time recursion depth limit ({COMPTIME_MAX_DEPTH}) exceeded in '{fnName}'")
+        }
+        if !tickStep() {
+            return ComptimeVal.makeError()
+        }
+
+        var fnFile = _env.defFile(fnDef)
+        var fnTreeOpt: SyntaxTree? = _env.getTree(fnFile) catch null
+        var fnSpansOpt: ItemSpans? = _env.getItemSpans(fnFile) catch null
+        var fnSp = fnSpansOpt ? (*fnSpansOpt).getDef(fnDef) : null
+        if !fnTreeOpt || !fnSp { return ComptimeVal.makeError() }
+        var fnDeclOpt = FuncDecl.cast(*fnTreeOpt, (*fnSp).astIndex)
+        if !fnDeclOpt { return ComptimeVal.makeError() }
+        var fnDecl = *fnDeclOpt
+
+        var fnScopeOpt: ModuleScope? = fnFile == _file ? _scope : (_env.getScope(fnFile) catch null)
+        var fnSigsOpt: ModuleSignatures? = fnFile == _file ? _sigs : (_env.getSignatures(fnFile) catch null)
+        if !fnScopeOpt || !fnSigsOpt { return ComptimeVal.makeError() }
+        var fnScope = *fnScopeOpt
+        var fnSigs = *fnSigsOpt
+
+        // Save caller state & switch to defining module's scope with an isolated local frame stack
+        var savedFile = _file
+        var savedScope = _scope
+        var savedSigs = _sigs
+        var savedTypeRes = _typeRes
+        var savedCallerScope = _callerScope
+        var savedFrames = _cenv.swapFrames(Vector[HashMap[Name, ComptimeVal]]())
+
+        if _callerScope == null {
+            _callerScope = savedScope
+        }
+        _file = fnFile
+        _scope = fnScope
+        _sigs = fnSigs
+        _typeRes = TypeResolver[E](fnFile, _names, _types, fnScope, _env, _diags)
+        for (const k, al: fnSigs.aliases) {
+            _typeRes.addLocalAlias(k, al.isDistinct ? _types.nominal(k) : al.target)
+        }
+        _callDepth += 1
+        _cenv.pushFrame()
+
+        // Bind parameters (positional, named, and default values evaluated in defining scope)
+        var bindOk = true
+        if fnDecl.params() {
+            var pi = 0.u64
+            for (const p, _: (*fnDecl.params()).params()) {
+                if !p.name() { pi += 1; continue }
+                var pNm = (*p.name()).interned(_names)
+                var hasVal = false
+                var val = ComptimeVal.makeVoid()
+                if pi < posArgs.size() {
+                    val = @copy posArgs.[<i32>pi]
+                    hasVal = true
+                } else {
+                    for (const na, _: namedArgs) {
+                        if na.0 == pNm {
+                            val = @copy na.1
+                            hasVal = true
+                            break
+                        }
+                    }
+                    if !hasVal && p.defaultExpr() {
+                        val = evalExpr(*p.defaultExpr())
+                        if val.kind == ComptimeKind.Error {
+                            bindOk = false
+                            break
+                        }
+                        hasVal = true
+                    }
+                }
+                if !hasVal {
+                    failComptime(f"missing argument for parameter '{(*p.name()).text()}' in call to @comptime function '{fnName}'")
+                    bindOk = false
+                    break
+                }
+                _cenv.setLocal(pNm, @copy val)
+                if val.kind == ComptimeKind.Type && val.typeVal != NO_TYPE {
+                    _typeRes.setComptimeType(pNm, val.typeVal)
+                } else if val.kind == ComptimeKind.Int {
+                    _typeRes.setComptimeInt(pNm, val.intVal)
+                }
+                pi += 1
+            }
+        }
+
+        var result = ComptimeVal.makeError()
+        if bindOk {
+            if fnDecl.bodyExpr() {
+                result = evalExpr(*fnDecl.bodyExpr())
+            } else if fnDecl.bodyBlock() {
+                var flow = CT_FLOW_NONE
+                var blkRes = evalComptimeBlock(*fnDecl.bodyBlock(), ptrof flow)
+                if flow == CT_FLOW_RETURN {
+                    result = &&blkRes
+                } else if flow == CT_FLOW_ERROR || _hasError {
+                    result = ComptimeVal.makeError()
+                } else {
+                    result = ComptimeVal.makeVoid()
+                }
+            }
+        }
+
+        // Restore caller state
+        _cenv.popFrame()
+        _callDepth -= 1
+        _cenv.swapFrames(&&savedFrames)
+        _file = savedFile
+        _scope = savedScope
+        _sigs = savedSigs
+        _typeRes = savedTypeRes
+        _callerScope = savedCallerScope
+        return result
+    }
+
+    @private
+    func evalComptimeBlock(blk: BlockStmt, flowOut: ^u8): ComptimeVal {
+        _cenv.pushFrame()
+        var lastVal = ComptimeVal.makeVoid()
+        for (const st, _: blk.stmts()) {
+            lastVal = evalComptimeStmt(st, flowOut)
+            if *flowOut != CT_FLOW_NONE { break }
+        }
+        _cenv.popFrame()
+        return lastVal
+    }
+
+    @private
+    func evalComptimeStmt(st: Stmt, flowOut: ^u8): ComptimeVal {
+        if !tickStep() {
+            *flowOut = CT_FLOW_ERROR
+            return ComptimeVal.makeError()
+        }
+        switch (st.kind()) {
+            case SyntaxKind.BlockStmt => return evalComptimeBlock(*st.to[BlockStmt](), flowOut)
+            case SyntaxKind.VarDecl => {
+                var vd = *st.to[VarDecl]()
+                var initVal = ComptimeVal.makeVoid()
+                if vd.init() {
+                    initVal = evalExpr(*vd.init())
+                    if initVal.kind == ComptimeKind.Error {
+                        if _hasError { *flowOut = CT_FLOW_ERROR }
+                        return initVal
+                    }
+                }
+                if vd.names() {
+                    var idents = (*vd.names()).idents()
+                    if idents.size() == 1 {
+                        var nm = idents.[0].interned(_names)
+                        _cenv.setLocal(nm, @copy initVal)
+                        if initVal.kind == ComptimeKind.Type && initVal.typeVal != NO_TYPE {
+                            _typeRes.setComptimeType(nm, initVal.typeVal)
+                        } else if initVal.kind == ComptimeKind.Int {
+                            _typeRes.setComptimeInt(nm, initVal.intVal)
+                        }
+                    } else if idents.size() > 1 && (initVal.kind == ComptimeKind.Tuple || initVal.kind == ComptimeKind.Array) {
+                        var idx = 0.u64
+                        for (const idTok, _: idents) {
+                            if idTok.text() != "_".s && idx < initVal.elems.size() {
+                                var nm = idTok.interned(_names)
+                                var elV = @copy initVal.elems.[<i32>idx]
+                                _cenv.setLocal(nm, @copy elV)
+                                if elV.kind == ComptimeKind.Type && elV.typeVal != NO_TYPE {
+                                    _typeRes.setComptimeType(nm, elV.typeVal)
+                                } else if elV.kind == ComptimeKind.Int {
+                                    _typeRes.setComptimeInt(nm, elV.intVal)
+                                }
+                            }
+                            idx += 1
+                        }
+                    }
+                }
+                return ComptimeVal.makeVoid()
+            }
+            case SyntaxKind.ExprStmt => {
+                var es = *st.to[ExprStmt]()
+                if es.expr() {
+                    var v = evalExpr(*es.expr())
+                    if _hasError {
+                        *flowOut = CT_FLOW_ERROR
+                        return ComptimeVal.makeError()
+                    }
+                    return v
+                }
+                return ComptimeVal.makeVoid()
+            }
+            case SyntaxKind.ReturnStmt => {
+                var rs = *st.to[ReturnStmt]()
+                var rv = ComptimeVal.makeVoid()
+                if rs.expr() {
+                    rv = evalExpr(*rs.expr())
+                    if _hasError {
+                        *flowOut = CT_FLOW_ERROR
+                        return ComptimeVal.makeError()
+                    }
+                }
+                *flowOut = CT_FLOW_RETURN
+                return rv
+            }
+            case SyntaxKind.YieldStmt => {
+                var ys = *st.to[YieldStmt]()
+                if ys.expr() {
+                    var yv = evalExpr(*ys.expr())
+                    if _hasError {
+                        *flowOut = CT_FLOW_ERROR
+                        return ComptimeVal.makeError()
+                    }
+                    return yv
+                }
+                return ComptimeVal.makeVoid()
+            }
+            case SyntaxKind.BreakStmt => {
+                *flowOut = CT_FLOW_BREAK
+                return ComptimeVal.makeVoid()
+            }
+            case SyntaxKind.ContinueStmt => {
+                *flowOut = CT_FLOW_CONTINUE
+                return ComptimeVal.makeVoid()
+            }
+            case SyntaxKind.IfStmt => {
+                var ifs = *st.to[IfStmt]()
+                var condNodeOpt = ifs.cond()
+                if !condNodeOpt { return ComptimeVal.makeVoid() }
+                var condNode = *condNodeOpt
+                var pushedCond = false
+                var truthy = false
+                if condNode.kind() == SyntaxKind.VarDecl {
+                    var cvd = *condNode.to[VarDecl]()
+                    if cvd.init() {
+                        var cv = unwrapLiteralType(evalExpr(*cvd.init()))
+                        if _hasError { *flowOut = CT_FLOW_ERROR; return ComptimeVal.makeError() }
+                        truthy = cv.kind != ComptimeKind.Error && cv.isTruthy()
+                        if truthy && cvd.names() {
+                            var idents = (*cvd.names()).idents()
+                            if idents.size() >= 1 {
+                                _cenv.pushFrame()
+                                pushedCond = true
+                                var nm = idents.[0].interned(_names)
+                                _cenv.setLocal(nm, @copy cv)
+                                if cv.kind == ComptimeKind.Type && cv.typeVal != NO_TYPE {
+                                    _typeRes.setComptimeType(nm, cv.typeVal)
+                                } else if cv.kind == ComptimeKind.Int {
+                                    _typeRes.setComptimeInt(nm, cv.intVal)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    var cExprOpt = Expr.castNode(&condNode)
+                    if cExprOpt {
+                        var cv = unwrapLiteralType(evalExpr(*cExprOpt))
+                        if cv.kind == ComptimeKind.Error { *flowOut = CT_FLOW_ERROR; return ComptimeVal.makeError() }
+                        truthy = cv.isTruthy()
+                    }
+                }
+                var res = ComptimeVal.makeVoid()
+                if truthy {
+                    if ifs.thenBranch() {
+                        res = evalComptimeStmt(*ifs.thenBranch(), flowOut)
+                    }
+                } else if ifs.elseBranch() {
+                    res = evalComptimeStmt(*ifs.elseBranch(), flowOut)
+                }
+                if pushedCond { _cenv.popFrame() }
+                return res
+            }
+            case SyntaxKind.WhileStmt => {
+                var ws = *st.to[WhileStmt]()
+                while true {
+                    if !tickStep() {
+                        *flowOut = CT_FLOW_ERROR
+                        return ComptimeVal.makeError()
+                    }
+                    var pushedCond = false
+                    var condOk = true
+                    var condNodeOpt = ws.cond()
+                    if condNodeOpt {
+                        var condNode = *condNodeOpt
+                        if condNode.kind() == SyntaxKind.VarDecl {
+                            var cvd = *condNode.to[VarDecl]()
+                            if cvd.init() {
+                                var cv = unwrapLiteralType(evalExpr(*cvd.init()))
+                                if _hasError { *flowOut = CT_FLOW_ERROR; return ComptimeVal.makeError() }
+                                condOk = cv.kind != ComptimeKind.Error && cv.isTruthy()
+                                if condOk && cvd.names() {
+                                    var idents = (*cvd.names()).idents()
+                                    if idents.size() >= 1 {
+                                        _cenv.pushFrame()
+                                        pushedCond = true
+                                        var nm = idents.[0].interned(_names)
+                                        _cenv.setLocal(nm, @copy cv)
+                                    }
+                                }
+                            } else {
+                                condOk = false
+                            }
+                        } else {
+                            var cExprOpt = Expr.castNode(&condNode)
+                            if cExprOpt {
+                                var cv = unwrapLiteralType(evalExpr(*cExprOpt))
+                                if cv.kind == ComptimeKind.Error { *flowOut = CT_FLOW_ERROR; return ComptimeVal.makeError() }
+                                condOk = cv.isTruthy()
+                            } else {
+                                condOk = false
+                            }
+                        }
+                    }
+                    if !condOk {
+                        if pushedCond { _cenv.popFrame() }
+                        break
+                    }
+                    var innerFlow = CT_FLOW_NONE
+                    var res = ws.body() ? evalComptimeStmt(*ws.body(), ptrof innerFlow) : ComptimeVal.makeVoid()
+                    if pushedCond { _cenv.popFrame() }
+                    if innerFlow == CT_FLOW_RETURN || innerFlow == CT_FLOW_ERROR {
+                        *flowOut = innerFlow
+                        return res
+                    }
+                    if innerFlow == CT_FLOW_BREAK {
+                        break
+                    }
+                }
+                return ComptimeVal.makeVoid()
+            }
+            case SyntaxKind.ForStmt => {
+                var fs = *st.to[ForStmt]()
+                if !fs.iter() { return ComptimeVal.makeVoid() }
+                var iterVal = evalExpr(*fs.iter())
+                if iterVal.kind == ComptimeKind.Error {
+                    *flowOut = CT_FLOW_ERROR
+                    return ComptimeVal.makeError()
+                }
+                var elems = Vector[ComptimeVal]()
+                if iterVal.kind == ComptimeKind.Array || iterVal.kind == ComptimeKind.Tuple {
+                    var iei = 0.u64
+                    while iei < iterVal.elems.size() {
+                        elems.push(@copy iterVal.elems.[<i32>iei])
+                        iei += 1
+                    }
+                } else if iterVal.kind == ComptimeKind.Str {
+                    var sv = _names.lookup(iterVal.strVal)
+                    var ci = 0.u64
+                    while ci < sv.size() {
+                        elems.push(ComptimeVal.makeChar(<i64>sv.[<i32>ci]))
+                        ci += 1
+                    }
+                } else {
+                    return ComptimeVal.makeVoid()
+                }
+
+                var bindingOpt = fs.binding()
+                var idx = 0.i64
+                var eIdx = 0.u64
+                while eIdx < elems.size() {
+                    var el = @copy elems.[<i32>eIdx]
+                    if !tickStep() {
+                        *flowOut = CT_FLOW_ERROR
+                        return ComptimeVal.makeError()
+                    }
+                    _cenv.pushFrame()
+                    if bindingOpt {
+                        var bNames = (*bindingOpt).names()
+                        if (*bindingOpt).isTupleParens() && (el.kind == ComptimeKind.Tuple || el.kind == ComptimeKind.Array) {
+                            var ti = 0.u64
+                            for (const bn, _: bNames) {
+                                if bn.text() != "_".s && ti < el.elems.size() {
+                                    var nm = bn.interned(_names)
+                                    var tev = @copy el.elems.[<i32>ti]
+                                    _cenv.setLocal(nm, @copy tev)
+                                    if tev.kind == ComptimeKind.Type && tev.typeVal != NO_TYPE {
+                                        _typeRes.setComptimeType(nm, tev.typeVal)
+                                    } else if tev.kind == ComptimeKind.Int {
+                                        _typeRes.setComptimeInt(nm, tev.intVal)
+                                    }
+                                }
+                                ti += 1
+                            }
+                        } else {
+                            if bNames.size() >= 1 && bNames.[0].text() != "_".s {
+                                var nm0 = bNames.[0].interned(_names)
+                                _cenv.setLocal(nm0, @copy el)
+                                if el.kind == ComptimeKind.Type && el.typeVal != NO_TYPE {
+                                    _typeRes.setComptimeType(nm0, el.typeVal)
+                                } else if el.kind == ComptimeKind.Int {
+                                    _typeRes.setComptimeInt(nm0, el.intVal)
+                                }
+                            }
+                            if bNames.size() >= 2 && bNames.[1].text() != "_".s {
+                                var nm1 = bNames.[1].interned(_names)
+                                _cenv.setLocal(nm1, ComptimeVal.makeInt(idx))
+                                _typeRes.setComptimeInt(nm1, idx)
+                            }
+                        }
+                    }
+                    var passFilter = true
+                    if fs.cond() {
+                        var fv = unwrapLiteralType(evalExpr(*fs.cond()))
+                        if _hasError {
+                            _cenv.popFrame();
+                            *flowOut = CT_FLOW_ERROR
+                            return ComptimeVal.makeError()
+                        }
+                        passFilter = fv.kind != ComptimeKind.Error && fv.isTruthy()
+                    }
+                    if passFilter {
+                        var innerFlow = CT_FLOW_NONE
+                        var res = fs.body() ? evalComptimeStmt(*fs.body(), ptrof innerFlow) : ComptimeVal.makeVoid()
+                        _cenv.popFrame()
+                        if innerFlow == CT_FLOW_RETURN || innerFlow == CT_FLOW_ERROR {
+                            *flowOut = innerFlow
+                            return res
+                        }
+                        if innerFlow == CT_FLOW_BREAK {
+                            break
+                        }
+                    } else {
+                        _cenv.popFrame()
+                    }
+                    idx += 1
+                    eIdx += 1
+                }
+                return ComptimeVal.makeVoid()
+            }
+            case SyntaxKind.SwitchStmt => return evalSwitchStmt(*st.to[SwitchStmt](), flowOut)
+            ... => return ComptimeVal.makeVoid()
+        }
+        return ComptimeVal.makeVoid()
+    }
+
+    @private
+    func evalSwitchStmt(sw: SwitchStmt, flowOut: ^u8): ComptimeVal {
+        if !sw.cond() { return ComptimeVal.makeVoid() }
+        var condVal = unwrapLiteralType(evalExpr(*sw.cond()))
+        if condVal.kind == ComptimeKind.Error {
+            *flowOut = CT_FLOW_ERROR
+            return ComptimeVal.makeError()
+        }
+        var cases = sw.cases()
+        var matched = false
+        var defaultBody: Stmt? = null
+        var pendingDefault = false
+        for (const c, _: cases) {
+            if matched {
+                if c.body() {
+                    return evalComptimeStmt(*c.body(), flowOut)
+                }
+                continue
+            }
+            if c.isDefault() {
+                if c.body() { defaultBody = c.body() }
+                else { pendingDefault = true }
+                continue
+            }
+            if pendingDefault && c.body() {
+                defaultBody = c.body()
+                pendingDefault = false
+            }
+            if c.expr() {
+                if evalInSingle(&condVal, *c.expr()) {
+                    if c.body() {
+                        return evalComptimeStmt(*c.body(), flowOut)
+                    }
+                    matched = true
+                }
+            }
+        }
+        if defaultBody {
+            return evalComptimeStmt(*defaultBody, flowOut)
+        }
+        return ComptimeVal.makeVoid()
     }
 
     func evalXformType(xt: XformType): TypeId? {

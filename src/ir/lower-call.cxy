@@ -22,7 +22,7 @@ import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
 import { IrExprId, IrVarId, IrBlockId, NO_IR_ID, IrBinaryOp, IrExprTag, IrExpr, IrStmtTag, IrStmt, IrSwitchCase, BlockLabel } from "./ir.cxy"
 import { ComptimeKind, ComptimeVal } from "../sema/comptime.cxy"
 import { ScopeFrame, ClosureCaptureInfo, LowerCtx } from "./lower-ctx.cxy"
-import { evalCtExpr, findCtVar, resolveCtType } from "./lower-comptime.cxy"
+import { evalCtExpr, literalTypeToCtVal, findCtVar, resolveCtType } from "./lower-comptime.cxy"
 
 struct CallRetInfo {
     isThrows: bool = false
@@ -2523,6 +2523,131 @@ func tryLowerSynthesizedBuiltinCall(ctx: &LowerCtx, ce: CallExpr, callee: Expr):
     return null
 }
 
+func isComptimeFuncDef(ctx: &LowerCtx, defId: DefId): bool {
+    if defId == NO_DEF { return false }
+    var info = ctx.db.defs.info(defId)
+    if !info || (*info).kind != DefKind.Func { return false }
+    var sg = ctx.db.signatures((*info).file) catch ModuleSignatures((*info).file)
+    var fsOpt = sg.getFunc(defId)
+    return !!fsOpt && (*fsOpt).isComptime
+}
+
+func resolveComptimeCallDef(ctx: &LowerCtx, effCallee: Expr, calleeRes: DefId?): DefId {
+    if calleeRes {
+        if isComptimeFuncDef(ctx, *calleeRes) { return *calleeRes }
+        return NO_DEF
+    }
+    if effCallee.kind() == SyntaxKind.PathExpr {
+        var segs = (*effCallee.to[PathExpr]()).segments()
+        if segs.size() == 1 && segs.[0].name() {
+            var nm = (*segs.[0].name()).interned(ctx.db.names)
+            var bOpt = ctx.curScope.get(nm)
+            if bOpt && (*bOpt).kind == BindingKind.Def && isComptimeFuncDef(ctx, (*bOpt).defId) {
+                return (*bOpt).defId
+            }
+        } else if segs.size() == 2 && segs.[0].name() && segs.[1].name() {
+            var nm0 = (*segs.[0].name()).interned(ctx.db.names)
+            var nm1 = (*segs.[1].name()).interned(ctx.db.names)
+            var b0 = ctx.curScope.get(nm0)
+            if b0 && (*b0).kind == BindingKind.ModuleNs {
+                var expsOpt: ModuleExports? = ctx.db.exports((*b0).file) catch null
+                var b1 = expsOpt ? (*expsOpt).get(nm1) : null
+                if b1 && (*b1).kind == BindingKind.Def && isComptimeFuncDef(ctx, (*b1).defId) {
+                    return (*b1).defId
+                }
+            }
+        }
+    } else if effCallee.kind() == SyntaxKind.MemberExpr {
+        var me = *effCallee.to[MemberExpr]()
+        if me.base() && (*me.base()).kind() == SyntaxKind.PathExpr {
+            var bSegs = (*(*me.base()).to[PathExpr]()).segments()
+            if bSegs.size() == 1 && bSegs.[0].name() {
+                var nm0 = (*bSegs.[0].name()).interned(ctx.db.names)
+                var nm1 = 0.u32
+                if me.attr() { nm1 = (*me.attr()).interned(ctx.db.names) }
+                else if me.member() {
+                    var mSegs = (*me.member()).segments()
+                    if mSegs.size() == 1 && mSegs.[0].name() {
+                        nm1 = (*mSegs.[0].name()).interned(ctx.db.names)
+                    }
+                }
+                if nm1 != 0 {
+                    var b0 = ctx.curScope.get(nm0)
+                    if b0 && (*b0).kind == BindingKind.ModuleNs {
+                        var expsOpt: ModuleExports? = ctx.db.exports((*b0).file) catch null
+                        var b1 = expsOpt ? (*expsOpt).get(nm1) : null
+                        if b1 && (*b1).kind == BindingKind.Def && isComptimeFuncDef(ctx, (*b1).defId) {
+                            return (*b1).defId
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return NO_DEF
+}
+
+func lowerComptimeCallVal(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
+    var cv = evalCtExpr(ctx, Expr.of(ce.rawTree(), ce.rawIndex()))
+    if cv.kind == ComptimeKind.Type && cv.typeVal != NO_TYPE {
+        var litTy = cv.typeVal
+        var td = ctx.db.types.get(litTy)
+        if td.kind == TypeKind.Literal {
+            if td.prim == PrimKind.Null {
+                ctx.lastExprCxyType = ctx.db.types.tNull
+                return ctx.b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.NullConst,
+                    typeId: ctx.isValidCxyType(ty) ? irTy : ctx.mod.types.tVoidPtr
+                })
+            }
+            cv = literalTypeToCtVal(ctx, litTy)
+        }
+    }
+    switch (cv.kind) {
+        case ComptimeKind.Str, ComptimeKind.Ident => {
+            ctx.lastExprCxyType = ctx.db.types.tString
+            return ctx.b.strConst(ctx.db.names.lookup(cv.strVal))
+        }
+        case ComptimeKind.Int => {
+            var effTy = ctx.isValidCxyType(ty) ? ty : ctx.db.types.tI64
+            var effIr = (ctx.isValidCxyType(ty) && irTy != NO_IR_TYPE && irTy != ctx.mod.types.tVoid)
+                ? irTy
+                : ctx.mod.types.tI64
+            ctx.lastExprCxyType = effTy
+            return ctx.b.intConst(cv.intVal, effIr)
+        }
+        case ComptimeKind.Int128 => {
+            ctx.lastExprCxyType = ctx.db.types.tI128
+            return ctx.b.i128Const(cv.u128Val, ctx.mod.types.tI128)
+        }
+        case ComptimeKind.UInt128 => {
+            ctx.lastExprCxyType = ctx.db.types.tU128
+            return ctx.b.u128Const(cv.u128Val, ctx.mod.types.tU128)
+        }
+        case ComptimeKind.Float => {
+            var effTy = ctx.isValidCxyType(ty) ? ty : ctx.db.types.tF64
+            var effIr = (ctx.isValidCxyType(ty) && irTy != NO_IR_TYPE && irTy != ctx.mod.types.tVoid)
+                ? irTy
+                : ctx.mod.types.tF64
+            ctx.lastExprCxyType = effTy
+            return ctx.b.floatConst(cv.floatVal, effIr)
+        }
+        case ComptimeKind.Char => {
+            ctx.lastExprCxyType = ctx.db.types.tWchar
+            return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.CharConst, typeId: ctx.mod.types.tU32, uintVal: <u64>cv.intVal})
+        }
+        case ComptimeKind.Bool => {
+            ctx.lastExprCxyType = ctx.db.types.tBool
+            return ctx.b.boolConst(cv.boolVal)
+        }
+        ... => {
+            ctx.lastExprCxyType = ctx.db.types.tVoid
+            return NO_IR_ID
+        }
+    }
+    return NO_IR_ID
+}
+
 // ---- Top-level call dispatcher
 
 pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
@@ -2535,6 +2660,11 @@ pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId)
     var calleeRes = ctx.curBody.resolutionOf(ce.rawIndex())
     if !calleeRes { calleeRes = ctx.curBody.resolutionOf(callee.rawIndex()) }
     if !calleeRes && isModCallee { calleeRes = ctx.curBody.resolutionOf(effCallee.rawIndex()) }
+
+    // 1a. Constant-fold `@comptime func` calls directly to IR literals (never emit a runtime call)
+    if resolveComptimeCallDef(ctx, effCallee, calleeRes) != NO_DEF {
+        return lowerComptimeCallVal(ctx, ce, ty, irTy)
+    }
     var calleeTy = ctx.exprType(callee.rawIndex())
     if !calleeRes && effCallee.kind() == SyntaxKind.SubstituteExpr {
         var cv = evalCtExpr(ctx, effCallee)

@@ -1,6 +1,6 @@
 # Cxy Comptime Reflection & Compile-Time Functions (`cxy-cxy`)
 
-> **Status**: Phase 9A implemented and verified; Phase 9B & Phase 9C designed. Builds on `cxy-cxy`'s existing `ComptimeEvaluator` (`src/sema/comptime.cxy`) and Wave 1–2 language features (`docs/sugar.md`).
+> **Status**: Phase 9A & Phase 9B implemented and verified; Phase 9C & Phase 9D designed. Builds on `cxy-cxy`'s existing `ComptimeEvaluator` (`src/sema/comptime.cxy`) and Wave 1–2 language features (`docs/sugar.md`).
 > **Scope**: `cxy-cxy` + `@cxy-core` symbol table. **Not** backported to Stage 0.
 
 ---
@@ -323,8 +323,58 @@ Each atom in `T: Bound` is resolved in order:
 
 ---
 
-## 5. Planned Implementation Order
+## 5. Code-Building `@comptime func` (`Ast` & `quote`, Phase 9D)
+
+### 5.1 Motivation
+
+Value-returning `@comptime func`s (Phase 9B) compute types, strings, booleans, and numbers, while code generation still requires `#for` loops or untyped `macro`s at each call site. Returning a builtin comptime `Ast` type from a `@comptime func` lets ordinary compile-time control flow emit reusable, type-checked runtime code fragments with zero `SyntaxTree` mutation.
+
+### 5.2 Model & Examples
+
+Everything inside `@comptime func` stays ordinary compile-time Cxy (`for`, `if`, `var`, `while`, `switch`, `return` — no `#` prefixes). When a `@comptime func` returns `Ast`, the evaluator maintains an implicit fragment bag; each `quote` statement appends a quoted CST fragment plus a snapshot of the active `ComptimeEnv`:
+
+```cxy
+@comptime
+pub func dump(n: i32): Ast {
+    for const i: 0..n {
+        quote! { println("i = ", #{i}) }
+        // (or contextual `quote println("i = ", #{i})` / `quote { ... }`)
+    }
+}
+
+@comptime
+pub func findFieldIndex(T: auto, target: Ast): Ast {
+    for const F: T.fields {
+        quote! {
+            if #{target} == #{F.name} {
+                return #{F.index}
+            }
+        }
+    }
+    quote! { return -1 }
+}
+```
+
+Usage at a call site:
+```cxy
+#{ dump(5) }
+// or as a statement when callee returns `Ast`
+```
+
+### 5.3 Semantics & Implementation Fit
+
+1. **Zero `SyntaxTree` mutation**: Each quoted item is stored as `(file: FileId, nodeIdx: u32, ctSnapshot: Vector[(Name, ComptimeVal)])` — reusing the immutable-CST replay model already used by `mk_field_expr!` / `AstList` and `#for` unrolling. Diagnostics and `-g` debug info retain exact source locations inside the `quote` body.
+2. **Clear meta/emitted boundary**: `return` outside `quote` exits the `@comptime func` early and returns the accumulated `Ast` bag; `return` inside `quote` is emitted as a runtime return statement.
+3. **Unevaluated `Ast` parameters**: A parameter typed `Ast` captures the caller's unevaluated argument expression + caller context so runtime expressions (like `target` above) can be spliced via `#{target}` inside quoted fragments.
+4. **Composition**: Calling another `Ast`-returning `@comptime func` inside an `Ast` builder appends its fragments into the outer bag; `quote` in expression position yields an `Ast` value directly.
+5. **Hygiene**: Free identifiers inside a quoted fragment resolve in the defining module's scope first (falling back to caller scope, matching Cxy's macro hygiene), while `#{...}` splices evaluate against the captured `ctSnapshot`.
+6. **Syntax option**: `quote! { ... }` / `quote!(...)` works with zero grammar changes (`MacroCallExpr` already parses both forms); contextual `quote <stmt>` / `quote { ... }` is an optional grammar polish in `cxy-core`.
+
+---
+
+## 6. Planned Implementation Order
 
 1. **Phase 9A** *(Done)* — Type reflection (`@distinct`, `isTaggedEnum`, `T.variants`, `@property`, `extend` in `has_member!`, `T.fields`/`T.methods`/visibility, func sigs, `T.typeArgs`, `implements!`, `T.isCopyable`, `alignof!`/`offsetof!`, `#for` inside `match`, `is .Variant`, comptime `..=`/`in`/`isNever`/`f"..."`/expr `if`).
-2. **Phase 9B** — `@comptime func` (signature flag, statement interpreter in `ComptimeEvaluator`, cross-module resolution, constant folding in sema/IR, step/depth guardrails, diagnostics).
+2. **Phase 9B** *(Done)* — `@comptime func` (signature flag, statement interpreter in `ComptimeEvaluator`, cross-module resolution, constant folding in sema/IR, step/depth guardrails, diagnostics).
 3. **Phase 9C** — Generic contracts (`T: A + B`, `T: i32 | string`, `T: isStruct`, `T: MyComptimeConcept`, `!Bound`, `(Bound)`, contextual `where` clauses, call-site enforcement, and pre-instantiation interface member lookup).
+4. **Phase 9D** — Code-building `@comptime func` (`Ast` builtin comptime type, implicit fragment bag, `quote!` / `quote` statement & expression forms, unevaluated `Ast` parameters, hygienic splicing in sema & IR).

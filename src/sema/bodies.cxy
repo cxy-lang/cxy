@@ -387,8 +387,10 @@ pub class BodyChecker[E] {
             return _out
         }
         var sig = *sigOpt
-
-        // If method, push enclosing struct/class generic params + Self type (plus outer ancestors)
+        if sig.isComptime {
+            _out.computeHash()
+            return _out
+        }
         var infoOpt = _defs.info(fnDefId)
         var pushedAncestors = 0.u32
         var pushedOwner = false
@@ -523,6 +525,10 @@ pub class BodyChecker[E] {
             return _out
         }
         var sig = *sigOpt
+        if sig.isComptime {
+            _out.computeHash()
+            return _out
+        }
 
         var infoOpt = _defs.info(fnDefId)
         var parentDef = NO_DEF
@@ -2447,6 +2453,14 @@ pub class BodyChecker[E] {
             var cn = *ifs.cond()
             if Expr.canCast(cn.kind()) {
                 condVal = _comptime.evalExpr(*Expr.castNode(&cn))
+                if _comptime.hasError() {
+                    if _speculativeDepth == 0 {
+                        _out.diags.error(cn.span(), _comptime.takeLastError())
+                    } else {
+                        _comptime.clearError()
+                    }
+                    return
+                }
             }
         }
         if condVal.kind != ComptimeKind.Error {
@@ -4160,6 +4174,15 @@ pub class BodyChecker[E] {
             if vd.init() {
                 precheckTypeofInSubtree((*vd.init()).rawIndex())
                 var cv = _comptime.evalExpr(*vd.init())
+                if _comptime.hasError() {
+                    if _speculativeDepth == 0 {
+                        _out.diags.error((*vd.init()).span(), _comptime.takeLastError())
+                    } else {
+                        _comptime.clearError()
+                    }
+                    _out.setExprType(vd.rawIndex(), _types.tError)
+                    return
+                }
                 if cv.kind == ComptimeKind.Type {
                     cTy = cv.typeVal
                     if vd.names() {
@@ -5367,6 +5390,9 @@ pub class BodyChecker[E] {
                         if !args.empty() { applyComptimeNarrowing(@copy args.[0]) }
                         if _speculativeDepth == 0 {
                             @unused var _rv = _comptime.evalMacroCall(mc)
+                            if _comptime.hasError() {
+                                _out.diags.error(mc.span(), _comptime.takeLastError())
+                            }
                         }
                         return _types.tVoid
                     }
@@ -9906,6 +9932,112 @@ pub class BodyChecker[E] {
         return &&empty
     }
 
+    - func checkComptimeFuncCall(ce: CallExpr, calleeDef: DefId, fs: &const FuncSig): TypeId {
+        _out.setResolution(ce.rawIndex(), calleeDef)
+        var fnName = _names.lookup(fs.name)
+        var posArgs = Vector[ComptimeVal]()
+        var namedArgs = Vector[(Name, ComptimeVal)]()
+        var hasUnresolvedGeneric = false
+        if ce.args() {
+            var ai = 0.u64
+            for (const arg, _: (*ce.args()).args()) {
+                if arg.kind() == SyntaxKind.NamedArg {
+                    var na = *arg.to[NamedArg]()
+                    if !na.name() || !na.value() { return _types.tError }
+                    precheckTypeofInSubtree((*na.value()).rawIndex())
+                    var av = _comptime.evalExpr(*na.value())
+                    if _comptime.hasError() {
+                        if _speculativeDepth == 0 {
+                            _out.diags.error((*na.value()).span(), _comptime.takeLastError())
+                        } else {
+                            _comptime.clearError()
+                        }
+                        return _types.tError
+                    }
+                    if av.kind == ComptimeKind.Error {
+                        var rtHit = findRuntimeLocalInExpr((*na.value()).rawIndex())
+                        if rtHit || !exprHasGenericTypeVar((*na.value()).rawIndex()) {
+                            if _speculativeDepth == 0 {
+                                _out.diags.error(
+                                    (*na.value()).span(),
+                                    f"argument '{(*na.name()).text()}' to @comptime function '{fnName}' must be known at compile time"
+                                )
+                            }
+                            return _types.tError
+                        }
+                        hasUnresolvedGeneric = true
+                        break
+                    }
+                    namedArgs.push(((*na.name()).interned(_names), &&av))
+                } else {
+                    precheckTypeofInSubtree(arg.rawIndex())
+                    var av = _comptime.evalExpr(arg)
+                    if _comptime.hasError() {
+                        if _speculativeDepth == 0 {
+                            _out.diags.error(arg.span(), _comptime.takeLastError())
+                        } else {
+                            _comptime.clearError()
+                        }
+                        return _types.tError
+                    }
+                    if av.kind == ComptimeKind.Error {
+                        var rtHit = findRuntimeLocalInExpr(arg.rawIndex())
+                        if rtHit || !exprHasGenericTypeVar(arg.rawIndex()) {
+                            if _speculativeDepth == 0 {
+                                _out.diags.error(
+                                    arg.span(),
+                                    f"argument {ai + 1} to @comptime function '{fnName}' must be known at compile time"
+                                )
+                            }
+                            return _types.tError
+                        }
+                        hasUnresolvedGeneric = true
+                        break
+                    }
+                    posArgs.push(&&av)
+                }
+                ai += 1
+            }
+        }
+        if hasUnresolvedGeneric {
+            return (fs.retType != NO_TYPE && fs.retType != _types.tError) ? fs.retType : _types.tAuto
+        }
+        var res = _comptime.callComptimeFuncWithNamed(calleeDef, &posArgs, &namedArgs)
+        if _comptime.hasError() {
+            if _speculativeDepth == 0 {
+                _out.diags.error(ce.span(), _comptime.takeLastError())
+            } else {
+                _comptime.clearError()
+            }
+            return _types.tError
+        }
+        if res.kind == ComptimeKind.Error {
+            return (fs.retType != NO_TYPE && fs.retType != _types.tError) ? fs.retType : _types.tAuto
+        }
+        if fs.retType != NO_TYPE && fs.retType != _types.tAuto && fs.retType != _types.tError {
+            return fs.retType
+        }
+        return comptimeValType(&res)
+    }
+
+    - func exprHasGenericTypeVar(idx: u32): bool {
+        if idx == NO_ELEMENT { return false }
+        var k = _tree.kind(idx)
+        if k == SyntaxKind.Ident {
+            var nm = _names.intern(_tree.textOf(idx))
+            var gv = _typeRes.lookupGenericVar(nm)
+            if gv && _types.get(_types.stripRef(*gv)).kind == TypeKind.TypeVar {
+                return true
+            }
+        }
+        var ch = _tree.firstChild(idx)
+        while ch != NO_ELEMENT {
+            if exprHasGenericTypeVar(ch) { return true }
+            ch = _tree.nextSibling(ch)
+        }
+        return false
+    }
+
     - func checkCallExpr(ce: CallExpr, expected: TypeId): TypeId {
         if !ce.callee() { return _types.tError }
         var callee = *ce.callee()
@@ -9924,6 +10056,13 @@ pub class BodyChecker[E] {
         var calleeDef = _out.recording
             ? (_out.resolutionOf(callee.rawIndex()) ?? _out.lastResolution)
             : _out.lastResolution
+
+        if calleeDef != NO_DEF {
+            var ctFsOpt = lookupFuncSig(calleeDef)
+            if ctFsOpt && (*ctFsOpt).isComptime {
+                return checkComptimeFuncCall(ce, calleeDef, &(*ctFsOpt))
+            }
+        }
 
         var argTypes = Vector[TypeId]()
         var argNodes = Vector[Expr]()
