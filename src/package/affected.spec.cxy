@@ -1,0 +1,183 @@
+module pkg_affected_spec
+
+import "unistd.h" as unistd
+import { Vector } from "stdlib/vector.cxy"
+import { HashSet } from "stdlib/hash.cxy"
+import { joinPath } from "../engine/vfs.cxy"
+import { BufferedFileWriter } from "../codegen/c.cxy"
+import { mkdirp, removeDirRecursive } from "./glob.cxy"
+import {
+    PackageDepGraph, TestCache, GitChangeSet,
+    resolveAbsPath, loadTestCache, saveTestCache,
+    computeGlobalTestHash, planAffectedTests, recordTestCacheOutcome
+} from "./affected.cxy"
+
+func mkdirRel(root: strview, rel: strview): void {
+    var p = joinPath(root, rel)
+    mkdirp(p.view())
+}
+
+func writeRel(root: strview, rel: strview, body: strview): void {
+    var p = joinPath(root, rel)
+    var bw = BufferedFileWriter.open(p.str()) catch { return }
+    bw << body
+    bw.flush()
+}
+
+test "PackageDepGraph resolves transitive imports, exports, cycles, and missing files" {
+    var pid = unistd.getpid()
+    var root = f"/tmp/cxy_aff_graph_{pid}"
+    mkdirRel(root.view(), "src".s)
+    mkdirRel(root.view(), "test".s)
+
+    writeRel(root.view(), "src/leaf.cxy".s, "pub func leaf(): i32 => 1\n".s)
+    writeRel(root.view(), "src/mid.cxy".s, "export { leaf } from \"./leaf.cxy\"\n".s)
+    writeRel(root.view(), "src/cyc_a.cxy".s, "import { b } from \"./cyc_b.cxy\"\npub func a(): i32 => b()\n".s)
+    writeRel(root.view(), "src/cyc_b.cxy".s, "import { a } from \"./cyc_a.cxy\"\npub func b(): i32 => 2\n".s)
+    writeRel(root.view(), "test/t_chain.cxy".s, "import { leaf } from \"../src/mid.cxy\"\ntest \"ok\" { ok!(leaf() == 1) }\n".s)
+    writeRel(root.view(), "test/t_cyc.cxy".s, "import { a } from \"../src/cyc_a.cxy\"\ntest \"ok\" { ok!(a() == 2) }\n".s)
+    writeRel(root.view(), "test/t_broken.cxy".s, "import { ghost } from \"../src/deleted.cxy\"\n".s)
+
+    var g = PackageDepGraph(root.view(), "".s)
+
+    var pChain = joinPath(root.view(), "test/t_chain.cxy".s)
+    var dChain = g.collectTransitive(pChain.view())
+    ok!(!dChain.hasUnresolved)
+    ok!(dChain.deps.size() == 3)
+
+    var pCyc = joinPath(root.view(), "test/t_cyc.cxy".s)
+    var dCyc = g.collectTransitive(pCyc.view())
+    ok!(!dCyc.hasUnresolved)
+    ok!(dCyc.deps.size() == 3)
+
+    var pBroken = joinPath(root.view(), "test/t_broken.cxy".s)
+    var dBroken = g.collectTransitive(pBroken.view())
+    ok!(dBroken.hasUnresolved)
+
+    removeDirRecursive(root.view())
+}
+
+test "Content-hash cache skips unaffected passing tests and pinpoints changed transitive deps" {
+    var pid = unistd.getpid()
+    var root = f"/tmp/cxy_aff_cache_{pid}"
+    mkdirRel(root.view(), "src".s)
+    mkdirRel(root.view(), "test".s)
+
+    writeRel(root.view(), "Cxyfile.yaml".s, "package:\n  name: demo\n".s)
+    writeRel(root.view(), "src/a.cxy".s, "pub func fa(): i32 => 1\n".s)
+    writeRel(root.view(), "src/b.cxy".s, "pub func fb(): i32 => 2\n".s)
+    writeRel(root.view(), "test/ta.cxy".s, "import { fa } from \"../src/a.cxy\"\n".s)
+    writeRel(root.view(), "test/tb.cxy".s, "import { fb } from \"../src/b.cxy\"\n".s)
+
+    var tests = Vector[String]()
+    tests.push(String("test/ta.cxy"))
+    tests.push(String("test/tb.cxy"))
+
+    var empty = Vector[String]()
+    var gh = computeGlobalTestHash(root.view(), &empty, &empty, &empty)
+    var gHashes = Vector[u64]()
+    gHashes.push(gh)
+    gHashes.push(gh)
+
+    // Populate and persist cache with both tests passing
+    var g = PackageDepGraph(root.view(), "".s)
+    var cache = TestCache{}
+    var pA = joinPath(root.view(), "test/ta.cxy".s)
+    var pB = joinPath(root.view(), "test/tb.cxy".s)
+    var da = g.collectTransitive(pA.view())
+    var db = g.collectTransitive(pB.view())
+    recordTestCacheOutcome(&cache, root.view(), "test/ta.cxy".s, true, gh, &da)
+    recordTestCacheOutcome(&cache, root.view(), "test/tb.cxy".s, true, gh, &db)
+    var cachePath = joinPath(root.view(), ".test-cache".s)
+    saveTestCache(cachePath.view(), &cache)
+
+    // Reload from disk -> 0 selected (both cached pass)
+    var loaded = loadTestCache(cachePath.view())
+    ok!(loaded.loadedFromDisk)
+    var noFail = HashSet[String]()
+    var noGit = GitChangeSet{}
+    var plan0 = planAffectedTests(root.view(), "".s, &tests, &gHashes, &noFail, &loaded, "".s, &noGit)
+    ok!(plan0.selectedCount == 0)
+    ok!(plan0.skippedCount == 2)
+
+    // Modify src/a.cxy -> only test/ta.cxy runs with reason `via src/a.cxy`
+    writeRel(root.view(), "src/a.cxy".s, "pub func fa(): i32 => 99\n".s)
+    var plan1 = planAffectedTests(root.view(), "".s, &tests, &gHashes, &noFail, &loaded, "".s, &noGit)
+    ok!(plan1.selectedCount == 1)
+    ok!(plan1.skippedCount == 1)
+    ok!(plan1.decisions.[0].selected)
+    ok!(plan1.decisions.[0].reason.view() == "via src/a.cxy".s)
+    ok!(!plan1.decisions.[1].selected)
+
+    // Previously failed test/tb.cxy -> both run
+    var prevFail = HashSet[String]()
+    prevFail.insert(String("test/tb.cxy"))
+    var plan2 = planAffectedTests(root.view(), "".s, &tests, &gHashes, &prevFail, &loaded, "".s, &noGit)
+    ok!(plan2.selectedCount == 2)
+    ok!(plan2.decisions.[1].reason.view() == "previously failed".s)
+
+    // Change Cxyfile.yaml -> global hash changes, both run
+    writeRel(root.view(), "Cxyfile.yaml".s, "package:\n  name: demo\n  version: 0.2.0\n".s)
+    var gh2 = computeGlobalTestHash(root.view(), &empty, &empty, &empty)
+    ok!(gh2 != gh)
+    var gHashes2 = Vector[u64]()
+    gHashes2.push(gh2)
+    gHashes2.push(gh2)
+    var plan3 = planAffectedTests(root.view(), "".s, &tests, &gHashes2, &noFail, &loaded, "".s, &noGit)
+    ok!(plan3.selectedCount == 2)
+    ok!(plan3.decisions.[1].reason.view() == "build config/flags changed".s)
+
+    removeDirRecursive(root.view())
+}
+
+test "Git mode selects transitive dependents, fixtures, and global invalidators" {
+    var pid = unistd.getpid()
+    var root = f"/tmp/cxy_aff_git_{pid}"
+    mkdirRel(root.view(), "src".s)
+    mkdirRel(root.view(), "test/sub".s)
+
+    writeRel(root.view(), "src/x.cxy".s, "pub func fx(): i32 => 1\n".s)
+    writeRel(root.view(), "src/y.cxy".s, "pub func fy(): i32 => 2\n".s)
+    writeRel(root.view(), "test/tx.cxy".s, "import { fx } from \"../src/x.cxy\"\n".s)
+    writeRel(root.view(), "test/sub/ty.cxy".s, "import { fy } from \"../../src/y.cxy\"\n".s)
+
+    var tests = Vector[String]()
+    tests.push(String("test/tx.cxy"))
+    tests.push(String("test/sub/ty.cxy"))
+    var gHashes = Vector[u64]()
+    gHashes.push(1.u64)
+    gHashes.push(1.u64)
+    var noFail = HashSet[String]()
+    var emptyCache = TestCache{}
+
+    // Case 1: git reports src/x.cxy changed -> only test/tx.cxy selected
+    var gc1 = GitChangeSet{available: true, refValid: true, gitRoot: String(root.view())}
+    var absX = resolveAbsPath(root.view(), "src/x.cxy".s)
+    gc1.files.insert(String(absX.view()))
+    gc1.fileList.push(String(absX.view()))
+    var p1 = planAffectedTests(root.view(), "".s, &tests, &gHashes, &noFail, &emptyCache, "main".s, &gc1)
+    ok!(p1.selectedCount == 1)
+    ok!(p1.decisions.[0].selected && p1.decisions.[0].reason.view() == "via src/x.cxy".s)
+    ok!(!p1.decisions.[1].selected)
+
+    // Case 2: git reports test/sub/data.json changed -> only test/sub/ty.cxy selected
+    var gc2 = GitChangeSet{available: true, refValid: true, gitRoot: String(root.view())}
+    var absFix = resolveAbsPath(root.view(), "test/sub/data.json".s)
+    gc2.files.insert(String(absFix.view()))
+    gc2.fileList.push(String(absFix.view()))
+    var p2 = planAffectedTests(root.view(), "".s, &tests, &gHashes, &noFail, &emptyCache, "main".s, &gc2)
+    ok!(p2.selectedCount == 1)
+    ok!(!p2.decisions.[0].selected)
+    ok!(p2.decisions.[1].selected && p2.decisions.[1].reason.view().contains("fixture".s))
+
+    // Case 3: git reports Cxyfile.yaml changed -> all tests globally invalidated
+    var gc3 = GitChangeSet{available: true, refValid: true, gitRoot: String(root.view())}
+    var absCf = resolveAbsPath(root.view(), "Cxyfile.yaml".s)
+    gc3.files.insert(String(absCf.view()))
+    gc3.fileList.push(String(absCf.view()))
+    var p3 = planAffectedTests(root.view(), "".s, &tests, &gHashes, &noFail, &emptyCache, "main".s, &gc3)
+    ok!(p3.globalInvalidated)
+    ok!(p3.selectedCount == 2)
+
+    removeDirRecursive(root.view())
+}

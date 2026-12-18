@@ -1,0 +1,757 @@
+module pkg_affected
+
+// Impacted-test selection for `cxy package test --affected [--since <ref>] [--list]`.
+// Combines a fast CST-only transitive import graph with content-hash caching
+// (`.cxy/build/.test-cache`) and optional git diff/status detection so only
+// tests affected by changes are compiled and executed.
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap, HashSet } from "stdlib/hash.cxy"
+import { sortInPlace } from "stdlib/sort.cxy"
+import { execvp, readAll } from "stdlib/os.cxy"
+import { Interner } from "@cxy-core/src/base/interner.cxy"
+import { Hasher64 } from "@cxy-core/src/base/hash.cxy"
+import { unquoteString, parseIntLiteral } from "@cxy-core/src/base/strings.cxy"
+import { SyntaxKind } from "@cxy-core/src/syntax/kinds.cxy"
+import { SyntaxTree } from "@cxy-core/src/syntax/tree.cxy"
+import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
+import { ImportDecl } from "@cxy-core/src/syntax/ast.cxy"
+import { dirName, joinPath, normalizePath } from "../engine/vfs.cxy"
+import { BufferedFileWriter } from "../codegen/c.cxy"
+import { fileExists } from "./glob.cxy"
+
+// ====================================================================== Path & hash helpers
+
+func hashContent(s: strview): u64 {
+    var h = Hasher64{}
+    h.writeStr(s)
+    return h.finish()
+}
+
+pub func resolveAbsPath(baseDir: strview, p: strview): String {
+    if p.empty() { return normalizePath(baseDir) }
+    if p.[0] == '/' { return normalizePath(p) }
+    var joined = joinPath(baseDir, p)
+    return normalizePath(joined.view())
+}
+
+pub func makeRelDisplay(absPath: strview, rootDir: strview): String {
+    var normAbs = normalizePath(absPath)
+    var normRoot = normalizePath(rootDir)
+    var av = normAbs.view()
+    var rv = normRoot.view()
+    if av == rv { return String(".") }
+    if !rv.empty() && av.startswith(rv) && av.size() > rv.size() && av.[rv.size()] == '/' {
+        return String(av.substr(rv.size() + 1))
+    }
+    return &&normAbs
+}
+
+// ====================================================================== Fast CST import graph
+
+pub struct DirectDepInfo {
+    deps = Vector[String]()
+    hasUnresolved: bool = false
+    exists: bool = false
+    contentHash: u64 = 0
+}
+
+pub struct TransitiveDeps {
+    deps = Vector[String]() // sorted normalized absolute paths (includes the test file itself)
+    depHashes = HashMap[String, u64]()
+    combinedHash: u64 = 0
+    hasUnresolved: bool = false
+}
+
+pub class PackageDepGraph {
+    packageDir: String = String("");
+    packagesDir: String = String("");
+    - _names = Interner();
+    - _direct = HashMap[String, DirectDepInfo]();
+
+    func `init`(packageDir: strview, packagesDir: strview) {
+        this.packageDir = normalizePath(packageDir)
+        this.packagesDir = packagesDir.empty()
+            ? joinPath(this.packageDir.view(), ".cxy/packages".s)
+            : resolveAbsPath(this.packageDir.view(), packagesDir)
+    }
+
+    @private
+    func resolveImportTarget(fromDir: strview, rawPath: strview): (bool, String, bool) {
+        // Returns (shouldTrack, resolvedAbsPath, isUnresolvedLocal)
+        if rawPath.empty() { return (false, String(""), false) }
+        if rawPath.startswith("stdlib/".s) { return (false, String(""), false) }
+
+        if rawPath.startswith("./".s) || rawPath.startswith("../".s) {
+            var cand = resolveAbsPath(fromDir, rawPath)
+            if fileExists(cand.view()) {
+                return (true, &&cand, false)
+            }
+            // Directory import -> index.cxy
+            var idxCand = joinPath(cand.view(), "index.cxy".s)
+            if fileExists(idxCand.view()) {
+                return (true, normalizePath(idxCand.view()), false)
+            }
+            return (false, &&cand, true)
+        }
+
+        // Package import (`@pkg/...` or `pkg/...`) under packagesDir
+        if !packagesDir.empty() {
+            var relPkg = rawPath.[0] == '@' ? rawPath.substr(1) : rawPath
+            var pCand = resolveAbsPath(packagesDir.view(), relPkg)
+            if fileExists(pCand.view()) {
+                return (true, &&pCand, false)
+            }
+            var pIdx = joinPath(pCand.view(), "index.cxy".s)
+            if fileExists(pIdx.view()) {
+                return (true, normalizePath(pIdx.view()), false)
+            }
+        }
+
+        // Local C header or package-root-relative path (e.g. "foo.h")
+        var local1 = resolveAbsPath(fromDir, rawPath)
+        if fileExists(local1.view()) {
+            return (true, &&local1, false)
+        }
+        var local2 = resolveAbsPath(packageDir.view(), rawPath)
+        if fileExists(local2.view()) {
+            return (true, &&local2, false)
+        }
+
+        // External system C header (e.g. "unistd.h") -> not tracked
+        return (false, String(""), false)
+    }
+
+    func getDirect(absPath: strview): DirectDepInfo {
+        var norm = normalizePath(absPath)
+        var cached = _direct.[String(norm.view())]
+        if cached {
+            var copy = DirectDepInfo{
+                hasUnresolved: (*cached).hasUnresolved,
+                exists: (*cached).exists,
+                contentHash: (*cached).contentHash
+            }
+            for (const d, _: (*cached).deps) { copy.deps.push(String(d.view())) }
+            return &&copy
+        }
+
+        var info = DirectDepInfo{}
+        var readOk = true
+        var src = readAll(norm.str()) catch {
+            readOk = false
+            yield String("")
+        }
+        if !readOk {
+            info.exists = false
+            info.hasUnresolved = true
+            _direct.insert(String(norm.view()), DirectDepInfo{exists: false, hasUnresolved: true})
+            return &&info
+        }
+
+        info.exists = true
+        info.contentHash = hashContent(src.view())
+
+        // Only parse `.cxy` files for Cxy imports; `.h` / other files are leaf content deps
+        if norm.view().endswith(".cxy".s) {
+            var fromDir = dirName(norm.view())
+            var tree = parseSource(String(src.view()), _names)
+            var seen = HashSet[String]()
+            var i = 0.u32
+            var n = tree.size()
+            while i < n {
+                if tree.kind(i) == SyntaxKind.ImportDecl {
+                    var impOpt = ImportDecl.cast(tree, i)
+                    if impOpt && (*impOpt).path() {
+                        var rawLit = (*(*impOpt).path()).text()
+                        var unq = unquoteString(rawLit)
+                        var resolved = resolveImportTarget(fromDir, unq.view())
+                        if resolved.0 {
+                            if !seen.contains(String(resolved.1.view())) {
+                                seen.insert(String(resolved.1.view()))
+                                info.deps.push(String(resolved.1.view()))
+                            }
+                        } else if resolved.2 {
+                            info.hasUnresolved = true
+                        }
+                    }
+                    i = tree.element(i).subtreeEnd
+                    continue
+                }
+                i += 1
+            }
+        }
+
+        var stored = DirectDepInfo{
+            hasUnresolved: info.hasUnresolved,
+            exists: info.exists,
+            contentHash: info.contentHash
+        }
+        for (const d, _: info.deps) { stored.deps.push(String(d.view())) }
+        _direct.insert(String(norm.view()), &&stored)
+        return &&info
+    }
+
+    func collectTransitive(entryAbsPath: strview): TransitiveDeps {
+        var res = TransitiveDeps{}
+        var normEntry = normalizePath(entryAbsPath)
+        var visited = HashSet[String]()
+        var queue = Vector[String]()
+        visited.insert(String(normEntry.view()))
+        queue.push(String(normEntry.view()))
+
+        var qi = 0.u64
+        while qi < queue.size() {
+            var cur = String(queue.[<i32>qi].view())
+            qi += 1
+            var info = getDirect(cur.view())
+            if info.hasUnresolved { res.hasUnresolved = true }
+            res.deps.push(String(cur.view()))
+            res.depHashes.insert(String(cur.view()), info.contentHash)
+            for (const dep, _: info.deps) {
+                if !visited.contains(String(dep.view())) {
+                    visited.insert(String(dep.view()))
+                    queue.push(String(dep.view()))
+                }
+            }
+        }
+
+        sortInPlace[String](&res.deps)
+        var h = Hasher64{}
+        for (const d, _: res.deps) {
+            h.writeStr(d.view())
+            var dh = res.depHashes.[String(d.view())]
+            h.writeU64(dh ? *dh : 0.u64)
+        }
+        res.combinedHash = h.finish()
+        return &&res
+    }
+}
+
+// ====================================================================== Test result cache (`.test-cache`)
+
+pub struct CachedTestEntry {
+    testRel: String = String("")
+    passed: bool = false
+    globalHash: u64 = 0
+    depsHash: u64 = 0
+    depHashes = HashMap[String, u64]() // depRel -> contentHash
+}
+
+pub struct TestCache {
+    loadedFromDisk: bool = false
+    entries = HashMap[String, CachedTestEntry]() // testRel -> entry
+}
+
+func cloneCachedEntry(e: &const CachedTestEntry): CachedTestEntry {
+    var out = CachedTestEntry{
+        testRel: String(e.testRel.view()),
+        passed: e.passed,
+        globalHash: e.globalHash,
+        depsHash: e.depsHash
+    }
+    for (const k, v: e.depHashes) {
+        out.depHashes.insert(String(k.view()), v)
+    }
+    return &&out
+}
+
+func splitTabLine(line: strview): Vector[strview] {
+    var parts = Vector[strview]()
+    var start = 0.u64
+    var i = 0.u64
+    while i <= line.size() {
+        if i == line.size() || line.[i] == '\t' {
+            parts.push(line.substr(start, <i64>(i - start)))
+            start = i + 1
+        }
+        i += 1
+    }
+    return &&parts
+}
+
+pub func loadTestCache(cachePath: strview): TestCache {
+    var cache = TestCache{}
+    var ownedPath = String(cachePath)
+    var readOk = true
+    var rawOwned = readAll(ownedPath.str()) catch {
+        readOk = false
+        yield String("")
+    }
+    if !readOk { return &&cache }
+    cache.loadedFromDisk = true
+    var raw = rawOwned.view()
+
+    var hasCur = false
+    var cur = CachedTestEntry{}
+    var start = 0.u64
+    var i = 0.u64
+    while i <= raw.size() {
+        if i == raw.size() || raw.[i] == '\n' {
+            var line = raw.substr(start, <i64>(i - start))
+            if !line.empty() && line.[line.size() - 1] == '\r' {
+                line = line.substr(0, <i64>(line.size() - 1))
+            }
+            if !line.empty() && line.[0] != '#' {
+                var cols = splitTabLine(line)
+                if cols.size() >= 5 && cols.[0] == "T".s {
+                    if hasCur && !cur.testRel.empty() {
+                        cache.entries.insert(String(cur.testRel.view()), cloneCachedEntry(&cur))
+                    }
+                    cur = CachedTestEntry{
+                        testRel: String(@copy cols.[1]),
+                        passed: cols.[2] == "pass".s,
+                        globalHash: parseIntLiteral(@copy cols.[3]) ?? 0.u64,
+                        depsHash: parseIntLiteral(@copy cols.[4]) ?? 0.u64
+                    }
+                    hasCur = true
+                } else if hasCur && cols.size() >= 3 && cols.[0] == "D".s {
+                    cur.depHashes.insert(String(@copy cols.[1]), parseIntLiteral(@copy cols.[2]) ?? 0.u64)
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if hasCur && !cur.testRel.empty() {
+        cache.entries.insert(String(cur.testRel.view()), cloneCachedEntry(&cur))
+    }
+    return &&cache
+}
+
+pub func saveTestCache(cachePath: strview, cache: &const TestCache): void {
+    var out = String("# cxy-test-cache v1\n")
+    var keys = Vector[String]()
+    for (const k, _: cache.entries) { keys.push(String(k.view())) }
+    sortInPlace[String](&keys)
+    for (const k, _: keys) {
+        var eOpt = cache.entries.[String(k.view())]
+        if !eOpt { continue }
+        var e = &(*eOpt)
+        out << "T\t" << e.testRel.view() << "\t"
+            << (e.passed ? "pass" : "fail") << "\t"
+            << e.globalHash << "\t"
+            << e.depsHash << "\n"
+        var dKeys = Vector[String]()
+        for (const dk, _: e.depHashes) { dKeys.push(String(dk.view())) }
+        sortInPlace[String](&dKeys)
+        for (const dk, _: dKeys) {
+            var dh = e.depHashes.[String(dk.view())]
+            out << "D\t" << dk.view() << "\t" << (dh ? *dh : 0.u64) << "\n"
+        }
+    }
+    var owned = String(cachePath)
+    var bw = BufferedFileWriter.open(owned.str()) catch { return }
+    bw << out.view()
+    bw.flush()
+}
+
+// ====================================================================== Git change detection
+
+struct GitSubprocOut {
+    rc: i32 = -1
+    out: String = String("")
+}
+
+func runGitCmd(args: &const Vector[String]): GitSubprocOut {
+    var res = GitSubprocOut{}
+    if args.empty() { return &&res }
+    var raw = Vector[string]()
+    for (const a, _: args) { raw.push(a.str()) }
+    raw.push(null)
+    var proc = execvp(args.[0].str(), slice!(raw.data(), raw.size())) catch {
+        return &&res
+    }
+    res.out = proc.stdout().readAsync() catch String("")
+    res.rc = proc.wait() catch -1
+    return &&res
+}
+
+pub struct GitChangeSet {
+    available: bool = false
+    refValid: bool = true
+    gitRoot: String = String("")
+    files = HashSet[String]() // normalized absolute paths
+    fileList = Vector[String]()
+}
+
+func addGitFile(cs: &GitChangeSet, absPath: String): void {
+    if absPath.empty() { return }
+    if !cs.files.contains(String(absPath.view())) {
+        cs.files.insert(String(absPath.view()))
+        cs.fileList.push(String(absPath.view()))
+    }
+}
+
+func parseGitPorcelainOutput(cs: &GitChangeSet, text: strview): void {
+    var start = 0.u64
+    var i = 0.u64
+    while i <= text.size() {
+        if i == text.size() || text.[i] == '\n' {
+            var line = text.substr(start, <i64>(i - start))
+            if !line.empty() && line.[line.size() - 1] == '\r' {
+                line = line.substr(0, <i64>(line.size() - 1))
+            }
+            // Porcelain format: `XY path` or `XY old -> new`
+            if line.size() >= 4 {
+                var rest = line.substr(3).trim()
+                // Strip surrounding quotes if git quoted a path
+                if rest.size() >= 2 && rest.[0] == '"' && rest.[rest.size() - 1] == '"' {
+                    rest = rest.substr(1, <i64>(rest.size() - 2))
+                }
+                var arrow = rest.find(" -> ".s)
+                if arrow {
+                    var p1 = rest.substr(0, <i64>(*arrow)).trim()
+                    var p2 = rest.substr(*arrow + 4).trim()
+                    addGitFile(cs, resolveAbsPath(cs.gitRoot.view(), p1))
+                    addGitFile(cs, resolveAbsPath(cs.gitRoot.view(), p2))
+                } else if !rest.empty() {
+                    addGitFile(cs, resolveAbsPath(cs.gitRoot.view(), rest))
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+func parseGitNameOnlyOutput(cs: &GitChangeSet, text: strview): void {
+    var start = 0.u64
+    var i = 0.u64
+    while i <= text.size() {
+        if i == text.size() || text.[i] == '\n' {
+            var line = text.substr(start, <i64>(i - start)).trim()
+            if !line.empty() {
+                addGitFile(cs, resolveAbsPath(cs.gitRoot.view(), line))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+pub func detectGitChanges(packageDir: strview, sinceRef: strview): GitChangeSet {
+    var cs = GitChangeSet{}
+    var topArgs = Vector[String]()
+    topArgs.push(String("git"))
+    topArgs.push(String("-C"))
+    topArgs.push(String(packageDir))
+    topArgs.push(String("rev-parse"))
+    topArgs.push(String("--show-toplevel"))
+    var topRes = runGitCmd(&topArgs)
+    if topRes.rc != 0 { return &&cs }
+
+    var rootTrim = topRes.out.view().trim()
+    if rootTrim.empty() { return &&cs }
+    cs.available = true
+    cs.gitRoot = normalizePath(rootTrim)
+
+    if !sinceRef.empty() {
+        // 1. Committed changes since `<sinceRef>` (three-dot merge-base diff, fallback to two-dot)
+        var diffArgs = Vector[String]()
+        diffArgs.push(String("git"))
+        diffArgs.push(String("-C"))
+        diffArgs.push(String(packageDir))
+        diffArgs.push(String("diff"))
+        diffArgs.push(String("--name-only"))
+        diffArgs.push(f"{sinceRef}...HEAD")
+        var diffRes = runGitCmd(&diffArgs)
+        if diffRes.rc != 0 {
+            var fbArgs = Vector[String]()
+            fbArgs.push(String("git"))
+            fbArgs.push(String("-C"))
+            fbArgs.push(String(packageDir))
+            fbArgs.push(String("diff"))
+            fbArgs.push(String("--name-only"))
+            fbArgs.push(String(sinceRef))
+            fbArgs.push(String("HEAD"))
+            diffRes = runGitCmd(&fbArgs)
+        }
+        if diffRes.rc != 0 {
+            cs.refValid = false
+            return &&cs
+        }
+        parseGitNameOnlyOutput(&cs, diffRes.out.view())
+    }
+
+    // 2. Always include uncommitted working-tree changes & untracked files
+    var stArgs = Vector[String]()
+    stArgs.push(String("git"))
+    stArgs.push(String("-C"))
+    stArgs.push(String(packageDir))
+    stArgs.push(String("status"))
+    stArgs.push(String("--porcelain"))
+    stArgs.push(String("--untracked-files=all"))
+    var stRes = runGitCmd(&stArgs)
+    if stRes.rc == 0 {
+        parseGitPorcelainOutput(&cs, stRes.out.view())
+    }
+
+    sortInPlace[String](&cs.fileList)
+    return &&cs
+}
+
+// ====================================================================== Impacted test selection
+
+pub struct AffectedDecision {
+    testFile: String = String("")   // original path as passed in `testFiles`
+    testRel: String = String("")    // path relative to `packageDir`
+    selected: bool = false
+    reason: String = String("")
+    deps = TransitiveDeps{}
+}
+
+pub struct AffectedPlan {
+    modeLabel: String = String("")
+    globalInvalidated: bool = false
+    globalReason: String = String("")
+    changedFiles = Vector[String]()
+    decisions = Vector[AffectedDecision]()
+    selectedCount: u64 = 0
+    skippedCount: u64 = 0
+}
+
+pub func computeGlobalTestHash(
+    packageDir: strview,
+    installFlags: &const Vector[String],
+    passthroughArgs: &const Vector[String],
+    extraArgs: &const Vector[String]
+): u64 {
+    var h = Hasher64{}
+    var cxyfilePath = joinPath(packageDir, "Cxyfile.yaml".s)
+    var cfOk = true
+    var cf = readAll(cxyfilePath.str()) catch {
+        cfOk = false
+        yield String("")
+    }
+    if cfOk { h.writeStr(cf.view()) }
+    h.writeStr("--lock--".s)
+    var lockPath = joinPath(packageDir, "Cxyfile.lock".s)
+    var lfOk = true
+    var lf = readAll(lockPath.str()) catch {
+        lfOk = false
+        yield String("")
+    }
+    if lfOk { h.writeStr(lf.view()) }
+    h.writeStr("--flags--".s)
+    for (const f, _: installFlags) { h.writeStr(f.view()) }
+    for (const f, _: passthroughArgs) { h.writeStr(f.view()) }
+    for (const f, _: extraArgs) { h.writeStr(f.view()) }
+    return h.finish()
+}
+
+func isGlobalInvalidatorFile(relPath: strview): bool {
+    if relPath == "Cxyfile.yaml".s || relPath == "Cxyfile.lock".s { return true }
+    if relPath.endswith(".c".s) || relPath.endswith(".cc".s) || relPath.endswith(".cpp".s) { return true }
+    if relPath.endswith(".so".s) || relPath.endswith(".dylib".s) { return true }
+    return false
+}
+
+func isCodeFile(p: strview): bool {
+    return p.endswith(".cxy".s) || p.endswith(".h".s) || p.endswith(".hpp".s)
+}
+
+func isTestFixtureFile(relPath: strview): bool {
+    if isCodeFile(relPath) { return false }
+    if relPath.startswith(".cxy/".s) || relPath.startswith(".git/".s) { return false }
+    return relPath.startswith("test/".s) || relPath.startswith("tests/".s) ||
+           !!relPath.find("/test/".s) || !!relPath.find("/tests/".s)
+}
+
+func selectByGitChanges(
+    testAbs: strview,
+    testRel: strview,
+    deps: &const TransitiveDeps,
+    packageDir: strview,
+    gitChanges: &const GitChangeSet
+): (bool, String) {
+    if gitChanges.files.contains(String(testAbs)) {
+        return (true, String("modified"))
+    }
+    for (const d, _: deps.deps) {
+        if d.view() != testAbs && gitChanges.files.contains(String(d.view())) {
+            var dRel = makeRelDisplay(d.view(), packageDir)
+            return (true, f"via {dRel}")
+        }
+    }
+    // Fixture change in same test directory (or a `fixtures/` subdirectory of it)
+    var tDir = dirName(testAbs)
+    var tFixPrefix = f"{tDir}/fixtures"
+    var tFixSlash = f"{tDir}/fixtures/"
+    for (const cf, _: gitChanges.fileList) {
+        var cRel = makeRelDisplay(cf.view(), packageDir)
+        if isTestFixtureFile(cRel.view()) {
+            var cDir = dirName(cf.view())
+            if cDir == tDir || cDir == tFixPrefix.view() || cDir.startswith(tFixSlash.view()) {
+                return (true, f"fixture {cRel}")
+            }
+        }
+    }
+    return (false, String("unchanged"))
+}
+
+func findChangedDepReason(
+    testRel: strview,
+    packageDir: strview,
+    curDeps: &const TransitiveDeps,
+    cached: &const CachedTestEntry
+): String {
+    // Check if the test file itself changed first
+    for (const dAbs, _: curDeps.deps) {
+        var dRel = makeRelDisplay(dAbs.view(), packageDir)
+        if dRel.view() == testRel {
+            var curH = curDeps.depHashes.[String(dAbs.view())]
+            var oldH = cached.depHashes.[String(dRel.view())]
+            if !oldH || !curH || *oldH != *curH {
+                return String("modified")
+            }
+        }
+    }
+    // Check imported dependencies
+    for (const dAbs, _: curDeps.deps) {
+        var dRel = makeRelDisplay(dAbs.view(), packageDir)
+        if dRel.view() == testRel { continue }
+        var curH = curDeps.depHashes.[String(dAbs.view())]
+        var oldH = cached.depHashes.[String(dRel.view())]
+        if !oldH {
+            return f"new dep {dRel}"
+        }
+        if !curH || *oldH != *curH {
+            return f"via {dRel}"
+        }
+    }
+    return String("deps changed")
+}
+
+pub func planAffectedTests(
+    packageDirIn: strview,
+    packagesDir: strview,
+    testFiles: &const Vector[String],
+    perTestGlobalHashes: &const Vector[u64],
+    prevFailed: &const HashSet[String],
+    cache: &const TestCache,
+    sinceRef: strview,
+    gitChanges: &const GitChangeSet
+): AffectedPlan {
+    var plan = AffectedPlan{}
+    var packageDir = normalizePath(packageDirIn)
+    var graph = PackageDepGraph(packageDir.view(), packagesDir)
+
+    // Determine effective mode:
+    // 1. `--since <ref>`: strict git diff mode (from ref + working tree)
+    // 2. `--affected` with warm cache: content-hash cache mode (fast iterative dev)
+    // 3. `--affected` cold start + git with local changes: git working-tree mode
+    // 4. `--affected` cold start + clean/no git: run all to populate cache
+    var useGitMode = !sinceRef.empty()
+    if useGitMode {
+        plan.modeLabel = f"git since '{sinceRef}'"
+    } else if cache.loadedFromDisk && !cache.entries.empty() {
+        plan.modeLabel = String("content-hash cache")
+    } else if gitChanges.available && !gitChanges.fileList.empty() {
+        useGitMode = true
+        plan.modeLabel = String("git working tree (cold cache)")
+    } else {
+        plan.modeLabel = String("cold cache (running all tests)")
+    }
+
+    // Record package-local changed files & check global invalidators in git mode
+    if useGitMode {
+        for (const cf, _: gitChanges.fileList) {
+            var rel = makeRelDisplay(cf.view(), packageDir.view())
+            // Only display/invalidate on files inside this package
+            if !rel.view().startswith("/".s) && !rel.view().startswith("..".s) {
+                plan.changedFiles.push(String(rel.view()))
+                if !plan.globalInvalidated && isGlobalInvalidatorFile(rel.view()) {
+                    plan.globalInvalidated = true
+                    plan.globalReason = f"{rel} changed"
+                }
+            }
+        }
+    }
+
+    var ti = 0.u64
+    while ti < testFiles.size() {
+        var tf = testFiles.[<i32>ti].view()
+        var testAbs = resolveAbsPath(packageDir.view(), tf)
+        var testRel = makeRelDisplay(testAbs.view(), packageDir.view())
+        var gHash = ti < perTestGlobalHashes.size() ? perTestGlobalHashes.[<i32>ti] : 0.u64
+        var deps = graph.collectTransitive(testAbs.view())
+
+        var dec = AffectedDecision{
+            testFile: String(tf),
+            testRel: String(testRel.view()),
+            deps: &&deps
+        }
+
+        if plan.globalInvalidated {
+            dec.selected = true
+            dec.reason = String(plan.globalReason.view())
+        } else if prevFailed.contains(String(testRel.view())) || prevFailed.contains(String(tf)) {
+            dec.selected = true
+            dec.reason = String("previously failed")
+        } else if dec.deps.hasUnresolved {
+            dec.selected = true
+            dec.reason = String("unresolved import")
+        } else if useGitMode {
+            var gSel = selectByGitChanges(testAbs.view(), testRel.view(), &dec.deps, packageDir.view(), gitChanges)
+            dec.selected = gSel.0
+            dec.reason = &&gSel.1
+        } else if cache.loadedFromDisk && !cache.entries.empty() {
+            var cOpt = cache.entries.[String(testRel.view())]
+            if !cOpt {
+                dec.selected = true
+                dec.reason = String("new test")
+            } else {
+                var ce = &(*cOpt)
+                if !ce.passed {
+                    dec.selected = true
+                    dec.reason = String("previously failed")
+                } else if ce.globalHash != gHash {
+                    dec.selected = true
+                    dec.reason = String("build config/flags changed")
+                } else if ce.depsHash != dec.deps.combinedHash {
+                    dec.selected = true
+                    dec.reason = findChangedDepReason(testRel.view(), packageDir.view(), &dec.deps, ce)
+                } else {
+                    dec.selected = false
+                    dec.reason = String("cached pass")
+                }
+            }
+        } else {
+            dec.selected = true
+            dec.reason = String("no cache")
+        }
+
+        if dec.selected {
+            plan.selectedCount += 1
+        } else {
+            plan.skippedCount += 1
+        }
+        plan.decisions.push(&&dec)
+        ti += 1
+    }
+
+    return &&plan
+}
+
+pub func recordTestCacheOutcome(
+    cache: &TestCache,
+    packageDir: strview,
+    testRel: strview,
+    passed: bool,
+    globalHash: u64,
+    deps: &const TransitiveDeps
+): void {
+    var normPkg = normalizePath(packageDir)
+    var entry = CachedTestEntry{
+        testRel: String(testRel),
+        passed: passed,
+        globalHash: globalHash,
+        depsHash: deps.combinedHash
+    }
+    for (const dAbs, _: deps.deps) {
+        var dRel = makeRelDisplay(dAbs.view(), normPkg.view())
+        var dh = deps.depHashes.[String(dAbs.view())]
+        entry.depHashes.insert(&&dRel, dh ? *dh : 0.u64)
+    }
+    cache.entries.insert(String(testRel), &&entry)
+}

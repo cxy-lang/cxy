@@ -9,7 +9,7 @@ import "stdio.h" as cstdio
 import "poll.h" as cpoll
 import "errno.h" as cerrno
 import { Vector } from "stdlib/vector.cxy"
-import { HashMap } from "stdlib/hash.cxy"
+import { HashMap, HashSet } from "stdlib/hash.cxy"
 import { Command, Flag, PositionalArg } from "stdlib/args.cxy"
 import { Process, execute, execvp, getenv, setenv, readAll, readPrompt } from "stdlib/os.cxy"
 import { dirname as pathDirname, absolute as pathAbsolute } from "stdlib/path.cxy"
@@ -44,6 +44,11 @@ import {
     RegistryClient, runPackageLogin, runPackageYank, runPackagePublish,
     runPackageListRemote, runPackageInfoRemote
 } from "../../package/registry.cxy"
+import {
+    PackageDepGraph, TransitiveDeps, TestCache, GitChangeSet, AffectedPlan,
+    resolveAbsPath, makeRelDisplay, loadTestCache, saveTestCache,
+    detectGitChanges, computeGlobalTestHash, planAffectedTests, recordTestCacheOutcome
+} from "../../package/affected.cxy"
 import { AsyncTracker } from "../../utils/async-cmd.cxy"
 
 // Extra arguments after `--` (or after script name in `cxy package run`)
@@ -356,7 +361,8 @@ func packageBuildCmd(
     verbose: bool,
     baseOpts: &const DriverOptions
 ): !i32 {
-    var packageDir = resolvePackageDir(cxyfileFlag)
+    var rawPkgDir = resolvePackageDir(cxyfileFlag)
+    var packageDir = pathAbsolute(String(rawPkgDir.view())) catch String(rawPkgDir.view())
     var meta = loadCxyfileFromDir(packageDir.view())
 
     if showList {
@@ -582,11 +588,15 @@ func packageTestCmd(
     parallel: i64,
     rerunFailed: bool,
     keepBin: bool,
+    affectedFlag: bool,
+    sinceRef: strview,
+    listOnly: bool,
     cxyfileFlag: strview,
     verbose: bool,
     baseOpts: &const DriverOptions
 ): !i32 {
-    var packageDir = resolvePackageDir(cxyfileFlag)
+    var rawPkgDir = resolvePackageDir(cxyfileFlag)
+    var packageDir = pathAbsolute(String(rawPkgDir.view())) catch String(rawPkgDir.view())
     var meta = loadCxyfileFromDir(packageDir.view())
 
     var buildDir = buildDirFlag.empty()
@@ -595,6 +605,7 @@ func packageTestCmd(
     mkdirp(buildDir.view())
 
     var failedPath = joinPath(buildDir.view(), ".failed-tests".s)
+    var cachePath = joinPath(buildDir.view(), ".test-cache".s)
     var defaultBuildDir = joinPath(packageDir.view(), ".cxy/build".s)
     var installFlags = Vector[String]()
     readInstallFlags(buildDir.view(), true, &installFlags)
@@ -637,16 +648,17 @@ func packageTestCmd(
     }
 
     // Apply --filter substring if provided
-    var testFiles = Vector[String]()
+    var allTestFiles = Vector[String]()
     for (const f, _: discovered) {
         if containsSubstr(f.view(), filterStr) {
-            testFiles.push(String(f.view()))
+            allTestFiles.push(String(f.view()))
         }
     }
 
     var ai = baseOpts.aiMode || isAiMode()
-    if !ai { println("Running tests for package '", meta.name, "'...") }
-    if testFiles.empty() {
+    var effectiveAffected = affectedFlag || !sinceRef.empty()
+    if !ai && !listOnly { println("Running tests for package '", meta.name, "'...") }
+    if allTestFiles.empty() {
         if ai {
             stdout << "tests: 0 passed, 0 failed\n"
         } else {
@@ -654,7 +666,127 @@ func packageTestCmd(
         }
         return 0
     }
-    if !ai { println("Found ", testFiles.size(), " test file(s)") }
+
+    // Compute per-test global hash (Cxyfile + lock + flags + per-test args) and load cache
+    var perTestGlobalHashes = Vector[u64]()
+    var emptyArgs = Vector[String]()
+    for (const tf, _: allTestFiles) {
+        var tfKey = String(tf.view())
+        var ruleIdxOpt = testArgsMap.[tfKey]
+        var gh = ruleIdxOpt
+            ? computeGlobalTestHash(packageDir.view(), &installFlags, &PACKAGE_PASSTHROUGH_ARGS, &meta.tests.[*ruleIdxOpt].args)
+            : computeGlobalTestHash(packageDir.view(), &installFlags, &PACKAGE_PASSTHROUGH_ARGS, &emptyArgs)
+        perTestGlobalHashes.push(gh)
+    }
+
+    var testCache = loadTestCache(cachePath.view())
+    var testFiles = Vector[String]()
+    var runGlobalHashes = Vector[u64]()
+    var runTestRels = Vector[String]()
+    var runDepsList = Vector[TransitiveDeps]()
+    var hasPlanDeps = false
+
+    if effectiveAffected {
+        var prevFailedVec = Vector[String]()
+        loadFailedTests(failedPath.view(), &prevFailedVec)
+        var prevFailedSet = HashSet[String]()
+        for (const pf, _: prevFailedVec) {
+            var pAbs = resolveAbsPath(packageDir.view(), pf.view())
+            var pRel = makeRelDisplay(pAbs.view(), packageDir.view())
+            prevFailedSet.insert(String(pf.view()))
+            prevFailedSet.insert(&&pRel)
+        }
+
+        var needGit = !sinceRef.empty() || !testCache.loadedFromDisk || testCache.entries.empty()
+        var gitChanges = needGit ? detectGitChanges(packageDir.view(), sinceRef) : GitChangeSet{}
+        if !sinceRef.empty() {
+            if !gitChanges.available {
+                raise PackageError(String("--since requires a git repository"))
+            }
+            if !gitChanges.refValid {
+                raise PackageError(f"invalid git ref '{sinceRef}'")
+            }
+        }
+
+        var plan = planAffectedTests(
+            packageDir.view(),
+            baseOpts.depsDir.view(),
+            &allTestFiles,
+            &perTestGlobalHashes,
+            &prevFailedSet,
+            &testCache,
+            sinceRef,
+            &gitChanges
+        )
+        hasPlanDeps = true
+
+        if !ai {
+            println(
+                "Impacted tests (", plan.modeLabel, "): ",
+                plan.selectedCount, " of ", allTestFiles.size(),
+                " selected (", plan.skippedCount, " skipped)"
+            )
+            var di = 0.u64
+            while di < plan.decisions.size() {
+                var dec = &plan.decisions.[<i32>di]
+                if dec.selected {
+                    println("  • ", dec.testRel, " (", dec.reason, ")")
+                } else if verbose || listOnly {
+                    println("  - ", dec.testRel, " [skipped: ", dec.reason, "]")
+                }
+                di += 1
+            }
+        }
+
+        var di2 = 0.u64
+        while di2 < plan.decisions.size() {
+            var dec = &plan.decisions.[<i32>di2]
+            if dec.selected {
+                testFiles.push(String(dec.testFile.view()))
+                runTestRels.push(String(dec.testRel.view()))
+                runGlobalHashes.push(perTestGlobalHashes.[<i32>di2])
+                var tdCopy = TransitiveDeps{
+                    combinedHash: dec.deps.combinedHash,
+                    hasUnresolved: dec.deps.hasUnresolved
+                }
+                for (const dp, _: dec.deps.deps) { tdCopy.deps.push(String(dp.view())) }
+                for (const dk, dv: dec.deps.depHashes) { tdCopy.depHashes.insert(String(dk.view()), dv) }
+                runDepsList.push(&&tdCopy)
+            }
+            di2 += 1
+        }
+
+        if listOnly {
+            return 0
+        }
+        if testFiles.empty() {
+            if ai {
+                stdout << "tests: 0 passed, 0 failed\n"
+            } else {
+                println("All ", allTestFiles.size(), " test file(s) up to date; nothing to run.")
+            }
+            return 0
+        }
+    } else {
+        var ti2 = 0.u64
+        while ti2 < allTestFiles.size() {
+            var tf = allTestFiles.[<i32>ti2].view()
+            var tAbs = resolveAbsPath(packageDir.view(), tf)
+            var tRel = makeRelDisplay(tAbs.view(), packageDir.view())
+            testFiles.push(String(tf))
+            runTestRels.push(&&tRel)
+            runGlobalHashes.push(perTestGlobalHashes.[<i32>ti2])
+            ti2 += 1
+        }
+        if listOnly {
+            println("Discovered ", testFiles.size(), " test file(s):")
+            for (const r, _: runTestRels) {
+                println("  • ", r)
+            }
+            return 0
+        }
+        if !ai { println("Found ", testFiles.size(), " test file(s)") }
+    }
 
     var origDir = getCwdString()
     if unistd.chdir(packageDir.str() !: ^const char) != 0 {
@@ -878,6 +1010,29 @@ func packageTestCmd(
             }
         }
     }
+
+    var failedSet = HashSet[String]()
+    for (const ff, _: failedFiles) { failedSet.insert(String(ff.view())) }
+    var depGraphForCache: PackageDepGraph = null
+    if !hasPlanDeps {
+        depGraphForCache = PackageDepGraph(packageDir.view(), baseOpts.depsDir.view())
+    }
+    var ci = 0.u64
+    while ci < testFiles.size() {
+        var tf = testFiles.[<i32>ci].view()
+        var didPass = !failedSet.contains(String(tf))
+        var tRel = runTestRels.[<i32>ci].view()
+        var gHash = runGlobalHashes.[<i32>ci]
+        if hasPlanDeps {
+            recordTestCacheOutcome(&testCache, packageDir.view(), tRel, didPass, gHash, &runDepsList.[<i32>ci])
+        } else if depGraphForCache != null {
+            var tAbs = resolveAbsPath(packageDir.view(), tf)
+            var deps = depGraphForCache.collectTransitive(tAbs.view())
+            recordTestCacheOutcome(&testCache, packageDir.view(), tRel, didPass, gHash, &deps)
+        }
+        ci += 1
+    }
+    saveTestCache(cachePath.view(), &testCache)
 
     saveFailedTests(failedPath.view(), &failedFiles)
     unistd.chdir(origDir.str() !: ^const char)
@@ -1355,7 +1510,8 @@ func packageInstallCmd(
     cxyfileFlag: strview,
     verbose: bool
 ): !i32 {
-    var packageDir = resolvePackageDir(cxyfileFlag)
+    var rawPkgDir = resolvePackageDir(cxyfileFlag)
+    var packageDir = pathAbsolute(String(rawPkgDir.view())) catch String(rawPkgDir.view())
     var meta = loadCxyfileFromDir(packageDir.view())
 
     var packagesDir = packagesDirFlag.empty()
@@ -1447,7 +1603,8 @@ func packageCleanCmd(
     var cleanBuild = cleanBuildIn || cleanAll || (!cleanBuildIn && !cleanCacheIn)
     var cleanCache = cleanCacheIn || cleanAll
 
-    var packageDir = resolvePackageDir(cxyfileFlag)
+    var rawPkgDir = resolvePackageDir(cxyfileFlag)
+    var packageDir = pathAbsolute(String(rawPkgDir.view())) catch String(rawPkgDir.view())
     var meta = loadCxyfileFromDir(packageDir.view())
     println("Cleaning package '", meta.name, "'...")
 
@@ -1493,7 +1650,8 @@ func packageCleanCmd(
 }
 
 func packageInfoCmd(cxyfileFlag: strview): !i32 {
-    var packageDir = resolvePackageDir(cxyfileFlag)
+    var rawPkgDir = resolvePackageDir(cxyfileFlag)
+    var packageDir = pathAbsolute(String(rawPkgDir.view())) catch String(rawPkgDir.view())
     var meta = loadCxyfileFromDir(packageDir.view())
     println("Package: ", meta.name, " (", meta.version, ")")
     if !meta.description.empty() { println("  Description: ", meta.description) }
@@ -1509,7 +1667,8 @@ func packageInfoCmd(cxyfileFlag: strview): !i32 {
 }
 
 func packageListCmd(packagesDirFlag: strview, cxyfileFlag: strview): !i32 {
-    var packageDir = resolvePackageDir(cxyfileFlag)
+    var rawPkgDir = resolvePackageDir(cxyfileFlag)
+    var packageDir = pathAbsolute(String(rawPkgDir.view())) catch String(rawPkgDir.view())
     var meta = loadCxyfileFromDir(packageDir.view())
     var packagesDir = packagesDirFlag.empty()
         ? joinPath(packageDir.view(), ".cxy/packages".s)
@@ -1631,6 +1790,12 @@ pub func registerPackageCommand(root: &Command): void {
     tCmd.addFlag(&&tRerun) catch discard
     var tKeep = Flag("keep", "Keep compiled test binaries", false)
     tCmd.addFlag(&&tKeep) catch discard
+    var tAffected = Flag("affected", "Only run tests impacted by changes (uses content-hash cache and git)", false)
+    tCmd.addFlag(&&tAffected) catch discard
+    var tSince = Flag("since", "Only run tests impacted since a git ref (implies --affected)", "".s)
+    tCmd.addFlag(&&tSince) catch discard
+    var tList = Flag("list", "List selected tests and reasons without running them", false)
+    tCmd.addFlag(&&tList) catch discard
     tCmd.addArg(PositionalArg("files", "Optional test file(s) or glob patterns", false, true)) catch discard
     tCmd.setAction((c: &Command): i32 => {
         var opts = makePackageDriverOptions(
@@ -1645,6 +1810,9 @@ pub func registerPackageCommand(root: &Command): void {
             c.flagValues.getInt("parallel".s),
             c.flagValues.getBool("rerun-failed".s),
             c.flagValues.getBool("keep".s),
+            c.flagValues.getBool("affected".s),
+            c.flagValues.getString("since".s),
+            c.flagValues.getBool("list".s),
             c.flagValues.getString("cxyfile".s),
             c.flagValues.getBool("verbose".s),
             &opts
