@@ -16,8 +16,9 @@ import { NO_DEF } from "../sema/items.cxy"
 import { TypeId, TypeKind, cloneTypeIds } from "../sema/types.cxy"
 import { IrTypeId } from "./types.cxy"
 import {
-    IrExprId, IrVarId, NO_IR_ID,
-    IrExprTag, IrBinaryOp, IrExpr, BlockLabel
+    IrExprId, IrVarId, IrFuncId, NO_IR_ID,
+    IrExprTag, IrBinaryOp, IrExpr, BlockLabel,
+    IR_FUNC_ATTR_NOINLINE
 } from "./ir.cxy"
 import { MacroArgBinding, LowerCtx } from "./lower-ctx.cxy"
 import { findCoroFile, findTopDefInFile, expandUserMacroWithBindings } from "./lower-macro.cxy"
@@ -212,15 +213,20 @@ pub func lowerAsyncTaskExpr(ctx: &LowerCtx, ate: AsyncTaskExpr, taskTy: TypeId, 
     ctx.b.eval(ctx.b.call(attachIr, &&attachArgs, ctx.mod.types.tVoid))
     emitCoroSetsp(ctx, coroFile, crVar, coroPtrIr, ate.span())
 
-    // Determine whether the target `@task` function throws
+    // Determine whether the target `@task` function throws and whether arg 0 is implicit `this`
     var calleeDef = ctx.curBody.resolutionOf(ce.rawIndex())
     if !calleeDef && ce.callee() {
         calleeDef = ctx.curBody.resolutionOf((*ce.callee()).rawIndex())
     }
     var isThrows = false
-    if calleeDef {
-        var fsOpt = ctx.lookupFuncSig(*calleeDef)
-        if fsOpt { isThrows = (*fsOpt).isThrows }
+    var hasImplicitThis = false
+    var fsOpt = calleeDef ? ctx.lookupFuncSig(*calleeDef) : null
+    if fsOpt {
+        isThrows = (*fsOpt).isThrows
+        var cInfo = ctx.db.defs.info(*calleeDef)
+        if (*fsOpt).isMethod && cInfo && (*cInfo).parent != NO_DEF {
+            hasImplicitThis = true
+        }
     }
 
     // Evaluate target call on the child stack without unwrapping exceptions into parent
@@ -232,74 +238,238 @@ pub func lowerAsyncTaskExpr(ctx: &LowerCtx, ate: AsyncTaskExpr, taskTy: TypeId, 
     var curTaskIr = ctx.enqueueFuncHook(curTaskDef, cloneTypeIds(&rArgs), "".s)
     var taskDoneIr = ctx.enqueueFuncHook(taskDoneDef, cloneTypeIds(&rArgs), "".s)
     var taskRefIr = ctx.lowerTypeHook(ctx.db.types.reference(taskTy, false))
+    var setIr = (!isVoid && setDef != NO_DEF) ? ctx.enqueueFuncHook(setDef, cloneTypeIds(&rArgs), "".s) : NO_IR_ID
+    var throwIr = (isThrows && throwDef != NO_DEF) ? ctx.enqueueFuncHook(throwDef, cloneTypeIds(&rArgs), "".s) : NO_IR_ID
+    var exIr = ctx.mod.types.tVoidPtr
+    if isThrows && throwDef != NO_DEF {
+        var exSc = ctx.curScope.get(symName(Sym.Exception))
+        if exSc { exIr = ctx.lowerTypeHook(ctx.db.types.nominal((*exSc).defId)) }
+    }
 
-    if isThrows && callVal != NO_IR_ID {
-        var resIr = ctx.b.fn.exprs.[<i32>callVal].typeId
-        var resVar = ctx.b.declTemp(resIr)
-        ctx.b.assignVar(resVar, callVal)
+    // Synthesize a `@noinline` wrapper function that runs the target `@task` call, records
+    // its result/exception, drops its own locals, and calls `__task_done()` on the child
+    // coroutine's own stack frame. The spawning function may return while this task is
+    // suspended, so nothing after the wrapper call may touch the spawner's stack frame.
+    if callVal != NO_IR_ID && ctx.b.fn.exprs.[<i32>callVal].tag == IrExprTag.Call {
+        var origCall = ctx.b.fn.exprs.[<i32>callVal]
+        var callRetIr = origCall.typeId
+        var origCallee = origCall.lhs
+        var origArgsPtr = origCall.args
+        var origArgsLen = origCall.argsLen
 
-        var tagVal = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Tag), ctx.mod.types.tU32, 0)
-        var isOk = ctx.b.fn.emitExpr(IrExpr{
-            tag: IrExprTag.Binary,
-            typeId: ctx.mod.types.tBool,
-            bop: IrBinaryOp.Eq,
-            lhs: tagVal,
-            rhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.mod.types.tU32, intVal: 0})
-        })
-        var okBB = ctx.b.addBlock(BlockLabel.TaskOk)
-        var errBB = ctx.b.addBlock(BlockLabel.TaskErr)
-        var doneBB = ctx.b.addBlock(BlockLabel.TaskDone)
-        ctx.b.branchIf(isOk, okBB, errBB)
-
-        ctx.b.bb = okBB
-        if !isVoid && setDef != NO_DEF {
-            var resTd = ctx.mod.types.get(resIr)
-            var uIr = resTd.fields.size() >= 2 ? resTd.fields.[1].typeId : ctx.mod.types.tVoidPtr
-            var valU = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Val), uIr, 1)
-            var okVal = ctx.b.member(valU, symName(Sym.Tuple0), innerIr, 0)
-            var ctObj = ctx.b.call(curTaskIr, Vector[IrExprId](), taskRefIr)
-            var setIr = ctx.enqueueFuncHook(setDef, cloneTypeIds(&rArgs), "".s)
-            var sArgs = Vector[IrExprId]()
-            sArgs.push(ctObj)
-            sArgs.push(okVal)
-            ctx.b.eval(ctx.b.call(setIr, &&sArgs, ctx.mod.types.tVoid))
+        var directTargetFn = NO_IR_ID
+        var calleeFnIr = ctx.mod.types.tVoidPtr
+        if origCallee != NO_IR_ID && <u64>origCallee < ctx.b.fn.exprs.size() {
+            var ceTag = ctx.b.fn.exprs.[<i32>origCallee].tag
+            if ceTag == IrExprTag.FuncRef {
+                directTargetFn = ctx.b.fn.exprs.[<i32>origCallee].funcId
+            } else {
+                calleeFnIr = ctx.b.fn.exprs.[<i32>origCallee].typeId
+            }
         }
-        ctx.b.branch(doneBB)
 
-        ctx.b.bb = errBB
-        if throwDef != NO_DEF {
-            var resTd = ctx.mod.types.get(resIr)
-            var uIr = resTd.fields.size() >= 2 ? resTd.fields.[1].typeId : ctx.mod.types.tVoidPtr
-            var valU = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Val), uIr, 1)
-            var rawEx = ctx.b.member(valU, symName(Sym.Tuple1), ctx.mod.types.tVoidPtr, 1)
-            var exTmp = ctx.b.initTemp(ctx.mod.types.tVoidPtr, rawEx)
-            var errTagSlot = ctx.b.member(ctx.b.varRef(resVar, resIr), symName(Sym.Tag), ctx.mod.types.tU32, 0)
-            ctx.b.assign(errTagSlot, ctx.b.u32Const(2))
-            var exIr = ctx.mod.types.tVoidPtr
-            var exSc = ctx.curScope.get(symName(Sym.Exception))
-            if exSc { exIr = ctx.lowerTypeHook(ctx.db.types.nominal((*exSc).defId)) }
-            var exCast = ctx.b.cast(ctx.b.varRef(exTmp, ctx.mod.types.tVoidPtr), exIr)
-            var ctObj = ctx.b.call(curTaskIr, Vector[IrExprId](), taskRefIr)
-            var throwIr = ctx.enqueueFuncHook(throwDef, cloneTypeIds(&rArgs), "".s)
-            var tArgs = Vector[IrExprId]()
-            tArgs.push(ctObj)
-            tArgs.push(exCast)
-            ctx.b.eval(ctx.b.call(throwIr, &&tArgs, ctx.mod.types.tVoid))
+        // Spill all evaluated arguments into temps BEFORE entering the wrapper so any
+        // `Zeromem` on moved parent locals or temporary drops execute while the parent
+        // stack frame is still live.
+        var argIrs = Vector[IrTypeId]()
+        var argIsRef = Vector[bool]()
+        var wrapCallArgs = Vector[IrExprId]()
+
+        if directTargetFn == NO_IR_ID {
+            var cTmp = ctx.b.declTemp(calleeFnIr)
+            ctx.b.fn.vars.[<i32>cTmp].isRefParam = true
+            ctx.b.assignVar(cTmp, origCallee)
+            wrapCallArgs.push(ctx.b.varRef(cTmp, calleeFnIr))
         }
-        ctx.b.branch(doneBB)
 
-        ctx.b.bb = doneBB
+        var ai = 0.u32
+        while ai < origArgsLen {
+            var origArg = origArgsPtr.[ai]
+            var aIr = ctx.b.fn.exprs.[<i32>origArg].typeId
+            var isRef = false
+            if directTargetFn != NO_IR_ID && <u64>directTargetFn < ctx.mod.funcs.size() &&
+               ai < ctx.mod.funcs.[<i32>directTargetFn].paramCount &&
+               <u64>ai < ctx.mod.funcs.[<i32>directTargetFn].vars.size() {
+                isRef = ctx.mod.funcs.[<i32>directTargetFn].vars.[<i32>ai].isRefParam
+            } else if hasImplicitThis && ai == 0 {
+                isRef = true
+            } else if ctx.mod.types.isBorrowedClass(aIr) {
+                isRef = true
+            } else if fsOpt {
+                var pi = hasImplicitThis ? ai - 1 : ai
+                if <u64>pi < (*fsOpt).params.size() &&
+                   ctx.db.types.get((*fsOpt).params.[<i32>pi].typeId).kind == TypeKind.Reference {
+                    isRef = true
+                }
+            }
+            argIrs.push(aIr)
+            argIsRef.push(isRef)
+
+            var spillV = ctx.b.declTemp(aIr)
+            if isRef {
+                ctx.b.fn.vars.[<i32>spillV].isRefParam = true
+            }
+            ctx.b.assignVar(spillV, origArg)
+            var spillRef = ctx.b.varRef(spillV, aIr)
+            if !isRef && ctx.mod.types.isDestructible(aIr) {
+                wrapCallArgs.push(ctx.b.move(spillRef, aIr))
+            } else {
+                wrapCallArgs.push(spillRef)
+            }
+            ai += 1
+        }
+
+        // Build the `@noinline` task wrapper function
+        var wn = ctx.closureCounter
+        ctx.closureCounter += 1
+        var wrapNameStr = f"__cxy_task_wrap_{wn}"
+        var wrapFnId = ctx.mod.addFunction(ctx.db.names.intern(wrapNameStr.view()), ctx.mod.types.tVoid)
+
+        var savedFn = ctx.b.fn
+        var savedBB = ctx.b.bb
+        var savedScopeId = ctx.b.scopeId
+
+        var wrapFn = ctx.mod.getFunction(wrapFnId)
+        wrapFn.attrs = IR_FUNC_ATTR_NOINLINE
+        if savedFn != null {
+            wrapFn.srcFile = savedFn.srcFile
+            wrapFn.srcLine = savedFn.srcLine
+            wrapFn.curLocFile = savedFn.curLocFile
+            wrapFn.curLocLine = savedFn.curLocLine
+            wrapFn.curLocCol = savedFn.curLocCol
+            var parentDisp = savedFn.displayName != 0
+                ? ctx.db.names.lookup(savedFn.displayName)
+                : ctx.db.names.lookup(savedFn.name)
+            var wDisp = f"<task@{parentDisp}>"
+            wrapFn.displayName = ctx.db.names.intern(wDisp.view())
+        }
+
+        ctx.b.fn = wrapFn
+        var pCallee = NO_IR_ID
+        if directTargetFn == NO_IR_ID {
+            pCallee = wrapFn.addParam(ctx.db.names.intern("__fn".s), calleeFnIr, true)
+        }
+        var pVars = Vector[IrVarId]()
+        ai = 0
+        while ai < origArgsLen {
+            var pNm = ctx.db.names.intern(ctx.mod.arena.fmtU32("__a".s, ai))
+            pVars.push(wrapFn.addParam(pNm, argIrs.[<i32>ai], argIsRef.[<i32>ai]))
+            ai += 1
+        }
+
+        var wEntry = ctx.b.addBlock(BlockLabel.Entry)
+        var wExit = ctx.b.addBlock(BlockLabel.Exit)
+        wrapFn.entryBlock = wEntry
+        wrapFn.exitBlock = wExit
+        ctx.b.bb = wEntry
+        ctx.b.scopeId = 0
+        ctx.b.scopeEnter(0)
+        ctx.b.scopeId = 1
+        ctx.b.scopeEnter(1)
+
+        var fwdArgs = Vector[IrExprId]()
+        ai = 0
+        while ai < origArgsLen {
+            var aIr = argIrs.[<i32>ai]
+            var pRef = ctx.b.varRef(pVars.[<i32>ai], aIr)
+            if !argIsRef.[<i32>ai] && ctx.mod.types.isDestructible(aIr) {
+                fwdArgs.push(ctx.b.move(pRef, aIr))
+            } else {
+                fwdArgs.push(pRef)
+            }
+            ai += 1
+        }
+
+        var innerCall = directTargetFn != NO_IR_ID
+            ? ctx.b.call(directTargetFn, &&fwdArgs, callRetIr)
+            : ctx.b.callExpr(ctx.b.varRef(pCallee, calleeFnIr), &&fwdArgs, callRetIr)
+
+        if isThrows {
+            var resVar = ctx.b.declTemp(callRetIr)
+            wrapFn.vars.[<i32>resVar].isScopeOwned = true
+            ctx.b.assignVar(resVar, innerCall)
+
+            var tagVal = ctx.b.member(ctx.b.varRef(resVar, callRetIr), symName(Sym.Tag), ctx.mod.types.tU32, 0)
+            var isOk = ctx.b.fn.emitExpr(IrExpr{
+                tag: IrExprTag.Binary,
+                typeId: ctx.mod.types.tBool,
+                bop: IrBinaryOp.Eq,
+                lhs: tagVal,
+                rhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: ctx.mod.types.tU32, intVal: 0})
+            })
+            var okBB = ctx.b.addBlock(BlockLabel.TaskOk)
+            var errBB = ctx.b.addBlock(BlockLabel.TaskErr)
+            var doneBB = ctx.b.addBlock(BlockLabel.TaskDone)
+            ctx.b.branchIf(isOk, okBB, errBB)
+
+            ctx.b.bb = okBB
+            if !isVoid && setIr != NO_IR_ID {
+                var resTd = ctx.mod.types.get(callRetIr)
+                var uIr = resTd.fields.size() >= 2 ? resTd.fields.[1].typeId : ctx.mod.types.tVoidPtr
+                var valU = ctx.b.member(ctx.b.varRef(resVar, callRetIr), symName(Sym.Val), uIr, 1)
+                var okPayload = ctx.b.member(valU, symName(Sym.Tuple0), innerIr, 0)
+                var okTmp = ctx.b.initTemp(innerIr, ctx.b.move(okPayload, innerIr))
+                var okTagSlot = ctx.b.member(ctx.b.varRef(resVar, callRetIr), symName(Sym.Tag), ctx.mod.types.tU32, 0)
+                ctx.b.assign(okTagSlot, ctx.b.u32Const(2))
+                var ctObj = ctx.b.call(curTaskIr, Vector[IrExprId](), taskRefIr)
+                var sArgs = Vector[IrExprId]()
+                sArgs.push(ctObj)
+                sArgs.push(ctx.mod.types.isDestructible(innerIr)
+                    ? ctx.b.move(ctx.b.varRef(okTmp, innerIr), innerIr)
+                    : ctx.b.varRef(okTmp, innerIr))
+                ctx.b.eval(ctx.b.call(setIr, &&sArgs, ctx.mod.types.tVoid))
+            }
+            ctx.b.branch(doneBB)
+
+            ctx.b.bb = errBB
+            if throwIr != NO_IR_ID {
+                var resTd = ctx.mod.types.get(callRetIr)
+                var uIr = resTd.fields.size() >= 2 ? resTd.fields.[1].typeId : ctx.mod.types.tVoidPtr
+                var valU = ctx.b.member(ctx.b.varRef(resVar, callRetIr), symName(Sym.Val), uIr, 1)
+                var rawEx = ctx.b.member(valU, symName(Sym.Tuple1), ctx.mod.types.tVoidPtr, 1)
+                var exTmp = ctx.b.initTemp(ctx.mod.types.tVoidPtr, rawEx)
+                var errTagSlot = ctx.b.member(ctx.b.varRef(resVar, callRetIr), symName(Sym.Tag), ctx.mod.types.tU32, 0)
+                ctx.b.assign(errTagSlot, ctx.b.u32Const(2))
+                var exCast = ctx.b.cast(ctx.b.varRef(exTmp, ctx.mod.types.tVoidPtr), exIr)
+                var ctObj = ctx.b.call(curTaskIr, Vector[IrExprId](), taskRefIr)
+                var tArgs = Vector[IrExprId]()
+                tArgs.push(ctObj)
+                tArgs.push(ctx.b.move(exCast, exIr))
+                ctx.b.eval(ctx.b.call(throwIr, &&tArgs, ctx.mod.types.tVoid))
+            }
+            ctx.b.branch(doneBB)
+
+            ctx.b.bb = doneBB
+        } else {
+            if !isVoid && setIr != NO_IR_ID {
+                var ctObj = ctx.b.call(curTaskIr, Vector[IrExprId](), taskRefIr)
+                var sArgs = Vector[IrExprId]()
+                sArgs.push(ctObj)
+                sArgs.push(innerCall)
+                ctx.b.eval(ctx.b.call(setIr, &&sArgs, ctx.mod.types.tVoid))
+            } else {
+                ctx.b.eval(innerCall)
+            }
+        }
+
+        // Drop wrapper locals on the child stack BEFORE `__task_done()` destroys the coroutine.
+        ctx.b.scopeExit(1)
+        ctx.b.scopeId = 0
         ctx.b.eval(ctx.b.call(taskDoneIr, Vector[IrExprId](), ctx.mod.types.tVoid))
+        ctx.b.scopeExit(0)
+        ctx.b.branch(wExit)
+
+        ctx.b.bb = wExit
+        ctx.b.ret()
+
+        // Restore spawner state and invoke wrapper (which never returns to spawner).
+        ctx.b.fn = savedFn
+        ctx.b.bb = savedBB
+        ctx.b.scopeId = savedScopeId
+        ctx.b.eval(ctx.b.call(wrapFnId, &&wrapCallArgs, ctx.mod.types.tVoid))
         ctx.b.branch(endBB)
     } else {
-        if !isVoid && callVal != NO_IR_ID && setDef != NO_DEF {
-            var ctObj = ctx.b.call(curTaskIr, Vector[IrExprId](), taskRefIr)
-            var setIr = ctx.enqueueFuncHook(setDef, cloneTypeIds(&rArgs), "".s)
-            var sArgs = Vector[IrExprId]()
-            sArgs.push(ctObj)
-            sArgs.push(callVal)
-            ctx.b.eval(ctx.b.call(setIr, &&sArgs, ctx.mod.types.tVoid))
-        } else if callVal != NO_IR_ID {
+        if callVal != NO_IR_ID {
             ctx.b.eval(callVal)
         }
         ctx.b.eval(ctx.b.call(taskDoneIr, Vector[IrExprId](), ctx.mod.types.tVoid))

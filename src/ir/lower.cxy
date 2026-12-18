@@ -611,6 +611,9 @@ pub class IrLowerer : LowerCtx {
                 var info = db.defs.info(d.defId)
                 var base = info ? db.names.lookup((*info).name) : "T".s
                 var s = String(base)
+                if d.defId != NO_DEF {
+                    s << "_" << d.defId
+                }
                 if !d.elems.empty() {
                     for (const a, _: d.elems) {
                         var argStr = mangleTypeKey(a, depth + 1)
@@ -654,25 +657,27 @@ pub class IrLowerer : LowerCtx {
                 s << "__" << vk.view()
             }
         }
-        if !db.isCHeaderFile(info.file) && info.parent == NO_DEF && typeArgs.empty() && !hasVariadic {
-            // Preserve exact C symbol name for @linkage("External") / @linkage("Weak") functions
-            var isUnmangledLink = false
-            if info.kind == DefKind.Func {
-                var fSigs = db.signatures(info.file) catch ModuleSignatures(info.file)
-                var fOpt = fSigs.getFunc(defId)
-                if fOpt && (*fOpt).linkage != 0 {
-                    var lStr = db.names.lookup((*fOpt).linkage)
-                    if lStr == "External".s || lStr == "Weak".s {
-                        isUnmangledLink = true
+        if !db.isCHeaderFile(info.file) {
+            if info.parent == NO_DEF && typeArgs.empty() && !hasVariadic {
+                // Preserve exact C symbol name for @linkage("External") / @linkage("Weak") functions
+                var isUnmangledLink = false
+                if info.kind == DefKind.Func {
+                    var fSigs = db.signatures(info.file) catch ModuleSignatures(info.file)
+                    var fOpt = fSigs.getFunc(defId)
+                    if fOpt && (*fOpt).linkage != 0 {
+                        var lStr = db.names.lookup((*fOpt).linkage)
+                        if lStr == "External".s || lStr == "Weak".s {
+                            isUnmangledLink = true
+                        }
                     }
                 }
-            }
-            // Avoid collisions across modules while keeping main and External exports readable
-            if nm != "main".s && !isUnmangledLink {
+                // Avoid collisions across modules while keeping main and External exports readable
+                if nm != "main".s && !isUnmangledLink {
+                    s << "_" << defId
+                }
+            } else {
                 s << "_" << defId
             }
-        } else if info.parent != NO_DEF {
-            s << "_" << defId
         }
         return &&s
     }
@@ -925,7 +930,7 @@ pub class IrLowerer : LowerCtx {
         var rawName = db.names.lookup(info.name)
         var cName = isExtern
             ? (rawName.startswith("__anon_".s) ? f"{rawName}_{defId}" : String(rawName))
-            : f"cxy_{key}_{defId}"
+            : f"cxy_{key}"
         var cNameId = (isExtern && !rawName.startswith("__anon_".s)) ? info.name : db.names.intern(cName.view())
 
         var sigs = db.signatures(info.file) catch ModuleSignatures(info.file)
@@ -6040,7 +6045,8 @@ pub class IrLowerer : LowerCtx {
                 ? (opK == SyntaxKind.KwPtrof ? db.types.pointer(db.types.stripRef(opTy)) : db.types.reference(db.types.stripRef(opTy), false))
                 : NO_TYPE
             if resCxy != NO_TYPE { lastExprCxyType = resCxy }
-            var resIr = (irTy != mod.types.tVoid && irTy != NO_IR_TYPE && !(irTy == mod.types.tVoidPtr && resCxy != NO_TYPE))
+            var isVoidPtrIr = irTy != NO_IR_TYPE && mod.types.get(irTy).tag == IrTypeTag.Pointer && mod.types.get(irTy).inner == mod.types.tVoid
+            var resIr = (irTy != mod.types.tVoid && irTy != NO_IR_TYPE && !(isVoidPtrIr && resCxy != NO_TYPE))
                 ? irTy
                 : (resCxy != NO_TYPE ? lowerType(resCxy) : (opIr != NO_IR_TYPE ? mod.types.pointer(opIr) : irTy))
             if db.types.get(opTy).kind == TypeKind.Reference ||
@@ -7129,6 +7135,82 @@ pub class IrLowerer : LowerCtx {
         }
         if db.types.get(rTy).kind == TypeKind.Reference && !isClassType(rTy) {
             r = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lowerType(db.types.stripRef(rTy)), lhs: r})
+        }
+        if opK == SyntaxKind.Equal || opK == SyntaxKind.NotEqual ||
+           opK == SyntaxKind.Less || opK == SyntaxKind.LessEqual ||
+           opK == SyntaxKind.Greater || opK == SyntaxKind.GreaterEqual {
+            var ldCmp = db.types.get(db.types.stripRef(lTy))
+            var rdCmp = db.types.get(db.types.stripRef(rTy))
+            var isLNullCmp = isLNullLit || (ldCmp.kind == TypeKind.Primitive && ldCmp.prim == PrimKind.Null)
+            var isRNullCmp = isRNullLit || (rdCmp.kind == TypeKind.Primitive && rdCmp.prim == PrimKind.Null)
+            if !isLNullCmp && !isRNullCmp &&
+               ldCmp.kind == TypeKind.Primitive && ldCmp.prim == PrimKind.String &&
+               rdCmp.kind == TypeKind.Primitive && rdCmp.prim == PrimKind.String {
+                var cstrIr = mod.types.tCString
+                var lv = b.initTemp(cstrIr, l)
+                var rv = b.initTemp(cstrIr, r)
+                var outV = b.initTemp(mod.types.tBool, b.boolConst(false))
+                var eqPtrBB = b.addBlock(BlockLabel.ScShort)
+                var chkNullBB = b.addBlock(BlockLabel.ScRhs)
+                var lNullBB = b.addBlock(BlockLabel.IfThen)
+                var chkRNullBB = b.addBlock(BlockLabel.IfElse)
+                var rNullBB = b.addBlock(BlockLabel.IfThen)
+                var cmpBB = b.addBlock(BlockLabel.IfElse)
+                var endBB = b.addBlock(BlockLabel.ScMerge)
+
+                var ptrEq = b.cmp(IrBinaryOp.Eq, b.varRef(lv, cstrIr), b.varRef(rv, cstrIr))
+                b.branchIf(ptrEq, eqPtrBB, chkNullBB)
+
+                b.bb = eqPtrBB
+                var eqVal = opK == SyntaxKind.Equal || opK == SyntaxKind.LessEqual || opK == SyntaxKind.GreaterEqual
+                b.assignVar(outV, b.boolConst(eqVal))
+                b.branch(endBB)
+
+                b.bb = chkNullBB
+                var lIsNull = b.cmp(IrBinaryOp.Eq, b.varRef(lv, cstrIr), b.nullConst(cstrIr))
+                b.branchIf(lIsNull, lNullBB, chkRNullBB)
+
+                b.bb = lNullBB
+                var lNullVal = opK == SyntaxKind.NotEqual || opK == SyntaxKind.Less || opK == SyntaxKind.LessEqual
+                b.assignVar(outV, b.boolConst(lNullVal))
+                b.branch(endBB)
+
+                b.bb = chkRNullBB
+                var rIsNull = b.cmp(IrBinaryOp.Eq, b.varRef(rv, cstrIr), b.nullConst(cstrIr))
+                b.branchIf(rIsNull, rNullBB, cmpBB)
+
+                b.bb = rNullBB
+                var rNullVal = opK == SyntaxKind.NotEqual || opK == SyntaxKind.Greater || opK == SyntaxKind.GreaterEqual
+                b.assignVar(outV, b.boolConst(rNullVal))
+                b.branch(endBB)
+
+                b.bb = cmpBB
+                var scId = ensureStrcmpFn()
+                var scArgs = b.fn.allocArgs2(b.varRef(lv, cstrIr), b.varRef(rv, cstrIr))
+                var scCall = b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Call,
+                    typeId: mod.types.tI32,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: scId}),
+                    args: scArgs.0,
+                    argsLen: scArgs.1
+                })
+                var scOp = IrBinaryOp.Eq
+                switch (opK) {
+                    case SyntaxKind.Equal => scOp = IrBinaryOp.Eq
+                    case SyntaxKind.NotEqual => scOp = IrBinaryOp.Neq
+                    case SyntaxKind.Less => scOp = IrBinaryOp.Lt
+                    case SyntaxKind.LessEqual => scOp = IrBinaryOp.Leq
+                    case SyntaxKind.Greater => scOp = IrBinaryOp.Gt
+                    case SyntaxKind.GreaterEqual => scOp = IrBinaryOp.Geq
+                    ... => {}
+                }
+                b.assignVar(outV, b.cmp(scOp, scCall, b.intConst(0, mod.types.tI32)))
+                b.branch(endBB)
+
+                b.bb = endBB
+                lastExprCxyType = db.types.tBool
+                return b.varRef(outV, mod.types.tBool)
+            }
         }
         var bop = IrBinaryOp.Add
         switch (opK) {

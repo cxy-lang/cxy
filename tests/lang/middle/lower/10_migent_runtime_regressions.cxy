@@ -1,0 +1,215 @@
+// Runtime & lowering regressions surfaced by running migent's 63-file unit test suite:
+// 1. Escaped `{{` / `}}` inside f-strings
+// 2. `typeof!(#{arg})` on variadic `#for` param-pack VarRef
+// 3. `T.members.[name]` comptime string lookup
+// 4. `raise ex!` re-raising a caught exception without UAF
+// 5. `for const` / `for mut` aggregate borrowing on `Vector[Struct]`
+// 6. Null-safe `string` (`const char *`) value comparisons via `strcmp`
+// 7. Swap-before-drop on managed field overwrite (`_self = null`)
+// 8. Column-0 `"""..."""` preserves trailing newline while indented `"""` strips it
+// 9. Borrowed class local `var t = &(raw !: This)` in `void`-specialized generic class
+// 10. `@async` throwing & non-throwing `@task` outliving spawner + `Task.park(ms)`
+import { Vector } from "stdlib/vector.cxy"
+import { Task } from "stdlib/coro.cxy"
+
+exception BoomError(msg: String) => msg.str()
+
+func failInner(): !i32 {
+    raise BoomError("inner-boom".S)
+}
+
+func rethrowOuter(): !i32 {
+    return failInner() catch {
+        raise ex!
+    }
+}
+
+func countStringArgs(...args: auto): i32 {
+    var n = 0.i32
+    #for (const a: args) {
+        #const T = typeof!(#{a})
+        #if (T.isString) {
+            n += 1
+        }
+    }
+    return n
+}
+
+struct MetaRec {
+    @json(name: "first_name")
+    firstName: i32 = 10
+    secondName: i32 = 20
+}
+
+func hasMemberAttr[T, NAME](): bool {
+    #const m = T.members.[NAME.value]
+    #if (!!m.attributes.[:json]) {
+        return true
+    } else {
+        return false
+    }
+}
+
+struct Entry {
+    key: String = String("")
+    count: i32 = 0
+}
+
+struct Catalog {
+    items: Vector[Entry] = Vector[Entry]()
+
+    const func find(k: strview): (&const Entry)? {
+        for const e, _ in items {
+            if e.key.view() == k { return &e }
+        }
+        return null
+    }
+
+    func bumpAll(delta: i32): void {
+        for e, _ in items {
+            e.count += delta
+        }
+    }
+}
+
+class SelfOwned {
+    tag: i32 = 0
+    _self: SelfOwned = null
+
+    func `init`(t: i32) {
+        tag = t
+    }
+
+    func arm(): void {
+        _self = this
+    }
+
+    func releaseSelf(): i32 {
+        var t = tag
+        _self = null
+        return t
+    }
+}
+
+class GenericRefBox[T] {
+    value: i32 = 0
+
+    func `init`(v: i32) { value = v }
+
+    func readViaRaw(raw: ^void): i32 {
+        var t = &(raw !: This)
+        return t.value
+    }
+}
+
+@task
+func parkedAdder(a: i32, b: i32): !i32 {
+    var me = currentTask!()
+    me.park(10)
+    if a < 0 {
+        raise BoomError("neg".S)
+    }
+    return a + b
+}
+
+func spawnAdder(a: i32, b: i32): Task[i32] {
+    // Spawner returns immediately; task must outlive spawner's stack frame
+    return @async parkedAdder(a, b)
+}
+
+@task
+func parkedPing(label: String): void {
+    var me = currentTask!()
+    me.park(10)
+    @unused var _ = label.size()
+}
+
+func spawnPing(s: String): Task[void] {
+    return @async parkedPing(&&s)
+}
+
+const COL0_BLOCK = """
+line1
+line2
+"""
+
+func main(): i32 {
+    // 1. Escaped `{{` / `}}` in f-string
+    var k = "k".s
+    var v = 42.i32
+    var js = f"{{{k}: {v}}}"
+    assert!(js.view() == "{k: 42}".s)
+
+    // 2. `typeof!(#{arg})` on variadic `#for`
+    assert!(countStringArgs("a", 1.i32, "b", true, "c") == 3)
+
+    // 3. `T.members.[name]` string lookup
+    assert!(hasMemberAttr[MetaRec, "firstName"]())
+    assert!(!hasMemberAttr[MetaRec, "secondName"]())
+
+    // 4. `raise ex!` without UAF
+    var caught = String("")
+    @unused var _ = rethrowOuter() catch {
+        caught = String(strview(ex!.what()))
+        yield 0
+    }
+    assert!(caught.view() == "inner-boom".s)
+
+    // 5. `for const` / `for mut` aggregate borrow
+    var cat = Catalog{}
+    cat.items.push(Entry{ key: "alpha".S, count: 1 })
+    cat.items.push(Entry{ key: "beta".S, count: 2 })
+    cat.bumpAll(5)
+    var hit = cat.find("beta".s)
+    assert!(hit && (*hit).count == 7)
+
+    // 6. Null-safe `string` value comparison via `strcmp`
+    var o1 = "hello".S
+    var o2 = "hello".S
+    var o3 = "world".S
+    var s1: string = o1.str()
+    var s2: string = o2.str()
+    var s3: string = o3.str()
+    var sNull: string = null
+    assert!(s1 == s2)
+    assert!(s1 != s3)
+    assert!(s1 < s3)
+    assert!(s1 != sNull)
+    assert!(sNull == null)
+
+    // 7. Swap-before-drop self-release
+    var so = SelfOwned(99)
+    so.arm()
+    assert!(so.releaseSelf() == 99)
+
+    // 8. Column-0 `"""` keeps trailing newline; indented `"""` strips it
+    assert!(strview(COL0_BLOCK) == "line1\nline2\n".s)
+    var ind = """
+        line1
+        line2
+        """
+    assert!(strview(ind) == "line1\nline2".s)
+
+    // 9. Borrowed class local in `GenericRefBox[void]`
+    var box = GenericRefBox[void](77)
+    var r1 = box.readViaRaw(box !: ^void)
+    var r2 = box.readViaRaw(box !: ^void)
+    assert!(r1 == 77 && r2 == 77)
+
+    // 10. `@async` throwing & void tasks outliving spawner + `Task.park(ms)`
+    var tOk = spawnAdder(19, 23)
+    var tErr = spawnAdder(-1, 5)
+    var tVoid = spawnPing("hi".S)
+    var sum = tOk.join() catch { return 1 }
+    assert!(sum == 42)
+    var errMsg = String("")
+    @unused var _ = tErr.join() catch {
+        errMsg = String(strview(ex!.what()))
+        yield 0
+    }
+    assert!(errMsg.view() == "neg".s)
+    tVoid.join() catch { return 1 }
+
+    println("all migent runtime regressions ok")
+    return 0
+}

@@ -799,6 +799,26 @@ func promoteBorrowedTemp(fn: &IrFunction, eid: IrExprId): void {
     }
 }
 
+func typeNeedsInferFallback(ctx: &LowerCtx, ty: TypeId, depth: u32 = 0): bool {
+    if depth > 6 { return false }
+    if !ctx.isValidCxyType(ty) || (depth == 0 && (ty == ctx.db.types.tNull || ty == ctx.db.types.tVoid)) {
+        return true
+    }
+    var d = ctx.db.types.get(ty)
+    if d.kind == TypeKind.TypeVar { return true }
+    if d.kind == TypeKind.Optional || d.kind == TypeKind.Reference ||
+       d.kind == TypeKind.Pointer || d.kind == TypeKind.Result ||
+       d.kind == TypeKind.Slice || d.kind == TypeKind.Array {
+        return typeNeedsInferFallback(ctx, d.inner, depth + 1)
+    }
+    if d.kind == TypeKind.Nominal || d.kind == TypeKind.Tuple {
+        for (const el, _: d.elems) {
+            if typeNeedsInferFallback(ctx, el, depth + 1) { return true }
+        }
+    }
+    return false
+}
+
 func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
     if vd.isComptime() {
         if vd.names() && vd.init() {
@@ -984,32 +1004,27 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
     if idents.empty() { return }
     var tok0 = idents.[0]
     var nm = ctx.db.names.intern(tok0.text())
-    var needInitInfer = !ctx.isValidCxyType(ty) || ty == ctx.db.types.tNull || ty == ctx.db.types.tVoid
-    if !needInitInfer && !vd.typeNode() && td.kind == TypeKind.Nominal {
-        for (const el, _: td.elems) {
-            if !ctx.isValidCxyType(el) { needInitInfer = true; break }
-        }
-    }
+    var needInitInfer = vd.typeNode()
+        ? (!ctx.isValidCxyType(ty) || ty == ctx.db.types.tNull || ty == ctx.db.types.tVoid)
+        : typeNeedsInferFallback(ctx, ty)
     if needInitInfer && vd.init() {
         var initExpr = *vd.init()
         var initVal = ctx.lowerExprHook(initExpr, true)
         var infTy = ctx.exprType(initExpr.rawIndex())
-        var infNeedsFallback = !ctx.isValidCxyType(infTy) || infTy == ctx.db.types.tNull || infTy == ctx.db.types.tVoid
-        if !infNeedsFallback {
-            var infD = ctx.db.types.get(ctx.db.types.stripRef(infTy))
-            if infD.kind == TypeKind.Nominal {
-                for (const el, _: infD.elems) {
-                    if !ctx.isValidCxyType(el) { infNeedsFallback = true; break }
-                }
-            }
-        }
+        var infNeedsFallback = typeNeedsInferFallback(ctx, infTy)
         if infNeedsFallback && ctx.isValidCxyType(ctx.lastExprCxyType) {
             infTy = ctx.lastExprCxyType
         }
-        if ctx.isValidCxyType(infTy) && infTy != ctx.db.types.tNull && infTy != ctx.db.types.tVoid { ty = infTy }
-        irTy = initVal != NO_IR_ID ? ctx.b.fn.exprs.[<i32>initVal].typeId : ctx.lowerTypeHook(ty)
+        if !typeNeedsInferFallback(ctx, infTy) { ty = infTy }
+        else if ctx.isValidCxyType(infTy) && infTy != ctx.db.types.tNull && infTy != ctx.db.types.tVoid { ty = infTy }
+        irTy = !typeNeedsInferFallback(ctx, ty)
+            ? ctx.lowerTypeHook(ty)
+            : (initVal != NO_IR_ID ? ctx.b.fn.exprs.[<i32>initVal].typeId : ctx.lowerTypeHook(ty))
         var vid = ctx.b.fn.addLocal(nm, irTy, sid, true)
         applyVarAttrs(ctx, &ctx.b.fn.vars.[<i32>vid], vd.attrs())
+        if ctx.db.types.get(ty).kind == TypeKind.Reference {
+            ctx.b.fn.vars.[<i32>vid].isRefParam = true
+        }
         ctx.bindLocal(nm, vid, ty)
         ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: vid, scopeId: sid})
         if initVal != NO_IR_ID {
@@ -1024,6 +1039,9 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
     }
     var vid = ctx.b.fn.addLocal(nm, irTy, sid, true)
     applyVarAttrs(ctx, &ctx.b.fn.vars.[<i32>vid], vd.attrs())
+    if ctx.db.types.get(ty).kind == TypeKind.Reference {
+        ctx.b.fn.vars.[<i32>vid].isRefParam = true
+    }
     ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: vid, scopeId: sid})
 
     if vd.init() {
@@ -1238,9 +1256,28 @@ func lowerForStmt(ctx: &LowerCtx, fs: ForStmt): void {
     lowerCollectionFor(ctx, fs, iterExpr)
 }
 
-func bindSingleForVar(ctx: &LowerCtx, nmTxt: strview, valExpr: IrExprId, valTy: TypeId, sid: u32): void {
+func bindSingleForVar(
+    ctx: &LowerCtx, nmTxt: strview, valExpr: IrExprId, valTy: TypeId, sid: u32,
+    borrowRef: bool = false, borrowConst: bool = true
+): void {
     if nmTxt == "_".s || valExpr == NO_IR_ID { return }
     var irTy = ctx.lowerTypeHook(valTy)
+    var valExprTag = ctx.b.fn.exprs.[<i32>valExpr].tag
+    var isAddrLval = valExprTag == IrExprTag.Index || valExprTag == IrExprTag.Member
+    var valIrTag = ctx.mod.types.get(irTy).tag
+    var isAggregate = (valIrTag == IrTypeTag.Struct || valIrTag == IrTypeTag.UntaggedUnion || valIrTag == IrTypeTag.Array) &&
+        !ctx.mod.types.isClassHandle(irTy)
+    if borrowRef && isAddrLval && isAggregate && ctx.db.types.get(valTy).kind != TypeKind.Reference {
+        var refTy = ctx.db.types.reference(valTy, borrowConst)
+        var refIr = ctx.lowerTypeHook(refTy)
+        var nm = ctx.db.names.intern(nmTxt)
+        var lv = ctx.b.fn.addLocal(nm, refIr, sid, true)
+        ctx.b.fn.vars.[<i32>lv].isRefParam = true
+        ctx.bindLocal(nm, lv, refTy)
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: lv, scopeId: sid})
+        ctx.b.assignVar(lv, ctx.b.addrOf(valExpr, refIr))
+        return
+    }
     var nm = ctx.db.names.intern(nmTxt)
     var lv = ctx.b.fn.addLocal(nm, irTy, sid, true)
     ctx.bindLocal(nm, lv, valTy)
@@ -1258,9 +1295,20 @@ func bindForLoopVars(
     v0Val: IrExprId, v0Ty: TypeId, v1Val: IrExprId, v1Ty: TypeId
 ): void {
     if !fs.binding() { return }
-    var names = (*fs.binding()).names()
-    if names.size() >= 1 { bindSingleForVar(ctx, names.[0].text(), v0Val, v0Ty, sid) }
-    if names.size() >= 2 { bindSingleForVar(ctx, names.[1].text(), v1Val, v1Ty, sid) }
+    var fb = *fs.binding()
+    var names = fb.names()
+    if names.size() >= 1 {
+        var tok0Ty = ctx.substType(ctx.exprType(names.[0].rawIndex()))
+        var tok0D = ctx.db.types.get(tok0Ty)
+        var borrow0 = tok0D.kind == TypeKind.Reference
+        bindSingleForVar(ctx, names.[0].text(), v0Val, v0Ty, sid, borrow0, tok0D.flag)
+    }
+    if names.size() >= 2 {
+        var tok1Ty = ctx.substType(ctx.exprType(names.[1].rawIndex()))
+        var tok1D = ctx.db.types.get(tok1Ty)
+        var borrow1 = tok1D.kind == TypeKind.Reference
+        bindSingleForVar(ctx, names.[1].text(), v1Val, v1Ty, sid, borrow1, tok1D.flag)
+    }
 }
 
 func emitForGuardAndBody(ctx: &LowerCtx, fs: ForStmt, iterSid: u32, stepBB: IrBlockId): void {
