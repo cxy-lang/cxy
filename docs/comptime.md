@@ -1,6 +1,6 @@
 # Cxy Comptime Reflection & Compile-Time Functions (`cxy-cxy`)
 
-> **Status**: Phases 9A–9C implemented and verified; Phase 9D designed. Builds on `cxy-cxy`'s existing `ComptimeEvaluator` (`src/sema/comptime.cxy`) and Wave 1–2 language features (`docs/sugar.md`).
+> **Status**: Phases 9A–9D implemented and verified. Builds on `cxy-cxy`'s existing `ComptimeEvaluator` (`src/sema/comptime.cxy`) and Wave 1–2 language features (`docs/sugar.md`).
 > **Scope**: `cxy-cxy` + `@cxy-core` symbol table. **Not** backported to Stage 0.
 
 ---
@@ -377,4 +377,4 @@ Usage at a call site:
 1. **Phase 9A** *(Done)* — Type reflection (`@distinct`, `isTaggedEnum`, `T.variants`, `@property`, `extend` in `has_member!`, `T.fields`/`T.methods`/visibility, func sigs, `T.typeArgs`, `implements!`, `T.isCopyable`, `alignof!`/`offsetof!`, `#for` inside `match`, `is .Variant`, comptime `..=`/`in`/`isNever`/`f"..."`/expr `if`).
 2. **Phase 9B** *(Done)* — `@comptime func` (signature flag, statement interpreter in `ComptimeEvaluator`, cross-module resolution, constant folding in sema/IR, step/depth guardrails, diagnostics).
 3. **Phase 9C** *(Done)* — Generic contracts (`T: A + B`, `T: i32 | string`, `T: isStruct`, `T: MyComptimeConcept`, `!Bound`, `(Bound)`, contextual `where` clauses, call-site enforcement, and pre-instantiation interface member lookup).
-4. **Phase 9D** — Code-building `@comptime func` (`Ast` builtin comptime type, implicit fragment bag, `quote!` / `quote` statement & expression forms, unevaluated `Ast` parameters, hygienic splicing in sema & IR).
+4. **Phase 9D** *(Done)* — Code-building `@comptime func` (`Ast` builtin comptime type, implicit fragment bag, `quote!` statement & expression forms, unevaluated `Ast` parameters, hygienic splicing in sema & IR).

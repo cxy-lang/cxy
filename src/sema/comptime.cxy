@@ -55,7 +55,27 @@ pub enum ComptimeKind : u8 {
     ParamPack,
     AstList,
     FieldExpr,
+    AstBag,
     Error
+}
+
+pub class AstFrag {
+    file: FileId = NO_FILE;
+    nodeIdx: u32 = NO_ELEMENT;
+    isBlock: bool = false;
+    ctSnapshot = Vector[(Name, ComptimeVal)]();
+
+    func `init`(
+        file: FileId,
+        nodeIdx: u32,
+        isBlock: bool,
+        ctSnapshot: Vector[(Name, ComptimeVal)]
+    ) {
+        this.file = file
+        this.nodeIdx = nodeIdx
+        this.isBlock = isBlock
+        this.ctSnapshot = &&ctSnapshot
+    }
 }
 
 pub class ComptimeAttr {
@@ -135,6 +155,7 @@ pub class ComptimeVal {
     packVars = Vector[(u32, TypeId)]();
     astExpr: Expr? = null;
     ctSnapshot = Vector[(Name, ComptimeVal)]();
+    astFrags = Vector[AstFrag]();
 
     func `init`(kind: ComptimeKind = ComptimeKind.Void) {
         this.kind = kind
@@ -227,6 +248,18 @@ pub class ComptimeVal {
     @static func makeArray(items: Vector[ComptimeVal]): ComptimeVal {
         var v = ComptimeVal(ComptimeKind.Array)
         v.elems = &&items
+        return &&v
+    }
+
+    @static func makeAstSingle(frag: AstFrag): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.AstBag)
+        v.astFrags.push(&&frag)
+        return &&v
+    }
+
+    @static func makeAstBag(frags: Vector[AstFrag]): ComptimeVal {
+        var v = ComptimeVal(ComptimeKind.AstBag)
+        v.astFrags = &&frags
         return &&v
     }
 
@@ -423,6 +456,16 @@ pub class ComptimeEnv {
         return !!get(name)
     }
 
+    func pushSnapshot(snap: &const Vector[(Name, ComptimeVal)]): void {
+        pushFrame()
+        var i = 0.u64
+        while i < snap.size() {
+            var p = &snap.[<i32>i]
+            setLocal(p.0, @copy p.1)
+            i += 1
+        }
+    }
+
     const func snapshotLocals(): Vector[(Name, ComptimeVal)] {
         var out = Vector[(Name, ComptimeVal)]()
         for (const frame, _: _frames) {
@@ -433,13 +476,6 @@ pub class ComptimeEnv {
             }
         }
         return &&out
-    }
-
-    func pushSnapshot(snap: &const Vector[(Name, ComptimeVal)]): void {
-        pushFrame()
-        for (const entry, _: snap) {
-            setLocal(entry.0, @copy entry.1)
-        }
     }
 }
 
@@ -504,6 +540,8 @@ pub class ComptimeEvaluator[E] {
     - _lastError: String = String("");
     - _hasError: bool = false;
     - _callerScope: ModuleScope = null;
+    - _inAstBuilder: bool = false;
+    - _astBag = Vector[AstFrag]();
 
     func `init`(
         file: FileId,
@@ -560,6 +598,65 @@ pub class ComptimeEvaluator[E] {
 
     func setComptimeType(name: Name, ty: TypeId): void {
         _typeRes.setComptimeType(name, ty)
+    }
+
+    func setComptimeInt(name: Name, val: i64): void {
+        _typeRes.setComptimeInt(name, val)
+    }
+
+    func swapFileContext(
+        file: FileId,
+        scope: ModuleScope,
+        sigs: ModuleSignatures
+    ): (FileId, ModuleScope, ModuleSignatures, ModuleScope, (FileId, ModuleScope, SyntaxTree, ItemSpans, ModuleSignatures, ModuleScope)) {
+        var fallback = _callerScope != null ? _callerScope : _scope
+        var trSaved = _typeRes.swapFile(file, scope, null, ItemSpans(), sigs, fallback)
+        var prev = (_file, _scope, _sigs, _callerScope, &&trSaved)
+        if _callerScope == null { _callerScope = _scope }
+        _file = file
+        _scope = scope
+        _sigs = sigs
+        for (const k, al: sigs.aliases) {
+            _typeRes.addLocalAlias(k, al.isDistinct ? _types.nominal(k) : al.target)
+        }
+        return &&prev
+    }
+
+    func restoreFileContext(
+        saved: (FileId, ModuleScope, ModuleSignatures, ModuleScope, (FileId, ModuleScope, SyntaxTree, ItemSpans, ModuleSignatures, ModuleScope))
+    ): void {
+        _file = saved.0
+        _scope = saved.1
+        _sigs = saved.2
+        _callerScope = saved.3
+        _typeRes.restoreFile(saved.4)
+    }
+
+    func swapComptimeMaps(): (HashMap[Name, TypeId], HashMap[Name, i64]) => _typeRes.swapComptimeMaps()
+
+    func restoreComptimeMaps(saved: (HashMap[Name, TypeId], HashMap[Name, i64])): void {
+        _typeRes.restoreComptimeMaps(saved)
+    }
+
+    func captureAstArg(arg: Expr): ComptimeVal {
+        if arg.kind() == SyntaxKind.PathExpr {
+            var segs = (*arg.to[PathExpr]()).segments()
+            if segs.size() == 1 && segs.[0].name() && !segs.[0].genericArgs() {
+                var cvOpt = _cenv.get((*segs.[0].name()).interned(_names))
+                if cvOpt && (*cvOpt).kind == ComptimeKind.AstBag {
+                    return *cvOpt
+                }
+            }
+        } else if arg.kind() == SyntaxKind.MacroCallExpr {
+            var mc = *arg.to[MacroCallExpr]()
+            if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+                var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+                if segs.size() == 1 && segs.[0].name() && (*segs.[0].name()).text() == "quote".s {
+                    return evalMacroCall(mc)
+                }
+            }
+        }
+        return ComptimeVal.makeAstSingle(AstFrag(_file, arg.rawIndex(), false, _cenv.snapshotLocals()))
     }
 
     func setCallLocation(filePath: strview, locFile: FileId, locOffset: u32, curFuncDef: DefId, hasOverride: bool = false): void {
@@ -3807,6 +3904,22 @@ pub class ComptimeEvaluator[E] {
                 return ComptimeVal.makeError()
             }
             ... => {
+                if (*segs.[0].name()).text() == "quote".s {
+                    if _callDepth == 0 {
+                        return failComptime(String("'quote!' can only be used inside a '@comptime' function"))
+                    }
+                    if mc.block() {
+                        return ComptimeVal.makeAstSingle(
+                            AstFrag(_file, (*mc.block()).rawIndex(), true, _cenv.snapshotLocals())
+                        )
+                    }
+                    if !args.empty() {
+                        return ComptimeVal.makeAstSingle(
+                            AstFrag(_file, args.[0].rawIndex(), false, _cenv.snapshotLocals())
+                        )
+                    }
+                    return ComptimeVal.makeAstBag(Vector[AstFrag]())
+                }
                 var mNm = (*segs.[0].name()).interned(_names)
                 var bOpt = _scope.getMacro(mNm)
                 if bOpt {
@@ -4098,29 +4211,45 @@ pub class ComptimeEvaluator[E] {
                 if arg.kind() == SyntaxKind.NamedArg {
                     var na = *arg.to[NamedArg]()
                     if !na.name() || !na.value() { return ComptimeVal.makeError() }
-                    var av = evalExpr(*na.value())
-                    if av.kind == ComptimeKind.Error {
-                        if _hasError { return av }
-                        if exprMentionsTypeVar((*na.value()).rawTree(), (*na.value()).rawIndex()) {
-                            return ComptimeVal.makeError()
-                        }
-                        return failComptime(
-                            f"argument '{(*na.name()).text()}' to @comptime function '{_names.lookup((*fsOpt).name)}' must be known at compile time"
-                        )
+                    var naNm = (*na.name()).interned(_names)
+                    var isAstParam = false
+                    for (const ps, _: (*fsOpt).params) {
+                        if ps.name == naNm { isAstParam = ps.isAst; break }
                     }
-                    namedArgs.push(((*na.name()).interned(_names), &&av))
+                    if isAstParam {
+                        var av = captureAstArg(*na.value())
+                        namedArgs.push((naNm, &&av))
+                    } else {
+                        var av = evalExpr(*na.value())
+                        if av.kind == ComptimeKind.Error {
+                            if _hasError { return av }
+                            if exprMentionsTypeVar((*na.value()).rawTree(), (*na.value()).rawIndex()) {
+                                return ComptimeVal.makeError()
+                            }
+                            return failComptime(
+                                f"argument '{(*na.name()).text()}' to @comptime function '{_names.lookup((*fsOpt).name)}' must be known at compile time"
+                            )
+                        }
+                        namedArgs.push((naNm, &&av))
+                    }
                 } else {
-                    var av = evalExpr(arg)
-                    if av.kind == ComptimeKind.Error {
-                        if _hasError { return av }
-                        if exprMentionsTypeVar(arg.rawTree(), arg.rawIndex()) {
-                            return ComptimeVal.makeError()
+                    var isAstParam = ai < (*fsOpt).params.size() && (*fsOpt).params.[<i32>ai].isAst
+                    if isAstParam {
+                        var av = captureAstArg(arg)
+                        posArgs.push(&&av)
+                    } else {
+                        var av = evalExpr(arg)
+                        if av.kind == ComptimeKind.Error {
+                            if _hasError { return av }
+                            if exprMentionsTypeVar(arg.rawTree(), arg.rawIndex()) {
+                                return ComptimeVal.makeError()
+                            }
+                            return failComptime(
+                                f"argument {ai + 1} to @comptime function '{_names.lookup((*fsOpt).name)}' must be known at compile time"
+                            )
                         }
-                        return failComptime(
-                            f"argument {ai + 1} to @comptime function '{_names.lookup((*fsOpt).name)}' must be known at compile time"
-                        )
+                        posArgs.push(&&av)
                     }
-                    posArgs.push(&&av)
                 }
                 ai += 1
             }
@@ -4186,6 +4315,8 @@ pub class ComptimeEvaluator[E] {
         var savedSigs = _sigs
         var savedTypeRes = _typeRes
         var savedCallerScope = _callerScope
+        var savedInAst = _inAstBuilder
+        var savedAstBag = &&_astBag
         var savedFrames = _cenv.swapFrames(Vector[HashMap[Name, ComptimeVal]]())
 
         if _callerScope == null {
@@ -4194,6 +4325,8 @@ pub class ComptimeEvaluator[E] {
         _file = fnFile
         _scope = fnScope
         _sigs = fnSigs
+        _inAstBuilder = (*fsOpt).isAstReturn
+        _astBag = Vector[AstFrag]()
         _typeRes = TypeResolver[E](fnFile, _names, _types, fnScope, _env, _diags)
         for (const k, al: fnSigs.aliases) {
             _typeRes.addLocalAlias(k, al.isDistinct ? _types.nominal(k) : al.target)
@@ -4256,6 +4389,8 @@ pub class ComptimeEvaluator[E] {
                     result = &&blkRes
                 } else if flow == CT_FLOW_ERROR || _hasError {
                     result = ComptimeVal.makeError()
+                } else if _inAstBuilder {
+                    result = ComptimeVal.makeAstBag(&&_astBag)
                 } else {
                     result = ComptimeVal.makeVoid()
                 }
@@ -4271,6 +4406,8 @@ pub class ComptimeEvaluator[E] {
         _sigs = savedSigs
         _typeRes = savedTypeRes
         _callerScope = savedCallerScope
+        _inAstBuilder = savedInAst
+        _astBag = &&savedAstBag
         return result
     }
 
@@ -4336,10 +4473,18 @@ pub class ComptimeEvaluator[E] {
             case SyntaxKind.ExprStmt => {
                 var es = *st.to[ExprStmt]()
                 if es.expr() {
-                    var v = evalExpr(*es.expr())
+                    var ex = *es.expr()
+                    var v = evalExpr(ex)
                     if _hasError {
                         *flowOut = CT_FLOW_ERROR
                         return ComptimeVal.makeError()
+                    }
+                    if _inAstBuilder && v.kind == ComptimeKind.AstBag && ex.kind() != SyntaxKind.AssignExpr {
+                        var fi = 0.u64
+                        while fi < v.astFrags.size() {
+                            _astBag.push(@copy v.astFrags.[<i32>fi])
+                            fi += 1
+                        }
                     }
                     return v
                 }
@@ -4354,6 +4499,14 @@ pub class ComptimeEvaluator[E] {
                         *flowOut = CT_FLOW_ERROR
                         return ComptimeVal.makeError()
                     }
+                } else if _inAstBuilder {
+                    var outFrags = Vector[AstFrag]()
+                    var fi = 0.u64
+                    while fi < _astBag.size() {
+                        outFrags.push(@copy _astBag.[<i32>fi])
+                        fi += 1
+                    }
+                    rv = ComptimeVal.makeAstBag(&&outFrags)
                 }
                 *flowOut = CT_FLOW_RETURN
                 return rv

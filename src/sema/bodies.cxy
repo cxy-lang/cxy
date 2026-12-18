@@ -41,7 +41,7 @@ import {
     TypeResolver, hasAttrSym, extractAlignAttr
 } from "./signatures.cxy"
 import {
-    ComptimeKind, ComptimeVal, ComptimeEnv, ComptimeEvaluator,
+    ComptimeKind, AstFrag, ComptimeVal, ComptimeEnv, ComptimeEvaluator,
     EvaluatorTypeHooks, initHostDefines
 } from "./comptime.cxy"
 import { MacroExpander } from "./expand.cxy"
@@ -268,6 +268,9 @@ pub class BodyChecker[E] {
     - _expander: MacroExpander;
     - _macroDepth: u32 = 0;
     - _macroDefScope: ModuleScope = null;
+    - _astCallerScope: ModuleScope = null;
+    - _astSpliceDepth: u32 = 0;
+    - _inStmtExpr: bool = false;
     - _speculativeDepth: u32 = 0;
     - _inCatchBlock: bool = false;
     - _inCatchHandler: bool = false;
@@ -2918,7 +2921,10 @@ pub class BodyChecker[E] {
                 var es = *st.to[ExprStmt]()
                 if es.expr() {
                     var e = *es.expr()
+                    var prevInStmt = _inStmtExpr
+                    _inStmtExpr = true
                     var eTy = unwrapResultIfThrowing(checkExpr(e, NO_TYPE))
+                    _inStmtExpr = prevInStmt
                     checkNoDiscardResult(e, eTy)
                 }
             }
@@ -4480,6 +4486,12 @@ pub class BodyChecker[E] {
         if vd.typeNode() {
             precheckTypeofInSubtree((*vd.typeNode()).rawIndex())
             annTy = _typeRes.resolveTypeNode(*vd.typeNode())
+            if annTy == _types.tAst {
+                if _speculativeDepth == 0 {
+                    _out.diags.error((*vd.typeNode()).span(), String("'Ast' type can only be used in '@comptime' functions"))
+                }
+                annTy = _types.tError
+            }
             validateNominalTypeContracts((*vd.typeNode()).span(), annTy)
             if hasAttrSym(vd.attrs(), Sym.Pure) {
                 annTy = _types.asPureFunc(annTy)
@@ -4931,6 +4943,8 @@ pub class BodyChecker[E] {
     // ---- expressions
 
     - func checkExpr(expr: Expr, expected: TypeId): TypeId {
+        var isStmtExpr = _inStmtExpr
+        _inStmtExpr = false
         var ek = expr.kind()
         var preserveCtx = ek == SyntaxKind.PathExpr || ek == SyntaxKind.MemberExpr ||
                           ek == SyntaxKind.ParenExpr || ek == SyntaxKind.ModulePathExpr ||
@@ -4942,7 +4956,7 @@ pub class BodyChecker[E] {
             _inAssignLhs = false
             _inDirectCallee = false
         }
-        var ty = checkExprImpl(expr, expected)
+        var ty = checkExprImpl(expr, expected, isStmtExpr)
         if !preserveCtx {
             _inAssignLhs = savedLhs
             _inDirectCallee = savedCallee
@@ -4951,7 +4965,7 @@ pub class BodyChecker[E] {
         return ty
     }
 
-    - func checkExprImpl(expr: Expr, expected: TypeId): TypeId {
+    - func checkExprImpl(expr: Expr, expected: TypeId, isStmtExpr: bool = false): TypeId {
         switch (expr.kind()) {
             case SyntaxKind.ParenExpr => {
                 var p = *expr.to[ParenExpr]()
@@ -5068,7 +5082,7 @@ pub class BodyChecker[E] {
             case SyntaxKind.CastExpr => return checkCastExpr(*expr.to[CastExpr]())
             case SyntaxKind.PathExpr => return checkPathExpr(*expr.to[PathExpr](), expected)
             case SyntaxKind.MemberExpr => return checkMemberExpr(*expr.to[MemberExpr]())
-            case SyntaxKind.CallExpr => return checkCallExpr(*expr.to[CallExpr](), expected)
+            case SyntaxKind.CallExpr => return checkCallExpr(*expr.to[CallExpr](), expected, isStmtExpr)
             case SyntaxKind.StructExpr => return checkStructExpr(*expr.to[StructExpr](), expected)
             case SyntaxKind.ArrayExpr => return checkArrayExpr(*expr.to[ArrayExpr](), expected)
             case SyntaxKind.TupleExpr => {
@@ -5196,6 +5210,21 @@ pub class BodyChecker[E] {
             case SyntaxKind.SubstituteExpr => {
                 precheckTypeofInSubtree(expr.rawIndex())
                 var cv = _comptime.evalExpr(expr)
+                if _comptime.hasError() {
+                    if _speculativeDepth == 0 {
+                        _out.diags.error(expr.span(), _comptime.takeLastError())
+                    } else {
+                        _comptime.clearError()
+                    }
+                    return _types.tError
+                }
+                if cv.kind == ComptimeKind.AstBag {
+                    if isStmtExpr {
+                        checkAstBagStmts(&cv, expr.span())
+                        return _types.tVoid
+                    }
+                    return checkAstBagExpr(&cv, expected, expr.span())
+                }
                 if cv.kind != ComptimeKind.Error && cv.kind != ComptimeKind.Void {
                     return comptimeValType(&cv)
                 }
@@ -5700,6 +5729,12 @@ pub class BodyChecker[E] {
                         return _types.tAuto
                     }
                     ... => {
+                        if mTok.text() == "quote".s {
+                            if _speculativeDepth == 0 {
+                                _out.diags.error(mc.span(), String("'quote!' can only be used inside a '@comptime' function"))
+                            }
+                            return _types.tError
+                        }
                         if mTok.text() == "__copy".s && !args.empty() {
                             var rawTy = checkExpr(@copy args.[0], expected)
                             if rawTy == _types.tError { return _types.tError }
@@ -8442,6 +8477,9 @@ pub class BodyChecker[E] {
                             }
                         }
                         var scOpt = _scope.get(nm0)
+                        if !scOpt && _astCallerScope != null {
+                            scOpt = _astCallerScope.get(nm0)
+                        }
                         if !scOpt {
                             _out.diags.error(tok0.span(), f"undefined identifier '{tok0.text()}'", "E0401".s)
                             return _types.tError
@@ -10197,7 +10235,223 @@ pub class BodyChecker[E] {
         return &&empty
     }
 
-    - func checkComptimeFuncCall(ce: CallExpr, calleeDef: DefId, fs: &const FuncSig): TypeId {
+    - func checkAstBagStmts(cv: &const ComptimeVal, callSpan: TextRange): void {
+        if _astSpliceDepth >= 32 {
+            if _speculativeDepth == 0 {
+                _out.diags.error(callSpan, String("AST splice nesting depth limit (32) exceeded"))
+            }
+            return
+        }
+        var prevRec = _out.recording
+        _out.recording = false
+        _astSpliceDepth += 1
+        var fi = 0.u64
+        while fi < cv.astFrags.size() {
+            var frag = @copy cv.astFrags.[<i32>fi]
+            var fTreeOpt: SyntaxTree? = frag.file == _file ? _tree : (_env.getTree(frag.file) catch null)
+            var fSpansOpt: ItemSpans? = frag.file == _file ? _spans : (_env.getItemSpans(frag.file) catch null)
+            var fScopeOpt: ModuleScope? = frag.file == _file ? _scope : (_env.getScope(frag.file) catch null)
+            var fSigsOpt: ModuleSignatures? = frag.file == _file ? _sigs : (_env.getSignatures(frag.file) catch null)
+            if fTreeOpt && fSpansOpt && fScopeOpt && fSigsOpt {
+                var savedFile = _file
+                var savedTree = _tree
+                var savedSpans = _spans
+                var savedScope = _scope
+                var savedSigs = _sigs
+                var savedCaller = _astCallerScope
+                var fallbackSc = _astCallerScope != null ? _astCallerScope : _scope
+                var trSaved = _typeRes.swapFile(frag.file, *fScopeOpt, *fTreeOpt, *fSpansOpt, *fSigsOpt, fallbackSc)
+                var ctSaved = _comptime.swapFileContext(frag.file, *fScopeOpt, *fSigsOpt)
+                var trCtMaps = _typeRes.swapComptimeMaps()
+                var evCtMaps = _comptime.swapComptimeMaps()
+                var crossFile = frag.file != _out.file
+                var prevDiags = _out.diags.size()
+
+                if _astCallerScope == null { _astCallerScope = savedScope }
+                _file = frag.file
+                _tree = *fTreeOpt
+                _spans = *fSpansOpt
+                _scope = *fScopeOpt
+                _sigs = *fSigsOpt
+
+                _cenv.pushSnapshot(&frag.ctSnapshot)
+                var si = 0.u64
+                while si < frag.ctSnapshot.size() {
+                    var pair = &frag.ctSnapshot.[<i32>si]
+                    if pair.1.kind == ComptimeKind.Type && pair.1.typeVal != NO_TYPE {
+                        _typeRes.setComptimeType(pair.0, pair.1.typeVal)
+                        _comptime.setComptimeType(pair.0, pair.1.typeVal)
+                    } else if pair.1.kind == ComptimeKind.Int {
+                        _typeRes.setComptimeInt(pair.0, pair.1.intVal)
+                        _comptime.setComptimeInt(pair.0, pair.1.intVal)
+                    }
+                    si += 1
+                }
+
+                if frag.isBlock {
+                    var blkOpt = BlockStmt.cast(_tree, frag.nodeIdx)
+                    if blkOpt { checkBlock(*blkOpt) }
+                } else {
+                    var nk = _tree.kind(frag.nodeIdx)
+                    if Expr.canCast(nk) {
+                        var ex = Expr.of(_tree, frag.nodeIdx)
+                        var eTy = unwrapResultIfThrowing(checkExpr(ex, NO_TYPE))
+                        checkNoDiscardResult(ex, eTy)
+                    } else if Stmt.canCast(nk) {
+                        checkStmt(Stmt.of(_tree, frag.nodeIdx))
+                    }
+                }
+
+                _cenv.popFrame()
+                _comptime.restoreComptimeMaps(evCtMaps)
+                _typeRes.restoreComptimeMaps(trCtMaps)
+                _comptime.restoreFileContext(ctSaved)
+                _typeRes.restoreFile(trSaved)
+                _file = savedFile
+                _tree = savedTree
+                _spans = savedSpans
+                _scope = savedScope
+                _sigs = savedSigs
+                _astCallerScope = savedCaller
+                if crossFile {
+                    _out.diags.remapSpanFrom(prevDiags, callSpan)
+                }
+            }
+            fi += 1
+        }
+        _astSpliceDepth -= 1
+        _out.recording = prevRec
+    }
+
+    - func checkAstBagExpr(cv: &const ComptimeVal, expected: TypeId, callSpan: TextRange): TypeId {
+        if cv.astFrags.empty() { return _types.tVoid }
+        if _astSpliceDepth >= 32 {
+            if _speculativeDepth == 0 {
+                _out.diags.error(callSpan, String("AST splice nesting depth limit (32) exceeded"))
+            }
+            return _types.tError
+        }
+        var prevRec = _out.recording
+        _out.recording = false
+        _astSpliceDepth += 1
+        var resTy = _types.tVoid
+        var fi = 0.u64
+        while fi < cv.astFrags.size() {
+            var frag = @copy cv.astFrags.[<i32>fi]
+            var isLast = (fi + 1 == cv.astFrags.size())
+            var fTreeOpt: SyntaxTree? = frag.file == _file ? _tree : (_env.getTree(frag.file) catch null)
+            var fSpansOpt: ItemSpans? = frag.file == _file ? _spans : (_env.getItemSpans(frag.file) catch null)
+            var fScopeOpt: ModuleScope? = frag.file == _file ? _scope : (_env.getScope(frag.file) catch null)
+            var fSigsOpt: ModuleSignatures? = frag.file == _file ? _sigs : (_env.getSignatures(frag.file) catch null)
+            if fTreeOpt && fSpansOpt && fScopeOpt && fSigsOpt {
+                var savedFile = _file
+                var savedTree = _tree
+                var savedSpans = _spans
+                var savedScope = _scope
+                var savedSigs = _sigs
+                var savedCaller = _astCallerScope
+                var fallbackSc = _astCallerScope != null ? _astCallerScope : _scope
+                var trSaved = _typeRes.swapFile(frag.file, *fScopeOpt, *fTreeOpt, *fSpansOpt, *fSigsOpt, fallbackSc)
+                var ctSaved = _comptime.swapFileContext(frag.file, *fScopeOpt, *fSigsOpt)
+                var trCtMaps = _typeRes.swapComptimeMaps()
+                var evCtMaps = _comptime.swapComptimeMaps()
+                var crossFile = frag.file != _out.file
+                var prevDiags = _out.diags.size()
+
+                if _astCallerScope == null { _astCallerScope = savedScope }
+                _file = frag.file
+                _tree = *fTreeOpt
+                _spans = *fSpansOpt
+                _scope = *fScopeOpt
+                _sigs = *fSigsOpt
+
+                _cenv.pushSnapshot(&frag.ctSnapshot)
+                var si = 0.u64
+                while si < frag.ctSnapshot.size() {
+                    var pair = &frag.ctSnapshot.[<i32>si]
+                    if pair.1.kind == ComptimeKind.Type && pair.1.typeVal != NO_TYPE {
+                        _typeRes.setComptimeType(pair.0, pair.1.typeVal)
+                        _comptime.setComptimeType(pair.0, pair.1.typeVal)
+                    } else if pair.1.kind == ComptimeKind.Int {
+                        _typeRes.setComptimeInt(pair.0, pair.1.intVal)
+                        _comptime.setComptimeInt(pair.0, pair.1.intVal)
+                    }
+                    si += 1
+                }
+
+                if frag.isBlock {
+                    var blkOpt = BlockStmt.cast(_tree, frag.nodeIdx)
+                    if blkOpt {
+                        if isLast {
+                            var stmts = (*blkOpt).stmts()
+                            if stmts.size() == 1 && stmts.[0].kind() == SyntaxKind.ExprStmt {
+                                var es0 = *stmts.[0].to[ExprStmt]()
+                                if es0.expr() { resTy = checkExpr(*es0.expr(), expected) }
+                            } else if !stmts.empty() {
+                                pushLocals()
+                                var k = 0.u64
+                                while k + 1 < stmts.size() {
+                                    checkStmt(stmts.[<i32>k])
+                                    k += 1
+                                }
+                                var lastSt = stmts.[<i32>(stmts.size() - 1)]
+                                if lastSt.kind() == SyntaxKind.ExprStmt && (*lastSt.to[ExprStmt]()).expr() {
+                                    resTy = checkExpr(*(*lastSt.to[ExprStmt]()).expr(), expected)
+                                } else {
+                                    checkStmt(lastSt)
+                                    resTy = _types.tVoid
+                                }
+                                popLocals()
+                            }
+                        } else {
+                            checkBlock(*blkOpt)
+                        }
+                    }
+                } else {
+                    var nk = _tree.kind(frag.nodeIdx)
+                    if Expr.canCast(nk) {
+                        var ex = Expr.of(_tree, frag.nodeIdx)
+                        if isLast {
+                            resTy = checkExpr(ex, expected)
+                        } else {
+                            var eTy = unwrapResultIfThrowing(checkExpr(ex, NO_TYPE))
+                            checkNoDiscardResult(ex, eTy)
+                        }
+                    } else if Stmt.canCast(nk) {
+                        checkStmt(Stmt.of(_tree, frag.nodeIdx))
+                        if isLast { resTy = _types.tVoid }
+                    }
+                }
+
+                _cenv.popFrame()
+                _comptime.restoreComptimeMaps(evCtMaps)
+                _typeRes.restoreComptimeMaps(trCtMaps)
+                _comptime.restoreFileContext(ctSaved)
+                _typeRes.restoreFile(trSaved)
+                _file = savedFile
+                _tree = savedTree
+                _spans = savedSpans
+                _scope = savedScope
+                _sigs = savedSigs
+                _astCallerScope = savedCaller
+                if crossFile {
+                    _out.diags.remapSpanFrom(prevDiags, callSpan)
+                }
+            }
+            fi += 1
+        }
+        _astSpliceDepth -= 1
+        _out.recording = prevRec
+        return resTy
+    }
+
+    - func checkComptimeFuncCall(
+        ce: CallExpr,
+        calleeDef: DefId,
+        fs: &const FuncSig,
+        expected: TypeId = NO_TYPE,
+        asStmt: bool = false
+    ): TypeId {
         _out.setResolution(ce.rawIndex(), calleeDef)
         var fnName = _names.lookup(fs.name)
         var posArgs = Vector[ComptimeVal]()
@@ -10205,66 +10459,85 @@ pub class BodyChecker[E] {
         var hasUnresolvedGeneric = false
         if ce.args() {
             var ai = 0.u64
+            var posIdx = 0.u64
             for (const arg, _: (*ce.args()).args()) {
                 if arg.kind() == SyntaxKind.NamedArg {
                     var na = *arg.to[NamedArg]()
                     if !na.name() || !na.value() { return _types.tError }
-                    precheckTypeofInSubtree((*na.value()).rawIndex())
-                    var av = _comptime.evalExpr(*na.value())
-                    if _comptime.hasError() {
-                        if _speculativeDepth == 0 {
-                            _out.diags.error((*na.value()).span(), _comptime.takeLastError())
-                        } else {
-                            _comptime.clearError()
-                        }
-                        return _types.tError
+                    var pNm = (*na.name()).interned(_names)
+                    var isAstParam = false
+                    for (const ps, _: fs.params) {
+                        if ps.name == pNm { isAstParam = ps.isAst; break }
                     }
-                    if av.kind == ComptimeKind.Error {
-                        var rtHit = findRuntimeLocalInExpr((*na.value()).rawIndex())
-                        if rtHit || !exprHasGenericTypeVar((*na.value()).rawIndex()) {
+                    if isAstParam {
+                        var av = _comptime.captureAstArg(*na.value())
+                        namedArgs.push((pNm, &&av))
+                    } else {
+                        precheckTypeofInSubtree((*na.value()).rawIndex())
+                        var av = _comptime.evalExpr(*na.value())
+                        if _comptime.hasError() {
                             if _speculativeDepth == 0 {
-                                _out.diags.error(
-                                    (*na.value()).span(),
-                                    f"argument '{(*na.name()).text()}' to @comptime function '{fnName}' must be known at compile time"
-                                )
+                                _out.diags.error((*na.value()).span(), _comptime.takeLastError())
+                            } else {
+                                _comptime.clearError()
                             }
                             return _types.tError
                         }
-                        hasUnresolvedGeneric = true
-                        break
+                        if av.kind == ComptimeKind.Error {
+                            var rtHit = findRuntimeLocalInExpr((*na.value()).rawIndex())
+                            if rtHit || !exprHasGenericTypeVar((*na.value()).rawIndex()) {
+                                if _speculativeDepth == 0 {
+                                    _out.diags.error(
+                                        (*na.value()).span(),
+                                        f"argument '{(*na.name()).text()}' to @comptime function '{fnName}' must be known at compile time"
+                                    )
+                                }
+                                return _types.tError
+                            }
+                            hasUnresolvedGeneric = true
+                            break
+                        }
+                        namedArgs.push((pNm, &&av))
                     }
-                    namedArgs.push(((*na.name()).interned(_names), &&av))
                 } else {
-                    precheckTypeofInSubtree(arg.rawIndex())
-                    var av = _comptime.evalExpr(arg)
-                    if _comptime.hasError() {
-                        if _speculativeDepth == 0 {
-                            _out.diags.error(arg.span(), _comptime.takeLastError())
-                        } else {
-                            _comptime.clearError()
-                        }
-                        return _types.tError
-                    }
-                    if av.kind == ComptimeKind.Error {
-                        var rtHit = findRuntimeLocalInExpr(arg.rawIndex())
-                        if rtHit || !exprHasGenericTypeVar(arg.rawIndex()) {
+                    var isAstParam = posIdx < fs.params.size() && fs.params.[<i32>posIdx].isAst
+                    posIdx += 1
+                    if isAstParam {
+                        var av = _comptime.captureAstArg(arg)
+                        posArgs.push(&&av)
+                    } else {
+                        precheckTypeofInSubtree(arg.rawIndex())
+                        var av = _comptime.evalExpr(arg)
+                        if _comptime.hasError() {
                             if _speculativeDepth == 0 {
-                                _out.diags.error(
-                                    arg.span(),
-                                    f"argument {ai + 1} to @comptime function '{fnName}' must be known at compile time"
-                                )
+                                _out.diags.error(arg.span(), _comptime.takeLastError())
+                            } else {
+                                _comptime.clearError()
                             }
                             return _types.tError
                         }
-                        hasUnresolvedGeneric = true
-                        break
+                        if av.kind == ComptimeKind.Error {
+                            var rtHit = findRuntimeLocalInExpr(arg.rawIndex())
+                            if rtHit || !exprHasGenericTypeVar(arg.rawIndex()) {
+                                if _speculativeDepth == 0 {
+                                    _out.diags.error(
+                                        arg.span(),
+                                        f"argument {ai + 1} to @comptime function '{fnName}' must be known at compile time"
+                                    )
+                                }
+                                return _types.tError
+                            }
+                            hasUnresolvedGeneric = true
+                            break
+                        }
+                        posArgs.push(&&av)
                     }
-                    posArgs.push(&&av)
                 }
                 ai += 1
             }
         }
         if hasUnresolvedGeneric {
+            if fs.isAstReturn { return _types.tAuto }
             return (fs.retType != NO_TYPE && fs.retType != _types.tError) ? fs.retType : _types.tAuto
         }
         var res = _comptime.callComptimeFuncWithNamed(calleeDef, &posArgs, &namedArgs)
@@ -10276,7 +10549,15 @@ pub class BodyChecker[E] {
             }
             return _types.tError
         }
+        if res.kind == ComptimeKind.AstBag {
+            if asStmt {
+                checkAstBagStmts(&res, ce.span())
+                return _types.tVoid
+            }
+            return checkAstBagExpr(&res, expected, ce.span())
+        }
         if res.kind == ComptimeKind.Error {
+            if fs.isAstReturn { return _types.tAuto }
             return (fs.retType != NO_TYPE && fs.retType != _types.tError) ? fs.retType : _types.tAuto
         }
         if fs.retType != NO_TYPE && fs.retType != _types.tAuto && fs.retType != _types.tError {
@@ -10303,7 +10584,7 @@ pub class BodyChecker[E] {
         return false
     }
 
-    - func checkCallExpr(ce: CallExpr, expected: TypeId): TypeId {
+    - func checkCallExpr(ce: CallExpr, expected: TypeId, asStmt: bool = false): TypeId {
         if !ce.callee() { return _types.tError }
         var callee = *ce.callee()
         _lastRecvType = NO_TYPE
@@ -10328,7 +10609,7 @@ pub class BodyChecker[E] {
         if calleeDef != NO_DEF {
             var ctFsOpt = lookupFuncSig(calleeDef)
             if ctFsOpt && (*ctFsOpt).isComptime {
-                return checkComptimeFuncCall(ce, calleeDef, &(*ctFsOpt))
+                return checkComptimeFuncCall(ce, calleeDef, &(*ctFsOpt), expected, asStmt)
             }
         }
 

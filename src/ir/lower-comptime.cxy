@@ -14,17 +14,19 @@ import { SyntaxKind } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     SyntaxNode, Stmt, Expr, ExprStmt, TypeNode, BlockStmt, MemberExpr, MacroDecl,
+    CallExpr, PathExpr, ModulePathExpr,
     RangeExpr, ComptimeFor, ComptimeWhile, ComptimeBlock, ForBinding,
     StructDecl, ClassDecl, TypeAlias
 } from "@cxy-core/src/syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans, evalStaticCond } from "../sema/items.cxy"
-import { ModuleScope } from "../sema/scope.cxy"
+import { BindingKind, ModuleScope, ModuleExports } from "../sema/scope.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
 import { TypeId, NO_TYPE, TypeKind, cloneTypeIds } from "../sema/types.cxy"
 import { ModuleSignatures } from "../sema/signatures.cxy"
 import {
-    ComptimeKind, ComptimeAttr, ComptimeVal, ComptimeMacroHook, ComptimeEvaluator
+    ComptimeKind, AstFrag, ComptimeAttr, ComptimeVal, ComptimeMacroHook, ComptimeEvaluator
 } from "../sema/comptime.cxy"
+import { IrExprId, NO_IR_ID, IrExprTag, IrStmtTag, IrStmt } from "./ir.cxy"
 import { DbBodyEnv } from "../engine/db.cxy"
 import { LowerCtx } from "./lower-ctx.cxy"
 
@@ -171,16 +173,21 @@ func makeEvaluator(ctx: &LowerCtx): ComptimeEvaluator[DbBodyEnv] {
             }
         }
 
-        var tdOpt = ctx.curSigs.getTypeDef(ctx.curOwnerDef)
+        var ownerInfoOpt = ctx.db.defs.info(ctx.curOwnerDef)
+        var ownerFile = ownerInfoOpt ? (*ownerInfoOpt).file : ctx.curFile
+        var ownerSigs = ownerFile == ctx.curFile ? ctx.curSigs : (ctx.db.signatures(ownerFile) catch ctx.curSigs)
+        var tdOpt = ownerSigs.getTypeDef(ctx.curOwnerDef)
         if tdOpt {
             var selfTy = !ctx.curTypeArgs.empty()
                 ? ctx.db.types.nominal(ctx.curOwnerDef, cloneTypeIds(&ctx.curTypeArgs))
                 : (*tdOpt).selfType
             ev.addInstantiatedGenericFrame(ctx.curOwnerDef, selfTy, &(*tdOpt).genericParams, &ctx.curTypeArgs)
-            if !ctx.curTypeArgs.empty() && ctx.curTree != null {
-                var ownerSp = ctx.curSpans.getDef(ctx.curOwnerDef)
+            var ownerTree = ownerFile == ctx.curFile ? ctx.curTree : (ctx.db.parse(ownerFile) catch ctx.curTree)
+            var ownerSpans = ownerFile == ctx.curFile ? ctx.curSpans : (ctx.db.itemSpans(ownerFile) catch ctx.curSpans)
+            if !ctx.curTypeArgs.empty() && ownerTree != null {
+                var ownerSp = ownerSpans.getDef(ctx.curOwnerDef)
                 if ownerSp {
-                    var ownerNode = SyntaxNode.of(ctx.curTree, (*ownerSp).astIndex)
+                    var ownerNode = SyntaxNode.of(ownerTree, (*ownerSp).astIndex)
                     var mlOpt = ownerNode.kind() == SyntaxKind.ClassDecl
                         ? (*ownerNode.to[ClassDecl]()).members()
                         : (ownerNode.kind() == SyntaxKind.StructDecl ? (*ownerNode.to[StructDecl]()).members() : null)
@@ -204,13 +211,28 @@ func makeEvaluator(ctx: &LowerCtx): ComptimeEvaluator[DbBodyEnv] {
     }
 
     if ctx.curFuncDef != NO_DEF {
-        var fgOpt = ctx.curSigs.getFunc(ctx.curFuncDef)
+        var fnInfoOpt = ctx.db.defs.info(ctx.curFuncDef)
+        var fnFile = fnInfoOpt ? (*fnInfoOpt).file : ctx.curFile
+        var fnSigs = fnFile == ctx.curFile ? ctx.curSigs : (ctx.db.signatures(fnFile) catch ctx.curSigs)
+        var fgOpt = fnSigs.getFunc(ctx.curFuncDef)
         if fgOpt {
             var fArgs = (ctx.curOwnerDef == ctx.curFuncDef && ctx.curFuncTypeArgs.empty())
                 ? &ctx.curTypeArgs
                 : &ctx.curFuncTypeArgs
             ev.addInstantiatedGenericFrame(ctx.curFuncDef, NO_TYPE, &(*fgOpt).genericParams, fArgs)
         }
+    }
+
+    var snap = ctx.ctEnv.snapshotLocals()
+    var si = 0.u64
+    while si < snap.size() {
+        var p = &snap.[<i32>si]
+        if p.1.kind == ComptimeKind.Type && p.1.typeVal != NO_TYPE {
+            ev.setComptimeType(p.0, p.1.typeVal)
+        } else if p.1.kind == ComptimeKind.Int {
+            ev.setComptimeInt(p.0, p.1.intVal)
+        }
+        si += 1
     }
 
     var hasMacroLoc = !ctx.macroFrames.empty()
@@ -474,4 +496,173 @@ pub func lowerComptimeBranch(ctx: &LowerCtx, node: SyntaxNode): void {
         case SyntaxKind.BlockStmt => ctx.lowerBlockStmtHook(*node.to[BlockStmt](), true)
         ... => {}
     }
+}
+
+// ---- Phase 9D: AstBag splicing (`quote!` / `@comptime func ...: Ast`)
+
+pub func lowerAstBagStmts(ctx: &LowerCtx, cv: &const ComptimeVal): void {
+    if ctx.astSpliceDepth >= 32 { return }
+    ctx.astSpliceDepth += 1
+    var fi = 0.u64
+    while fi < cv.astFrags.size() {
+        var frag = @copy cv.astFrags.[<i32>fi]
+        var fTreeOpt: SyntaxTree? = frag.file == ctx.curFile ? ctx.curTree : (ctx.db.parse(frag.file) catch null)
+        var fSpansOpt: ItemSpans? = frag.file == ctx.curFile ? ctx.curSpans : (ctx.db.itemSpans(frag.file) catch null)
+        if fTreeOpt && fSpansOpt {
+            var prevCaller = ctx.astCallerScope
+            if ctx.astCallerScope == null { ctx.astCallerScope = ctx.curScope }
+            var saved = ctx.pushFileCtx(frag.file, *fTreeOpt, *fSpansOpt, BodyResult(NO_DEF, frag.file))
+            ctx.ctEnv.pushSnapshot(&frag.ctSnapshot)
+            if frag.isBlock {
+                var blkOpt = BlockStmt.cast(ctx.curTree, frag.nodeIdx)
+                if blkOpt { ctx.lowerBlockStmtHook(*blkOpt, true) }
+            } else {
+                var nk = ctx.curTree.kind(frag.nodeIdx)
+                if Stmt.canCast(nk) {
+                    ctx.lowerStmtHook(Stmt.of(ctx.curTree, frag.nodeIdx))
+                } else if Expr.canCast(nk) {
+                    var ex = Expr.of(ctx.curTree, frag.nodeIdx)
+                    var v = ctx.lowerExprHook(ex, true)
+                    if v != NO_IR_ID {
+                        if ex.kind() != SyntaxKind.AssignExpr || ctx.b.fn.exprs.[<i32>v].tag == IrExprTag.Call {
+                            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: v})
+                        }
+                    }
+                }
+            }
+            ctx.ctEnv.popFrame()
+            ctx.popFileCtx(&&saved)
+            ctx.astCallerScope = prevCaller
+        }
+        fi += 1
+    }
+    ctx.astSpliceDepth -= 1
+}
+
+pub func lowerAstBagExpr(ctx: &LowerCtx, cv: &const ComptimeVal, isDirectInit: bool): IrExprId {
+    if cv.astFrags.empty() || ctx.astSpliceDepth >= 32 { return NO_IR_ID }
+    ctx.astSpliceDepth += 1
+    var res = NO_IR_ID
+    var fi = 0.u64
+    while fi < cv.astFrags.size() {
+        var frag = @copy cv.astFrags.[<i32>fi]
+        var isLast = (fi + 1 == cv.astFrags.size())
+        var fTreeOpt: SyntaxTree? = frag.file == ctx.curFile ? ctx.curTree : (ctx.db.parse(frag.file) catch null)
+        var fSpansOpt: ItemSpans? = frag.file == ctx.curFile ? ctx.curSpans : (ctx.db.itemSpans(frag.file) catch null)
+        if fTreeOpt && fSpansOpt {
+            var prevCaller = ctx.astCallerScope
+            if ctx.astCallerScope == null { ctx.astCallerScope = ctx.curScope }
+            var saved = ctx.pushFileCtx(frag.file, *fTreeOpt, *fSpansOpt, BodyResult(NO_DEF, frag.file))
+            ctx.ctEnv.pushSnapshot(&frag.ctSnapshot)
+            if frag.isBlock {
+                var blkOpt = BlockStmt.cast(ctx.curTree, frag.nodeIdx)
+                if blkOpt {
+                    if isLast {
+                        var stmts = (*blkOpt).stmts()
+                        if stmts.size() == 1 && stmts.[0].kind() == SyntaxKind.ExprStmt {
+                            var es0 = *stmts.[0].to[ExprStmt]()
+                            if es0.expr() { res = ctx.lowerExprHook(*es0.expr(), isDirectInit) }
+                        } else if !stmts.empty() {
+                            var lastSt = stmts.[<i32>(stmts.size() - 1)]
+                            if lastSt.kind() == SyntaxKind.ExprStmt && (*lastSt.to[ExprStmt]()).expr() {
+                                var k = 0.u64
+                                while k + 1 < stmts.size() {
+                                    ctx.lowerStmtHook(stmts.[<i32>k])
+                                    k += 1
+                                }
+                                res = ctx.lowerExprHook(*(*lastSt.to[ExprStmt]()).expr(), isDirectInit)
+                            } else {
+                                ctx.lowerBlockStmtHook(*blkOpt, true)
+                            }
+                        }
+                    } else {
+                        ctx.lowerBlockStmtHook(*blkOpt, true)
+                    }
+                }
+            } else {
+                var nk = ctx.curTree.kind(frag.nodeIdx)
+                if Expr.canCast(nk) {
+                    var ex = Expr.of(ctx.curTree, frag.nodeIdx)
+                    if isLast {
+                        res = ctx.lowerExprHook(ex, isDirectInit)
+                    } else {
+                        var v = ctx.lowerExprHook(ex, true)
+                        if v != NO_IR_ID {
+                            ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: v})
+                        }
+                    }
+                } else if Stmt.canCast(nk) {
+                    ctx.lowerStmtHook(Stmt.of(ctx.curTree, frag.nodeIdx))
+                }
+            }
+            ctx.ctEnv.popFrame()
+            ctx.popFileCtx(&&saved)
+            ctx.astCallerScope = prevCaller
+        }
+        fi += 1
+    }
+    ctx.astSpliceDepth -= 1
+    return res
+}
+
+func isAstReturnFuncDef(ctx: &LowerCtx, defId: DefId): bool {
+    if defId == NO_DEF { return false }
+    var info = ctx.db.defs.info(defId)
+    if !info || (*info).kind != DefKind.Func { return false }
+    var sg = ctx.db.signatures((*info).file) catch ModuleSignatures((*info).file)
+    var fsOpt = sg.getFunc(defId)
+    return !!fsOpt && (*fsOpt).isComptime && (*fsOpt).isAstReturn
+}
+
+pub func tryLowerAstCallStmt(ctx: &LowerCtx, ex: Expr): bool {
+    if ex.kind() != SyntaxKind.CallExpr { return false }
+    var ce = *ex.to[CallExpr]()
+    if !ce.callee() { return false }
+    var callee = *ce.callee()
+    var isModCallee = callee.kind() == SyntaxKind.ModulePathExpr && !!(*callee.to[ModulePathExpr]()).inner()
+    var effCallee = isModCallee ? *(*callee.to[ModulePathExpr]()).inner() : callee
+    var defId = ctx.curBody.resolutionOf(ce.rawIndex()) ?? NO_DEF
+    if defId == NO_DEF { defId = ctx.curBody.resolutionOf(callee.rawIndex()) ?? NO_DEF }
+    if defId == NO_DEF && isModCallee { defId = ctx.curBody.resolutionOf(effCallee.rawIndex()) ?? NO_DEF }
+    if defId == NO_DEF && effCallee.kind() == SyntaxKind.PathExpr {
+        var segs = (*effCallee.to[PathExpr]()).segments()
+        if segs.size() == 1 && segs.[0].name() {
+            var bOpt = ctx.scopeGet((*segs.[0].name()).interned(ctx.db.names))
+            if bOpt && (*bOpt).kind == BindingKind.Def { defId = (*bOpt).defId }
+        } else if segs.size() == 2 && segs.[0].name() && segs.[1].name() {
+            var b0 = ctx.scopeGet((*segs.[0].name()).interned(ctx.db.names))
+            if b0 && (*b0).kind == BindingKind.ModuleNs {
+                var expsOpt: ModuleExports? = ctx.db.exports((*b0).file) catch null
+                var b1 = expsOpt ? (*expsOpt).get((*segs.[1].name()).interned(ctx.db.names)) : null
+                if b1 && (*b1).kind == BindingKind.Def { defId = (*b1).defId }
+            }
+        }
+    } else if defId == NO_DEF && effCallee.kind() == SyntaxKind.MemberExpr {
+        var me = *effCallee.to[MemberExpr]()
+        if me.base() && (*me.base()).kind() == SyntaxKind.PathExpr {
+            var bSegs = (*(*me.base()).to[PathExpr]()).segments()
+            if bSegs.size() == 1 && bSegs.[0].name() {
+                var nm1 = 0.u32
+                if me.attr() { nm1 = (*me.attr()).interned(ctx.db.names) }
+                else if me.member() {
+                    var mSegs = (*me.member()).segments()
+                    if mSegs.size() == 1 && mSegs.[0].name() { nm1 = (*mSegs.[0].name()).interned(ctx.db.names) }
+                }
+                if nm1 != 0 {
+                    var b0 = ctx.scopeGet((*bSegs.[0].name()).interned(ctx.db.names))
+                    if b0 && (*b0).kind == BindingKind.ModuleNs {
+                        var expsOpt: ModuleExports? = ctx.db.exports((*b0).file) catch null
+                        var b1 = expsOpt ? (*expsOpt).get(nm1) : null
+                        if b1 && (*b1).kind == BindingKind.Def { defId = (*b1).defId }
+                    }
+                }
+            }
+        }
+    }
+    if !isAstReturnFuncDef(ctx, defId) { return false }
+    var cv = evalCtExpr(ctx, ex)
+    if cv.kind == ComptimeKind.AstBag {
+        lowerAstBagStmts(ctx, &cv)
+    }
+    return true
 }
