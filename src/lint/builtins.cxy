@@ -19,7 +19,9 @@ import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     ImportDecl, FuncDecl, StructDecl, ClassDecl, InterfaceDecl,
     EnumDecl, ExceptionDecl, TypeAlias, VarDecl, BinaryExpr,
-    CatchExpr
+    PrefixExpr, ParenExpr, PathExpr, MemberExpr, IndexExpr,
+    TernaryExpr, AssignExpr, ExprStmt, IfStmt, BlockStmt,
+    FieldInit, CaseClause, CatchExpr, MatchStmt, SwitchStmt
 } from "@cxy-core/src/syntax/ast.cxy"
 import {
     LintSeverity, LintDiagnostic, BuiltinRulesConfig
@@ -998,6 +1000,1029 @@ func checkNoCatchReformatReraise(
     }
 }
 
+// ====================================================================== Syntactic sugar CST rules
+
+func trimmedTextOf(tree: SyntaxTree, idx: u32): strview {
+    var sp = trimmedNodeSpan(tree, idx)
+    if sp.1 <= sp.0 { return "".s }
+    return tree.text().substr(<u64>sp.0, <i64>(sp.1 - sp.0))
+}
+
+func unwrapParenIdx(tree: SyntaxTree, idx: u32): u32 {
+    var cur = idx
+    while cur != NO_ELEMENT && tree.kind(cur) == SyntaxKind.ParenExpr {
+        var pOpt = ParenExpr.cast(tree, cur)
+        if !pOpt || !(*pOpt).expr() { break }
+        cur = (*(*pOpt).expr()).rawIndex()
+    }
+    return cur
+}
+
+func singleIdentTextOfPath(tree: SyntaxTree, idx: u32): strview {
+    if idx == NO_ELEMENT || tree.kind(idx) != SyntaxKind.PathExpr { return "".s }
+    var peOpt = PathExpr.cast(tree, idx)
+    if !peOpt { return "".s }
+    var segs = (*peOpt).segments()
+    if segs.size() != 1 || !segs.[0].name() || segs.[0].genericArgs() { return "".s }
+    return (*segs.[0].name()).text()
+}
+
+// 1. prefer-field-punning: `Foo{ x: x, y: &&y }` -> `Foo{ x, &&y }`
+func checkPreferFieldPunning(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.FieldInit {
+            var par = tree.parent(i)
+            if par != NO_ELEMENT && tree.kind(par) == SyntaxKind.StructExpr {
+                var fiOpt = FieldInit.cast(tree, i)
+                if fiOpt && (*fiOpt).name() && (*fiOpt).value() {
+                    var fname = (*(*fiOpt).name()).text()
+                    var valIdx = (*(*fiOpt).value()).rawIndex()
+                    var endIdx = tree.element(i).subtreeEnd
+                    if !fname.empty() && !spanContainsComment(tree, i, endIdx > 0 ? endIdx - 1 : i) {
+                        var sp = trimmedNodeSpan(tree, i)
+                        var valIdent = singleIdentTextOfPath(tree, valIdx)
+                        if !valIdent.empty() && valIdent == fname {
+                            emitDiag(
+                                out, filePath, li, sp.0, sp.1,
+                                "prefer-field-punning".s, sev,
+                                f"use struct field shorthand `{fname}` instead of `{fname}: {fname}`",
+                                true, sp.0, sp.1, String(fname)
+                            )
+                        } else if tree.kind(valIdx) == SyntaxKind.PrefixExpr {
+                            var pxOpt = PrefixExpr.cast(tree, valIdx)
+                            if pxOpt && (*pxOpt).op() && (*(*pxOpt).op()).kind() == SyntaxKind.LAnd && (*pxOpt).operand() {
+                                var mvIdent = singleIdentTextOfPath(tree, (*(*pxOpt).operand()).rawIndex())
+                                if !mvIdent.empty() && mvIdent == fname {
+                                    emitDiag(
+                                        out, filePath, li, sp.0, sp.1,
+                                        "prefer-field-punning".s, sev,
+                                        f"use move field shorthand `&&{fname}` instead of `{fname}: &&{fname}`",
+                                        true, sp.0, sp.1, f"&&{fname}"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// 2. redundant-double-bang: `!!x` in boolean condition (`if`, `while`, `?:`, `&&`, `||`) -> `x`
+func isNodeInBoolConditionPos(tree: SyntaxTree, nodeIdx: u32): bool {
+    var cur = nodeIdx
+    while cur != NO_ELEMENT {
+        var par = tree.parent(cur)
+        if par == NO_ELEMENT { return false }
+        var pk = tree.kind(par)
+        if pk == SyntaxKind.ParenExpr {
+            cur = par
+            continue
+        }
+        if pk == SyntaxKind.IfStmt || pk == SyntaxKind.WhileStmt {
+            // Confirm `cur` is the condition child (appears before the body)
+            var c = tree.firstChild(par)
+            while c != NO_ELEMENT {
+                var ck = tree.kind(c)
+                if ck == SyntaxKind.BlockStmt { return false }
+                if c == cur { return true }
+                c = tree.nextSibling(c)
+            }
+            return false
+        }
+        if pk == SyntaxKind.TernaryExpr {
+            var txOpt = TernaryExpr.cast(tree, par)
+            return !!txOpt && !!(*txOpt).cond() && (*(*txOpt).cond()).rawIndex() == cur
+        }
+        if pk == SyntaxKind.BinaryExpr {
+            var bxOpt = BinaryExpr.cast(tree, par)
+            if bxOpt && (*bxOpt).op() {
+                var ok = (*(*bxOpt).op()).kind()
+                return ok == SyntaxKind.LAnd || ok == SyntaxKind.LOr
+            }
+            return false
+        }
+        if pk == SyntaxKind.PrefixExpr {
+            var pxOpt = PrefixExpr.cast(tree, par)
+            return !!pxOpt && !!(*pxOpt).op() && (*(*pxOpt).op()).kind() == SyntaxKind.LNot
+        }
+        return false
+    }
+    return false
+}
+
+func checkRedundantDoubleBang(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.PrefixExpr {
+            var outerOpt = PrefixExpr.cast(tree, i)
+            if outerOpt && (*outerOpt).op() && (*(*outerOpt).op()).kind() == SyntaxKind.LNot && (*outerOpt).operand() {
+                var innerIdx = (*(*outerOpt).operand()).rawIndex()
+                if tree.kind(innerIdx) == SyntaxKind.PrefixExpr {
+                    var innerOpt = PrefixExpr.cast(tree, innerIdx)
+                    if innerOpt && (*innerOpt).op() && (*(*innerOpt).op()).kind() == SyntaxKind.LNot && (*innerOpt).operand() {
+                        // Avoid reporting twice on `!!!x` (only report the innermost `!!x`)
+                        var targetIdx = (*(*innerOpt).operand()).rawIndex()
+                        var isOuterOfTriple = false
+                        if tree.kind(targetIdx) == SyntaxKind.PrefixExpr {
+                            var p3 = PrefixExpr.cast(tree, targetIdx)
+                            if p3 && (*p3).op() && (*(*p3).op()).kind() == SyntaxKind.LNot {
+                                isOuterOfTriple = true
+                            }
+                        }
+                        if !isOuterOfTriple && isNodeInBoolConditionPos(tree, i) {
+                            var endIdx = tree.element(i).subtreeEnd
+                            if !spanContainsComment(tree, i, endIdx > 0 ? endIdx - 1 : i) {
+                                var sp = trimmedNodeSpan(tree, i)
+                                var innerTxt = trimmedTextOf(tree, targetIdx)
+                                if !innerTxt.empty() {
+                                    emitDiag(
+                                        out, filePath, li, sp.0, sp.1,
+                                        "redundant-double-bang".s, sev,
+                                        f"redundant `!!` in boolean condition; write `{innerTxt}` directly",
+                                        true, sp.0, sp.1, String(innerTxt)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// 3. prefer-in-operator:
+//    - `x >= lo && x <= hi` -> `x in lo..=hi`
+//    - `x >= lo && x < hi`  -> `x in lo..hi`
+//    - `x < lo || x > hi`   -> `x !in lo..=hi`
+//    - `x == a || x == b || x == c` (3+) -> `x in (a, b, c)`
+//    - `x != a && x != b && x != c` (3+) -> `x !in (a, b, c)`
+func flattenLogicChain(tree: SyntaxTree, idx: u32, opK: SyntaxKind, out: &Vector[u32]): void {
+    var u = unwrapParenIdx(tree, idx)
+    if tree.kind(u) == SyntaxKind.BinaryExpr {
+        var bxOpt = BinaryExpr.cast(tree, u)
+        if bxOpt && (*bxOpt).op() && (*(*bxOpt).op()).kind() == opK && (*bxOpt).lhs() && (*bxOpt).rhs() {
+            flattenLogicChain(tree, (*(*bxOpt).lhs()).rawIndex(), opK, out)
+            flattenLogicChain(tree, (*(*bxOpt).rhs()).rawIndex(), opK, out)
+            return
+        }
+    }
+    out.push(u)
+}
+
+func checkPreferInOperator(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.BinaryExpr {
+            var bxOpt = BinaryExpr.cast(tree, i)
+            if bxOpt && (*bxOpt).op() && (*bxOpt).lhs() && (*bxOpt).rhs() {
+                var opK = (*(*bxOpt).op()).kind()
+                if opK == SyntaxKind.LAnd || opK == SyntaxKind.LOr {
+                    var endIdx = tree.element(i).subtreeEnd
+                    var hasCm = spanContainsComment(tree, i, endIdx > 0 ? endIdx - 1 : i)
+
+                    // A. Range pattern on direct 2-arm binary expr
+                    var lIdx = unwrapParenIdx(tree, (*(*bxOpt).lhs()).rawIndex())
+                    var rIdx = unwrapParenIdx(tree, (*(*bxOpt).rhs()).rawIndex())
+                    var emittedRange = false
+                    if !hasCm && tree.kind(lIdx) == SyntaxKind.BinaryExpr && tree.kind(rIdx) == SyntaxKind.BinaryExpr {
+                        var lbOpt = BinaryExpr.cast(tree, lIdx)
+                        var rbOpt = BinaryExpr.cast(tree, rIdx)
+                        if lbOpt && rbOpt && (*lbOpt).op() && (*rbOpt).op() &&
+                           (*lbOpt).lhs() && (*lbOpt).rhs() && (*rbOpt).lhs() && (*rbOpt).rhs() {
+                            var lOp = (*(*lbOpt).op()).kind()
+                            var rOp = (*(*rbOpt).op()).kind()
+                            var lA = (*(*lbOpt).lhs()).rawIndex()
+                            var lB = (*(*lbOpt).rhs()).rawIndex()
+                            var rA = (*(*rbOpt).lhs()).rawIndex()
+                            var rB = (*(*rbOpt).rhs()).rawIndex()
+                            if tree.kind(lA) != SyntaxKind.Literal &&
+                               !subtreeHasCall(tree, lA) &&
+                               subtreesTokenEqual(tree, lA, rA) {
+                                var xTxt = trimmedTextOf(tree, lA)
+                                var lbTxt = trimmedTextOf(tree, lB)
+                                var rbTxt = trimmedTextOf(tree, rB)
+                                var sp = trimmedNodeSpan(tree, i)
+                                if opK == SyntaxKind.LAnd && lOp == SyntaxKind.GreaterEqual && rOp == SyntaxKind.LessEqual {
+                                    var fix = f"{xTxt} in {lbTxt}..={rbTxt}"
+                                    emitDiag(
+                                        out, filePath, li, sp.0, sp.1,
+                                        "prefer-in-operator".s, sev,
+                                        f"use range membership `{fix}` instead of chained bounds comparisons",
+                                        true, sp.0, sp.1, &&fix
+                                    )
+                                    emittedRange = true
+                                } else if opK == SyntaxKind.LAnd && lOp == SyntaxKind.GreaterEqual && rOp == SyntaxKind.Less {
+                                    var fix = f"{xTxt} in {lbTxt}..{rbTxt}"
+                                    emitDiag(
+                                        out, filePath, li, sp.0, sp.1,
+                                        "prefer-in-operator".s, sev,
+                                        f"use range membership `{fix}` instead of chained bounds comparisons",
+                                        true, sp.0, sp.1, &&fix
+                                    )
+                                    emittedRange = true
+                                } else if opK == SyntaxKind.LOr && lOp == SyntaxKind.Less && rOp == SyntaxKind.Greater {
+                                    var fix = f"{xTxt} !in {lbTxt}..={rbTxt}"
+                                    emitDiag(
+                                        out, filePath, li, sp.0, sp.1,
+                                        "prefer-in-operator".s, sev,
+                                        f"use range membership `{fix}` instead of out-of-bounds comparisons",
+                                        true, sp.0, sp.1, &&fix
+                                    )
+                                    emittedRange = true
+                                }
+                            }
+                        }
+                    }
+
+                    // B. Repeated `x == a || x == b || x == c` or `x != a && x != b && x != c` (only at chain root)
+                    if !emittedRange && !hasCm {
+                        var isSameOpParent = false
+                        var par = tree.parent(i)
+                        if par != NO_ELEMENT && tree.kind(par) == SyntaxKind.BinaryExpr {
+                            var pbx = BinaryExpr.cast(tree, par)
+                            if pbx && (*pbx).op() && (*(*pbx).op()).kind() == opK {
+                                isSameOpParent = true
+                            }
+                        }
+                        if !isSameOpParent {
+                            var arms = Vector[u32]()
+                            flattenLogicChain(tree, i, opK, &arms)
+                            if arms.size() >= 3 {
+                                var wantCmp = opK == SyntaxKind.LOr ? SyntaxKind.Equal : SyntaxKind.NotEqual
+                                var commonLhs = NO_ELEMENT
+                                var vals = Vector[strview]()
+                                var allMatch = true
+                                var ai = 0.u64
+                                while ai < arms.size() {
+                                    var armIdx = arms.[<i32>ai]
+                                    if tree.kind(armIdx) != SyntaxKind.BinaryExpr { allMatch = false; break }
+                                    var abOpt = BinaryExpr.cast(tree, armIdx)
+                                    if !abOpt || !(*abOpt).op() || (*(*abOpt).op()).kind() != wantCmp ||
+                                       !(*abOpt).lhs() || !(*abOpt).rhs() {
+                                        allMatch = false
+                                        break
+                                    }
+                                    var aLhs = (*(*abOpt).lhs()).rawIndex()
+                                    var aRhs = (*(*abOpt).rhs()).rawIndex()
+                                    if commonLhs == NO_ELEMENT {
+                                        if tree.kind(aLhs) == SyntaxKind.Literal || subtreeHasCall(tree, aLhs) {
+                                            allMatch = false
+                                            break
+                                        }
+                                        commonLhs = aLhs
+                                    } else if !subtreesTokenEqual(tree, commonLhs, aLhs) {
+                                        allMatch = false
+                                        break
+                                    }
+                                    vals.push(trimmedTextOf(tree, aRhs))
+                                    ai += 1
+                                }
+                                if allMatch && commonLhs != NO_ELEMENT && vals.size() >= 3 {
+                                    var xTxt = trimmedTextOf(tree, commonLhs)
+                                    var opWord = opK == SyntaxKind.LOr ? "in".s : "!in".s
+                                    var fix = String(xTxt)
+                                    fix << " " << opWord << " ("
+                                    var vi = 0.u64
+                                    while vi < vals.size() {
+                                        if vi > 0 { fix << ", " }
+                                        fix << vals.[<i32>vi]
+                                        vi += 1
+                                    }
+                                    fix << ")"
+                                    var sp = trimmedNodeSpan(tree, i)
+                                    emitDiag(
+                                        out, filePath, li, sp.0, sp.1,
+                                        "prefer-in-operator".s, sev,
+                                        f"use membership check `{fix}` instead of chained comparisons",
+                                        true, sp.0, sp.1, &&fix
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// 4. prefer-discard-var: `@unused var _x = expr` -> `var _ = expr` when `_x` is never used
+func varDeclHasUnusedAttr(tree: SyntaxTree, vdIdx: u32): bool {
+    var c = tree.firstChild(vdIdx)
+    while c != NO_ELEMENT {
+        if tree.kind(c) == SyntaxKind.AttributeList {
+            var end = tree.element(c).subtreeEnd
+            var j = c
+            while j < end {
+                if tree.kind(j) == SyntaxKind.Ident && tree.textOf(j) == "unused".s {
+                    return true
+                }
+                j += 1
+            }
+        }
+        c = tree.nextSibling(c)
+    }
+    return false
+}
+
+func checkPreferDiscardVar(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.VarDecl {
+            var par = tree.parent(i)
+            if par != NO_ELEMENT && tree.kind(par) == SyntaxKind.BlockStmt && varDeclHasUnusedAttr(tree, i) {
+                var vdOpt = VarDecl.cast(tree, i)
+                if vdOpt && (*vdOpt).names() && (*vdOpt).init() && !(*vdOpt).typeNode() && !(*vdOpt).isComptime() {
+                    var ids = (*(*vdOpt).names()).idents()
+                    if ids.size() == 1 {
+                        var nm = ids.[0].text()
+                        if nm.size() > 1 && nm.startswith("_".s) {
+                            // Verify `nm` is never referenced anywhere else in the enclosing block
+                            var vdEnd = tree.element(i).subtreeEnd
+                            var blkEnd = tree.element(par).subtreeEnd
+                            var used = false
+                            var j = vdEnd
+                            while j < blkEnd {
+                                if tree.kind(j) == SyntaxKind.Ident && tree.textOf(j) == nm {
+                                    used = true
+                                    break
+                                }
+                                j += 1
+                            }
+                            if !used && !spanContainsComment(tree, i, vdEnd > 0 ? vdEnd - 1 : i) {
+                                var sp = trimmedNodeSpan(tree, i)
+                                var initTxt = trimmedTextOf(tree, (*(*vdOpt).init()).rawIndex())
+                                if !initTxt.empty() {
+                                    var fix = f"var _ = {initTxt}"
+                                    emitDiag(
+                                        out, filePath, li, sp.0, sp.1,
+                                        "prefer-discard-var".s, sev,
+                                        f"use discard binding `var _ = ...` instead of `@unused var {nm} = ...`",
+                                        true, sp.0, sp.1, &&fix
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// 5. prefer-expr-if: `var x[: T]; if cond { x = a } else { x = b }` -> `var x[: T] = if cond { a } else { b }`
+func extractSingleAssignTo(tree: SyntaxTree, blkIdx: u32, targetVar: strview): u32 {
+    if blkIdx == NO_ELEMENT || tree.kind(blkIdx) != SyntaxKind.BlockStmt { return NO_ELEMENT }
+    var blkOpt = BlockStmt.cast(tree, blkIdx)
+    if !blkOpt { return NO_ELEMENT }
+    var stmts = (*blkOpt).stmts()
+    if stmts.size() != 1 { return NO_ELEMENT }
+    var st = stmts.[0]
+    if st.kind() != SyntaxKind.ExprStmt { return NO_ELEMENT }
+    var esOpt = ExprStmt.cast(tree, st.rawIndex())
+    if !esOpt || !(*esOpt).expr() { return NO_ELEMENT }
+    var ex = *(*esOpt).expr()
+    if ex.kind() != SyntaxKind.AssignExpr { return NO_ELEMENT }
+    var axOpt = AssignExpr.cast(tree, ex.rawIndex())
+    if !axOpt || !(*axOpt).op() || (*(*axOpt).op()).kind() != SyntaxKind.Assign ||
+       !(*axOpt).lhs() || !(*axOpt).rhs() {
+        return NO_ELEMENT
+    }
+    var lhsName = singleIdentTextOfPath(tree, (*(*axOpt).lhs()).rawIndex())
+    if lhsName != targetVar { return NO_ELEMENT }
+    return (*(*axOpt).rhs()).rawIndex()
+}
+
+func checkPreferExprIf(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.BlockStmt {
+            var stmts = Vector[u32]()
+            var c = tree.firstChild(i)
+            while c != NO_ELEMENT {
+                if isNode(tree.kind(c)) { stmts.push(c) }
+                c = tree.nextSibling(c)
+            }
+            var si = 0.u64
+            while si + 1 < stmts.size() {
+                var s1 = stmts.[<i32>si]
+                var s2 = stmts.[<i32>(si + 1)]
+                if tree.kind(s1) == SyntaxKind.VarDecl && tree.kind(s2) == SyntaxKind.IfStmt {
+                    var vdOpt = VarDecl.cast(tree, s1)
+                    if vdOpt && !(*vdOpt).isConst() && !(*vdOpt).isComptime() &&
+                       !(*vdOpt).init() && (*vdOpt).names() {
+                        var ids = (*(*vdOpt).names()).idents()
+                        if ids.size() == 1 {
+                            var vName = ids.[0].text()
+                            var ifOpt = IfStmt.cast(tree, s2)
+                            if ifOpt && (*ifOpt).cond() && (*ifOpt).thenBranch() && (*ifOpt).elseBranch() {
+                                var tb = (*(*ifOpt).thenBranch()).rawIndex()
+                                var eb = (*(*ifOpt).elseBranch()).rawIndex()
+                                if tree.kind(tb) == SyntaxKind.BlockStmt && tree.kind(eb) == SyntaxKind.BlockStmt {
+                                    var rhsA = extractSingleAssignTo(tree, tb, vName)
+                                    var rhsB = extractSingleAssignTo(tree, eb, vName)
+                                    var end2 = tree.element(s2).subtreeEnd
+                                    if rhsA != NO_ELEMENT && rhsB != NO_ELEMENT &&
+                                       !spanContainsComment(tree, s1, end2 > 0 ? end2 - 1 : s2) {
+                                        var sp1 = trimmedNodeSpan(tree, s1)
+                                        var sp2 = trimmedNodeSpan(tree, s2)
+                                        var condTxt = trimmedTextOf(tree, unwrapParenIdx(tree, (*(*ifOpt).cond()).rawIndex()))
+                                        var aTxt = trimmedTextOf(tree, rhsA)
+                                        var bTxt = trimmedTextOf(tree, rhsB)
+                                        var declHead = trimmedTextOf(tree, s1)
+                                        // Strip trailing semicolon from `var x: T;` if present
+                                        if declHead.endswith(";".s) {
+                                            declHead = declHead.substr(0, <i64>(declHead.size() - 1)).trim()
+                                        }
+                                        var fix = String(declHead)
+                                        fix << " = if " << condTxt << " { " << aTxt << " } else { " << bTxt << " }"
+                                        emitDiag(
+                                            out, filePath, li, sp1.0, sp2.1,
+                                            "prefer-expr-if".s, sev,
+                                            f"initialize `{vName}` directly with an `if` expression instead of separate declaration and branch assignments",
+                                            true, sp1.0, sp2.1, &&fix
+                                        )
+                                        si += 2
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                si += 1
+            }
+        }
+        i += 1
+    }
+}
+
+// 6. prefer-optional-index: `opt ? (*opt).[i] : null` -> `opt?.[i]`
+func unwrapDerefIdx(tree: SyntaxTree, idx: u32): u32 {
+    var u = unwrapParenIdx(tree, idx)
+    if tree.kind(u) == SyntaxKind.PrefixExpr {
+        var pxOpt = PrefixExpr.cast(tree, u)
+        if pxOpt && (*pxOpt).op() && (*(*pxOpt).op()).kind() == SyntaxKind.Mult && (*pxOpt).operand() {
+            return unwrapParenIdx(tree, (*(*pxOpt).operand()).rawIndex())
+        }
+    }
+    return NO_ELEMENT
+}
+
+func checkPreferOptionalIndex(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.TernaryExpr {
+            var txOpt = TernaryExpr.cast(tree, i)
+            if txOpt && (*txOpt).cond() && (*txOpt).thenExpr() && (*txOpt).elseExpr() {
+                var elseIdx = unwrapParenIdx(tree, (*(*txOpt).elseExpr()).rawIndex())
+                if trimmedTextOf(tree, elseIdx) == "null".s {
+                    var condIdx = unwrapParenIdx(tree, (*(*txOpt).cond()).rawIndex())
+                    // Unwrap optional `!!opt` in condition
+                    if tree.kind(condIdx) == SyntaxKind.PrefixExpr {
+                        var p1 = PrefixExpr.cast(tree, condIdx)
+                        if p1 && (*p1).op() && (*(*p1).op()).kind() == SyntaxKind.LNot && (*p1).operand() {
+                            var p2Idx = (*(*p1).operand()).rawIndex()
+                            if tree.kind(p2Idx) == SyntaxKind.PrefixExpr {
+                                var p2 = PrefixExpr.cast(tree, p2Idx)
+                                if p2 && (*p2).op() && (*(*p2).op()).kind() == SyntaxKind.LNot && (*p2).operand() {
+                                    condIdx = unwrapParenIdx(tree, (*(*p2).operand()).rawIndex())
+                                }
+                            }
+                        }
+                    }
+                    var thenIdx = unwrapParenIdx(tree, (*(*txOpt).thenExpr()).rawIndex())
+                    if !subtreeHasCall(tree, condIdx) && tree.kind(thenIdx) == SyntaxKind.IndexExpr {
+                        var ixOpt = IndexExpr.cast(tree, thenIdx)
+                        if ixOpt && (*ixOpt).base() && (*ixOpt).index() {
+                            var baseInner = unwrapDerefIdx(tree, (*(*ixOpt).base()).rawIndex())
+                            var endIdx = tree.element(i).subtreeEnd
+                            if baseInner != NO_ELEMENT &&
+                               subtreesTokenEqual(tree, condIdx, baseInner) &&
+                               !spanContainsComment(tree, i, endIdx > 0 ? endIdx - 1 : i) {
+                                var optTxt = trimmedTextOf(tree, condIdx)
+                                var idxTxt = trimmedTextOf(tree, (*(*ixOpt).index()).rawIndex())
+                                var sp = trimmedNodeSpan(tree, i)
+                                var fix = f"{optTxt}?.[{idxTxt}]"
+                                emitDiag(
+                                    out, filePath, li, sp.0, sp.1,
+                                    "prefer-optional-index".s, sev,
+                                    f"use optional indexing `{fix}` instead of ternary dereference",
+                                    true, sp.0, sp.1, &&fix
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// 7. prefer-is-variant: `match x { .Foo => true, ... => false }` -> `x is .Foo`
+func extractCaseBoolLiteral(tree: SyntaxTree, caseIdx: u32): i32 {
+    // Returns 1 for `true`, 0 for `false`, -1 otherwise (only expression arms, not `return true`)
+    var seenArrow = false
+    var bodyIdx = NO_ELEMENT
+    var c = tree.firstChild(caseIdx)
+    while c != NO_ELEMENT {
+        var ck = tree.kind(c)
+        if !isTrivia(ck) && ck != SyntaxKind.Eof {
+            if ck == SyntaxKind.FatArrow { seenArrow = true }
+            else if seenArrow { bodyIdx = c; break }
+        }
+        c = tree.nextSibling(c)
+    }
+    if bodyIdx == NO_ELEMENT { return -1 }
+    if tree.kind(bodyIdx) == SyntaxKind.BlockStmt {
+        var blkOpt = BlockStmt.cast(tree, bodyIdx)
+        if !blkOpt { return -1 }
+        var stmts = (*blkOpt).stmts()
+        if stmts.size() != 1 || stmts.[0].kind() != SyntaxKind.ExprStmt { return -1 }
+        var esOpt = ExprStmt.cast(tree, stmts.[0].rawIndex())
+        if !esOpt || !(*esOpt).expr() { return -1 }
+        bodyIdx = (*(*esOpt).expr()).rawIndex()
+    }
+    var txt = trimmedTextOf(tree, bodyIdx)
+    if txt == "true".s { return 1 }
+    if txt == "false".s { return 0 }
+    return -1
+}
+
+func checkPreferIsVariant(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        var k = tree.kind(i)
+        if k == SyntaxKind.MatchStmt || k == SyntaxKind.SwitchStmt {
+            var scrutIdx = NO_ELEMENT
+            var cases = Vector[u32]()
+            var inBody = false
+            var c = tree.firstChild(i)
+            while c != NO_ELEMENT {
+                var ck = tree.kind(c)
+                if ck == SyntaxKind.LBrace { inBody = true }
+                else if !inBody && !isTrivia(ck) && ck != SyntaxKind.KwMatch && ck != SyntaxKind.KwSwitch &&
+                        ck != SyntaxKind.LParen && ck != SyntaxKind.RParen && ck != SyntaxKind.Eof {
+                    if scrutIdx == NO_ELEMENT { scrutIdx = c }
+                } else if inBody && ck == SyntaxKind.CaseClause {
+                    cases.push(c)
+                }
+                c = tree.nextSibling(c)
+            }
+            if scrutIdx != NO_ELEMENT && cases.size() == 2 {
+                var cc0 = CaseClause.cast(tree, cases.[0])
+                var cc1 = CaseClause.cast(tree, cases.[1])
+                if cc0 && cc1 && !(*cc0).isDefault() && (*cc1).isDefault() {
+                    // Check case 0 has a single bare `.Variant` pattern (no payload bindings)
+                    var patNodes = Vector[u32]()
+                    var p = tree.firstChild(cases.[0])
+                    while p != NO_ELEMENT {
+                        var pk = tree.kind(p)
+                        if pk == SyntaxKind.FatArrow { break }
+                        if !isTrivia(pk) && pk != SyntaxKind.KwCase && pk != SyntaxKind.Comma && pk != SyntaxKind.Eof {
+                            patNodes.push(p)
+                        }
+                        p = tree.nextSibling(p)
+                    }
+                    if patNodes.size() == 1 {
+                        var patIdx = patNodes.[0]
+                        var patTxt = trimmedTextOf(tree, patIdx)
+                        var isSimpleDotVariant = patTxt.startswith(".".s) && !patTxt.contains("(".s) && !patTxt.contains(" ".s)
+                        if isSimpleDotVariant {
+                            var b0 = extractCaseBoolLiteral(tree, cases.[0])
+                            var b1 = extractCaseBoolLiteral(tree, cases.[1])
+                            var endIdx = tree.element(i).subtreeEnd
+                            if ((b0 == 1 && b1 == 0) || (b0 == 0 && b1 == 1)) &&
+                               !spanContainsComment(tree, i, endIdx > 0 ? endIdx - 1 : i) {
+                                var scrutTxt = trimmedTextOf(tree, unwrapParenIdx(tree, scrutIdx))
+                                var fix = b0 == 1 ? f"{scrutTxt} is {patTxt}" : f"!({scrutTxt} is {patTxt})"
+                                var sp = trimmedNodeSpan(tree, i)
+                                emitDiag(
+                                    out, filePath, li, sp.0, sp.1,
+                                    "prefer-is-variant".s, sev,
+                                    f"use variant predicate `{fix}` instead of a boolean match/switch",
+                                    true, sp.0, sp.1, &&fix
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// 8. prefer-destructuring:
+//    - `var a = t.0; var b = t.1` -> `var (a, b) = t`
+//    - `var x = s.x; var y = s.y` -> `var { x, y } = s`
+struct MemberVarInfo {
+    valid: bool = false
+    isConst: bool = false
+    varName: strview = "".s
+    baseIdx: u32 = NO_ELEMENT
+    memberName: strview = "".s
+    isTupleIdx: bool = false
+    tupleIdx: i64 = -1
+}
+
+func parseSimpleMemberVarDecl(tree: SyntaxTree, stIdx: u32): MemberVarInfo {
+    var info = MemberVarInfo{}
+    if tree.kind(stIdx) != SyntaxKind.VarDecl { return info }
+    var vdOpt = VarDecl.cast(tree, stIdx)
+    if !vdOpt || (*vdOpt).isComptime() || (*vdOpt).typeNode() || !(*vdOpt).names() || !(*vdOpt).init() {
+        return info
+    }
+    // Skip attributed decls
+    var ch = tree.firstChild(stIdx)
+    while ch != NO_ELEMENT {
+        if tree.kind(ch) == SyntaxKind.AttributeList { return info }
+        ch = tree.nextSibling(ch)
+    }
+    var ids = (*(*vdOpt).names()).idents()
+    if ids.size() != 1 { return info }
+    var vName = ids.[0].text()
+    var initIdx = (*(*vdOpt).init()).rawIndex()
+    if tree.kind(initIdx) == SyntaxKind.MemberExpr {
+        var meOpt = MemberExpr.cast(tree, initIdx)
+        if !meOpt || !(*meOpt).base() { return info }
+        var mTok: strview = "".s
+        var sawDot = false
+        var mc = tree.firstChild(initIdx)
+        while mc != NO_ELEMENT {
+            var mk = tree.kind(mc)
+            if mk == SyntaxKind.OptionalDot || mk == SyntaxKind.BAndDot { return info }
+            if mk == SyntaxKind.Dot {
+                sawDot = true
+            } else if sawDot && !isTrivia(mk) && mk != SyntaxKind.Eof {
+                if !mTok.empty() { return info }
+                mTok = trimmedTextOf(tree, mc)
+            }
+            mc = tree.nextSibling(mc)
+        }
+        var baseIdx = (*(*meOpt).base()).rawIndex()
+        if subtreeHasCall(tree, baseIdx) { return info }
+        if mTok.empty() || mTok.contains(".".s) || mTok.contains("[".s) { return info }
+        info.valid = true
+        info.isConst = (*vdOpt).isConst()
+        info.varName = vName
+        info.baseIdx = baseIdx
+        info.memberName = mTok
+        // Check if `mTok` is a non-negative integer tuple index
+        var allDigits = true
+        var tv = 0.i64
+        var di = 0.u64
+        while di < mTok.size() {
+            var dc = mTok.[di]
+            if dc < '0' || dc > '9' { allDigits = false; break }
+            tv = tv * 10 + <i64>(dc - '0')
+            di += 1
+        }
+        if allDigits {
+            info.isTupleIdx = true
+            info.tupleIdx = tv
+        }
+        return info
+    } else if tree.kind(initIdx) == SyntaxKind.PathExpr {
+        var peOpt = PathExpr.cast(tree, initIdx)
+        if !peOpt { return info }
+        var segs = (*peOpt).segments()
+        if segs.size() == 2 && segs.[0].name() && segs.[1].name() &&
+           !segs.[0].genericArgs() && !segs.[1].genericArgs() {
+            info.valid = true
+            info.isConst = (*vdOpt).isConst()
+            info.varName = vName
+            info.baseIdx = segs.[0].rawIndex()
+            info.memberName = (*segs.[1].name()).text()
+            return info
+        }
+    }
+    return info
+}
+
+func checkPreferDestructuring(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.BlockStmt {
+            var stmts = Vector[u32]()
+            var c = tree.firstChild(i)
+            while c != NO_ELEMENT {
+                if isNode(tree.kind(c)) { stmts.push(c) }
+                c = tree.nextSibling(c)
+            }
+            var si = 0.u64
+            while si + 1 < stmts.size() {
+                var first = parseSimpleMemberVarDecl(tree, stmts.[<i32>si])
+                if !first.valid { si += 1; continue }
+                var baseTxt = trimmedTextOf(tree, first.baseIdx)
+                if baseTxt.empty() || first.varName == baseTxt { si += 1; continue }
+
+                if first.isTupleIdx && first.tupleIdx == 0 {
+                    var vars = Vector[strview]()
+                    vars.push(first.varName)
+                    var endRun = si
+                    var nextIdx = 1.i64
+                    while endRun + 1 < stmts.size() {
+                        var nxt = parseSimpleMemberVarDecl(tree, stmts.[<i32>(endRun + 1)])
+                        if !nxt.valid || nxt.isConst != first.isConst || !nxt.isTupleIdx ||
+                           nxt.tupleIdx != nextIdx || nxt.varName == baseTxt ||
+                           !subtreesTokenEqual(tree, first.baseIdx, nxt.baseIdx) {
+                            break
+                        }
+                        vars.push(nxt.varName)
+                        endRun += 1
+                        nextIdx += 1
+                    }
+                    if vars.size() >= 2 {
+                        var sFirst = stmts.[<i32>si]
+                        var sLast = stmts.[<i32>endRun]
+                        var lastEnd = tree.element(sLast).subtreeEnd
+                        if !spanContainsComment(tree, sFirst, lastEnd > 0 ? lastEnd - 1 : sLast) {
+                            var kw = first.isConst ? "const".s : "var".s
+                            var fix = String(kw)
+                            fix << " ("
+                            var vi = 0.u64
+                            while vi < vars.size() {
+                                if vi > 0 { fix << ", " }
+                                fix << vars.[<i32>vi]
+                                vi += 1
+                            }
+                            fix << ") = " << baseTxt
+                            var sp1 = trimmedNodeSpan(tree, sFirst)
+                            var sp2 = trimmedNodeSpan(tree, sLast)
+                            emitDiag(
+                                out, filePath, li, sp1.0, sp2.1,
+                                "prefer-destructuring".s, sev,
+                                f"use tuple destructuring `{fix}` instead of sequential element bindings",
+                                true, sp1.0, sp2.1, &&fix
+                            )
+                            si = endRun + 1
+                            continue
+                        }
+                    }
+                } else if !first.isTupleIdx && first.varName == first.memberName {
+                    var fields = Vector[strview]()
+                    fields.push(first.varName)
+                    var endRun = si
+                    while endRun + 1 < stmts.size() {
+                        var nxt = parseSimpleMemberVarDecl(tree, stmts.[<i32>(endRun + 1)])
+                        if !nxt.valid || nxt.isConst != first.isConst || nxt.isTupleIdx ||
+                           nxt.varName != nxt.memberName || nxt.varName == baseTxt ||
+                           !subtreesTokenEqual(tree, first.baseIdx, nxt.baseIdx) {
+                            break
+                        }
+                        // Ensure no duplicate field name in run
+                        var dup = false
+                        for (const f0, _: fields) {
+                            if f0 == nxt.varName { dup = true; break }
+                        }
+                        if dup { break }
+                        fields.push(nxt.varName)
+                        endRun += 1
+                    }
+                    if fields.size() >= 2 {
+                        var sFirst = stmts.[<i32>si]
+                        var sLast = stmts.[<i32>endRun]
+                        var lastEnd = tree.element(sLast).subtreeEnd
+                        if !spanContainsComment(tree, sFirst, lastEnd > 0 ? lastEnd - 1 : sLast) {
+                            var kw = first.isConst ? "const".s : "var".s
+                            var fix = String(kw)
+                            fix << " { "
+                            var fi = 0.u64
+                            while fi < fields.size() {
+                                if fi > 0 { fix << ", " }
+                                fix << fields.[<i32>fi]
+                                fi += 1
+                            }
+                            fix << " } = " << baseTxt
+                            var sp1 = trimmedNodeSpan(tree, sFirst)
+                            var sp2 = trimmedNodeSpan(tree, sLast)
+                            emitDiag(
+                                out, filePath, li, sp1.0, sp2.1,
+                                "prefer-destructuring".s, sev,
+                                f"use struct destructuring `{fix}` instead of sequential field bindings",
+                                true, sp1.0, sp2.1, &&fix
+                            )
+                            si = endRun + 1
+                            continue
+                        }
+                    }
+                }
+                si += 1
+            }
+        }
+        i += 1
+    }
+}
+
+// 9. prefer-catch-match: `catch { match ex! { ... } }` or `catch { if ex! is Err { ... } }`
+func exprIsCaughtEx(tree: SyntaxTree, idx: u32, bindName: strview): bool {
+    var u = unwrapParenIdx(tree, idx)
+    var txt = trimmedTextOf(tree, u)
+    if txt == "ex!".s { return true }
+    if !bindName.empty() && txt == bindName { return true }
+    return false
+}
+
+func checkPreferCatchMatch(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.CatchExpr {
+            var ceOpt = CatchExpr.cast(tree, i)
+            if ceOpt && (*ceOpt).handler() {
+                var h = *(*ceOpt).handler()
+                if h.kind() == SyntaxKind.BlockStmt {
+                    var bindName = (*ceOpt).binding() ? (*(*ceOpt).binding()).text() : "".s
+                    var blkOpt = BlockStmt.cast(tree, h.rawIndex())
+                    if blkOpt {
+                        var stmts = (*blkOpt).stmts()
+                        var hit = false
+                        for (const st, _: stmts) {
+                            if st.kind() == SyntaxKind.MatchStmt {
+                                var msOpt = MatchStmt.cast(tree, st.rawIndex())
+                                if msOpt && (*msOpt).cond() && exprIsCaughtEx(tree, (*(*msOpt).cond()).rawIndex(), bindName) {
+                                    hit = true
+                                    break
+                                }
+                            } else if st.kind() == SyntaxKind.IfStmt {
+                                var ifOpt = IfStmt.cast(tree, st.rawIndex())
+                                if ifOpt && (*ifOpt).cond() {
+                                    var condIdx = unwrapParenIdx(tree, (*(*ifOpt).cond()).rawIndex())
+                                    if tree.kind(condIdx) == SyntaxKind.BinaryExpr {
+                                        var bxOpt = BinaryExpr.cast(tree, condIdx)
+                                        if bxOpt && (*bxOpt).op() && (*(*bxOpt).op()).kind() == SyntaxKind.KwIs &&
+                                           (*bxOpt).lhs() && exprIsCaughtEx(tree, (*(*bxOpt).lhs()).rawIndex(), bindName) {
+                                            hit = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if hit {
+                            var sp = trimmedNodeSpan(tree, i)
+                            emitDiag(
+                                out, filePath, li, sp.0, sp.1,
+                                "prefer-catch-match".s, sev,
+                                String("use typed `catch match { ErrType => ... }` instead of manually matching `ex!` inside `catch`")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// 10. prefer-err-defer: `catch { cleanup(); raise }` -> suggest `defer!`
+func subtreeRefsEx(tree: SyntaxTree, idx: u32, bindName: strview): bool {
+    var end = tree.element(idx).subtreeEnd
+    var j = idx
+    while j < end {
+        if tree.kind(j) == SyntaxKind.Ident {
+            var t = tree.textOf(j)
+            if t == "ex".s || (!bindName.empty() && t == bindName) { return true }
+        }
+        j += 1
+    }
+    return false
+}
+
+func isBareRaiseStmt(tree: SyntaxTree, stIdx: u32): bool {
+    if tree.kind(stIdx) != SyntaxKind.RaiseStmt { return false }
+    var c = tree.firstChild(stIdx)
+    while c != NO_ELEMENT {
+        var ck = tree.kind(c)
+        if !isTrivia(ck) && ck != SyntaxKind.KwRaise && ck != SyntaxKind.Semicolon && ck != SyntaxKind.Eof {
+            return false
+        }
+        c = tree.nextSibling(c)
+    }
+    return true
+}
+
+func checkPreferErrDefer(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.CatchExpr {
+            var ceOpt = CatchExpr.cast(tree, i)
+            if ceOpt && (*ceOpt).handler() {
+                var h = *(*ceOpt).handler()
+                if h.kind() == SyntaxKind.BlockStmt {
+                    var bindName = (*ceOpt).binding() ? (*(*ceOpt).binding()).text() : "".s
+                    var blkOpt = BlockStmt.cast(tree, h.rawIndex())
+                    if blkOpt {
+                        var stmts = (*blkOpt).stmts()
+                        if stmts.size() >= 2 && isBareRaiseStmt(tree, stmts.[<i32>(stmts.size() - 1)].rawIndex()) {
+                            var pureCleanup = true
+                            var si = 0.u64
+                            while si + 1 < stmts.size() {
+                                var sIdx = stmts.[<i32>si].rawIndex()
+                                var sk = tree.kind(sIdx)
+                                if sk == SyntaxKind.ReturnStmt || sk == SyntaxKind.YieldStmt ||
+                                   sk == SyntaxKind.MatchStmt || subtreeRefsEx(tree, sIdx, bindName) {
+                                    pureCleanup = false
+                                    break
+                                }
+                                si += 1
+                            }
+                            if pureCleanup {
+                                var sp = trimmedNodeSpan(tree, h.rawIndex())
+                                emitDiag(
+                                    out, filePath, li, sp.0, sp.1,
+                                    "prefer-err-defer".s, sev,
+                                    String("consider `defer!` for error-path cleanup instead of `catch { ...; raise }`")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
 // ====================================================================== Entry point
 
 pub func runBuiltinCstRules(
@@ -1036,5 +2061,35 @@ pub func runBuiltinCstRules(
     }
     if cfg.noCatchReformatReraise != LintSeverity.Off {
         checkNoCatchReformatReraise(tree, filePath, li, cfg.noCatchReformatReraise, out)
+    }
+    if cfg.preferFieldPunning != LintSeverity.Off {
+        checkPreferFieldPunning(tree, filePath, li, cfg.preferFieldPunning, out)
+    }
+    if cfg.redundantDoubleBang != LintSeverity.Off {
+        checkRedundantDoubleBang(tree, filePath, li, cfg.redundantDoubleBang, out)
+    }
+    if cfg.preferInOperator != LintSeverity.Off {
+        checkPreferInOperator(tree, filePath, li, cfg.preferInOperator, out)
+    }
+    if cfg.preferDiscardVar != LintSeverity.Off {
+        checkPreferDiscardVar(tree, filePath, li, cfg.preferDiscardVar, out)
+    }
+    if cfg.preferExprIf != LintSeverity.Off {
+        checkPreferExprIf(tree, filePath, li, cfg.preferExprIf, out)
+    }
+    if cfg.preferOptionalIndex != LintSeverity.Off {
+        checkPreferOptionalIndex(tree, filePath, li, cfg.preferOptionalIndex, out)
+    }
+    if cfg.preferIsVariant != LintSeverity.Off {
+        checkPreferIsVariant(tree, filePath, li, cfg.preferIsVariant, out)
+    }
+    if cfg.preferDestructuring != LintSeverity.Off {
+        checkPreferDestructuring(tree, filePath, li, cfg.preferDestructuring, out)
+    }
+    if cfg.preferCatchMatch != LintSeverity.Off {
+        checkPreferCatchMatch(tree, filePath, li, cfg.preferCatchMatch, out)
+    }
+    if cfg.preferErrDefer != LintSeverity.Off {
+        checkPreferErrDefer(tree, filePath, li, cfg.preferErrDefer, out)
     }
 }

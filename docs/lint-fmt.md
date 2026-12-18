@@ -12,7 +12,7 @@ This document specifies `cxy lint` (a YAML-driven structural + type-aware linter
 # .cxy.yaml
 lint:
   extends:
-    - recommended              # built-in preset: recommended | strict | minimal
+    - recommended              # built-in preset: recommended | strict | sugar | minimal | none
     - ./rules/team-rules.yaml  # relative path to additional YAML rule pack
   exclude:
     - ".cxy/**"
@@ -144,10 +144,27 @@ Patterns are valid Cxy snippets extended with metavariables:
 | `unnecessary-control-parens` | `off` (`strict`: `warn`) | CST | Unnecessary outer parens on braced `if`/`while`/`for`/`switch`/`match` headers (auto-fixable) |
 | `redundant-case-keyword` | `off` (`strict`: `warn`) | CST | Redundant `case` keyword in `switch`/`match` branches (auto-fixable) |
 | `no-catch-reformat-reraise` | `warn` | CST | Catch block that constructs and re-raises a new exception instead of letting the error propagate or using bare `raise` |
-| `prefer-optional-borrow` | `off` (`strict`: `warn`) | Semantic | `(*x).m` on an `Optional`/`Ptr` type with `&.` → fix `x&.m` |
-| `redundant-ptr-deref` | `off` (`strict`: `warn`) | Semantic | `(*x).m` on a raw pointer `^T` → fix `x.m` |
-| `prefer-enum-shorthand` | `off` (`strict`: `warn`) | Semantic | `Enum.Variant` inside an enum `switch` case → fix `.Variant` |
-| `avoid-temp-string-stream` | `off` (`strict`: `warn`) | Semantic | `os << f"..."` (auto-fixable to `os << ...`) or `os << localHelper(...)` allocating a temporary `String` just to stream into `<<` |
+| `prefer-optional-borrow` | `off` (`strict`/`sugar`: `warn`) | Semantic | `(*x).m` on an `Optional`/`Ptr` type with `&.` → fix `x&.m` |
+| `redundant-ptr-deref` | `off` (`strict`/`sugar`: `warn`) | Semantic | `(*x).m` on a raw pointer `^T` → fix `x.m` |
+| `prefer-enum-shorthand` | `off` (`strict`/`sugar`: `warn`) | Semantic | `Enum.Variant` inside an enum `switch` or payload-enum `match` case → fix `.Variant` |
+| `avoid-temp-string-stream` | `off` (`strict`/`sugar`: `warn`) | Semantic | `os << f"..."` (auto-fixable to `os << ...`) or `os << localHelper(...)` allocating a temporary `String` just to stream into `<<` |
+| `prefer-field-punning` | `info` (`strict`/`sugar`: `warn`) | CST | Struct literal `S{ x: x, y: &&y }` → fix `S{ x, &&y }` |
+| `redundant-double-bang` | `info` (`strict`/`sugar`: `warn`) | CST | Redundant `!!x` in boolean conditions (`if`, `while`, `?:`, `&&`, `\|\|`) → fix `x` |
+| `prefer-in-operator` | `info` (`strict`/`sugar`: `warn`) | CST | Bounds checks (`x >= a && x <= b` → `x in a..=b`) and 3+ equality/inequality chains (`x == a \|\| x == b \|\| x == c` → `x in (a, b, c)`) |
+| `prefer-discard-var` | `info` (`strict`/`sugar`: `warn`) | CST | Unused `@unused var _x = expr` → fix `var _ = expr` |
+| `prefer-optional-index` | `info` (`strict`/`sugar`: `warn`) | CST | Ternary `opt ? (*opt).[i] : null` → fix `opt?.[i]` |
+| `prefer-is-variant` | `info` (`strict`/`sugar`: `warn`) | CST | Boolean 2-arm `match`/`switch` on `.Variant` → fix `x is .Variant` |
+| `prefer-expr-if` | `off` (`strict`/`sugar`: `warn`) | CST | `var x: T; if c { x = a } else { x = b }` → fix `var x: T = if c { a } else { b }` |
+| `prefer-destructuring` | `off` (`strict`/`sugar`: `warn`) | CST | Sequential `var a = t.0; var b = t.1` → `var (a, b) = t`, or `var x = s.x; var y = s.y` → `var { x, y } = s` |
+| `prefer-catch-match` | `off` (`strict`/`sugar`: `warn`) | CST | Manual `match ex!` / `if ex! is Err` inside `catch { ... }` → suggest typed `catch match { ... }` |
+| `prefer-err-defer` | `off` (`strict`/`sugar`: `warn`) | CST | `catch { cleanup(); raise }` purely cleaning up on error → suggest `defer!` |
+| `prefer-coalesce-assign` | `off` (`strict`/`sugar`: `warn`) | Semantic | `if !opt { opt = rhs }` or `if opt == null { opt = rhs }` on `Optional` → fix `opt ??= rhs` |
+
+**Presets**:
+- `recommended`: core bug/hygiene rules + zero-noise CST sugar hints (`info`), stays CST-only (no typecheck overhead).
+- `sugar`: enables all syntactic sugar & style modernization rules (CST + semantic) at `warn` — ideal for migrating a codebase with `cxy lint --preset sugar --fix`.
+- `strict`: enables all built-in rules (hygiene, metrics, pub docs, style, and all sugar rules).
+- `minimal` / `none`: minimal or empty rule baseline.
 
 ### 2.5 Inline Suppressions & Auto-Fix
 
@@ -166,7 +183,7 @@ cxy lint [flags] [paths...]
 Flags:
   --config <path>      Path to .cxy.yaml config file
   --rules <path>       Additional YAML rule file (repeatable)
-  --preset <name>      Built-in preset (recommended | strict | minimal | none)
+  --preset <name>      Built-in preset (recommended | strict | sugar | minimal | none)
   --fix                Apply safe auto-fixes in place
   --type-aware         Force semantic typechecking even if no rule requires it
   --format <fmt>       Output format: text (default) | json
