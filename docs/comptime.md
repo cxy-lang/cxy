@@ -1,6 +1,6 @@
 # Cxy Comptime Reflection & Compile-Time Functions (`cxy-cxy`)
 
-> **Status**: Designed (Phase 9A & Phase 9B). Builds on `cxy-cxy`'s existing `ComptimeEvaluator` (`src/sema/comptime.cxy`) and Wave 1–2 language features (`docs/sugar.md`).
+> **Status**: Phase 9A implemented and verified; Phase 9B & Phase 9C designed. Builds on `cxy-cxy`'s existing `ComptimeEvaluator` (`src/sema/comptime.cxy`) and Wave 1–2 language features (`docs/sugar.md`).
 > **Scope**: `cxy-cxy` + `@cxy-core` symbol table. **Not** backported to Stage 0.
 
 ---
@@ -325,6 +325,6 @@ Each atom in `T: Bound` is resolved in order:
 
 ## 5. Planned Implementation Order
 
-1. **Phase 9A** — Type reflection (`@distinct`, `isTaggedEnum`, `T.variants`, `@property`, `extend` in `has_member!`, `T.fields`/`T.methods`/visibility, func sigs, `T.typeArgs`, `implements!`, `T.isCopyable`, `alignof!`/`offsetof!`, `#for` inside `match`, `is .Variant`, comptime `..=`/`in`/`isNever`/`f"..."`/expr `if`).
+1. **Phase 9A** *(Done)* — Type reflection (`@distinct`, `isTaggedEnum`, `T.variants`, `@property`, `extend` in `has_member!`, `T.fields`/`T.methods`/visibility, func sigs, `T.typeArgs`, `implements!`, `T.isCopyable`, `alignof!`/`offsetof!`, `#for` inside `match`, `is .Variant`, comptime `..=`/`in`/`isNever`/`f"..."`/expr `if`).
 2. **Phase 9B** — `@comptime func` (signature flag, statement interpreter in `ComptimeEvaluator`, cross-module resolution, constant folding in sema/IR, step/depth guardrails, diagnostics).
 3. **Phase 9C** — Generic contracts (`T: A + B`, `T: i32 | string`, `T: isStruct`, `T: MyComptimeConcept`, `!Bound`, `(Bound)`, contextual `where` clauses, call-site enforcement, and pre-instantiation interface member lookup).

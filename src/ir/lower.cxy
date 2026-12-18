@@ -5237,33 +5237,31 @@ pub class IrLowerer : LowerCtx {
             return lowerMemberPathTail(curExpr, curTy, &segs, 1, count)
         }
 
-        // 1c. Active comptime variable (`#const`, `#for`, `XformExpr` loop var)
-        if count == 1 {
-            var ctOpt = ctEnv.get(nm0)
-            if ctOpt {
-                var cv = *ctOpt
-                switch (cv.kind) {
-                    case ComptimeKind.Int => {
-                        var t = isValidCxyType(fullTy) ? fullTy : db.types.tI64
-                        return (b.intConst(cv.intVal, lowerType(t)), t)
-                    }
-                    case ComptimeKind.Bool => return (b.boolConst(cv.boolVal), db.types.tBool)
-                    case ComptimeKind.Char => return (b.charConst(cv.intVal, mod.types.tChar), db.types.tChar)
-                    case ComptimeKind.Float => return (b.floatConst(cv.floatVal, mod.types.tF64), db.types.tF64)
-                    case ComptimeKind.Str => return (b.strConst(db.names.lookup(cv.strVal)), db.types.tString)
-                    case ComptimeKind.VarRef => {
-                        if cv.varId != NO_IR_ID {
-                            return (b.varRef(cv.varId, lowerType(cv.typeVal)), cv.typeVal)
-                        }
-                    }
-                    case ComptimeKind.ParamPack => {
-                        if cv.packVars.size() == 1 {
-                            var pv = cv.packVars.[0]
-                            return (b.varRef(pv.0, lowerType(pv.1)), pv.1)
-                        }
-                    }
-                    ... => {}
+        // 1c. Active comptime variable (`#const`, `#for`, `XformExpr` loop var, or `V.name`/`F.name` property)
+        var ctOpt = ctEnv.get(nm0)
+        if ctOpt {
+            var cv = count == 1 ? *ctOpt : evalCtExpr(this, Expr.of(pe.rawTree(), pe.rawIndex()))
+            switch (cv.kind) {
+                case ComptimeKind.Int => {
+                    var t = isValidCxyType(fullTy) ? fullTy : db.types.tI64
+                    return (b.intConst(cv.intVal, lowerType(t)), t)
                 }
+                case ComptimeKind.Bool => return (b.boolConst(cv.boolVal), db.types.tBool)
+                case ComptimeKind.Char => return (b.charConst(cv.intVal, mod.types.tChar), db.types.tChar)
+                case ComptimeKind.Float => return (b.floatConst(cv.floatVal, mod.types.tF64), db.types.tF64)
+                case ComptimeKind.Str => return (b.strConst(db.names.lookup(cv.strVal)), db.types.tString)
+                case ComptimeKind.VarRef => {
+                    if count == 1 && cv.varId != NO_IR_ID {
+                        return (b.varRef(cv.varId, lowerType(cv.typeVal)), cv.typeVal)
+                    }
+                }
+                case ComptimeKind.ParamPack => {
+                    if count == 1 && cv.packVars.size() == 1 {
+                        var pv = cv.packVars.[0]
+                        return (b.varRef(pv.0, lowerType(pv.1)), pv.1)
+                    }
+                }
+                ... => {}
             }
         }
 
@@ -5718,12 +5716,22 @@ pub class IrLowerer : LowerCtx {
                     var enumOpt = resolveComptimeEnumOption(this, me)
                     if enumOpt.0 {
                         lastExprCxyType = enumOpt.2
+                        var ed = db.types.get(db.types.stripRef(enumOpt.2))
+                        if ed.kind == TypeKind.Nominal && isPayloadEnumDef(ed.defId) {
+                            return emitPayloadEnumUnit(enumOpt.2, <u32>enumOpt.1)
+                        }
                         return b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: lowerType(enumOpt.2), intVal: enumOpt.1})
                     }
                     var objSub = lowerExpr(baseNode)
                     var bTySub = resolveExprCxyType(baseNode.rawIndex(), lastExprCxyType)
                     var mIrSub = irTy
                     var subNm = cv.strVal
+                    var propGetDef = isValidCxyType(bTySub) ? findPropertyMethodOnType(bTySub, subNm, false) : NO_DEF
+                    if propGetDef != NO_DEF {
+                        var pgRes = emitPropertyGetterCall(objSub, bTySub, propGetDef, me.span())
+                        lastExprCxyType = pgRes.1
+                        return pgRes.0
+                    }
                     var fOpt = resolveFieldTypeOnOpt(bTySub, subNm)
                     if fOpt {
                         mIrSub = lowerType(*fOpt)
@@ -6446,6 +6454,12 @@ pub class IrLowerer : LowerCtx {
         var srcUnder = distinctUnderlying(srcBase)
         var dstUnder = distinctUnderlying(db.types.stripRef(ty))
         if !cx.isBitCast() && (srcUnder != NO_TYPE || dstUnder != NO_TYPE) {
+            if srcKind == TypeKind.Reference && dstKind != TypeKind.Pointer && dstKind != TypeKind.Reference &&
+               inner != NO_IR_ID && !mod.types.isClassHandle(lowerType(srcBase)) &&
+               mod.types.get(b.fn.exprs.[<i32>inner].typeId).tag == IrTypeTag.Pointer {
+                inner = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lowerType(srcBase), lhs: inner})
+                srcTy = srcBase
+            }
             lastExprCxyType = ty
             if inner != NO_IR_ID && b.exprType(inner) == irTy {
                 return inner
@@ -6689,13 +6703,65 @@ pub class IrLowerer : LowerCtx {
             return lowerInExpr(bx)
         }
 
-        // `lhs is T`: tagged union tag check, class hierarchy RTTI (`__cxy_isa`), or static type fold
+        // `lhs is T` / `lhs is .Variant`: enum variant test, tagged union tag check, class hierarchy RTTI (`__cxy_isa`), or static type fold
         if opK == SyntaxKind.KwIs {
             var lExpr = *bx.lhs()
             var lVal = lowerExpr(lExpr)
             var lTy = resolveExprCxyType(lExpr.rawIndex(), lastExprCxyType)
             var lBase = db.types.stripRef(lTy)
             var ld = db.types.get(lBase)
+            if bx.rhs() && (*bx.rhs()).kind() == SyntaxKind.ImplicitMemberExpr {
+                var ime = *(*bx.rhs()).to[ImplicitMemberExpr]()
+                var vNm = 0.u32
+                if ime.substitute() {
+                    var sub = *ime.substitute()
+                    var cv = evalCtExpr(this, Expr.of(sub.rawTree(), sub.rawIndex()))
+                    if cv.kind == ComptimeKind.Str || cv.kind == ComptimeKind.Ident { vNm = cv.strVal }
+                } else if ime.name() {
+                    vNm = (*ime.name()).interned(db.names)
+                }
+                if ld.kind == TypeKind.Nominal && vNm != 0 {
+                    var lInfo = db.defs.info(ld.defId)
+                    if lInfo && (*lInfo).kind == DefKind.Enum {
+                        var eSg = db.signatures((*lInfo).file) catch ModuleSignatures((*lInfo).file)
+                        var esOpt = eSg.getEnum(ld.defId)
+                        if esOpt {
+                            var optIdx = -1.i32
+                            var optVal = 0.i64
+                            var oi = 0.u64
+                            while oi < (*esOpt).options.size() {
+                                if (*esOpt).options.[<i32>oi].name == vNm {
+                                    optIdx = <i32>oi
+                                    optVal = (*esOpt).options.[<i32>oi].value
+                                    break
+                                }
+                                oi += 1
+                            }
+                            if optIdx >= 0 {
+                                if (*esOpt).isPayload {
+                                    var scrutBaseIr = lowerType(lBase)
+                                    var tagIr = mod.types.get(scrutBaseIr).fields.[0].typeId
+                                    var tagE = b.fn.emitExpr(IrExpr{
+                                        tag: IrExprTag.Member,
+                                        typeId: tagIr,
+                                        lhs: lVal,
+                                        memberIdx: 0,
+                                        memberName: symName(Sym.Tag)
+                                    })
+                                    var cTag = b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: tagIr, intVal: <i64>(optIdx + 1)})
+                                    return b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: mod.types.tBool, bop: IrBinaryOp.Eq, lhs: tagE, rhs: cTag})
+                                } else {
+                                    var eIr = lowerType(lBase)
+                                    var lhsInt = mod.types.get(b.exprType(lVal)).tag == IrTypeTag.Pointer ? b.deref(lVal, eIr) : lVal
+                                    var cVal = b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: eIr, intVal: optVal})
+                                    return b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: mod.types.tBool, bop: IrBinaryOp.Eq, lhs: lhsInt, rhs: cVal})
+                                }
+                            }
+                        }
+                    }
+                }
+                return b.fn.emitExpr(IrExpr{tag: IrExprTag.BoolConst, typeId: mod.types.tBool, boolVal: false})
+            }
             var rTy = NO_TYPE
             if bx.rhsTypeNode() {
                 var tn = *bx.rhsTypeNode()
@@ -6964,18 +7030,25 @@ pub class IrLowerer : LowerCtx {
                         p0Ty = db.types.substitute(p0Ty, *opOverloadDef, &fnTypeArgs)
                     }
                     rVal = wrapForExpected(rVal, rTy, p0Ty, db.types.get(p0Ty).kind == TypeKind.Reference)
-                    if !isValidCxyType(callRetTy) {
-                        var rt = (*fsOpt).retType
-                        if lStrip.defId != NO_DEF && !lStrip.elems.empty() {
-                            rt = db.types.substitute(rt, lStrip.defId, &lStrip.elems)
+                    var rt = (*fsOpt).retType
+                    if ownerDef0 != NO_DEF && !combinedArgs.empty() {
+                        var ownerTArgs = resolveOwnerTypeArgs(lTy, ownerDef0)
+                        if !ownerTArgs.empty() {
+                            rt = db.types.substitute(rt, ownerDef0, &ownerTArgs)
                         }
-                        if !fnTypeArgs.empty() {
-                            rt = db.types.substitute(rt, *opOverloadDef, &fnTypeArgs)
+                    }
+                    if lStrip.defId != NO_DEF && !lStrip.elems.empty() {
+                        rt = db.types.substitute(rt, lStrip.defId, &lStrip.elems)
+                    }
+                    if !fnTypeArgs.empty() {
+                        rt = db.types.substitute(rt, *opOverloadDef, &fnTypeArgs)
+                    }
+                    if isValidCxyType(rt) && rt != db.types.tAuto && db.types.get(rt).kind != TypeKind.TypeVar {
+                        if (*fsOpt).isThrows && db.types.get(rt).kind != TypeKind.Result {
+                            rt = db.types.result(rt)
                         }
-                        if isValidCxyType(rt) {
-                            callRetTy = rt
-                            callRetIr = lowerType(rt)
-                        }
+                        callRetTy = rt
+                        callRetIr = lowerType(rt)
                     }
                 }
             }
@@ -7492,7 +7565,7 @@ pub class IrLowerer : LowerCtx {
             }
         } else if lExpr.kind() == SyntaxKind.MemberExpr {
             var me = *lExpr.to[MemberExpr]()
-            if !me.base() || !me.member() { return NO_IR_ID }
+            if !me.base() { return NO_IR_ID }
             var baseNode = *me.base()
             var baseTy = exprType(baseNode.rawIndex())
             var obj = lowerExpr(baseNode)
@@ -7500,18 +7573,32 @@ pub class IrLowerer : LowerCtx {
                (!isValidCxyType(baseTy) || (!curTypeArgs.empty() && baseTy != lastExprCxyType)) {
                 baseTy = lastExprCxyType
             }
-            var segs = (*me.member()).segments()
-            if segs.empty() { return NO_IR_ID }
-            var lastSeg = segs.[<i32>(segs.size() - 1)]
-            propSegIdx = lastSeg.rawIndex()
-            if lastSeg.name() { propNm = db.names.intern((*lastSeg.name()).text()) }
-            if segs.size() >= 2 {
-                var tail = lowerMemberPathTail(obj, baseTy, &segs, 0, segs.size() - 1)
-                recvVal = tail.0
-                recvTy = tail.1
+            if me.substitute() {
+                var sub = *me.substitute()
+                var cv = evalCtExpr(this, Expr.of(sub.rawTree(), sub.rawIndex()))
+                if cv.kind == ComptimeKind.Str || cv.kind == ComptimeKind.Ident {
+                    propNm = cv.strVal
+                    propSegIdx = me.rawIndex()
+                    recvVal = obj
+                    recvTy = baseTy
+                } else {
+                    return NO_IR_ID
+                }
             } else {
-                recvVal = obj
-                recvTy = baseTy
+                if !me.member() { return NO_IR_ID }
+                var segs = (*me.member()).segments()
+                if segs.empty() { return NO_IR_ID }
+                var lastSeg = segs.[<i32>(segs.size() - 1)]
+                propSegIdx = lastSeg.rawIndex()
+                if lastSeg.name() { propNm = db.names.intern((*lastSeg.name()).text()) }
+                if segs.size() >= 2 {
+                    var tail = lowerMemberPathTail(obj, baseTy, &segs, 0, segs.size() - 1)
+                    recvVal = tail.0
+                    recvTy = tail.1
+                } else {
+                    recvVal = obj
+                    recvTy = baseTy
+                }
             }
         }
         if recvVal == NO_IR_ID || !isValidCxyType(recvTy) { return NO_IR_ID }
@@ -7685,6 +7772,20 @@ pub class IrLowerer : LowerCtx {
             }
         }
         var propSetterOpt = curBody.propertyWriteOf(ax.rawIndex())
+        if !propSetterOpt && lExpr.kind() == SyntaxKind.MemberExpr {
+            var meSub = *lExpr.to[MemberExpr]()
+            if meSub.base() && meSub.substitute() {
+                var sub = *meSub.substitute()
+                var cv = evalCtExpr(this, Expr.of(sub.rawTree(), sub.rawIndex()))
+                if cv.kind == ComptimeKind.Str || cv.kind == ComptimeKind.Ident {
+                    var bTyChk = resolveFallbackExprType(*meSub.base())
+                    if isValidCxyType(bTyChk) {
+                        var sFound = findPropertyMethodOnType(bTyChk, cv.strVal, true)
+                        if sFound != NO_DEF { propSetterOpt = sFound }
+                    }
+                }
+            }
+        }
         if !propSetterOpt && !curTypeArgs.empty() {
             if lExpr.kind() == SyntaxKind.PathExpr {
                 var pe = *lExpr.to[PathExpr]()
