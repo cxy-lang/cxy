@@ -19,7 +19,7 @@ import {
     PrefixExpr, PostfixExpr, ParenExpr, TernaryExpr, CastExpr, CallExpr, NamedArg, MacroCallExpr,
     MemberExpr, PathExpr, PathSegment, ArrayExpr, TupleExpr, DefinedExpr,
     TypeinfoExpr, SubstituteExpr, SymbolExpr, AssignExpr, FStringExpr, IndexExpr, RangeExpr,
-    PathType, XformType, StructDecl, ClassDecl, EnumDecl, InterfaceDecl, TypeAlias, FuncDecl, FieldDecl, VarDecl, AttributeList, MemberList,
+    PathType, XformType, GenericBound, WhereClause, StructDecl, ClassDecl, EnumDecl, InterfaceDecl, TypeAlias, FuncDecl, FieldDecl, VarDecl, AttributeList, MemberList,
     MacroDecl, ComptimeIf, ComptimeBlock, ExprStmt, IfStmt, WhileStmt, ForStmt, SwitchStmt, CaseClause,
     ReturnStmt, BreakStmt, ContinueStmt, BlockStmt, YieldStmt
 } from "@cxy-core/src/syntax/ast.cxy"
@@ -500,6 +500,7 @@ pub class ComptimeEvaluator[E] {
     - _macroHook: ComptimeMacroHook = null;
     - _steps: u64 = 0;
     - _callDepth: u32 = 0;
+    - _boundDepth: u32 = 0;
     - _lastError: String = String("");
     - _hasError: bool = false;
     - _callerScope: ModuleScope = null;
@@ -1623,6 +1624,9 @@ pub class ComptimeEvaluator[E] {
         }
         for (const b, _: bindings) {
             if b == NO_TYPE { return (false, Vector[TypeId]()) }
+        }
+        if !extendContractsSatisfied(ex, &bindings) {
+            return (false, Vector[TypeId]())
         }
         return (true, &&bindings)
     }
@@ -4625,6 +4629,375 @@ pub class ComptimeEvaluator[E] {
             return evalComptimeStmt(*defaultBody, flowOut)
         }
         return ComptimeVal.makeVoid()
+    }
+
+    // ======================================================================
+    // Generic contracts (`T: Bound`) & contextual `where` clauses (Phase 9C)
+    // ======================================================================
+
+    @private
+    func isBaseOfType(baseTy: TypeId, subTy: TypeId): bool {
+        var bd = _types.get(_types.stripRef(baseTy))
+        var td = _types.get(_types.stripRef(subTy))
+        if bd.kind != TypeKind.Nominal || td.kind != TypeKind.Nominal {
+            return false
+        }
+        var curDef = td.defId
+        var depth = 0.u32
+        while curDef != NO_DEF && depth < 16 {
+            if curDef == bd.defId { return true }
+            var sigOpt = lookupTypeDefSig(curDef)
+            if !sigOpt { break }
+            for (const implIf, _: (*sigOpt).interfaces) {
+                var ifD = _types.get(_types.stripRef(implIf))
+                if ifD.kind == TypeKind.Nominal && ifD.defId == bd.defId {
+                    return true
+                }
+            }
+            if (*sigOpt).baseType == NO_TYPE { break }
+            var baseD = _types.get(_types.stripRef((*sigOpt).baseType))
+            if baseD.kind != TypeKind.Nominal { break }
+            curDef = baseD.defId
+            depth += 1
+        }
+        return false
+    }
+
+    @private
+    func matchAtomTypeBound(argTy: TypeId, boundTy: TypeId): bool? {
+        if boundTy == NO_TYPE || boundTy == _types.tError || boundTy == _types.tAuto { return null }
+        var bd = _types.get(_types.stripRef(boundTy))
+        if bd.kind == TypeKind.TypeVar { return null }
+        if bd.kind == TypeKind.Nominal {
+            var info = _defs.info(bd.defId)
+            if info {
+                if (*info).kind == DefKind.Interface {
+                    return typeImplementsInterface(argTy, boundTy)
+                }
+                if (*info).kind == DefKind.Class || (*info).kind == DefKind.Exception {
+                    return isBaseOfType(boundTy, argTy)
+                }
+            }
+        }
+        return sameType(_types.stripRef(argTy), _types.stripRef(boundTy))
+    }
+
+    @private
+    func evalGenericBoundNode(node: SyntaxNode, argTy: TypeId): bool? {
+        if node.kind() == SyntaxKind.GenericBound {
+            var gb = *node.to[GenericBound]()
+            if gb.isNot() {
+                if !gb.inner() { return null }
+                var innerRes = evalGenericBoundNode(*gb.inner(), argTy)
+                if innerRes { return !(*innerRes) }
+                return null
+            }
+            if gb.isGroup() {
+                if !gb.inner() { return null }
+                return evalGenericBoundNode(*gb.inner(), argTy)
+            }
+            if gb.isAnd() {
+                var hasNull = false
+                for (const op, _: gb.operands()) {
+                    var r = evalGenericBoundNode(op, argTy)
+                    if r {
+                        if !(*r) { return false }
+                    } else {
+                        hasNull = true
+                    }
+                }
+                if hasNull { return null }
+                return true
+            }
+            if gb.isOr() {
+                var hasNull = false
+                for (const op, _: gb.operands()) {
+                    var r = evalGenericBoundNode(op, argTy)
+                    if r {
+                        if *r { return true }
+                    } else {
+                        hasNull = true
+                    }
+                }
+                if hasNull { return null }
+                return false
+            }
+            if gb.inner() { return evalGenericBoundNode(*gb.inner(), argTy) }
+            return null
+        }
+
+        if node.kind() == SyntaxKind.PathType {
+            var pt = *node.to[PathType]()
+            if !pt.path() {
+                var segs = pt.segments()
+                if segs.size() == 1 && segs.[0].name() && !segs.[0].genericArgs() {
+                    var tok0 = *segs.[0].name()
+                    var nm0 = tok0.interned(_names)
+                    // 1. Check scope bindings first: `@comptime func` concept, interface, class, concrete type
+                    var bOpt = _scope.get(nm0)
+                    if bOpt && (*bOpt).kind == BindingKind.Def {
+                        if (*bOpt).defKind == DefKind.Func {
+                            var fsOpt = lookupFuncSig((*bOpt).defId)
+                            if fsOpt {
+                                if (*fsOpt).isContract {
+                                    var args = Vector[ComptimeVal]()
+                                    args.push(ComptimeVal.makeType(argTy))
+                                    var rv = callComptimeFunc((*bOpt).defId, &args)
+                                    if rv.kind == ComptimeKind.Error { return null }
+                                    return rv.isTruthy()
+                                }
+                                failComptime(
+                                    f"function '{_names.lookup((*fsOpt).name)}' cannot be used as a generic constraint; mark it with '@contract'"
+                                )
+                                return null
+                            }
+                        }
+                        if (*bOpt).defKind == DefKind.Interface ||
+                           (*bOpt).defKind == DefKind.Class ||
+                           (*bOpt).defKind == DefKind.Exception ||
+                           (*bOpt).defKind == DefKind.Struct ||
+                           (*bOpt).defKind == DefKind.Enum ||
+                           (*bOpt).defKind == DefKind.TypeAlias {
+                            var bTy = _typeRes.resolvePathType(pt)
+                            return matchAtomTypeBound(argTy, bTy)
+                        }
+                    }
+                    // 2. Check generic type parameter in scope (e.g. `U: T`)
+                    var gv = _typeRes.lookupGenericVar(nm0)
+                    if gv {
+                        return matchAtomTypeBound(argTy, *gv)
+                    }
+                    // 3. Check built-in comptime type predicate (`isStruct`, `isCopyable`, `isInteger`, ...)
+                    var pv = evalTypeProperty(argTy, nm0)
+                    if pv.kind == ComptimeKind.Bool {
+                        return pv.boolVal
+                    }
+                    return null
+                }
+                // 2-segment module-qualified `@comptime func` concept (`meta.Serializable`)
+                if segs.size() == 2 && segs.[0].name() && segs.[1].name() &&
+                   !segs.[0].genericArgs() && !segs.[1].genericArgs() {
+                    var nm0 = (*segs.[0].name()).interned(_names)
+                    var nm1 = (*segs.[1].name()).interned(_names)
+                    var b0 = _scope.get(nm0)
+                    if b0 && (*b0).kind == BindingKind.ModuleNs {
+                        var expsOpt: ModuleExports? = _env.getExports((*b0).file) catch null
+                        var b1 = expsOpt ? (*expsOpt).get(nm1) : null
+                        if b1 && (*b1).kind == BindingKind.Def && (*b1).defKind == DefKind.Func {
+                            var fsOpt = lookupFuncSig((*b1).defId)
+                            if fsOpt {
+                                if (*fsOpt).isContract {
+                                    var args = Vector[ComptimeVal]()
+                                    args.push(ComptimeVal.makeType(argTy))
+                                    var rv = callComptimeFunc((*b1).defId, &args)
+                                    if rv.kind == ComptimeKind.Error { return null }
+                                    return rv.isTruthy()
+                                }
+                                failComptime(
+                                    f"function '{_names.lookup((*fsOpt).name)}' cannot be used as a generic constraint; mark it with '@contract'"
+                                )
+                                return null
+                            }
+                        }
+                    }
+                }
+            }
+            var bTy = _typeRes.resolvePathType(pt)
+            return matchAtomTypeBound(argTy, bTy)
+        }
+
+        if TypeNode.canCast(node.kind()) {
+            var bTy = resolveTypeNodeOrExpr(TypeNode.of(node.rawTree(), node.rawIndex()))
+            return matchAtomTypeBound(argTy, bTy)
+        }
+        return null
+    }
+
+    func checkGenericBound(
+        boundFile: FileId,
+        boundIdx: u32,
+        argTy: TypeId,
+        ownerDef: DefId,
+        ownerGps: &const Vector[GenericParamSig],
+        ownerArgs: &const Vector[TypeId],
+        parentDef: DefId = NO_DEF,
+        parentGps: &const Vector[GenericParamSig] = &Vector[GenericParamSig](),
+        parentArgs: &const Vector[TypeId] = &Vector[TypeId]()
+    ): bool? {
+        if boundIdx == NO_ELEMENT || boundFile == NO_FILE { return true }
+        if argTy == NO_TYPE || argTy == _types.tError || argTy == _types.tAuto { return null }
+        if _types.get(_types.stripRef(argTy)).kind == TypeKind.TypeVar { return null }
+        if _boundDepth >= 16 { return null }
+
+        var bTreeOpt: SyntaxTree? = _env.getTree(boundFile) catch null
+        var bScopeOpt: ModuleScope? = boundFile == _file ? _scope : (_env.getScope(boundFile) catch null)
+        var bSigsOpt: ModuleSignatures? = boundFile == _file ? _sigs : (_env.getSignatures(boundFile) catch null)
+        if !bTreeOpt || !bScopeOpt || !bSigsOpt { return null }
+
+        var savedFile = _file
+        var savedScope = _scope
+        var savedSigs = _sigs
+        var savedTypeRes = _typeRes
+        var savedCallerScope = _callerScope
+        var savedFrames = _cenv.swapFrames(Vector[HashMap[Name, ComptimeVal]]())
+
+        if _callerScope == null { _callerScope = savedScope }
+        _file = boundFile
+        _scope = *bScopeOpt
+        _sigs = *bSigsOpt
+        _typeRes = TypeResolver[E](boundFile, _names, _types, *bScopeOpt, _env, _diags)
+        for (const k, al: (*bSigsOpt).aliases) {
+            _typeRes.addLocalAlias(k, al.isDistinct ? _types.nominal(k) : al.target)
+        }
+        _boundDepth += 1
+        _cenv.pushFrame()
+        if parentDef != NO_DEF && !parentGps.empty() {
+            _typeRes.pushInstantiatedFrame(parentDef, NO_TYPE, parentGps, parentArgs)
+        }
+        if ownerDef != NO_DEF && !ownerGps.empty() {
+            _typeRes.pushInstantiatedFrame(ownerDef, NO_TYPE, ownerGps, ownerArgs)
+        }
+
+        var res = evalGenericBoundNode(SyntaxNode.of(*bTreeOpt, boundIdx), argTy)
+
+        _cenv.popFrame()
+        _boundDepth -= 1
+        _cenv.swapFrames(&&savedFrames)
+        _file = savedFile
+        _scope = savedScope
+        _sigs = savedSigs
+        _typeRes = savedTypeRes
+        _callerScope = savedCallerScope
+        return res
+    }
+
+    func checkWhereClause(
+        whereFile: FileId,
+        whereIdx: u32,
+        ownerDef: DefId,
+        ownerGps: &const Vector[GenericParamSig],
+        ownerArgs: &const Vector[TypeId],
+        parentDef: DefId = NO_DEF,
+        parentGps: &const Vector[GenericParamSig] = &Vector[GenericParamSig](),
+        parentArgs: &const Vector[TypeId] = &Vector[TypeId]()
+    ): bool? {
+        if whereIdx == NO_ELEMENT || whereFile == NO_FILE { return true }
+        if _boundDepth >= 16 { return null }
+
+        // If any active generic type argument is still an unresolved TypeVar, defer
+        for (const ta, _: ownerArgs) {
+            if ta == NO_TYPE || ta == _types.tError || ta == _types.tAuto { return null }
+            if _types.get(_types.stripRef(ta)).kind == TypeKind.TypeVar { return null }
+        }
+        for (const pa, _: parentArgs) {
+            if pa == NO_TYPE || pa == _types.tError || pa == _types.tAuto { return null }
+            if _types.get(_types.stripRef(pa)).kind == TypeKind.TypeVar { return null }
+        }
+
+        var wTreeOpt: SyntaxTree? = _env.getTree(whereFile) catch null
+        var wScopeOpt: ModuleScope? = whereFile == _file ? _scope : (_env.getScope(whereFile) catch null)
+        var wSigsOpt: ModuleSignatures? = whereFile == _file ? _sigs : (_env.getSignatures(whereFile) catch null)
+        if !wTreeOpt || !wScopeOpt || !wSigsOpt { return null }
+        var wcOpt = WhereClause.cast(*wTreeOpt, whereIdx)
+        if !wcOpt || !(*wcOpt).expr() { return true }
+
+        var savedFile = _file
+        var savedScope = _scope
+        var savedSigs = _sigs
+        var savedTypeRes = _typeRes
+        var savedCallerScope = _callerScope
+        var savedFrames = _cenv.swapFrames(Vector[HashMap[Name, ComptimeVal]]())
+
+        if _callerScope == null { _callerScope = savedScope }
+        _file = whereFile
+        _scope = *wScopeOpt
+        _sigs = *wSigsOpt
+        _typeRes = TypeResolver[E](whereFile, _names, _types, *wScopeOpt, _env, _diags)
+        for (const k, al: (*wSigsOpt).aliases) {
+            _typeRes.addLocalAlias(k, al.isDistinct ? _types.nominal(k) : al.target)
+        }
+        _boundDepth += 1
+        _cenv.pushFrame()
+        if parentDef != NO_DEF && !parentGps.empty() {
+            _typeRes.pushInstantiatedFrame(parentDef, NO_TYPE, parentGps, parentArgs)
+            var pi = 0.u64
+            while pi < parentGps.size() && pi < parentArgs.size() {
+                _cenv.setLocal(parentGps.[<i32>pi].name, ComptimeVal.makeType(parentArgs.[<i32>pi]))
+                _typeRes.setComptimeType(parentGps.[<i32>pi].name, parentArgs.[<i32>pi])
+                pi += 1
+            }
+        }
+        if ownerDef != NO_DEF && !ownerGps.empty() {
+            _typeRes.pushInstantiatedFrame(ownerDef, NO_TYPE, ownerGps, ownerArgs)
+            var oi = 0.u64
+            while oi < ownerGps.size() && oi < ownerArgs.size() {
+                _cenv.setLocal(ownerGps.[<i32>oi].name, ComptimeVal.makeType(ownerArgs.[<i32>oi]))
+                _typeRes.setComptimeType(ownerGps.[<i32>oi].name, ownerArgs.[<i32>oi])
+                oi += 1
+            }
+        }
+
+        var cv = unwrapLiteralType(evalExpr(*(*wcOpt).expr()))
+
+        _cenv.popFrame()
+        _boundDepth -= 1
+        _cenv.swapFrames(&&savedFrames)
+        _file = savedFile
+        _scope = savedScope
+        _sigs = savedSigs
+        _typeRes = savedTypeRes
+        _callerScope = savedCallerScope
+        if cv.kind == ComptimeKind.Error { return null }
+        return cv.isTruthy()
+    }
+
+    func extendContractsSatisfied(ex: &const ExtendSig, typeArgs: &const Vector[TypeId]): bool {
+        var i = 0.u64
+        while i < ex.genericParams.size() && i < typeArgs.size() {
+            var gp = &ex.genericParams.[<i32>i]
+            if gp.boundAstIdx != NO_ELEMENT {
+                var ok = checkGenericBound(gp.boundFile, gp.boundAstIdx, typeArgs.[<i32>i], ex.defId, &ex.genericParams, typeArgs)
+                if ok && !(*ok) { return false }
+            }
+            i += 1
+        }
+        if ex.whereAstIdx != NO_ELEMENT {
+            var wOk = checkWhereClause(ex.whereFile, ex.whereAstIdx, ex.defId, &ex.genericParams, typeArgs)
+            if wOk && !(*wOk) { return false }
+        }
+        return true
+    }
+
+    func findExtendMethod(recvTy: TypeId, methodName: Name): DefId {
+        if recvTy == NO_TYPE || recvTy == _types.tError || methodName == 0 { return NO_DEF }
+        var baseTy = _types.stripRef(recvTy)
+        for (const exDef, _: _scope.extensions) {
+            var exOpt = lookupExtendSig(exDef)
+            if !exOpt { continue }
+            var mRes = matchExtendTarget(&(*exOpt), baseTy)
+            if !mRes.0 { continue }
+            for (const emDef, _: (*exOpt).methods) {
+                var emOpt = lookupFuncSig(emDef)
+                if emOpt && (*emOpt).name == methodName {
+                    return emDef
+                }
+            }
+        }
+        if _callerScope != null && _callerScope != _scope {
+            for (const exDef, _: _callerScope.extensions) {
+                var exOpt = lookupExtendSig(exDef)
+                if !exOpt { continue }
+                var mRes = matchExtendTarget(&(*exOpt), baseTy)
+                if !mRes.0 { continue }
+                for (const emDef, _: (*exOpt).methods) {
+                    var emOpt = lookupFuncSig(emDef)
+                    if emOpt && (*emOpt).name == methodName {
+                        return emDef
+                    }
+                }
+            }
+        }
+        return NO_DEF
     }
 
     func evalXformType(xt: XformType): TypeId? {

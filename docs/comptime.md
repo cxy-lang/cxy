@@ -1,6 +1,6 @@
 # Cxy Comptime Reflection & Compile-Time Functions (`cxy-cxy`)
 
-> **Status**: Phase 9A & Phase 9B implemented and verified; Phase 9C & Phase 9D designed. Builds on `cxy-cxy`'s existing `ComptimeEvaluator` (`src/sema/comptime.cxy`) and Wave 1–2 language features (`docs/sugar.md`).
+> **Status**: Phases 9A–9C implemented and verified; Phase 9D designed. Builds on `cxy-cxy`'s existing `ComptimeEvaluator` (`src/sema/comptime.cxy`) and Wave 1–2 language features (`docs/sugar.md`).
 > **Scope**: `cxy-cxy` + `@cxy-core` symbol table. **Not** backported to Stage 0.
 
 ---
@@ -280,8 +280,8 @@ func cloneVal[T: isStruct + isCopyable](x: &const T): T => @copy x
 func toKey[T: isInteger | isString | isEnum](k: T): u64 { ... }
 func nonPtr[T: !isPointer](x: T) { ... }
 
-// 4. Reusable `@comptime func` as a named Contract / Concept (zero new keywords!)
-@comptime
+// 4. Reusable `@contract` function (implies `@comptime`, enforced 1 param + `bool` return)
+@contract
 pub func Serializable(T: auto): bool {
     if T.isDistinct { return Serializable(T.targetType) }
     return T.isPrimitive || T.isString || T.isEnum || (T.isStruct && has_member!(T, "toJson"))
@@ -309,7 +309,7 @@ Each atom in `T: Bound` is resolved in order:
 | Class `Base` | `T` derives from `Base` | `is_base_of!(#Base, #T)`. |
 | Concrete / primitive type `i32`, `string`, `Point` | `T` is that type | `#T == #i32` (most useful with `|`: `T: i32 | i64 | string`). |
 | Built-in type predicate `isStruct`, `isInteger`, `isNumber`, `isCopyable`, `isTaggedEnum`, `isDistinct`, … | Type property holds | `(#T).<prop> == true`. |
-| 1-arg `@comptime func` `C` returning `bool` | User-defined concept | `C(#T) == true`. |
+| `@contract` function `C` (1 param, returns `bool`, implies `@comptime`) | User-defined concept | `C(#T) == true` (non-`@contract` functions rejected as bounds). |
 | Compound `A + B`, `A | B`, `!A`, `(A)` | Boolean combination | Conjunction (`&&`), disjunction (`||`), negation (`!`), grouping. |
 
 ### 4.4 Diagnostics & Semantics
@@ -376,5 +376,5 @@ Usage at a call site:
 
 1. **Phase 9A** *(Done)* — Type reflection (`@distinct`, `isTaggedEnum`, `T.variants`, `@property`, `extend` in `has_member!`, `T.fields`/`T.methods`/visibility, func sigs, `T.typeArgs`, `implements!`, `T.isCopyable`, `alignof!`/`offsetof!`, `#for` inside `match`, `is .Variant`, comptime `..=`/`in`/`isNever`/`f"..."`/expr `if`).
 2. **Phase 9B** *(Done)* — `@comptime func` (signature flag, statement interpreter in `ComptimeEvaluator`, cross-module resolution, constant folding in sema/IR, step/depth guardrails, diagnostics).
-3. **Phase 9C** — Generic contracts (`T: A + B`, `T: i32 | string`, `T: isStruct`, `T: MyComptimeConcept`, `!Bound`, `(Bound)`, contextual `where` clauses, call-site enforcement, and pre-instantiation interface member lookup).
+3. **Phase 9C** *(Done)* — Generic contracts (`T: A + B`, `T: i32 | string`, `T: isStruct`, `T: MyComptimeConcept`, `!Bound`, `(Bound)`, contextual `where` clauses, call-site enforcement, and pre-instantiation interface member lookup).
 4. **Phase 9D** — Code-building `@comptime func` (`Ast` builtin comptime type, implicit fragment bag, `quote!` / `quote` statement & expression forms, unevaluated `Ast` parameters, hygienic splicing in sema & IR).

@@ -639,7 +639,7 @@ Extends Cxy's comptime reflection (`#T`, `T.members`, `has_member!`, `base_of!`,
 - **Phase 9B — Reusable `@comptime func`**:
   - Pure compile-time functions (`@comptime pub func ...`) with regular Cxy control flow (`var`, `if`, `for`, `while`, `switch`, `return`, recursion), importable across modules, accepting/returning any `ComptimeVal` (including types and `MemberMeta`), constant-folded at call sites, with step/depth guardrails and zero runtime footprint.
 - **Phase 9C — Generic Contracts & `where` Clauses**:
-  - Unified generic bounds `T: Bound` using `+` (AND), `|` (OR), `!` (NOT), and `(...)` covering interfaces (`T: Named + Measurable`), base classes, allowed type sets (`T: string | i32`), built-in predicates (`T: isStruct + isCopyable`), and 1-arg `@comptime func` concepts (`T: Serializable`), plus optional contextual `where <comptime-bool-expr>` for multi-parameter constraints.
+  - Unified generic bounds `T: Bound` using `+` (AND), `|` (OR), `!` (NOT), and `(...)` covering interfaces (`T: Named + Measurable`), base classes, allowed type sets (`T: string | i32`), built-in predicates (`T: isStruct + isCopyable`), and `@contract` functions (`T: Serializable`, 1 param returning `bool`, implies `@comptime`), plus optional contextual `where <comptime-bool-expr>` for multi-parameter constraints.
 
 ---
 
@@ -670,8 +670,8 @@ Extends Cxy's comptime reflection (`#T`, `T.members`, `has_member!`, `base_of!`,
 | **Phase 8A** (Payload ADTs) | Named payload `enum` (unit/positional/named variants, compact tags, generics, methods, `match` patterns, RAII) | `cxy-core`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done (`98ae0ba`) |
 | **Phase 8B** (Extensions) | `extend` extension methods (`extend Type { ... }`, `extend[T] Vector[T] { ... }`) | `cxy-core`, `scope.cxy`, `signatures.cxy`, `bodies.cxy`, `lower*.cxy` | Done (`025b937`) |
 | **Phase 9A** (Comptime reflection) | `@distinct`, tagged `enum`, `@property`, `extend`, `fields`/`methods`/visibility, func sigs, `typeArgs`, `implements!`, `isCopyable`, `alignof!`/`offsetof!`, `..=`/`in`/`f"..."`/expr `if` | `cxy-core`, `comptime.cxy`, `bodies.cxy`, `lower*.cxy` | Done (`1723d34`) |
-| **Phase 9B** (Comptime functions) | Reusable `@comptime func` (AST interpreter, module imports, type/value returns, constant folding, step/depth limits) | `signatures.cxy`, `comptime.cxy`, `bodies.cxy`, `lower*.cxy` | Done |
-| **Phase 9C** (Generic contracts) | Generic bounds (`T: A + B`, `T: i32 \| string`, `T: isStruct`, `T: Concept`, `!`, `where` clauses) with call-site & body enforcement | `cxy-core`, `signatures.cxy`, `comptime.cxy`, `bodies.cxy`, `fmt` | Planned |
+| **Phase 9B** (Comptime functions) | Reusable `@comptime func` (AST interpreter, module imports, type/value returns, constant folding, step/depth limits) | `signatures.cxy`, `comptime.cxy`, `bodies.cxy`, `lower*.cxy` | Done (`3554f6b`) |
+| **Phase 9C** (Generic contracts) | Generic bounds (`T: A + B`, `T: i32 \| string`, `T: isStruct`, `T: Concept`, `!`, `where` clauses) with call-site & body enforcement | `cxy-core`, `signatures.cxy`, `comptime.cxy`, `bodies.cxy`, `fmt` | Done |
 | **Phase 9D** (Code-building `Ast`) | `@comptime func ...: Ast` with implicit fragment bag, `quote!` / `quote`, unevaluated `Ast` params, hygienic CST-replay splicing | `comptime.cxy`, `bodies.cxy`, `lower*.cxy` | Planned |
 
 Every phase updates `cxy fmt` and adds end-to-end runtime (`[run]` + `[memtrace]` with 0 leaks) and sema diagnostic snapshot tests under `tests/lang/sugar/`.

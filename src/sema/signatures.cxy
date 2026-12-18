@@ -15,7 +15,7 @@ import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     AstList, SyntaxNode, SyntaxToken, SourceFile, Item, Member, MemberList, ImportDecl,
     FuncDecl, StructDecl, ClassDecl, InterfaceDecl, EnumDecl, EnumOption, ExtendDecl, ExceptionDecl, FieldDecl, TestDecl,
-    AttributeList, TypeAlias, VarDecl, Param, GenericParam, GenericParamList, InheritanceList,
+    AttributeList, TypeAlias, VarDecl, Param, GenericParam, GenericParamList, GenericBound, WhereClause, InheritanceList,
     RetType, TypeNode, PrimitiveType, PathType, TupleType, ArrayType, FuncType,
     PointerType, ReferenceType, OptionalType, ResultType, UnionType, WeakType,
     ConstType, Literal, ComptimeIf, ComptimeBlock, BlockStmt, ExprStmt, ReturnStmt, IfStmt, ForStmt,
@@ -78,6 +78,9 @@ pub struct GenericParamSig {
     name: Name = 0
     typeVar: TypeId = NO_TYPE
     constraints: Vector[TypeId] = Vector[TypeId]()
+    boundAstIdx: u32 = NO_ELEMENT
+    boundFile: FileId = NO_FILE
+    boundText: Name = 0
     defaultType: TypeId = NO_TYPE
     isVariadic: bool = false
 }
@@ -130,12 +133,16 @@ pub struct FuncSig {
     isOpOverload: bool = false
     isTask: bool = false
     isComptime: bool = false
+    isContract: bool = false
     isDeprecated: bool = false
     deprecatedMsg: Name = 0
     funcAttrs: u16 = 0
     section: Name = 0
     linkage: Name = 0
     funcType: TypeId = NO_TYPE
+    whereAstIdx: u32 = NO_ELEMENT
+    whereFile: FileId = NO_FILE
+    whereText: Name = 0
 }
 
 pub struct FieldSig {
@@ -182,6 +189,9 @@ pub struct TypeDefSig {
     isIterator: bool = false
     hasComptimeBlock: bool = false
     align: u32 = 0
+    whereAstIdx: u32 = NO_ELEMENT
+    whereFile: FileId = NO_FILE
+    whereText: Name = 0
 }
 
 pub struct EnumOptionSig {
@@ -203,6 +213,9 @@ pub struct EnumSig {
     genericParams: Vector[GenericParamSig] = Vector[GenericParamSig]()
     options: Vector[EnumOptionSig] = Vector[EnumOptionSig]()
     methods: Vector[DefId] = Vector[DefId]()
+    whereAstIdx: u32 = NO_ELEMENT
+    whereFile: FileId = NO_FILE
+    whereText: Name = 0
 }
 
 pub struct ExtendSig {
@@ -210,6 +223,9 @@ pub struct ExtendSig {
     targetType: TypeId = NO_TYPE
     genericParams: Vector[GenericParamSig] = Vector[GenericParamSig]()
     methods: Vector[DefId] = Vector[DefId]()
+    whereAstIdx: u32 = NO_ELEMENT
+    whereFile: FileId = NO_FILE
+    whereText: Name = 0
 }
 
 pub struct TypeAliasSig {
@@ -409,11 +425,14 @@ pub class ModuleSignatures {
     }
 }
 
-func cloneGenericParamSig(gp: &const GenericParamSig): GenericParamSig {
+pub func cloneGenericParamSig(gp: &const GenericParamSig): GenericParamSig {
     return GenericParamSig{
         name: gp.name,
         typeVar: gp.typeVar,
         constraints: cloneTypeIds(&gp.constraints),
+        boundAstIdx: gp.boundAstIdx,
+        boundFile: gp.boundFile,
+        boundText: gp.boundText,
         defaultType: gp.defaultType,
         isVariadic: gp.isVariadic
     }
@@ -544,6 +563,9 @@ pub class TypeResolver[E] {
                 name: gp.name,
                 typeVar: tv,
                 constraints: cloneTypeIds(&gp.constraints),
+                boundAstIdx: gp.boundAstIdx,
+                boundFile: gp.boundFile,
+                boundText: gp.boundText,
                 defaultType: gp.defaultType,
                 isVariadic: gp.isVariadic
             })
@@ -652,12 +674,16 @@ pub class TypeResolver[E] {
         for (const gp, _: gpList.params()) {
             var cur = &out.[<i32>j]
             var cs = Vector[TypeId]()
-            for (const cPt, _: gp.constraints()) {
-                cs.push(resolvePathType(cPt))
+            var bOpt = gp.bound()
+            if bOpt {
+                cur.boundAstIdx = (*bOpt).rawIndex()
+                cur.boundFile = _file
+                cur.boundText = _names.intern((*bOpt).text())
+                collectPositiveBoundTypes(*bOpt, &cs)
             }
             var defTy = NO_TYPE
-            if gp.defaultType() {
-                defTy = resolvePathType(*gp.defaultType())
+            if gp.defaultTypeNode() {
+                defTy = resolveTypeNode(*gp.defaultTypeNode())
             } else if gp.defaultLit() {
                 defTy = decodeLiteralType(*gp.defaultLit(), false, _types, _names)
             }
@@ -667,6 +693,34 @@ pub class TypeResolver[E] {
         }
         popFrame()
         return &&out
+    }
+
+    @private
+    func collectPositiveBoundTypes(node: SyntaxNode, out: &Vector[TypeId]): void {
+        if node.kind() == SyntaxKind.GenericBound {
+            var gb = *node.to[GenericBound]()
+            if gb.isAnd() {
+                for (const op, _: gb.operands()) {
+                    collectPositiveBoundTypes(op, out)
+                }
+            } else if gb.isGroup() && gb.inner() {
+                collectPositiveBoundTypes(*gb.inner(), out)
+            }
+            return
+        }
+        if node.kind() == SyntaxKind.PathType {
+            var pt = *node.to[PathType]()
+            if !pt.path() {
+                var segs = pt.segments()
+                var pref = tryResolvePathTypePrefixAsType(pt)
+                if pref.0 != NO_TYPE && pref.1 == segs.size() {
+                    var td = _types.get(pref.0)
+                    if td.kind == TypeKind.Nominal {
+                        out.push(pref.0)
+                    }
+                }
+            }
+        }
     }
 
     func resolveGenericArgNode(node: SyntaxNode): TypeId {
@@ -2438,7 +2492,8 @@ pub class SignatureBuilder[E] {
         var isStaticFn = hasStaticAttr(fn.attrs())
         var isHintFn = hasAttrSym(fn.attrs(), Sym.Hint)
         var isTaskFn = hasAttrSym(fn.attrs(), Sym.Task)
-        var isComptimeFn = hasAttrText(fn.attrs(), "comptime".s)
+        var isContractFn = hasAttrText(fn.attrs(), "contract".s)
+        var isComptimeFn = hasAttrText(fn.attrs(), "comptime".s) || isContractFn
         var isOverrideFn = hasAttrSym(fn.attrs(), Sym.Override)
         var isFinalFn = hasAttrSym(fn.attrs(), Sym.Final)
         var rawFnNm = _names.lookup(nm)
@@ -2482,16 +2537,24 @@ pub class SignatureBuilder[E] {
         var fnLink = extractStringAttr(fn.attrs(), Sym.Linkage, _names)
         var depFn = extractDeprecatedAttr(fn.attrs(), _names)
         if isComptimeFn {
+            var attrTag = isContractFn ? "@contract" : "@comptime"
             if fn.isExtern() {
-                _out.diags.error(fn.span(), String("@comptime cannot be applied to extern functions"))
+                _out.diags.error(fn.span(), f"{attrTag} cannot be applied to extern functions")
             } else if fn.isVirtual() {
-                _out.diags.error(fn.span(), String("@comptime cannot be applied to virtual methods"))
+                _out.diags.error(fn.span(), f"{attrTag} cannot be applied to virtual methods")
             } else if fn.isAsync() {
-                _out.diags.error(fn.span(), String("@comptime cannot be applied to async functions"))
+                _out.diags.error(fn.span(), f"{attrTag} cannot be applied to async functions")
             } else if !hasBodyFn {
-                _out.diags.error(fn.span(), String("@comptime function requires a body"))
+                _out.diags.error(fn.span(), f"{attrTag} function requires a body")
             } else if isMethod && !isStaticFn {
-                _out.diags.error(fn.span(), String("@comptime cannot be applied to instance methods"))
+                _out.diags.error(fn.span(), f"{attrTag} cannot be applied to instance methods")
+            } else if isContractFn {
+                if params.size() != 1 {
+                    _out.diags.error(fn.span(), f"@contract function '{_names.lookup(nm)}' must take exactly 1 parameter")
+                }
+                if !fn.retType() || retTy != _types.tBool || isThrows {
+                    _out.diags.error(fn.span(), f"@contract function '{_names.lookup(nm)}' must return 'bool'")
+                }
             }
         }
         if isTaskFn {
@@ -2510,6 +2573,10 @@ pub class SignatureBuilder[E] {
                 }
             }
         }
+        var wcOpt = fn.whereClause()
+        var wIdx = wcOpt ? (*wcOpt).rawIndex() : NO_ELEMENT
+        var wFile = wcOpt ? _file : NO_FILE
+        var wText = (wcOpt && (*wcOpt).expr()) ? _names.intern((*(*wcOpt).expr()).text()) : 0.u32
         _out.addFunc(FuncSig{
             defId: defId,
             name: nm,
@@ -2530,12 +2597,16 @@ pub class SignatureBuilder[E] {
             isOpOverload: !!fn.opName(),
             isTask: isTaskFn,
             isComptime: isComptimeFn,
+            isContract: isContractFn,
             isDeprecated: depFn.0,
             deprecatedMsg: depFn.1,
             funcAttrs: fnAttrs,
             section: fnSec,
             linkage: fnLink,
-            funcType: fTy
+            funcType: fTy,
+            whereAstIdx: wIdx,
+            whereFile: wFile,
+            whereText: wText
         })
         return defId
     }
@@ -2678,7 +2749,8 @@ pub class SignatureBuilder[E] {
         inhOpt: InheritanceList?,
         memListOpt: MemberList?,
         attrsOpt: AttributeList? = null,
-        isIter: bool = false
+        isIter: bool = false,
+        whereOpt: WhereClause? = null
     ): void {
         var defId = defForAst(rawIdx)
         if defId == NO_DEF { return }
@@ -2827,6 +2899,9 @@ pub class SignatureBuilder[E] {
             }
         }
         var depTd = extractDeprecatedAttr(attrsOpt, _names)
+        var wIdx = whereOpt ? (*whereOpt).rawIndex() : NO_ELEMENT
+        var wFile = whereOpt ? _file : NO_FILE
+        var wText = (whereOpt && (*whereOpt).expr()) ? _names.intern((*(*whereOpt).expr()).text()) : 0.u32
         _out.addTypeDef(TypeDefSig{
             defId: defId,
             kind: kind,
@@ -2848,7 +2923,10 @@ pub class SignatureBuilder[E] {
             deprecatedMsg: depTd.1,
             isIterator: isIter,
             hasComptimeBlock: hasCtBlock,
-            align: extractAlignAttr(attrsOpt, _out.diags)
+            align: extractAlignAttr(attrsOpt, _out.diags),
+            whereAstIdx: wIdx,
+            whereFile: wFile,
+            whereText: wText
         })
     }
 
@@ -2976,6 +3054,10 @@ pub class SignatureBuilder[E] {
         }
         _res.popFrame()
 
+        var eWcOpt = e.whereClause()
+        var eWIdx = eWcOpt ? (*eWcOpt).rawIndex() : NO_ELEMENT
+        var eWFile = eWcOpt ? _file : NO_FILE
+        var eWText = (eWcOpt && (*eWcOpt).expr()) ? _names.intern((*(*eWcOpt).expr()).text()) : 0.u32
         _out.addEnum(EnumSig{
             defId: defId,
             name: nm,
@@ -2985,7 +3067,10 @@ pub class SignatureBuilder[E] {
             selfType: selfTy,
             genericParams: &&gps,
             options: &&opts,
-            methods: &&methods
+            methods: &&methods,
+            whereAstIdx: eWIdx,
+            whereFile: eWFile,
+            whereText: eWText
         })
     }
 
@@ -3068,11 +3153,18 @@ pub class SignatureBuilder[E] {
             }
         }
 
+        var exWcOpt = ex.whereClause()
+        var exWIdx = exWcOpt ? (*exWcOpt).rawIndex() : NO_ELEMENT
+        var exWFile = exWcOpt ? _file : NO_FILE
+        var exWText = (exWcOpt && (*exWcOpt).expr()) ? _names.intern((*(*exWcOpt).expr()).text()) : 0.u32
         _out.addExtend(ExtendSig{
             defId: defId,
             targetType: targetTy,
             genericParams: &&gps,
-            methods: &&methods
+            methods: &&methods,
+            whereAstIdx: exWIdx,
+            whereFile: exWFile,
+            whereText: exWText
         })
     }
 
@@ -3085,21 +3177,21 @@ pub class SignatureBuilder[E] {
                 var s = *it.to[StructDecl]()
                 buildStructOrClass(
                     s.rawIndex(), DefKind.Struct, s.name(),
-                    s.genericParams(), s.inheritance(), s.members(), s.attrs(), s.isIterator()
+                    s.genericParams(), s.inheritance(), s.members(), s.attrs(), s.isIterator(), s.whereClause()
                 )
             }
             case SyntaxKind.ClassDecl => {
                 var c = *it.to[ClassDecl]()
                 buildStructOrClass(
                     c.rawIndex(), DefKind.Class, c.name(),
-                    c.genericParams(), c.inheritance(), c.members(), c.attrs()
+                    c.genericParams(), c.inheritance(), c.members(), c.attrs(), false, c.whereClause()
                 )
             }
             case SyntaxKind.InterfaceDecl => {
                 var iface = *it.to[InterfaceDecl]()
                 buildStructOrClass(
                     iface.rawIndex(), DefKind.Interface, iface.name(),
-                    iface.genericParams(), null, iface.members(), iface.attrs()
+                    iface.genericParams(), null, iface.members(), iface.attrs(), false, iface.whereClause()
                 )
             }
             case SyntaxKind.EnumDecl => buildEnum(*it.to[EnumDecl]())

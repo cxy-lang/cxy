@@ -35,7 +35,7 @@ import {
     isIntPrim, isSignedIntPrim, isUnsignedIntPrim, isFloatPrim, primBitWidth, cloneTypeIds
 } from "./types.cxy"
 import {
-    ModuleSignatures, FuncSig, ParamSig, TypeDefSig, EnumSig, EnumOptionSig, ExtendSig, FieldSig, VarSig,
+    ModuleSignatures, FuncSig, ParamSig, GenericParamSig, cloneGenericParamSig, TypeDefSig, EnumSig, EnumOptionSig, ExtendSig, FieldSig, VarSig,
     SIG_FUNC_ATTR_NODISCARD, SIG_FUNC_ATTR_EXPLICIT, SIG_FUNC_ATTR_TESTONLY,
     SIG_FUNC_ATTR_CALLSITE, SIG_FUNC_ATTR_PROPERTY,
     TypeResolver, hasAttrSym, extractAlignAttr
@@ -261,6 +261,7 @@ pub class BodyChecker[E] {
     - _lastRecvType: TypeId = NO_TYPE;
     - _lastMemberName: Name = 0;
     - _lastExtendArgs = Vector[TypeId]();
+    - _lastTypeVarMethodDef: DefId = NO_DEF;
     - _inExtendMethod: bool = false;
     - _cenv = ComptimeEnv();
     - _comptime: ComptimeEvaluator[E];
@@ -390,6 +391,15 @@ pub class BodyChecker[E] {
         if sig.isComptime {
             _out.computeHash()
             return _out
+        }
+        if _speculativeDepth == 0 {
+            validateGenericDefaults(fn.span(), _names.lookup(sig.name), fnDefId, &sig.genericParams)
+            for (const p, _: sig.params) {
+                validateNominalTypeContracts(fn.span(), p.typeId)
+            }
+            if sig.retType != NO_TYPE {
+                validateNominalTypeContracts(fn.span(), sig.retType)
+            }
         }
         var infoOpt = _defs.info(fnDefId)
         var pushedAncestors = 0.u32
@@ -735,6 +745,7 @@ pub class BodyChecker[E] {
         var expected = NO_TYPE
         if vd.typeNode() {
             expected = _typeRes.resolveTypeNode(*vd.typeNode())
+            validateNominalTypeContracts((*vd.typeNode()).span(), expected)
             _out.inferredRet = expected
         }
         if vd.init() {
@@ -810,6 +821,12 @@ pub class BodyChecker[E] {
             pushed = true
         }
         var node = SyntaxNode.of(_tree, (*spOpt).astIndex)
+        if tdOpt && _speculativeDepth == 0 {
+            validateGenericDefaults(node.span(), _names.lookup((*tdOpt).name), typeDefId, &(*tdOpt).genericParams)
+            for (const f, _: (*tdOpt).fields) {
+                validateNominalTypeContracts(node.span(), f.typeId)
+            }
+        }
         if node.kind() == SyntaxKind.ExceptionDecl {
             var ex = *node.to[ExceptionDecl]()
             if ex.params() {
@@ -1973,7 +1990,231 @@ pub class BodyChecker[E] {
             gi += 1
         }
         var sub = _types.substitute(targetBase, ext.defId, &inferred)
-        return (sub == recvBase, &&inferred)
+        if sub != recvBase { return (false, Vector[TypeId]()) }
+        if !_comptime.extendContractsSatisfied(ext, &inferred) {
+            return (false, Vector[TypeId]())
+        }
+        return (true, &&inferred)
+    }
+
+    // ---- generic contract & `where` clause validation (Phase 9C)
+
+    - func validateGenericContracts(
+        span: TextRange,
+        declName: strview,
+        ownerDef: DefId,
+        gps: &const Vector[GenericParamSig],
+        typeArgs: &const Vector[TypeId],
+        whereFile: FileId,
+        whereIdx: u32,
+        whereText: Name,
+        parentDef: DefId = NO_DEF,
+        parentGps: &const Vector[GenericParamSig] = &Vector[GenericParamSig](),
+        parentArgs: &const Vector[TypeId] = &Vector[TypeId]()
+    ): bool {
+        var allOk = true
+        var i = 0.u64
+        while i < gps.size() && i < typeArgs.size() {
+            var gp = &gps.[<i32>i]
+            var argTy = typeArgs.[<i32>i]
+            if gp.boundAstIdx != NO_ELEMENT && argTy != NO_TYPE && argTy != _types.tError && argTy != _types.tAuto {
+                var ok = _comptime.checkGenericBound(
+                    gp.boundFile, gp.boundAstIdx, argTy,
+                    ownerDef, gps, typeArgs,
+                    parentDef, parentGps, parentArgs
+                )
+                if _comptime.hasError() {
+                    if _speculativeDepth == 0 {
+                        _out.diags.error(span, _comptime.takeLastError())
+                    } else {
+                        _comptime.clearError()
+                    }
+                    allOk = false
+                } else if ok && !(*ok) {
+                    if _speculativeDepth == 0 {
+                        var argFmt = _types.format(argTy, _names, _defs)
+                        var bStr = gp.boundText != 0 ? _names.lookup(gp.boundText) : "".s
+                        var pStr = _names.lookup(gp.name)
+                        _out.diags.error(
+                            span,
+                            f"type '{argFmt}' does not satisfy constraint '{bStr}' for type parameter '{pStr}' of '{declName}'"
+                        )
+                    }
+                    allOk = false
+                }
+            }
+            i += 1
+        }
+        if whereIdx != NO_ELEMENT && allOk {
+            var wOk = _comptime.checkWhereClause(
+                whereFile, whereIdx,
+                ownerDef, gps, typeArgs,
+                parentDef, parentGps, parentArgs
+            )
+            if _comptime.hasError() {
+                if _speculativeDepth == 0 {
+                    _out.diags.error(span, _comptime.takeLastError())
+                } else {
+                    _comptime.clearError()
+                }
+                allOk = false
+            } else if wOk && !(*wOk) {
+                if _speculativeDepth == 0 {
+                    var wStr = whereText != 0 ? _names.lookup(whereText) : "".s
+                    _out.diags.error(
+                        span,
+                        f"where clause '{wStr}' is not satisfied for '{declName}'"
+                    )
+                }
+                allOk = false
+            }
+        }
+        return allOk
+    }
+
+    - func validateGenericDefaults(
+        span: TextRange,
+        declName: strview,
+        ownerDef: DefId,
+        gps: &const Vector[GenericParamSig]
+    ): void {
+        if gps.empty() || _speculativeDepth > 0 { return }
+        var defArgs = Vector[TypeId]()
+        for (const gp, _: gps) {
+            defArgs.push(gp.defaultType != NO_TYPE ? gp.defaultType : gp.typeVar)
+        }
+        var i = 0.u64
+        while i < gps.size() {
+            var gp = &gps.[<i32>i]
+            if gp.boundAstIdx != NO_ELEMENT && gp.defaultType != NO_TYPE &&
+               _types.get(_types.stripRef(gp.defaultType)).kind != TypeKind.TypeVar {
+                var ok = _comptime.checkGenericBound(
+                    gp.boundFile, gp.boundAstIdx, gp.defaultType,
+                    ownerDef, gps, &defArgs
+                )
+                if _comptime.hasError() {
+                    _out.diags.error(span, _comptime.takeLastError())
+                } else if ok && !(*ok) {
+                    var argFmt = _types.format(gp.defaultType, _names, _defs)
+                    var bStr = gp.boundText != 0 ? _names.lookup(gp.boundText) : "".s
+                    var pStr = _names.lookup(gp.name)
+                    _out.diags.error(
+                        span,
+                        f"default type '{argFmt}' does not satisfy constraint '{bStr}' for type parameter '{pStr}' of '{declName}'"
+                    )
+                }
+            }
+            i += 1
+        }
+    }
+
+    - func validateNominalTypeContracts(span: TextRange, ty: TypeId, depth: u32 = 0): void {
+        if ty == NO_TYPE || ty == _types.tError || ty == _types.tAuto || depth > 12 { return }
+        var d = _types.get(ty)
+        switch (d.kind) {
+            case TypeKind.Pointer, TypeKind.Reference, TypeKind.Optional,
+                 TypeKind.Result, TypeKind.Slice, TypeKind.Array, TypeKind.Weak => {
+                validateNominalTypeContracts(span, d.inner, depth + 1)
+            }
+            case TypeKind.Tuple, TypeKind.Union => {
+                for (const el, _: d.elems) { validateNominalTypeContracts(span, el, depth + 1) }
+            }
+            case TypeKind.Func => {
+                for (const el, _: d.elems) { validateNominalTypeContracts(span, el, depth + 1) }
+                validateNominalTypeContracts(span, d.inner, depth + 1)
+            }
+            case TypeKind.Nominal => {
+                for (const el, _: d.elems) { validateNominalTypeContracts(span, el, depth + 1) }
+                if d.elems.empty() { return }
+                var tdOpt = lookupTypeDefSig(d.defId)
+                if tdOpt {
+                    var td = *tdOpt
+                    validateGenericContracts(
+                        span, _names.lookup(td.name), d.defId, &td.genericParams, &d.elems,
+                        td.whereFile, td.whereAstIdx, td.whereText
+                    )
+                    return
+                }
+                var esOpt = lookupEnumSig(d.defId)
+                if esOpt {
+                    var es = *esOpt
+                    validateGenericContracts(
+                        span, _names.lookup(es.name), d.defId, &es.genericParams, &d.elems,
+                        es.whereFile, es.whereAstIdx, es.whereText
+                    )
+                }
+            }
+            ... => {}
+        }
+    }
+
+    - func resolveTypeVarBoundMember(
+        tvDefId: DefId,
+        tvIdx: u64,
+        tvTy: TypeId,
+        memberName: Name
+    ): (bool, TypeId, DefId) {
+        var gps = Vector[GenericParamSig]()
+        var fsOpt = lookupFuncSig(tvDefId)
+        if fsOpt {
+            for (const g, _: (*fsOpt).genericParams) { gps.push(cloneGenericParamSig(g)) }
+        } else {
+            var tdOpt = lookupTypeDefSig(tvDefId)
+            if tdOpt {
+                for (const g, _: (*tdOpt).genericParams) { gps.push(cloneGenericParamSig(g)) }
+            } else {
+                var esOpt = lookupEnumSig(tvDefId)
+                if esOpt {
+                    for (const g, _: (*esOpt).genericParams) { gps.push(cloneGenericParamSig(g)) }
+                } else {
+                    var exOpt = lookupExtendSig(tvDefId)
+                    if exOpt {
+                        for (const g, _: (*exOpt).genericParams) { gps.push(cloneGenericParamSig(g)) }
+                    }
+                }
+            }
+        }
+        if tvIdx >= gps.size() { return (false, NO_TYPE, NO_DEF) }
+        var gp = &gps.[<i32>tvIdx]
+        for (const cTy, _: gp.constraints) {
+            var cd = _types.get(_types.stripRef(cTy))
+            if cd.kind != TypeKind.Nominal { continue }
+            var mOpt = findMemberInHierarchy(cd.defId, memberName, &cd.elems)
+            if !mOpt { continue }
+            var mDef = (*mOpt).0
+            var mKind = (*mOpt).1
+            var mOwner = (*mOpt).2
+            if mKind == DefKind.Func {
+                var mFs = lookupFuncSig(mDef)
+                if mFs {
+                    if (((*mFs).funcAttrs & SIG_FUNC_ATTR_PROPERTY) != 0) && (*mFs).params.empty() {
+                        var rTy = (*mFs).retType
+                        if !cd.elems.empty() { rTy = _types.substitute(rTy, cd.defId, &cd.elems) }
+                        if mOwner != cd.defId && !cd.elems.empty() { rTy = _types.substitute(rTy, mOwner, &cd.elems) }
+                        return (true, rTy, NO_DEF)
+                    }
+                    var mTy = (*mFs).funcType
+                    if !cd.elems.empty() {
+                        mTy = _types.substitute(mTy, cd.defId, &cd.elems)
+                    }
+                    if mOwner != cd.defId && !cd.elems.empty() {
+                        mTy = _types.substitute(mTy, mOwner, &cd.elems)
+                    }
+                    return (true, mTy, mDef)
+                }
+            } else if mKind == DefKind.Field {
+                var oTd = lookupTypeDefSig(mOwner)
+                if oTd {
+                    for (const f, _: (*oTd).fields) {
+                        if f.name == memberName {
+                            var fTy = cd.elems.empty() ? f.typeId : _types.substitute(f.typeId, cd.defId, &cd.elems)
+                            return (true, fTy, NO_DEF)
+                        }
+                    }
+                }
+            }
+        }
+        return (false, NO_TYPE, NO_DEF)
     }
 
     - func lookupEnumSig(defId: DefId): EnumSig? {
@@ -4239,6 +4480,7 @@ pub class BodyChecker[E] {
         if vd.typeNode() {
             precheckTypeofInSubtree((*vd.typeNode()).rawIndex())
             annTy = _typeRes.resolveTypeNode(*vd.typeNode())
+            validateNominalTypeContracts((*vd.typeNode()).span(), annTy)
             if hasAttrSym(vd.attrs(), Sym.Pure) {
                 annTy = _types.asPureFunc(annTy)
             }
@@ -8503,6 +8745,22 @@ pub class BodyChecker[E] {
                     }
                 }
             }
+            if !fullArgs.empty() {
+                if tdOpt {
+                    validateGenericContracts(
+                        span, nm, defId, &(*tdOpt).genericParams, &fullArgs,
+                        (*tdOpt).whereFile, (*tdOpt).whereAstIdx, (*tdOpt).whereText
+                    )
+                } else if kind == DefKind.Enum {
+                    var esOpt = lookupEnumSig(defId)
+                    if esOpt {
+                        validateGenericContracts(
+                            span, nm, defId, &(*esOpt).genericParams, &fullArgs,
+                            (*esOpt).whereFile, (*esOpt).whereAstIdx, (*esOpt).whereText
+                        )
+                    }
+                }
+            }
             return _types.nominal(defId, &&fullArgs)
         }
         if kind == DefKind.TypeAlias {
@@ -8592,6 +8850,13 @@ pub class BodyChecker[E] {
             d = _types.get(targetBase)
         }
         if d.kind == TypeKind.TypeVar {
+            var tvMem = resolveTypeVarBoundMember(d.defId, d.count, targetBase, memberName)
+            if tvMem.0 {
+                _out.lastResolution = NO_DEF
+                _lastTypeVarMethodDef = tvMem.2
+                return (tvMem.1, NO_DEF)
+            }
+            _out.lastResolution = NO_DEF
             return (_types.tAuto, NO_DEF)
         }
         if d.kind == TypeKind.AnonStruct {
@@ -10044,6 +10309,7 @@ pub class BodyChecker[E] {
         _lastRecvType = NO_TYPE
         _lastMemberName = 0
         _lastExtendArgs = Vector[TypeId]()
+        _lastTypeVarMethodDef = NO_DEF
         _out.lastResolution = NO_DEF
         var savedDirectCallee = _inDirectCallee
         _inDirectCallee = true
@@ -10053,6 +10319,8 @@ pub class BodyChecker[E] {
         var savedRecvTy = _lastRecvType
         var savedMemName = _lastMemberName
         var savedExtendArgs = cloneTypeIds(&_lastExtendArgs)
+        var savedTvMethodDef = _lastTypeVarMethodDef
+        _lastTypeVarMethodDef = NO_DEF
         var calleeDef = _out.recording
             ? (_out.resolutionOf(callee.rawIndex()) ?? _out.lastResolution)
             : _out.lastResolution
@@ -10671,29 +10939,82 @@ pub class BodyChecker[E] {
                 checkCallArgs(ce.span(), fs, &subParams, &argNodes, &argTypes, ce.rawIndex(), hasNamedArgs)
                 _out.setCallTypeArgs(ce.rawIndex(), cloneTypeIds(&inferred))
                 var ownerArgs = Vector[TypeId]()
+                var parentDef = NO_DEF
+                var parentGps = Vector[GenericParamSig]()
                 var cInfO = _defs.info(calleeDef)
-                if cInfO && (*cInfO).parent != NO_DEF && _defs.info((*cInfO).parent) &&
-                   (*_defs.info((*cInfO).parent)).kind == DefKind.Extend {
-                    ownerArgs = cloneTypeIds(&savedExtendArgs)
-                } else if savedRecvTy != NO_TYPE {
-                    var rtd = _types.get(_types.stripRef(savedRecvTy))
-                    if rtd.kind == TypeKind.Nominal { ownerArgs = cloneTypeIds(&rtd.elems) }
+                if cInfO && (*cInfO).parent != NO_DEF {
+                    parentDef = (*cInfO).parent
+                    var pInf = _defs.info(parentDef)
+                    if pInf && (*pInf).kind == DefKind.Extend {
+                        ownerArgs = cloneTypeIds(&savedExtendArgs)
+                        var pEx = lookupExtendSig(parentDef)
+                        if pEx {
+                            for (const g, _: (*pEx).genericParams) { parentGps.push(cloneGenericParamSig(g)) }
+                        }
+                    } else if savedRecvTy != NO_TYPE {
+                        var rtd = _types.get(_types.stripRef(savedRecvTy))
+                        if rtd.kind == TypeKind.Nominal { ownerArgs = cloneTypeIds(&rtd.elems) }
+                        var pTd = lookupTypeDefSig(parentDef)
+                        if pTd {
+                            for (const g, _: (*pTd).genericParams) { parentGps.push(cloneGenericParamSig(g)) }
+                        } else {
+                            var pEs = lookupEnumSig(parentDef)
+                            if pEs {
+                                for (const g, _: (*pEs).genericParams) { parentGps.push(cloneGenericParamSig(g)) }
+                            }
+                        }
+                    }
                 }
-                recordInstantiation(calleeDef, &fs, &ownerArgs, &inferred, &argTypes, ce.span())
+                var contractsOk = validateGenericContracts(
+                    ce.span(), _names.lookup(fs.name), calleeDef, &fs.genericParams, &inferred,
+                    fs.whereFile, fs.whereAstIdx, fs.whereText,
+                    parentDef, &parentGps, &ownerArgs
+                )
+                if contractsOk {
+                    recordInstantiation(calleeDef, &fs, &ownerArgs, &inferred, &argTypes, ce.span())
+                }
                 retTy = _types.substitute(retTy, calleeDef, &inferred)
             } else {
                 checkCallArgs(ce.span(), fs, &cd.elems, &argNodes, &argTypes, ce.rawIndex(), hasNamedArgs)
                 var ownerArgs = Vector[TypeId]()
+                var parentDef = NO_DEF
+                var parentGps = Vector[GenericParamSig]()
                 var cInfO = _defs.info(calleeDef)
-                if cInfO && (*cInfO).parent != NO_DEF && _defs.info((*cInfO).parent) &&
-                   (*_defs.info((*cInfO).parent)).kind == DefKind.Extend {
-                    ownerArgs = cloneTypeIds(&savedExtendArgs)
-                } else if savedRecvTy != NO_TYPE {
-                    var rtd = _types.get(_types.stripRef(savedRecvTy))
-                    if rtd.kind == TypeKind.Nominal { ownerArgs = cloneTypeIds(&rtd.elems) }
+                if cInfO && (*cInfO).parent != NO_DEF {
+                    parentDef = (*cInfO).parent
+                    var pInf = _defs.info(parentDef)
+                    if pInf && (*pInf).kind == DefKind.Extend {
+                        ownerArgs = cloneTypeIds(&savedExtendArgs)
+                        var pEx = lookupExtendSig(parentDef)
+                        if pEx {
+                            for (const g, _: (*pEx).genericParams) { parentGps.push(cloneGenericParamSig(g)) }
+                        }
+                    } else if savedRecvTy != NO_TYPE {
+                        var rtd = _types.get(_types.stripRef(savedRecvTy))
+                        if rtd.kind == TypeKind.Nominal { ownerArgs = cloneTypeIds(&rtd.elems) }
+                        var pTd = lookupTypeDefSig(parentDef)
+                        if pTd {
+                            for (const g, _: (*pTd).genericParams) { parentGps.push(cloneGenericParamSig(g)) }
+                        } else {
+                            var pEs = lookupEnumSig(parentDef)
+                            if pEs {
+                                for (const g, _: (*pEs).genericParams) { parentGps.push(cloneGenericParamSig(g)) }
+                            }
+                        }
+                    }
                 }
                 var emptyTypeArgs = Vector[TypeId]()
-                recordInstantiation(calleeDef, &fs, &ownerArgs, &emptyTypeArgs, &argTypes, ce.span())
+                var contractsOk = true
+                if fs.whereAstIdx != NO_ELEMENT {
+                    contractsOk = validateGenericContracts(
+                        ce.span(), _names.lookup(fs.name), calleeDef, &fs.genericParams, &emptyTypeArgs,
+                        fs.whereFile, fs.whereAstIdx, fs.whereText,
+                        parentDef, &parentGps, &ownerArgs
+                    )
+                }
+                if contractsOk {
+                    recordInstantiation(calleeDef, &fs, &ownerArgs, &emptyTypeArgs, &argTypes, ce.span())
+                }
             }
             if isOptCall && retTy != _types.tError && _types.get(retTy).kind != TypeKind.Optional {
                 retTy = _types.optional(retTy)
@@ -10702,7 +11023,12 @@ pub class BodyChecker[E] {
             return retTy
         }
 
-        if hasNamedArgs && _speculativeDepth == 0 {
+        if savedTvMethodDef != NO_DEF {
+            var tvFsOpt = lookupFuncSig(savedTvMethodDef)
+            if tvFsOpt {
+                checkCallArgs(ce.span(), *tvFsOpt, &cd.elems, &argNodes, &argTypes, ce.rawIndex(), hasNamedArgs)
+            }
+        } else if hasNamedArgs && _speculativeDepth == 0 {
             _out.diags.error(ce.span(), String("named arguments are not supported on indirect function or closure calls"))
         }
         var fallbackRet = cd.inner
