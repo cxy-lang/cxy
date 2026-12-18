@@ -158,6 +158,8 @@ Patterns are valid Cxy snippets extended with metavariables:
 | `prefer-destructuring` | `off` (`strict`/`sugar`: `warn`) | CST | Sequential `var a = t.0; var b = t.1` → `var (a, b) = t`, or `var x = s.x; var y = s.y` → `var { x, y } = s` |
 | `prefer-catch-match` | `off` (`strict`/`sugar`: `warn`) | CST | Manual `match ex!` / `if ex! is Err` inside `catch { ... }` → suggest typed `catch match { ... }` |
 | `prefer-err-defer` | `off` (`strict`/`sugar`: `warn`) | CST | `catch { cleanup(); raise }` purely cleaning up on error → suggest `defer!` |
+| `prefer-string-suffix` | `info` (`strict`/`sugar`: `warn`) | CST | `String("...")` → `"..." .S` and `strview("...")` → `"..." .s` (auto-fixable) |
+| `prefer-inferred-type` | `off` (`strict`/`sugar`: `warn`) | CST | Redundant explicit type on fields and `var`/`const` with unambiguous defaults (`maxRequests: u64 = 100` → `maxRequests = 100.u64`, `name: String = "x".S` → `name = "x".S`, `s: strview = "hi"` → `s = "hi".s`) |
 | `prefer-coalesce-assign` | `off` (`strict`/`sugar`: `warn`) | Semantic | `if !opt { opt = rhs }` or `if opt == null { opt = rhs }` on `Optional` → fix `opt ??= rhs` |
 
 **Presets**:
