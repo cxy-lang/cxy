@@ -1,0 +1,491 @@
+/// SQLite3 embedded database driver (`Database`, `Statement`, `SqliteTransaction`, `SqliteError`).
+/// Example:
+///   import { Database, SqliteTransaction, SqliteError } from "stdlib/sqlite.cxy"
+///   struct Task { @sql(id: 0) id: i64 = 0; @sql(id: 1) title: String = null; @sql(id: 2) note: String? = null }
+///   var db = Database.open(":memory:".s)
+///   db.exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, note TEXT)")
+///   var note: String? = null
+///   { var tx = SqliteTransaction(&db, false); tx.exec("INSERT INTO tasks (title, note) VALUES (?, ?)", "ship".S, note); tx.commit() }
+///   var id = db.lastInsertId(); var n = db.changes()
+///   var q = db.exec("SELECT id, title, note FROM tasks WHERE id = ?", id)
+///   if (q.next()) { var row = q.read[Task]() }
+///   var count = q.column[i64](0) catch as ex { if (ex is #SqliteError) { println(ex.what()) }; yield 0.i64 }
+module sqlite
+
+import "stdlib/log.cxy"
+import { PathLike, withNullTermination, cast } from "stdlib/path.cxy"
+
+import "sqlite3.h" as sqlite3
+
+@__cc:clib "sqlite3"
+
+/// Exception raised when a SQLite open, prepare, bind, step, read, or transaction operation fails.
+pub exception SqliteError(msg: String) => msg == null ? "": msg.str()
+
+func getError(rc: i32) => sqlite3.sqlite3_errstr(rc) !: string
+
+func readColumn[T](stmt: ^sqlite3.sqlite3_stmt, col: i32): T {
+    #if (T.isChar) {
+        return <T>sqlite3.sqlite3_column_int(stmt, col)
+    }
+    else #if (T.isBoolean) {
+        return sqlite3.sqlite3_column_int(stmt, col) != 0
+    }
+    else #if (T.isEnum) {
+        #const B = base_of!(T);
+        return <T>readColumn[#{B}](stmt, col)
+    }
+    else #if (T.isInteger) {
+        #if (#T == #u64 || #T == #i64) {
+            return <T>sqlite3.sqlite3_column_int64(stmt, col)
+        }
+        else {
+            return <T>sqlite3.sqlite3_column_int(stmt, col)
+        }
+    }
+    else #if (T.isFloat) {
+        return <T>sqlite3.sqlite3_column_double(stmt, col)
+    }
+    else #if (T.isString) {
+        #if (#T == #string) {
+            return sqlite3.sqlite3_column_text(stmt, col) !: string
+        }
+        else {
+            var sz = sqlite3.sqlite3_column_bytes(stmt, col)
+            return T(sqlite3.sqlite3_column_text(stmt, col) !: string, sz)
+        }
+    }
+    else #if (T.isOptional) {
+        if (sqlite3.sqlite3_column_type(stmt, col) == SQLITE_NULL!)
+            return null
+        else
+            return readColumn[#{T.targetType}](stmt, col)
+    }
+    else {
+        error!("type {t} unsupported by fetch", #T)
+    }
+}
+
+func getType[T]() {
+    #if (T.isChar || T.isBoolean || T.isInteger || T.isEnum) {
+        return "INTEGER"
+    }
+    else #if (T.isFloat) {
+        return "REAL"
+    }
+    else #if (T.isString) {
+        return "TEXT"
+    }
+    else {
+        error!("type {t} unsupported by sqlite", #T)
+    }
+}
+
+/// Prepared SQLite statement that owns and finalizes its underlying `sqlite3_stmt` on destruction.
+/// Obtain via `Database.stmt` or `Database.exec`, invoke with `stmt(...args)`, and iterate rows with `next()` and `read[T]()`.
+pub struct Statement {
+    - _stmt: ^sqlite3.sqlite3_stmt = null;
+    - _first = false;
+    - func `init`(stmt: ^sqlite3.sqlite3_stmt) { _stmt = stmt }
+
+    func `deinit`() {
+        if (_stmt != null) {
+            sqlite3.sqlite3_finalize(_stmt)
+            _stmt = null
+        }
+    }
+
+    /// Prepares `query` against raw SQLite handle `db` via `sqlite3_prepare_v2`.
+    /// Raises `SqliteError` on SQL syntax or preparation errors.
+    @static
+    func create(db: ^sqlite3.sqlite3, query: string): !This {
+        var stmt: ^sqlite3.sqlite3_stmt = null
+        var rc = sqlite3.sqlite3_prepare_v2(db, query, -1, ptrof stmt, null)
+        if (rc != SQLITE_OK!) {
+            raise SqliteError(f"sqlite3_prepare_v2('{query}') failed: {getError(rc)}")
+        }
+        return This(stmt)
+    }
+
+    - func bindImpl[T](i: i32, value: &const T): i32 {
+        #if (T.isChar || T.isBoolean) {
+            return sqlite3.sqlite3_bind_int(_stmt, i, <i32>value)
+        }
+        else #if (T.isEnum) {
+            #const B = base_of!(T);
+            return bindImpl(i, <#{B}>value)
+        }
+        else #if (T.isInteger) {
+            #if (#T == #i64 || #T == #u64) {
+                return sqlite3.sqlite3_bind_int64(_stmt, i, <i64>value)
+            }
+            else {
+                return sqlite3.sqlite3_bind_int(_stmt, i, <i32>value)
+            }
+        }
+        else #if (T.isFloat) {
+            return sqlite3.sqlite3_bind_double(_stmt, i, value)
+        }
+        else #if (T.isString) {
+            #if (#T == #string) {
+                return sqlite3.sqlite3_bind_text(_stmt, i, value, -1, null)
+            }
+            else #if (T.isClass) {
+                if (value == null) {
+                    return sqlite3.sqlite3_bind_null(_stmt, i)
+                }
+                return sqlite3.sqlite3_bind_text(_stmt, i, value.empty() ? "" : value.str(), <i32>value.size(), null)
+            }
+            else {
+                return sqlite3.sqlite3_bind_text(_stmt, i, value.empty() ? "" : value.str(), <i32>value.size(), null)
+            }
+        }
+        else #if (T.isOptional) {
+            if (value)
+                return bindImpl(i, *value)
+            else
+                return sqlite3.sqlite3_bind_null(_stmt, i)
+        }
+        else {
+            error!("type {t} cannot be bound to sqlite", #T)
+        }
+    }
+
+    /// Binds `value` to 1-based SQL parameter index `i` (supports char, bool, enums, integers, floats, strings, and optionals).
+    /// Null class strings and empty optionals bind SQL `NULL`; strings use `SQLITE_STATIC` and must outlive execution. Raises `SqliteError` on failure.
+    @inline
+    func bind[T](i: i32, value: &const T): !void {
+        var rc = bindImpl(i, value)
+        if (rc != SQLITE_OK!) {
+            raise SqliteError(f"sqlite3_bind_({i}) failed: {getError(rc)}")
+        }
+    }
+
+    /// Resets the statement, binds positional `args` starting at index 1, and steps once to start execution.
+    /// Raises `SqliteError` on bind or step error. Example: `stmt(42, "alice"); while (stmt.next()) { ... }`
+    func `()`(...args: auto): !void {
+        sqlite3.sqlite3_reset(_stmt)
+        #const i = 1;
+        #for(const arg: args) {
+            bind(#{i}, &#{arg})
+            #{i += 1}
+        }
+        _first = true
+        var rc = sqlite3.sqlite3_step(_stmt);
+        if (rc >= SQLITE_NOTICE! || rc == SQLITE_OK!)
+            return;
+        raise SqliteError(f"sqlite3_step failed: {getError(rc)}")
+    }
+
+    /// Advances to the next result row, returning `true` while a row is ready to read and `false` when done or on error.
+    /// First call after `stmt(...)` checks whether the initial step yielded a row; later calls invoke `sqlite3_step`.
+    func next() {
+        if (_first) {
+            _first = false
+            return sqlite3.sqlite3_data_count(_stmt) > 0
+        }
+        return sqlite3.sqlite3_step(_stmt) == SQLITE_ROW!
+    }
+
+    /// Reads 0-based column `index` of the current row as `T` (char, bool, enum, integer, float, string, or optional).
+    /// Raw `string` borrows SQLite's internal buffer (invalidated on next `next()`/`deinit()`); `String`/`strview` constructs from `(text, bytes)`.
+    func column[T](index: i32 = 0): !T => readColumn[T](_stmt, index)
+
+    /// Reads the current row into a tuple (by column order), a default-constructible struct (fields annotated `@sql(id: N)`), or column 0 for scalars.
+    /// Asserts `columnCount <= T.membersCount` for tuples; raises `SqliteError` if the statement has no result columns.
+    func read[T](): !T {
+        var count = sqlite3.sqlite3_column_count(_stmt)
+        if (count < 0) {
+            raise SqliteError("query has nothing to fetch")
+        }
+
+        #if (T.isTuple) {
+            assert!(count <= #{T.membersCount})
+            var res: T = null
+            #for (const i: 0..T.membersCount) {
+                #const M = typeat!(#T, i);
+                res.#{i} = readColumn[#{M}](_stmt, #{i} as i32)
+            }
+            return &&res
+        }
+        else #if (T.isStruct) {
+            var res: T = null
+            #if T.hasDefaultInit {
+                res = T();
+            }
+            else #if !T.hasInit {
+                res = T{};
+            }
+            else {
+                error!("type `{t}` needs to be default constructible", #T)
+            }
+            #for (const member: T.members, member.isField) {
+                #const sqlAttr = member.attributes.[:sql]
+                #if (sqlAttr) {
+                    #const M = member.Tinfo;
+                    #const id = sqlAttr.[:id];
+                    if(#{id} < count) {
+                        res.#{mk_ident!(member.name)} = readColumn[#{M}](_stmt, #{id})
+                    }
+                }
+            }
+            return &&res
+        }
+        else {
+            return readColumn[T](_stmt, 0)
+        }
+    }
+
+    /// Drains all remaining rows into vector `vec` by repeatedly calling `next()` and `read[T.ElementType]()`.
+    /// Compile-time error if `T` is not a vector; raises `SqliteError` on read failure. Example: `stmt >> &rows`
+    func `>>`[T](vec: &T): !void {
+        require!(T.annotations.[:isVector], "T must be a vector type")
+        while (next()) {
+            vec.push(read[T.ElementType]())
+        }
+    }
+}
+
+/// SQLite database connection owning a `sqlite3` handle that closes automatically on destruction.
+/// Open via `Database.open(path)` and execute SQL with `stmt` or `exec`.
+pub class Database {
+    /// Raw C pointer type (`^sqlite3.sqlite3`) for the underlying SQLite connection handle.
+    type Handle = ^sqlite3.sqlite3;
+    - _db: Handle = null
+
+    - func `init`(db: Handle) { _db = db }
+
+    func `deinit`() {
+        if (_db != null) {
+            sqlite3.sqlite3_close(_db)
+            _db = null
+        }
+    }
+
+    /// Opens (or creates) a SQLite database at `path` (or `":memory:"`) via `sqlite3_open`.
+    /// Raises `SqliteError` if opening fails.
+    @static
+    func open(path: PathLike): !This {
+        var spath = cast[strview](&path);
+        var res = withNullTermination[(i32, Handle)](
+            &spath,
+            (p: ^const char) =>  {
+                var db: Handle = null
+                return (sqlite3.sqlite3_open(p, ptrof db), db)
+            }
+        )
+
+        if (res.0 != SQLITE_OK!) {
+            raise SqliteError(f"sqlite3_open('{path}') failed: {getError(res.0)}")
+        }
+
+        return This(res.1)
+    }
+
+    /// Prepares a reusable `Statement` for `query` without executing it.
+    /// Raises `SqliteError` on SQL preparation error.
+    @inline
+    func stmt(query: string): !Statement => Statement.create(_db, query)
+
+    /// Prepares `query`, binds positional `args` (1-based), steps once, and returns the `Statement` for reading rows.
+    /// Raises `SqliteError` if preparation, binding, or stepping fails.
+    func exec(query: string, ...args: auto): !Statement {
+        var stmt = Statement.create(_db, query);
+        stmt(...&&args)
+        return &&stmt
+    }
+
+    /// Returns the rowid of the most recent successful `INSERT` on this connection (`0` if none has succeeded yet).
+    @inline
+    const func lastInsertId(): i64 => sqlite3.sqlite3_last_insert_rowid(_db)
+
+    /// Returns the number of rows inserted, updated, or deleted by the most recent DML statement on this connection.
+    @inline
+    const func changes(): i32 => sqlite3.sqlite3_changes(_db)
+}
+
+/// RAII SQLite transaction guard over a `&Database` that executes `BEGIN` on construction and commits (`autoCommit = true`) or rolls back (`autoCommit = false`) on destruction.
+/// Constructor logs and swallows `BEGIN` errors without raising (check `isActive()`); destructor discards commit/rollback errors.
+pub class SqliteTransaction {
+    @static
+    LOG_TAG = "SqliteTransaction"
+    _db: &Database
+    _active: bool = false
+    _autoCommit: bool = true
+
+    /// Begins a transaction on borrowed `db`, committing (`autoCommit = true`) or rolling back (`autoCommit = false`) on `deinit`.
+    /// Logs and swallows any `BEGIN` failure instead of raising; check `isActive()` to confirm startup.
+    func `init`(db: &Database, autoCommit: bool = true) {
+        _db = db
+        _autoCommit = autoCommit
+        this.begin() catch {
+            ERR!( "Transaction begin failed: " << ex!.what() )
+        }
+    }
+
+    func `deinit`() {
+        if (_active && _autoCommit) {
+            this.commit() catch discard
+        }
+        else if (_active) {
+            this.rollback(null) catch discard
+        }
+    }
+
+    /// Executes `BEGIN` and marks the transaction active; raises `SqliteError` if already active or SQL fails.
+    func begin(): !void {
+        if (_active) {
+            raise SqliteError("Transaction is already active")
+        }
+
+        _db.exec("BEGIN")
+        _active = true
+    }
+
+    /// Executes `COMMIT` and marks the transaction inactive; raises `SqliteError` if not active or SQL fails.
+    func commit(): !void {
+        if (!_active) {
+            raise SqliteError("No active transaction to commit")
+        }
+
+        _db.exec("COMMIT")
+        _active = false
+    }
+
+    /// Rolls back to `savepoint` (keeping the transaction active) when non-null, or rolls back the whole transaction and marks it inactive when `null`.
+    /// Raises `SqliteError` if not active or SQL fails; `savepoint` is interpolated directly into SQL without escaping.
+    func rollback(savepoint: string = null): !void {
+        if (!_active) {
+            raise SqliteError("No active transaction to rollback")
+        }
+
+        if (savepoint != null) {
+            var sql = f"ROLLBACK TO SAVEPOINT {savepoint}"
+            _db.exec(sql.str())
+        }
+        else {
+            _db.exec("ROLLBACK")
+            _active = false
+        }
+    }
+
+    /// Creates a named SQL `SAVEPOINT` in the active transaction; raises `SqliteError` if not active or SQL fails.
+    /// `name` is interpolated directly into SQL without escaping.
+    func savepoint(name: string): !void {
+        if (!_active) {
+            raise SqliteError("No active transaction for savepoint")
+        }
+
+        var sql = f"SAVEPOINT {name}"
+        _db.exec(sql.str())
+    }
+
+    /// Releases a named SQL `SAVEPOINT` in the active transaction; raises `SqliteError` if not active or SQL fails.
+    /// `name` is interpolated directly into SQL without escaping.
+    func release(name: string): !void {
+        if (!_active) {
+            raise SqliteError("No active transaction for release")
+        }
+
+        var sql = f"RELEASE SAVEPOINT {name}"
+        _db.exec(sql.str())
+    }
+
+    /// Executes `sql` with positional `args` (1-based) on the underlying database while the transaction is active, returning the `Statement`.
+    /// Raises `SqliteError` if no transaction is active or SQL execution fails.
+    func exec(sql: string, ...args: auto): !Statement {
+        if (!_active) {
+            raise SqliteError("No active transaction")
+        }
+
+        return _db.exec(sql, ...&&args)
+    }
+
+    /// Returns `true` if the transaction is currently active (begun and not yet committed or rolled back).
+    @inline
+    func isActive(): bool => _active
+}
+
+test "bind and read optional parameters (set and empty)" {
+    var db = Database.open(":memory:".s)
+    db.exec("CREATE TABLE items (title TEXT, done INTEGER, score INTEGER)")
+    var title: String? = "hello".S
+    var done: bool? = null
+    var score: i64? = 42
+    db.exec("INSERT INTO items (title, done, score) VALUES (?, ?, ?)", title, done, score)
+
+    var noTitle: String? = null
+    var isDone: bool? = true
+    var noScore: i64? = null
+    db.exec("INSERT INTO items (title, done, score) VALUES (?, ?, ?)", noTitle, isDone, noScore)
+
+    var stmt = db.exec("SELECT title, done, score FROM items ORDER BY rowid")
+    ok!(stmt.next())
+    var t1 = stmt.column[String?](0)
+    var d1 = stmt.column[bool?](1)
+    var s1 = stmt.column[i64?](2)
+    ok!(!!t1 && (*t1).view() == "hello".s)
+    ok!(!d1)
+    ok!(!!s1 && *s1 == 42)
+
+    ok!(stmt.next())
+    var t2 = stmt.column[String?](0)
+    var d2 = stmt.column[bool?](1)
+    var s2 = stmt.column[i64?](2)
+    ok!(!t2)
+    ok!(!!d2 && *d2 == true)
+    ok!(!s2)
+    ok!(!stmt.next())
+}
+
+struct _TestSqlRow {
+    @sql(id: 0)
+    id: i64 = 0
+    @sql(id: 1)
+    title: String = null
+    @sql(id: 2)
+    note: String? = null
+}
+
+func _testQueryInt(db: &Database, sql: string): !i64 {
+    var s = db.exec(sql)
+    return s.next() ? s.column[i64](0) : 0.i64
+}
+
+test "lastInsertId, changes, @sql struct read, transaction, and catching SqliteError" {
+    var db = Database.open(":memory:".s)
+    db.exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, note TEXT)")
+
+    {
+        var tx = SqliteTransaction(&db, false)
+        ok!(tx.isActive())
+        var note: String? = "v1".S
+        tx.exec("INSERT INTO tasks (title, note) VALUES (?, ?)", "first".S, note)
+        ok!(db.lastInsertId() == 1)
+        ok!(db.changes() == 1)
+        var emptyNote: String? = null
+        tx.exec("INSERT INTO tasks (title, note) VALUES (?, ?)", "second".S, emptyNote)
+        ok!(db.lastInsertId() == 2)
+        tx.commit()
+        ok!(!tx.isActive())
+    }
+
+    db.exec("UPDATE tasks SET note = ? WHERE note IS NULL", "filled".S)
+    ok!(db.changes() == 1)
+
+    var q = db.exec("SELECT id, title, note FROM tasks ORDER BY id")
+    ok!(q.next())
+    var r1 = q.read[_TestSqlRow]()
+    ok!(r1.id == 1 && r1.title.view() == "first".s && !!r1.note && (*r1.note).view() == "v1".s)
+    ok!(q.next())
+    var r2 = q.read[_TestSqlRow]()
+    ok!(r2.id == 2 && r2.title.view() == "second".s && !!r2.note && (*r2.note).view() == "filled".s)
+    ok!(!q.next())
+
+    var gotErr = false
+    var fallback = _testQueryInt(&db, "SELECT nope FROM tasks") catch as ex {
+        gotErr = ex is #SqliteError
+        yield -1.i64
+    }
+    ok!(gotErr && fallback == -1)
+}

@@ -1,0 +1,791 @@
+/// Network and Unix socket addresses, async DNS resolution, base non-blocking stream sockets, and socket output streams (`Address`, `IPVersion`, `unixAddress`, `getLocalAddress`, `getRemoteAddress`, `Socket`, `StreamSocket`, `BufferedSocketOutputStream`).
+/// Example:
+///   import { Address, getRemoteAddress, IPVersion } from "stdlib/net.cxy"
+///   var local = Address("127.0.0.1", 8080)
+///   var remote = getRemoteAddress("example.com", 443, IPVersion.V4)
+///   if (remote) { println(local, remote) }
+module net
+
+import "unistd.h" as unistd
+import "ifaddrs.h" as ifaddrs
+import "netdb.h" as netdb
+import "arpa/inet.h" as arpa
+import "netinet/in.h" as inet
+import "sys/socket.h" as socket
+import "errno.h" as errno
+import "fcntl.h" as fcntl
+import "sys/un.h" as un
+
+##if (defined MACOS) {
+    import "netinet6/in6.h" as inet6
+}
+else {
+    import "sys/sendfile.h" as sf
+}
+
+import "native/dns/dns.h" as dns
+
+@__cc "native/dns/dns.c"
+
+// bring in coroutine stuff
+import { State } from "./coro.cxy"
+import { htonl, htons, ntohs } from "./endian.cxy"
+
+type sockaddr = socket.sockaddr
+#if (defined MACOS) {
+    type sockaddr_in6 = inet6.sockaddr_in6
+    /// Platform IPv6 wildcard address (`::`, `in6addr_any`).
+    macro INET6_ADDR_ANY inet6.in6addr_any
+}
+else {
+    type sockaddr_in6 = inet.sockaddr_in6
+    /// Platform IPv6 wildcard address (`::`, `in6addr_any`).
+    macro INET6_ADDR_ANY inet.in6addr_any
+}
+
+/// IPv4 wildcard bind address (`0.0.0.0`); redefined because C macros with casts cannot be imported.
+macro INADDR_ANY 0x00000000`u32
+
+var cxy_DNS_conf: ^dns.dns_resolv_conf = null;
+var cxy_DNS_hosts: ^dns.dns_hosts = null;
+var cxy_DNS_hints: ^dns.dns_hints = null;
+
+/// IP address family filter used when constructing or resolving network addresses.
+pub enum IPVersion {
+    Any,
+    V4,
+    V6
+}
+
+/// Byte offset of `sun_path` within `sockaddr_un` (2 bytes on both macOS and Linux).
+macro UNIX_PATH_OFFSET 2
+
+/// Fixed-size network or Unix domain socket address (`sockaddr_in`, `sockaddr_in6`, or `sockaddr_un`).
+/// Evaluates truthy (`!!`) when `family() != AF_UNSPEC!`; invalid parses or default-constructed values are falsy.
+pub struct Address {
+    // Big enough for a `sockaddr_un` (106 bytes on macOS, 110 on Linux)
+    addr: [i8, 128]
+
+    /// Constructs an unspecified/invalid `Address` (`family() == AF_UNSPEC!`, falsy under `!!`).
+    func `init`() {
+        (addr !: ^sockaddr).sa_family = <u8>AF_UNSPEC!
+    }
+
+    /// Constructs a wildcard bind `Address` on `port` (`INADDR_ANY`/`INET6_ADDR_ANY`; use in `main`, prefer `Address("127.0.0.1", 0)` in tests).
+    /// Suitable for production servers listening on all interfaces; in tests, bind loopback (`127.0.0.1`) with port `0` to avoid fixed-port collisions and firewall prompts.
+    func `init`(port: u16, mode: IPVersion) {
+        if (mode == IPVersion.Any || mode == IPVersion.V4) {
+            var ipv4 = addr !: ^inet.sockaddr_in;
+            ipv4.sin_family = <u8> AF_INET!
+            ipv4.sin_addr.s_addr = htonl(INADDR_ANY!)
+            ipv4.sin_port = htons(port)
+        }
+        else {
+            var ipv6 = addr !: ^sockaddr_in6;
+            ipv6.sin6_family = <u8>AF_INET6!
+            memcpy(ptrof ipv6.sin6_addr, ptrof INET6_ADDR_ANY!, sizeof!(INET6_ADDR_ANY!))
+            ipv6.sin6_port = htons(port)
+        }
+    }
+
+    /// Parses numeric IP literal `ip` with `port` constrained by `mode` (use `Address("127.0.0.1", 0)` with `TcpListener` in tests; configured host/port in `main`).
+    /// Produces an invalid (`!addr`) address if parsing fails; with `TcpListener`, port `0` assigns an ephemeral port readable via `listener.address().port()`.
+    func `init`(ip: string, port: u16, mode: IPVersion = IPVersion.Any) {
+        switch (mode) {
+            case IPVersion.Any => {
+                if (!parseIpv4(ip, port))
+                    parseIpv6(ip, port)
+            }
+            case IPVersion.V4 => {
+                parseIpv4(ip, port)
+            }
+            case IPVersion.V6 => {
+                parseIpv6(ip, port)
+            }
+        }
+    }
+
+    - func parseIpv4(ip: string, port: u16) : bool {
+        var ipv4 = addr !: ^inet.sockaddr_in;
+        var rc = arpa.inet_pton(AF_INET!, ip !: ^const char, ptrof ipv4.sin_addr);
+        if (rc == 1) {
+            ipv4.sin_family = <u8>AF_INET!
+            ipv4.sin_port = htons(port)
+            return true
+        }
+        else {
+            ipv4.sin_family = <u8>AF_UNSPEC!
+            return false
+        }
+    }
+
+    - func parseIpv6(ip: string, port: u16) : bool {
+        var ipv6 = addr !: ^sockaddr_in6;
+        var rc = arpa.inet_pton(AF_INET6!, ip !: ^const char, ptrof ipv6.sin6_addr);
+        if (rc == 1) {
+            ipv6.sin6_family = <u8> AF_INET6!
+            ipv6.sin6_port = htons(port)
+            return true
+        }
+        else {
+            ipv6.sin6_family = <u8>AF_UNSPEC!
+            return false
+        }
+    }
+
+    /// Returns the `sa_family` byte (`AF_INET!`, `AF_INET6!`, `AF_UNIX!`, or `AF_UNSPEC!` when invalid).
+    @inline
+    const func family() => (addr !: ^sockaddr).sa_family
+
+    /// Returns `true` if this address is a Unix domain socket (`AF_UNIX!`).
+    @inline
+    const func isUnix() => family() == AF_UNIX!
+
+    /// Returns the NUL-terminated filesystem path of a Unix address (borrowed from `this`), or `""` for non-Unix addresses.
+    const func path(): string {
+        if (!isUnix())
+            return ""
+        return ((addr !: ^const un.sockaddr_un).sun_path) !: string
+    }
+
+    /// Returns the `sockaddr` byte length to pass to `bind`/`connect` (`sockaddr_in`, Unix path length + header + NUL, or `sockaddr_in6`).
+    const func len(): u64 {
+        if (family() == AF_INET!)
+            return sizeof!(#inet.sockaddr_in)
+        if (isUnix())
+            return <u64>UNIX_PATH_OFFSET! + strlen(path()) + 1
+        return sizeof!(#sockaddr_in6)
+    }
+
+    /// Returns the port number in host byte order, or `0` for Unix domain addresses.
+    @inline
+    const func port() {
+        if (isUnix())
+            return 0`u16
+        if (family() == AF_INET!)
+            return ntohs((addr !: ^inet.sockaddr_in).sin_port)
+        else
+            return ntohs((addr !: ^sockaddr_in6).sin6_port)
+    }
+
+    /// Returns a mutable raw `^sockaddr` pointer into this address's storage buffer.
+    func nativeAddr() => addr !: ^sockaddr
+    /// Returns a read-only raw `^const sockaddr` pointer into this address's storage buffer.
+    const func nativeAddr() => addr !: ^const sockaddr
+
+    /// Computes a hash for this address (currently a stub returning `0`).
+    @inline
+    const func `hash`() => 0
+
+    /// Returns `true` if this address has a valid address family (`family() != AF_UNSPEC!`).
+    @inline
+    const func `!!`() => family() != AF_UNSPEC!
+
+    /// Formats the address to `os` (Unix path or `"(unnamed)"`, or `ip` / `ip:port` for IPv4/IPv6; falls back to `"0.0.0.0"`/`"0.0.0.0:0000"` if invalid).
+    const func toString(os: &OutputStream, includePort: bool = true) {
+        if (isUnix()) {
+            // the peer of an accepted unix socket has no path
+            var name = path();
+            if (name.[0] == '\0'`char)
+                os.appendString("(unnamed)")
+            else
+                os.appendString(name)
+            return
+        }
+
+        var buffer: [char, 46] = [];
+        var rc = false;
+        if (family() == AF_INET!) {
+            var ipv4 = addr !: ^inet.sockaddr_in;
+            rc = arpa.inet_ntop(AF_INET!,
+                          ptrof ipv4.sin_addr,
+                          buffer,
+                          INET_ADDRSTRLEN!) != null;
+        }
+        else {
+            var ipv6 = addr !: ^sockaddr_in6;
+            rc = arpa.inet_ntop(AF_INET6!,
+                          ptrof ipv6.sin6_addr,
+                          buffer,
+                          INET6_ADDRSTRLEN!) != null;
+        }
+
+        if (rc) {
+            os.appendString(buffer !: string)
+            if includePort {
+                os.appendChar(':')
+                os.appendUnSignedInt(port())
+            }
+        }
+        else if includePort {
+            os.appendString("0.0.0.0:0000")
+        }
+        else {
+            os.appendString("0.0.0.0")
+        }
+    }
+
+    /// Writes the formatted address (including port for IP addresses) to `os`.
+    @inline
+    const func `str`(os: &OutputStream) {
+        toString(os)
+    }
+}
+
+/// Builds a Unix domain socket `Address` for `path`.
+/// Returns an invalid (`!addr`) address if `path` is `null`, empty, or does not fit in `sockaddr_un.sun_path` (104 bytes on macOS, 108 on Linux).
+pub func unixAddress(path: string): Address {
+    var addr = Address()
+    var sun = addr.addr !: ^un.sockaddr_un;
+    if (path == null)
+        return addr
+    var size = strlen(path);
+    if (size == 0 || size >= sizeof!(sun.sun_path))
+        return addr
+
+    memcpy(ptrof sun.sun_path, path !: ^const void, size + 1)
+    sun.sun_family = <u8>AF_UNIX!
+    #if (defined MACOS) {
+        sun.sun_len = <u8>(UNIX_PATH_OFFSET! + size + 1)
+    }
+    return addr
+}
+
+/// Resolves a local bind `Address` from an empty string (wildcard), numeric IP literal, or network interface name via `getifaddrs`.
+/// Returns an invalid (`!addr`) address if no matching interface/family is found; asserts if `name` is null or an interface has multiple addresses of the same family.
+pub func getLocalAddress(name: string, port: u16, mode: IPVersion = IPVersion.Any) {
+    if (name.[0] == '\0'`char)
+        return Address(port, mode);
+
+    var addr = Address(name, port, mode);
+    if (addr)
+       return addr;
+    /* address is not a literal. It must be an interface name then. */
+    var ifaces: ^ifaddrs.ifaddrs = null;
+    @unused var rc = ifaddrs.getifaddrs(ptrof ifaces);
+    assert!(rc == 0);
+    assert!(ifaces != null);
+    /*  Find first IPv4 and first IPv6 address. */
+    var ipv4 : ^ifaddrs.ifaddrs = null;
+    var ipv6 : ^ifaddrs.ifaddrs = null;
+
+    var it: ^ifaddrs.ifaddrs = ifaces;
+    while (it != null) {
+        if (it.ifa_addr == null) {
+            it = it.ifa_next
+            continue
+        }
+
+        if (strcmp(it.ifa_name !: string, name) != 0) {
+            it = it.ifa_next
+            continue
+        }
+
+        var addr = (it.ifa_addr !: ^sockaddr);
+        if (addr.sa_family == AF_INET!) {
+            assert!(ipv4 == null)
+            ipv4 = it
+        }
+        else if (addr.sa_family == AF_INET6!) {
+            assert!(ipv6 == null)
+            ipv6 = it;
+        }
+
+        if (ipv4 != null && ipv6 != null)
+            break
+
+        it  = it.ifa_next
+    }
+
+    /* choose the correct address family based on mode. */
+    switch (mode) {
+        case IPVersion.V4 => ipv6 = null
+        case IPVersion.V6 => ipv4 = null
+        default =>{}
+    }
+
+    if (ipv4 != null) {
+       var inaddr = addr.addr !: ^inet.sockaddr_in;
+        memcpy(inaddr, ipv4.ifa_addr, sizeof!(#inet.sockaddr_in));
+        inaddr.sin_port = htons(port);
+    }
+    else if (ipv6 != null) {
+        var inaddr = addr.addr !: ^sockaddr_in6;
+        memcpy(inaddr, ipv6.ifa_addr, sizeof!(#sockaddr_in6))
+        inaddr.sin6_port = htons(port)
+        printf("size is %lu\n", sizeof!(#sockaddr_in6))
+    }
+
+    ifaddrs.freeifaddrs(ifaces);
+    return addr
+}
+
+/// Resolves a remote hostname or IP literal to an `Address` asynchronously using a non-blocking DNS resolver, preferring IPv4 when `mode == IPVersion.Any`.
+/// Must be called from a coroutine (waits on DNS socket readability via `fdWaitRead`); returns an invalid (`!addr`) address if lookup fails.
+pub async func getRemoteAddress(name: string, port: u16, mode: IPVersion = IPVersion.Any) {
+    var rc: i32 = 0;
+    var addr = Address(name, port, mode);
+    if(addr)
+       return addr
+
+    /* Load DNS config files, unless they are already chached. */
+    if (cxy_DNS_conf == null) {
+        /* TODO: Maybe re-read the configuration once in a while? */
+        cxy_DNS_conf = dns.dns_resconf_local(ptrof rc)
+        assert!(cxy_DNS_conf != null)
+        cxy_DNS_hosts = dns.dns_hosts_local(ptrof rc)
+        assert!(cxy_DNS_hosts != null)
+        cxy_DNS_hints = dns.dns_hints_local(cxy_DNS_conf, ptrof rc)
+        assert!(cxy_DNS_hints != null)
+    }
+
+    /* Let's do asynchronous DNS query here. */
+    var resolver = dns.dns_res_open(
+        cxy_DNS_conf,
+        cxy_DNS_hosts,
+        cxy_DNS_hints,
+        null,
+        null,
+        ptrof rc);
+    assert!(resolver != null)
+    var ports: [char, 8]  = [];
+    sprintf(ports !: ^char, "%d", port)
+
+    var hints = netdb.addrinfo{};
+    memset(ptrof hints, 0, sizeof!(hints))
+    hints.ai_family = PF_UNSPEC!;
+
+    var ai = dns.dns_ai_open(
+        name !: ^const char,
+        ports !: ^const char,
+        dns.dns_type.DNS_T_A,
+        ptrof hints,
+        resolver,
+        ptrof rc
+    );
+
+    assert!(ai != null)
+    dns.dns_res_close(resolver)
+
+    var ipv4 : ^netdb.addrinfo = null;
+    var ipv6 : ^netdb.addrinfo = null;
+    var it : ^netdb.addrinfo = null;
+    while {
+        rc = dns.dns_ai_nextent(ptrof it, ai)
+        if (rc == EAGAIN!) {
+            var fd = dns.dns_ai_pollfd(ai);
+            assert!(fd >= 0)
+            fdWaitRead(fd)
+            continue
+        }
+
+        if (rc == ENOENT!)
+            break
+
+        if (ipv4 == null && it != null && it.ai_family == AF_INET!) {
+            ipv4 = it
+        }
+        else if (ipv6 == null && it != null && it.ai_family == AF_INET6!) {
+            ipv6 = it
+        }
+        else {
+            free(it)
+        }
+
+        if (ipv4 != null && ipv6 != null)
+            break
+    }
+
+    switch (mode) {
+        case IPVersion.V4 =>
+            if (ipv6 != null) {
+                free(ipv6)
+                ipv6 = null
+            }
+
+        case IPVersion.V6 =>
+            if (ipv4 != null) {
+                free(ipv4)
+                ipv4 = null
+            }
+
+        case IPVersion.Any =>
+            if(ipv4 != null && ipv6 != null) {
+                free(ipv6)
+                ipv6 = null
+            }
+
+        default =>{}
+    }
+
+    if (ipv4 != null) {
+        var inaddr = addr.addr !: ^inet.sockaddr_in;
+        memcpy(inaddr, ipv4.ai_addr, sizeof!(#inet.sockaddr_in));
+        inaddr.sin_port = htons(port);
+        free(ipv4);
+    }
+    else if (ipv6) {
+        var inaddr = addr.addr !: ^sockaddr_in6;
+        memcpy(inaddr, ipv6.ai_addr, sizeof!(#sockaddr_in6))
+        inaddr.sin6_port = htons(port)
+        free(ipv6);
+    }
+    else {
+        (addr.addr !: ^sockaddr).sa_family = <u8>AF_UNSPEC!;
+    }
+
+    dns.dns_ai_close(ai)
+    return addr
+}
+
+/// Non-copyable base socket owning a raw file descriptor (`-1` when closed) and its `Address`; closes automatically on `deinit`.
+/// Evaluates truthy (`!!`) when non-null and open (`_fd != -1`).
+@nocopy
+pub class Socket {
+    _fd: i32
+    _addr: Address
+
+    /// Wraps OS file descriptor `fd` (takes ownership; closed on `deinit`) and moves `addr` (`&&`).
+    @inline func `init`(fd: i32, addr: Address) {
+        _fd = fd
+        _addr = &&addr
+    }
+
+    /// Computes a hash for this socket by delegating to `address().op__hash()`.
+    @inline
+    const func `hash`() => _addr.op__hash()
+
+    /// Returns `true` if this socket handle is non-null and its file descriptor is open (`_fd != -1`).
+    @inline
+    const func `!!`() {
+        return !isnull(this) && _fd != -1
+    }
+
+    /// Returns a read-only reference to the socket's `Address`.
+    @inline
+    const func address() => &_addr
+
+    /// Returns the underlying OS file descriptor, or `-1` if closed.
+    @inline
+    const func raw() => _fd
+
+    /// Receives up to `size` bytes into `buffer`, waiting up to `timeout` milliseconds (`0` = wait indefinitely); returns bytes read or `null` on EOF/timeout/error.
+    virtual func receive(buffer: ^void, size: u64, timeout: u64 = 0): u64?
+
+    /// Sends `size` bytes from `buffer`, waiting up to `timeout` milliseconds (`0` = wait indefinitely); returns bytes sent or `null` on error/timeout.
+    virtual func sendBuffer(buffer: ^const void, size: u64, timeout: u64 = 0): u64?
+
+    /// Sends `count` bytes from file descriptor `fd` starting at `offset`, waiting up to `timeout` milliseconds (`0` = wait indefinitely); returns bytes sent or `null` on error/timeout.
+    virtual func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64?
+
+    /// Sends a string (`string`, `strview`, `String`) or byte slice via `sendBuffer` with `timeout` milliseconds (`0` = wait indefinitely).
+    /// Note: for slices, passes `data.count` as byte size (only accurate for 1-byte element types); compile-time error for unsupported types.
+    func send[T](data: T, timeout: u64 = 0) {
+        #if (T.isString) {
+            #if (T.isStruct ||  T.isClass) {
+                return sendBuffer(data.data() !: ^void, data.size(), timeout)
+            }
+            else {
+                return sendBuffer(data !: ^void, len!(data), timeout)
+            }
+        }
+        else #if (T.isSlice) {
+            return sendBuffer(data.data, data.count, timeout)
+        }
+        else {
+            error!("type {t} cannot be sent as is, consider using sendBuffer", T)
+        }
+    }
+
+    /// Closes the underlying file descriptor and sets it to `-1`; safe to call multiple times.
+    func close(): void {
+        if (_fd != -1) {
+            unistd.close(_fd)
+            _fd = -1
+        }
+    }
+
+    @inline
+    func `deinit`()  { close() }
+
+    /// Writes the socket's address to `os`.
+    const func `str`(os: &OutputStream) {
+        os << _addr
+    }
+
+    /// Suspends the current coroutine until the socket becomes `State.AE_READABLE` or `State.AE_WRITABLE`, up to `timeout` milliseconds (`0` = wait indefinitely).
+    /// Returns `false` if closed or `state` is unsupported (`errno! = EINVAL!`), or on timeout (`errno! = ETIMEDOUT!`).
+    func wait(timeout: u64, state: State) {
+        if (_fd == -1) {
+            errno! = EINVAL!
+            return false
+        }
+
+        if (state == .AE_READABLE) {
+            const rc = fdWaitRead(_fd, timeout);
+            if (rc != State.AE_READABLE) {
+                errno! = ETIMEDOUT!;
+                return false
+            }
+        }
+        else if (state == .AE_WRITABLE) {
+            const rc = fdWaitWrite(_fd, timeout);
+            if (rc != State.AE_WRITABLE) {
+                errno! = ETIMEDOUT!;
+                return false
+            }
+        }
+        else {
+            errno! = EINVAL!
+            return false
+        }
+        return true
+    }
+
+    /// Probes whether the socket is still connected using a non-blocking `MSG_PEEK | MSG_DONTWAIT` read.
+    /// Returns `false` if closed, peer sent EOF, or a socket error occurred (`EAGAIN`/`EWOULDBLOCK` returns `true`).
+    const func isConnected(): bool {
+        if _fd == -1 {
+            return false
+        }
+
+        var buf: char = '\0'
+        var res = socket.recv(_fd, ptrof buf, 1, MSG_PEEK! | MSG_DONTWAIT!)
+        if res == 0 {
+            return false // EOF -> client closed
+        }
+
+        if res < 0 {
+            var err = errno!
+            return err == EAGAIN! || err == EWOULDBLOCK!
+        }
+        return true
+    }
+}
+
+#if (!defined MACOS) {
+    @inline
+    func Socket_sendfile(outFd: i32, inFd: i32, off: ^u64, count: u64) {
+        var offset = <i64>*off;
+        var status = sf.sendfile(outFd, inFd, ptrof offset, count)
+        if (status >= 0)
+            *off = offset
+        return status
+    }
+}
+else {
+    @inline
+    func Socket_sendfile(outFd: i32, inFd: i32, off: ^u64, count: u64) {
+        var size = <i64> count;
+        var status = socket.sendfile(inFd, outFd, <i64>*off, ptrof size, null, 0`i32)
+        if (status >= 0)
+            *off = *off + size
+        return status
+    }
+}
+
+/// Configures `fd` as non-blocking (`O_NONBLOCK`) and enables `SO_REUSEADDR`; asserts both calls succeed.
+pub func configureSocket(fd: i32)  {
+    /* Make the socket non-blocking. */
+    var opt = fcntl.fcntl(fd, F_GETFL!, 0);
+    if (opt == -1)
+        opt = 0;
+    @unused var rc = fcntl.fcntl(fd, F_SETFL!, opt | O_NONBLOCK!);
+    assert!(rc != -1);
+    /*  Allow re-using the same local address rapidly. */
+    opt = 1;
+    rc = socket.setsockopt(fd, SOL_SOCKET!, SO_REUSEADDR!, ptrof opt, <u32>sizeof!(opt));
+    assert!(rc == 0);
+}
+
+/// Connected non-blocking stream socket (TCP or Unix) implementing coroutine-aware `receive`, `sendBuffer`, and `sendFile`.
+pub class StreamSocket: Socket {
+    /// Wraps a connected non-blocking stream file descriptor `fd` (closed on `deinit`) and moves `addr` (`&&`).
+    func `init`(fd: i32, addr: Address) {
+        super(fd, &&addr)
+    }
+
+    /// Receives up to `size` bytes into `buffer`, waiting up to `timeout` milliseconds (`0` = wait indefinitely) inside a coroutine if no data is ready yet.
+    /// Returns partial bytes read once `EAGAIN` or EOF is hit; closes socket and returns `null` on immediate EOF or `ECONNRESET!`, or returns `null` on timeout/error.
+    func receive(buffer: ^void, size: u64, timeout: u64 = 0): u64? {
+        var remaining = size;
+        var data = buffer !: ^char;
+        var total: u64 = 0;
+
+        while (super._fd != -1 && remaining > 0) {
+            var sz = socket.recv(super._fd, ptrof data.[total], remaining, 0);
+            if (sz == 0) {
+                if (total > 0)
+                    return total
+
+                close()
+                return null
+            }
+
+            if (sz == -1 || sz == 0) {
+                if (errno! != EAGAIN! && errno! != EWOULDBLOCK!) {
+                    if (errno! == ECONNRESET!)
+                        close()
+                    return null
+                }
+
+                if (total > 0)
+                    return total
+
+                if (!wait(timeout, State.AE_READABLE))
+                    return null
+
+                continue
+            }
+
+            total += sz
+            remaining -= sz
+        }
+
+        return total
+    }
+
+    /// Loops sending all `size` bytes from `buffer`, waiting up to `timeout` milliseconds per wait (`0` = wait indefinitely) inside a coroutine.
+    /// On `EPIPE!`, sets `errno! = ECONNRESET!`, closes the socket, and returns `null`; returns `null` on timeout/error or total bytes written on success.
+    func sendBuffer(buffer: ^const void, size: u64, timeout: u64 = 0): u64? {
+        var data = buffer !: ^const char;
+        var remaining = size;
+        var total: u64 = 0;
+        while (super._fd != -1 && remaining > 0) {
+            var sz = socket.send(super._fd, ptrof data.[total], remaining, 0);
+            if (sz == -1 || sz == 0) {
+                if(errno! == EPIPE!) {
+                    errno! = ECONNRESET!
+                    close()
+                    return null
+                }
+
+                if (errno! != EAGAIN! && errno! != EWOULDBLOCK!)
+                    return null
+
+                if (!wait(timeout, State.AE_WRITABLE))
+                    return null
+
+                continue
+            }
+
+            total += sz
+            remaining -= sz
+        }
+        errno! = 0
+        return total
+    }
+
+    /// Sends `count` bytes from file descriptor `fd` starting at `offset` via OS `sendfile`, waiting up to `timeout` milliseconds per wait (`0` = wait indefinitely) inside a coroutine.
+    /// On `EPIPE!`, sets `errno! = ECONNRESET!`, closes the socket, and returns `null`; returns `count` on success or `null` on error/timeout.
+    func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64? {
+        var toffset = offset + count
+        var remaining = count
+        while (toffset > offset) {
+            var sz = Socket_sendfile(super._fd, fd, ptrof offset, remaining)
+            if (sz == -1 || sz == 0) {
+                if (errno!  == EPIPE!) {
+                    errno! = ECONNRESET!
+                    close()
+                    return null
+                }
+
+                if (errno! != EAGAIN! && errno! != EWOULDBLOCK!)
+                    return null
+
+                if (!wait(timeout, State.AE_WRITABLE))
+                    return null
+                continue
+            }
+            remaining -= sz
+        }
+        errno! = 0
+        return count
+    }
+}
+
+/// Unbuffered `OutputStream` adapter that takes ownership of a `Socket` (`&&sock`) and writes via `sendBuffer` with `timeout` milliseconds (`0` = wait indefinitely).
+pub class SocketOutputStream : OutputStream {
+    - timeout: u64
+    - sock: Socket = null
+
+    /// Constructs an unbuffered output stream taking ownership of `sock` (`&&`) with write `timeout` in milliseconds (`0` = wait indefinitely).
+    func `init`(sock: Socket, timeout: u64 = 0) {
+        this.timeout = timeout
+        this.sock = &&sock
+    }
+
+    /// Sends `size` bytes from `data` to the owned socket using the stream's configured `timeout`; returns bytes sent or `null` on failure.
+    func append(data: ^const void, size: u64): u64? {
+        return sock.sendBuffer(data, size, timeout)
+    }
+
+    /// Sends `count` bytes from file descriptor `fd` starting at `offset` via the owned socket (`timeout` in milliseconds, `0` = wait indefinitely).
+    @inline
+    func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64? {
+        return sock.sendFile(fd, offset, count, timeout)
+    }
+}
+
+/// Buffered `OutputStream` adapter borrowing a `&Socket` (must not outlive the socket) and flushing via `sendBuffer` with `timeout` milliseconds (`0` = wait indefinitely).
+pub class BufferedSocketOutputStream : BufferedOutputStream {
+    - timeout: u64
+    - sock: &Socket
+
+    /// Constructs a buffered output stream borrowing `sock` (must not outlive `sock`) with flush `timeout` in milliseconds (`0` = wait indefinitely).
+    func `init`(sock: &Socket, timeout: u64 = 0) {
+        super()
+        this.timeout = timeout
+        this.sock = sock
+    }
+
+    /// Writes `size` buffered bytes from `data` to the borrowed socket via `sendBuffer` (ignores send errors).
+    func flush(data: ^const void, size: u64) {
+        sock.sendBuffer(data, size, timeout)
+    }
+
+    /// Flushes any pending buffered bytes with `sync()`, then sends `count` bytes from file descriptor `fd` starting at `offset` (`timeout` in milliseconds).
+    func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64? {
+        // flush current buffer
+        this.sync()
+        return sock.sendFile(fd, offset, count, timeout)
+    }
+}
+
+test "Address: a unix address keeps its path" {
+    var addr = unixAddress("/tmp/cxy-net.sock")
+    ok!(!!addr)
+    ok!(addr.isUnix())
+    ok!(addr.family() == AF_UNIX!)
+    ok!(strcmp(addr.path(), "/tmp/cxy-net.sock") == 0)
+    ok!(addr.port() == 0)
+    // the length is what bind and connect take: the family, the path and its NUL
+    ok!(addr.len() == 2 + strlen("/tmp/cxy-net.sock") + 1)
+}
+
+test "Address: a unix address prints as its path" {
+    var addr = unixAddress("/tmp/cxy-net.sock")
+    var text = String()
+    addr.toString(&text)
+    ok!(text == "/tmp/cxy-net.sock")
+}
+
+test "Address: an empty or too long unix path is not an address" {
+    ok!(!unixAddress(""))
+    // the data of an empty String is null
+    var empty = String()
+    ok!(!unixAddress(empty.str()))
+    var tooBig = String()
+    for (const i: 0..200)
+        tooBig.appendChar('a')
+    ok!(!unixAddress(tooBig.str()))
+}
+
+test "Address: IP addresses are as they were" {
+    var v4 = Address("127.0.0.1", 8080)
+    ok!(!!v4 && !v4.isUnix() && v4.port() == 8080)
+    ok!(v4.len() == sizeof!(#inet.sockaddr_in))
+    var text = String()
+    v4.toString(&text)
+    ok!(text == "127.0.0.1:8080")
+}

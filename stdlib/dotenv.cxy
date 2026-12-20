@@ -1,0 +1,468 @@
+/// `.env` file parser and typed configuration store with `${VAR}` / `${VAR:-default}` expansion and OS environment fallback (`DotEnv`, `DotEnvError`).
+/// Example:
+///   import { DotEnv } from "stdlib/dotenv.cxy"
+///   var env = DotEnv.fromString("HOST=localhost\nPORT=5432\nURL=http://${HOST}:${PORT}".s)
+///   var port = env.get[i32]("PORT") ?: 3000
+///   var url = env.required("URL")
+module dotenv
+
+import { HashMap } from "./hash.cxy"
+import { Vector } from "./vector.cxy"
+import { FileInputStream, getenv } from "./os.cxy"
+import { exists } from "./path.cxy"
+
+/// Exception raised by `DotEnv` when opening, reading, or parsing a `.env` file or string fails.
+pub exception DotEnvError(msg: String) => msg.str()
+
+/// Parser and typed key-value lookup for `.env` configuration with `${VAR}` / `${VAR:-default}` expansion and OS env fallback.
+/// Construct via `DotEnv.fromFile()`, `DotEnv.fromString()`, or `DotEnv()` + `load()`.
+pub class DotEnv {
+    - vars = HashMap[String, String]()
+
+    /// Constructs an empty `DotEnv` store; populate it with `load()` or `loadFile()`.
+    func `init`() {}
+
+    /// Parses newline-delimited `KEY=VALUE` entries from `str` and merges them into this `DotEnv` instance.
+    /// Skips blank lines and `#` comments, expands `${VAR}`/`${VAR:-default}` unless single-quoted, and raises `DotEnvError` on lines missing `=`.
+    func load(str: strview): !void {
+        var len = str.size()
+        var lineNum = 1
+        var idx = 0`u64
+
+        while idx < len {
+            var lineStart = idx
+            // Find end of line
+            while idx < len && str.[idx] != '\n'`char {
+                idx++
+            }
+
+            var lineLen = idx - lineStart
+            if lineLen > 0 {
+                var line = str.substr(lineStart, <i64>lineLen)
+                parseLine(line, lineNum)
+            }
+
+            // Skip newline
+            if idx < len && str.[idx] == '\n'`char {
+                idx++
+            }
+            lineNum++
+        }
+    }
+
+    - func parseLine(line: strview, lineNum: i32): !void {
+        var len = line.size()
+        var idx = 0`u64
+
+        // Skip leading whitespace
+        while idx < len && (line.[idx] == ' ' || line.[idx] == '\t') {
+            idx++
+        }
+
+        // Skip empty lines and comments
+        if idx >= len || line.[idx] == '#' {
+            return
+        }
+
+        // Find = sign
+        var equal = line.indexOf('=')
+        if !equal {
+            raise DotEnvError(f"Missing '=' on line {lineNum}")
+        }
+        var key = line.substr(idx, <i64>(*equal - idx)).trim()
+        var value = line.substr(*equal + 1).trim()
+
+        var quoteChar = '\0' as char
+        if value.size() > 0 && (value.[0] == '"' || value.[0] == '\'') {
+            quoteChar = value.[0]
+
+            // Strip opening quote
+            value = value.substr(1)
+
+            // Strip closing quote if present
+            if value.size() > 0 && value.[value.size() - 1] == quoteChar {
+                value = value.substr(0, <i64>(value.size() - 1))
+            }
+        }
+
+        // Expand variables if double quoted or unquoted
+        var finalValue: String = null
+        if quoteChar == '\'' {
+            // Single quoted - literal
+            finalValue = String(value)
+        } else {
+            // Expand variables
+            finalValue = _expandVariables(value)
+        }
+
+        vars.insert(String(key), &&finalValue)
+    }
+
+    func _expandVariables(value: strview): String {
+        var result = String()
+        var i = 0`u64
+        var len = value.size()
+
+        while i < len {
+            if value.[i] == '$' && i + 1 < len && value.[i + 1] == '{' {
+                // Found ${...}
+                var start = i + 2
+                var end = start
+                var hasDefault = false
+                var defaultStart = 0`u64
+
+                // Find closing } or :-
+                while end < len && value.[end] != '}' {
+                    if value.[end] == ':' && end + 1 < len && value.[end + 1] == '-' {
+                        hasDefault = true
+                        defaultStart = end + 2
+                        break
+                    }
+                    end++
+                }
+
+                if hasDefault {
+                    // Find actual closing }
+                    var defaultEnd = defaultStart
+                    while defaultEnd < len && value.[defaultEnd] != '}'`char {
+                        defaultEnd++
+                    }
+
+                    if defaultEnd >= len {
+                        // Malformed - just copy literal
+                        result << '$'
+                        i++
+                        continue
+                    }
+
+                    // Extract variable name
+                    var varNameLen = defaultStart - start - 2
+                    var varNameStr = value.substr(start, <i64>varNameLen)
+
+                    // Extract default value
+                    var defaultLen = defaultEnd - defaultStart
+                    var defaultStr = value.substr(defaultStart, <i64>defaultLen)
+
+                    // Look up variable
+                    var varValue = _lookupVariable(varNameStr.str())
+                    if !varValue.empty() {
+                        result << varValue
+                    } else {
+                        result << defaultStr
+                    }
+
+                    i = defaultEnd + 1
+                } else {
+                    // No default - just ${VAR}
+                    if end >= len {
+                        // Malformed - just copy literal
+                        result << '$'
+                        i++
+                        continue
+                    }
+
+                    var varNameLen = end - start
+                    var varNameStr = value.substr(start, <i64>varNameLen)
+
+                    var varValue = _lookupVariable(varNameStr)
+                    if !varValue.empty() {
+                        result << varValue
+                    }
+
+                    i = end + 1
+                }
+            } else {
+                result << value.[i]
+                i++
+            }
+        }
+
+        return &&result
+    }
+
+    func _lookupVariable(name: strview): strview {
+        // First check in current vars
+        var key = String(name)
+        var varValue = vars.[key]
+        if !!varValue {
+            return varValue&.s()
+        }
+
+        // Then check environment
+        return getenv(key.str(), null) catch strview()
+    }
+
+    /// Returns `key` parsed as `T` (`string`, `strview`, `String`, `bool`, integer, or float), or `null` if absent in both loaded entries and OS env.
+    /// Mutates `this` by caching OS env fallbacks into `vars`; `string`/`strview` results borrow internal storage while `String` returns an owned copy.
+    func get[T](key: string): T? {
+        if !vars.contains(key) {
+            var val = getenv(key) catch {
+                return null
+            }
+            vars.[key] = String(val)
+        }
+        var value = vars.[key]
+        #if T.isString {
+            #if #T == #string {
+                return value&.str()
+            }
+            else #if T.isStruct {
+                return value&.s()
+            }
+            else {
+                return @copy *value
+            }
+        }
+        else #if T.isBoolean {
+            return value&.s().tob()
+        }
+        else #if T.isInteger {
+            return value&.s().toi[i64]() as T
+        }
+        else #if T.isFloat {
+            return value&.s().tof[f64]() as T
+        }
+        else {
+            error!("Unsupported type for dotenv get: {t}", #T)
+        }
+    }
+
+    /// Returns an owned `String` value for `key`, falling back to `os.getenv` (and caching it in `this`) if not loaded.
+    /// Raises `OSError` (from `os.getenv`, not `DotEnvError`) when `key` is missing from both loaded entries and the OS environment.
+    func required(key: string): !String {
+        var value = vars.[key]
+        if !value {
+            var val = String(getenv(key))  // this will raise if not found
+            vars.[key] = val
+            return &&val
+        }
+        return @copy *value
+    }
+
+    /// Returns `true` if `key` is present in loaded or cached entries (does not query the OS environment).
+    @inline
+    const func has(key: string) => vars.contains(key)
+
+    /// Returns the number of keys currently stored in this `DotEnv` (including any OS env vars cached by `get` or `required`).
+    @inline
+    const func size() => vars.size()
+
+    /// Opens, reads, and parses a `.env` file, raising `DotEnvError` on open, read, or syntax failure.
+    /// When `path` is `null` or empty, resolves in order: `DOT_ENV` env var, `.env.<ENV>` (comptime `ENV`), `.env.test` (in tests), then `.env`.
+    @[static]
+    func fromFile(path: string = null): !DotEnv {
+        var resolvedPath = resolvePath(path)
+
+        // Read file using FileInputStream
+        var fis = FileInputStream.open(resolvedPath.str()) catch {
+            raise DotEnvError(f"Cannot open file: {resolvedPath}")
+        }
+
+        var buffer = fis.readAll() catch {
+            raise DotEnvError(f"Failed to read file: {resolvedPath}")
+        }
+
+        // Create instance and parse
+        var env = DotEnv()
+        env.load(buffer.s())
+        return &&env
+    }
+
+    /// Creates a new `DotEnv` and parses `str` via `load()`; raises `DotEnvError` on malformed lines.
+    @[static]
+    func fromString(str: strview): !DotEnv {
+        var env = DotEnv()
+        env.load(str)
+        return &&env
+    }
+
+    @[static]
+    - func resolvePath(path: string): String {
+        // If explicit path provided, use it
+        if path != null && path.[0] != '\0' {
+             return String(path)
+        }
+
+        // 1. Check DOT_ENV environment variable (highest priority)
+        var dotEnv = getenv("DOT_ENV", null) catch strview()
+        if !dotEnv.empty() {
+            return String(dotEnv)
+        }
+
+        // 2. Check ENV_STAGE environment variable
+        #if defined ENV {
+            var stagePath = mk_str!(".env.", ENV!)
+            if exists(stagePath) {
+                return String(stagePath)
+            }
+        }
+
+        // 3. Check __CXY_TEST__ comptime flag
+        #if defined __CXY_TEST__ {
+            if exists(".env.test") {
+                return String(".env.test")
+            }
+        }
+
+        // 4. Default to .env
+        return ".env".S
+    }
+}
+
+test "DotEnv basic parsing" {
+    var content = "KEY1=value1\nKEY2=value2".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    ok!(env.has("KEY1"))
+    ok!(env.has("KEY2"))
+
+    var val1 = env.get[strview]("KEY1")
+    ok!(!!val1)
+    ok!(*val1 == "value1")
+
+    var val2 = env.get[strview]("KEY2")
+    ok!(!!val2)
+    ok!(*val2 == "value2")
+}
+
+test "DotEnv handles comments" {
+    var content = "# This is a comment\nKEY=value\n# Another comment".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    ok!(env.size() == 1)
+    ok!(env.has("KEY"))
+}
+
+test "DotEnv handles empty lines" {
+    var content = "KEY1=value1\n\n\nKEY2=value2\n\n".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    ok!(env.size() == 2)
+    ok!(env.has("KEY1"))
+    ok!(env.has("KEY2"))
+}
+
+test "DotEnv handles quoted values" {
+    var content = "SINGLE='single quoted'\nDOUBLE=\"double quoted\"".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    var single = env.get[strview]("SINGLE")
+    ok!(!!single)
+    ok!(*single == "single quoted")
+
+    var dbl = env.get[strview]("DOUBLE")
+    ok!(!!dbl)
+    ok!(*dbl == "double quoted")
+}
+
+test "DotEnv variable expansion" {
+    var content = "HOST=localhost\nPORT=5432\nURL=http://${HOST}:${PORT}".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    var url = env.get[strview]("URL")
+    ok!(!!url)
+    ok!(*url == "http://localhost:5432")
+}
+
+test "DotEnv expansion with defaults" {
+    var content = "PORT=${PORT:-3000}\nHOST=${HOST:-0.0.0.0}".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    var port = env.get[strview]("PORT")
+    ok!(!!port)
+    ok!(*port == "3000")
+
+    var host = env.get[strview]("HOST")
+    ok!(!!host)
+    ok!(*host == "0.0.0.0")
+}
+
+test "DotEnv single quotes prevent expansion" {
+    var content = "VAR=test\nLITERAL='${VAR}'".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    var literal = env.get[strview]("LITERAL")
+    ok!(!!literal)
+    ok!(*literal == "${VAR}")
+}
+
+test "DotEnv empty value without quotes skips variable" {
+    var content = "EMPTY=\nNOT_EMPTY=value".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    // EMPTY should not be set (unless in environment)
+    ok!(env.has("NOT_EMPTY"))
+}
+
+test "DotEnv explicit empty with quotes" {
+    var content = "EMPTY=\"\"\nNOT_EMPTY=value".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    var empty = env.get[strview]("EMPTY")
+    ok!(!!empty)
+    ok!((*empty).size() == 0)
+
+    ok!(env.has("NOT_EMPTY"))
+}
+
+test "DotEnv rejects malformed lines" {
+    var content = "NOEQUALS".s
+    @unused var env = DotEnv.fromString(content) catch {
+        // Should throw error
+        ok!(true)
+        return
+    }
+
+    ok!(false)
+}
+
+test "DotEnv handles whitespace around equals" {
+    var content = "KEY = value".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    var val = env.get[strview]("KEY")
+    ok!(!!val)
+    ok!(*val == "value")
+}
+
+test "DotEnv complex expansion" {
+    var content = "DB_HOST=localhost\nDB_PORT=5432\nDB_USER=admin\nDB_NAME=myapp\nDATABASE_URL=postgres://${DB_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME}".s
+    var env = DotEnv.fromString(content) catch {
+        ok!(false)
+        return
+    }
+
+    var dbUrl = env.get[strview]("DATABASE_URL")
+    ok!(!!dbUrl)
+    ok!(*dbUrl == "postgres://admin@localhost:5432/myapp")
+}

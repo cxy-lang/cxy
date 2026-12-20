@@ -9,9 +9,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 
 STAGE1="${1:-.cxy/build/cxy}"
-STAGE0_DIR="${STAGE0_DIR:-../cxy}"
-STAGE0_ABS="$(cd "$STAGE0_DIR" && pwd)"
-export CXY_STDLIB_DIR="${CXY_STDLIB_DIR:-$STAGE0_ABS/src/cxy}"
+export CXY_STDLIB_DIR="${CXY_STDLIB_DIR:-$ROOT_DIR}"
 
 if [ -f /etc/alpine-release ] && [ -z "${CXY_OS:-}" ]; then
     export CXY_OS="__ALPINE__"
@@ -34,9 +32,9 @@ echo "=== 3. 3-stage self-hosting fixpoint verification ==="
 ./tools/fixpoint.sh "$STAGE1"
 
 echo "=== 4. IR lower / codegen / runtime spec (lower.spec.cxy) ==="
-if [ ! -f .cxy/build/libcxy-trace.a ] && [ -f "$STAGE0_ABS/src/cxy/stdlib/trace/mem.c" ]; then
-    cc -std=gnu11 -O2 -c "$STAGE0_ABS/src/cxy/stdlib/trace/coro.c" -o .cxy/build/trace_coro.o
-    cc -std=gnu11 -O2 -c "$STAGE0_ABS/src/cxy/stdlib/trace/mem.c" -o .cxy/build/trace_mem.o
+if [ ! -f .cxy/build/libcxy-trace.a ] && [ -f "$CXY_STDLIB_DIR/stdlib/trace/mem.c" ]; then
+    cc -std=gnu11 -O2 -c "$CXY_STDLIB_DIR/stdlib/trace/coro.c" -o .cxy/build/trace_coro.o
+    cc -std=gnu11 -O2 -c "$CXY_STDLIB_DIR/stdlib/trace/mem.c" -o .cxy/build/trace_mem.o
     ar rcs .cxy/build/libcxy-trace.a .cxy/build/trace_coro.o .cxy/build/trace_mem.o
     rm -f .cxy/build/trace_coro.o .cxy/build/trace_mem.o
 fi

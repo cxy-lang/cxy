@@ -1,0 +1,380 @@
+/// Typed JSON-RPC 2.0 TCP client and async server backed by the `jsonrpc` compiler plugin (`JSONRPCClient`, `JSONRPCServer`, `connect`, `server`, `JsonRpcError`).
+/// Example:
+///   import { server, connect } from "stdlib/jsonrpc.cxy"
+///   import { Address } from "stdlib/net.cxy"
+///   // Server: var srv = server(Address("127.0.0.1", 9000), MyApi()); srv.start()
+///   // Client: var cli = connect[MyApi](Address("127.0.0.1", 9000), 5000); var r = cli.submit[i64]("add", ("a", 1), ("b", 2))
+module jsonrpc
+
+import "./json.cxy"
+import "./log.cxy"
+
+import { tcpConnect, TcpSocket, TcpListener } from "./tcp.cxy"
+import { Address, BufferedSocketOutputStream, Socket } from "./net.cxy"
+import { Vector } from "./vector.cxy"
+import { Value, build } from "./value.cxy"
+
+import plugin "jsonrpc" as jsonrpc
+
+#if (!defined MAX_PAYLOAD_SIZE) {
+/// Maximum incoming JSON-RPC payload size in bytes accepted by `JSONRPCServer.receive()` (default 1 MiB).
+macro MAX_PAYLOAD_SIZE 1048576`u32
+}
+
+/// JSON-RPC protocol version string (`"2.0"`).
+macro CXY_JSON_RPC_VERSION             "2.0"
+/// Server/API-defined JSON-RPC error code (`-32000`).
+macro CXY_JSON_RPC_API_ERROR           -32000
+/// JSON-RPC parse error code (`-32700`).
+macro CXY_JSON_RPC_PARSE_ERROR         -32700
+/// JSON-RPC invalid request error code (`-32600`).
+macro CXY_JSON_RPC_INVALID_REQUEST     -32600
+/// JSON-RPC method-not-found error code (`-32601`).
+macro CXY_JSON_RPC_METHOD_NOT_FOUND    -32601
+/// JSON-RPC invalid params error code (`-32002`).
+macro CXY_JSON_RPC_INVALID_PARAMS      -32002
+/// JSON-RPC internal error code (`-32603`).
+macro CXY_JSON_RPC_INTERNAL_ERROR      -32603
+
+@json
+struct RpcError {
+    code: i32 = 0;
+    message: String = null;
+    data: String = null;
+
+    func `init`(){}
+    func `init`(code: i32, msg: String) {
+        this.code = code
+        this.message = &&msg
+    }
+}
+
+@json
+struct Response {
+    id: i64 = -1;
+    jsonrpc: String = null;
+    @json(optional: true)
+    result: Value? = null;
+    @json(optional: true)
+    error: RpcError? = null;
+
+    func `init`() {}
+
+    const func `==`(_: &This) => false
+}
+
+@json
+struct Request {
+    id: i64 = 0;
+    jsonrpc: String = null;
+    method: String = null;
+    params = Value();
+    func `init`() {}
+}
+
+/// JSON-RPC protocol or remote method error carrying a numeric `code` and message.
+pub exception JsonRpcError(code: i32, msg: String) => msg == null? "" : msg.str()
+/// Internal JSON-RPC server/framework error exception.
+pub exception JsonRpcInternalError(msg: String) => msg == null? "": msg.str()
+
+/// Typed JSON-RPC 2.0 client generated from API interface `T` via the `jsonrpc` compiler plugin.
+/// Takes ownership of `sock` (`&&`) in `init`; `timeout` is in milliseconds (`0` waits indefinitely).
+pub class JSONRPCClient[T] {
+    - idGenerator = 0`i64;
+    - sock: Socket
+    - timeout: i64
+
+    /// Constructs a `JSONRPCClient` taking ownership of `sock` (`&&`) with receive `timeout` in milliseconds (`0` waits indefinitely).
+    func `init`(sock: Socket, timeout: i64){
+        this.sock = &&sock
+        this.timeout = timeout
+    }
+
+    - func header(os: &OutputStream, method: string) {
+        os << "\"jsonrpc\": \"" << CXY_JSON_RPC_VERSION!
+           << "\", \"method\": \"" << method
+           << "\", \"id\": " << idGenerator++
+    }
+
+    - func receive(): !Vector[Response] {
+        var buf: [char, 512] = [];
+        var s = String();
+        // At this point we should have received our request
+        while {
+            var received = sock.receive(buf, sizeof!(buf), timeout);
+            if (!received)
+                raise JsonRpcError(CXY_JSON_RPC_INTERNAL_ERROR!,
+                                   f"Receiving response from server failed: {strerr()}")
+            var count = *received;
+            if (count > 0)
+                s << strview(buf !: string, count);
+            if (count < sizeof!(buf))
+                break;
+        }
+
+        var obj = json.parse[Value](s.s());
+        if (!obj.isArray())
+            raise JsonRpcError( CXY_JSON_RPC_INTERNAL_ERROR!,
+                                f"Unexpected response, expecting an array of responses: {s}" )
+        var responses = Vector[Response]();
+        for idx: 0..obj.size() {
+            var resp = obj.[idx as i32]&.cast[Response]()
+            if (!!resp.error && !!resp.result) {
+                raise JsonRpcError(CXY_JSON_RPC_INTERNAL_ERROR!,
+                f"Response {resp.id} is invalid, payload contains both error and result")
+            }
+            if (!!resp.error) {
+                const code = resp.error&.code;
+                if (code < -32099 && code > CXY_JSON_RPC_API_ERROR!)
+                    raise JsonRpcError(code,
+                                       f"internal server error ({resp.error&.message}, {resp.error&.data})")
+            }
+            responses.push(&&resp)
+        }
+
+        return &&responses
+    }
+
+    /// Sends a JSON-RPC 2.0 batch array and reads the server's response array.
+    /// Each `req` is a tuple `(method,)` or `(method, ((paramName, value), ...))`; raises `JsonRpcError` (or `JsonError`/`TypeError` on malformed JSON) on failure.
+    func batch(...reqs: auto): !Vector[Response] {
+        {
+            // Submit block
+            var os = BufferedSocketOutputStream(sock);
+            os << "["
+            #const first = true;
+            #for (const req: reqs) {
+                #if (!first)
+                    os << ", "
+
+                os << "{"
+                header(&os, #{req}.0)
+
+                #const M = typeof!(#{req});
+                #if (M.membersCount == 2) {{
+                    os << ", \"params\": {"
+
+                    const args = #{req}.1;
+                    #const A = typeof!(args);
+                    #for(const i: 0..A.membersCount) {
+                        #if (i != 0)
+                            os << ", "
+                        os << "\"" << args.#{i}.0 << "\": "
+                        json.toJSON(&os, &args.#{i}.1)
+                    }
+                    os << "}"
+                }}
+                os << "}"
+                #{first = false}
+            }
+            os << "]"
+        }
+        return receive();
+    }
+
+    /// Invokes a single RPC `method` with `(name, value)` parameter pairs and casts the JSON result to `T`.
+    /// Raises `JsonRpcError` if the server returns an error object or on I/O failure (or `JsonError`/`TypeError` on parse/cast failure).
+    func submit[T](method: string, ...args: auto): !T {
+        var resps = batch((method, (...&&args)))
+        var resp = resps.[0];
+        if (resp.error) {
+            raise JsonRpcError(resp.error&.code,
+                               f"Server returned error ({resp.error&.message}, {resp.error&.data})")
+        }
+        return resp.result&.cast[T]()
+    }
+
+    jsonrpc.addClientMethods!((submit, Exception, Void), #T)
+}
+
+/// Connects over TCP to `address` (with `timeout` in milliseconds, `0` = no timeout) and returns a `JSONRPCClient[T]`.
+/// Raises `TcpError` on TCP connection failure.
+pub func connect[T](address: Address, timeout: i64 = 0): !JSONRPCClient[T] {
+    var sock = tcpConnect(address, timeout);
+    return JSONRPCClient[T](TcpSocket(&&sock, &&address), timeout)
+}
+
+/// Asynchronous JSON-RPC 2.0 TCP server exposing `@api`-annotated methods of `T` via the `jsonrpc` compiler plugin.
+/// Moves `addr` and `api` (`&&`) in `init`; spawns an `async` coroutine per client connection in `start()`.
+pub class JSONRPCServer[T] {
+    @static
+    LOG_TAG = "JSON_RPC_SERVER";
+    - timeout = 0`u64;
+    - listener: TcpListener
+    - api: T
+
+    /// Constructs a `JSONRPCServer` moving bind address `addr` (`&&`) into an unbound `TcpListener` and taking ownership of `api` (`&&`).
+    func `init`(addr: Address, api: T) {
+        listener = TcpListener(&&addr)
+        this.api = &&api
+    }
+
+    /// Dispatches `method` with `params` to the matching `@api` method on `T` and returns its serialized `Value` or an `RpcError`.
+    /// Catches `JsonRpcError` preserving its code and converts other exceptions into `CXY_JSON_RPC_INTERNAL_ERROR!`.
+    func handle(method: strview, params: &const Value): RpcError | Value {
+        var id = hash(&method)
+        switch(id) {
+            #for(const member: T.members, member.isFunction && member.attributes.["api"]) {
+                case #{hash!(member.name)} => {
+                    if (method == strview(#{member.name})) {
+                        var result = this.#{mk_ident!(member.name)}(params) catch as ex {
+                            if (var err = ex as JsonRpcError) {
+                                return RpcError(err.code, err.msg)
+                            }
+                            else {
+                                return RpcError(CXY_JSON_RPC_INTERNAL_ERROR!, ex!.what())
+                            }
+                        }
+                        return build(&result)
+                    }
+                }
+            }
+            default =>
+        }
+        // Method not found
+        return RpcError(CXY_JSON_RPC_METHOD_NOT_FOUND!, f"Method '{method}' not found");
+    }
+
+
+    /// Extracts and casts parameter `name` (from a JSON object) or positional `idx` (from a JSON array) from `params` to `T`.
+    /// Raises `JsonRpcError` with `CXY_JSON_RPC_INVALID_PARAMS!` if missing, out of bounds, or conversion fails.
+    @[static, inline]
+    func param[T](params: &const Value, name: String, idx: i32 = 0): !T {
+        if (params.isArray()) {
+            if (idx >= params.size()) {
+                raise JsonRpcError(CXY_JSON_RPC_INVALID_PARAMS!, "Invalid params index")
+            }
+            return params.[idx as i32]&.cast[T]() catch {
+                raise JsonRpcError(CXY_JSON_RPC_INVALID_PARAMS!, ex!.what())
+            }
+        }
+        else if (params.isObject()) {
+            var tmp = params.[name]
+            if (!tmp) {
+                raise JsonRpcError(
+                    CXY_JSON_RPC_INVALID_PARAMS!,
+                    f"Missing required argument: '{name}'"
+                )
+            }
+            return tmp&.cast[T]() catch {
+                raise JsonRpcError(CXY_JSON_RPC_INVALID_PARAMS!, ex!.what())
+            }
+        }
+        else {
+             raise JsonRpcError(CXY_JSON_RPC_INVALID_PARAMS!, "Invalid params type, expected Array or Object")
+        }
+    }
+
+    /// Validates a parsed JSON-RPC request `obj` (version `"2.0"`) and dispatches it, returning a `Response` with `result` or `error`.
+    func handleRequest(obj: &const Value): Response {
+        var resp = Response();
+        resp.jsonrpc = String(CXY_JSON_RPC_VERSION!)
+        const req = obj.cast[Request]() catch {
+            resp.error = RpcError(CXY_JSON_RPC_INVALID_REQUEST!, ex!.what())
+            return &&resp
+        };
+
+        resp.id = req.id
+        if (req.jsonrpc != CXY_JSON_RPC_VERSION!) {
+            resp.error = RpcError(
+                CXY_JSON_RPC_API_ERROR!,
+                f"Unsupported RCP version '{resp.jsonrpc}', expecting version '{CXY_JSON_RPC_VERSION!}'"
+            )
+            return &&resp
+        }
+
+        match (handle(req.method.str(), &req.params)) {
+            case Value as value => resp.result = <Value>value
+            case RpcError as err => resp.error = <RpcError>err
+        }
+
+        return &&resp
+    }
+
+    /// Reads one JSON-RPC single or batch payload (up to `MAX_PAYLOAD_SIZE!` bytes) from `sock` and writes the JSON response back.
+    /// Closes `sock` on receive error or oversized payload; sends a parse-error response on invalid JSON.
+    func receive(sock: Socket): void {
+        var s = String()
+        var buffer: [char, 512] = []
+        while {
+            var len = sock.receive(buffer, sizeof!(buffer), timeout)
+            if (!len) {
+                sock.close()
+                TRC1!("receiving from connection " << sock.address() << " failed: " << strerr() )
+                return
+            }
+            s << strview(buffer !: string, *len)
+            if (s.size() > MAX_PAYLOAD_SIZE!) {
+                sock.close()
+                WRN!("receiving from connection " << sock.address() << " failed: payload too large" )
+                return
+            }
+
+            if (*len < sizeof!(buffer))
+                break
+        }
+
+        var reqObj = json.parse[Value](s.s()) catch {
+            var os = BufferedSocketOutputStream(sock)
+            var resp = Response();
+            resp.jsonrpc = String(CXY_JSON_RPC_VERSION!)
+            resp.error = RpcError(CXY_JSON_RPC_PARSE_ERROR!, ex!.what())
+            json.toJSON(&os, &resp)
+            return
+        }
+
+        if (reqObj.isArray()) {
+            var os = BufferedSocketOutputStream(sock);
+            os << '['
+            for idx: 0..reqObj.size() {
+                if idx != 0 {
+                    os << ", "
+                }
+                var resp = handleRequest(*reqObj.[idx as i32])
+                json.toJSON(&os, &resp)
+            }
+            os << ']'
+        }
+        else {
+            // Single request
+            var os = BufferedSocketOutputStream(sock)
+            const resp = handleRequest(&reqObj);
+            json.toJSON(&os, &resp)
+        }
+    }
+
+    /// Serves sequential JSON-RPC requests on `sock` in a loop until the socket closes.
+    func handleConnection(sock: Socket): void {
+        TRC!("handling connection from " << sock.address() )
+        while (sock) {
+            receive(sock)
+        }
+        TRC!("done handling connection from " << sock.address() )
+    }
+
+    /// Binds and listens on the configured TCP address (backlog 1024), spawning an `async` coroutine per accepted client.
+    /// Returns immediately if `listen()` fails; otherwise runs until `listener` closes.
+    func start() {
+        DBG!("listening at " << listener.address())
+        if (!listener.listen(1024)) {
+            ERR!("lister failed" << strerr())
+            return;
+        }
+
+        while (listener) {
+            var sock = listener.accept();
+            if (!sock)
+                continue;
+
+            async { handleConnection( &&*sock ) }
+        }
+        DBG!("Server done")
+    }
+
+    jsonrpc.addServerMethods!((Value, api, param, Exception, Void), #T)
+}
+
+/// Constructs a `JSONRPCServer[T]` bound to `addr`, taking ownership of `api` (`&&`).
+/// Call `.start()` on the returned server to begin accepting connections.
+@inline
+pub func server[T](addr: Address, api: T) => JSONRPCServer[T](addr, &&api)

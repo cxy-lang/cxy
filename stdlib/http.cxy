@@ -1,0 +1,2851 @@
+/// Multi-threaded async HTTP/1.1 server with trie routing, typed middleware pipelines, request filtering, and CORS (`Server`, `Request`, `Response`, `Route`, `Config`, `Cors`, `Method`, `Status`).
+/// Example:
+///   import { Server, Request, Response, Status } from "stdlib/http.cxy"
+///   var srv = Server()
+///   srv("GET /users/{id}", (req: &const Request, res: &Response) => {
+///       res.body() << "user=" << *req.param("id")
+///       res.end(Status.Ok)
+///   })
+///   srv.start()
+module http
+
+import "./log.cxy"
+import { FileDescriptor, TempFile } from "./os.cxy"
+import { Time } from "./time.cxy"
+import { Vector } from "./vector.cxy"
+import { HashMap, HashSet } from "./hash.cxy"
+import { Trie } from "./trie.cxy"
+import { split } from "./utils.cxy"
+import { percentDecode } from "./base64.cxy"
+
+import { Address, BufferedSocketOutputStream } from "./net.cxy"
+import { TcpSocket, TcpListener, tcpConnect } from "./tcp.cxy"
+import { Thread } from "./thread.cxy"
+import { AhoCorasick, AhoCorasickBuilder, MatchKind } from "./ahocorasick.cxy"
+
+import "./native/http/index.cxy"
+
+##if (defined MACOS) {
+    import "_ctype.h" as ctype
+}
+else {
+    import "ctype.h" as ctype
+}
+
+import "stdlib.h" as stdlib
+import "strings.h" as cstrings
+
+import "native/http/llhttp.h" as parser
+
+/// Exception raised by HTTP client and server operations on protocol, validation, or listener failures.
+pub exception HttpError(msg: String) => msg == null? "" : msg.str()
+
+const LOG_TAG = "HTTP";
+
+/// Standard HTTP request methods; formats to uppercase method names via `@str`.
+pub enum Method : u32 {
+    @str("DELETE")
+    Delete,
+    @str("GET")
+    Get,
+    @str("HEAD")
+    Head,
+    @str("POST")
+    Post,
+    @str("PUT")
+    Put,
+    @str("CONNECT")
+    Connect,
+    @str("OPTIONS")
+    Options,
+    @str("TRACE")
+    Trace,
+    @str("PATCH")
+    Patch,
+    Unknown
+}
+
+/// Standard HTTP response status codes (`i32` values `100`–`505`).
+pub enum Status : i32 {
+    Continue                    = 100,
+    SwitchingProtocols          = 101,
+    Ok                          = 200,
+    Create                      = 201,
+    Created                     = 201,
+    Accepted                    = 202,
+    NonAuthoritative            = 203,
+    NoContent                   = 204,
+    ResetContent                = 205,
+    PartialContent              = 206,
+    MultipleChoices             = 300,
+    MovedPermanently            = 301,
+    Found                       = 302,
+    SeeOther                    = 303,
+    NotModified                 = 304,
+    UseProxy                    = 305,
+    TemporaryRedirect           = 307,
+    BadRequest                  = 400,
+    Unauthorized                = 401,
+    PaymentRequired             = 402,
+    Forbidden                   = 403,
+    NotFound                    = 404,
+    MethodNotAllowed            = 405,
+    NotAcceptable               = 406,
+    ProxyAuthRequired           = 407,
+    RequestTimeout              = 408,
+    Conflict                    = 409,
+    Gone                        = 410,
+    LengthRequired              = 411,
+    PreconditionFailed          = 412,
+    RequestEntityTooLarge       = 413,
+    PayloadTooLarge             = 413,
+    RequestUriTooLarge          = 414,
+    UnsupportedMediaType        = 415,
+    RequestRangeInvalid         = 416,
+    ExpectationFailed           = 417,
+    TooManyRequests             = 429,
+    RequestHeaderFieldsTooLarge = 431,
+    InternalError               = 500,
+    NotImplement                = 501,
+    BadGateway                  = 502,
+    ServiceUnavailable          = 503,
+    GatewayTimeout              = 504,
+    BadVersion                  = 505
+}
+
+@inline
+func toupper(c: wchar) => <char>(<u32>ctype.toupper(<i32>c))
+
+/// Parses a leading case-insensitive HTTP method name from `method`, returning `(Method, bytesConsumed)` or `(Method.Unknown, 0)` on mismatch.
+/// Matches by prefix only (e.g. `"GET /path"` returns `(Method.Get, 3)`); `method` must be non-empty.
+pub func methodFromString(method: strview) {
+    var x = toupper(method.[0]);
+    var maybe = (Method.Unknown, "");
+
+    switch(x) {
+        case 'D' => maybe = (Method.Delete, "DELETE")
+        case 'G' => maybe = (Method.Get, "GET")
+        case 'H' => maybe = (Method.Head, "HEAD")
+        case 'P' => {
+            if (toupper(method.[1]) == 'O')
+                maybe = (Method.Post, "POST")
+            else if (toupper(method.[1]) == 'A')
+                maybe = (Method.Patch, "PATCH")
+            else
+                maybe = (Method.Put, "PUT")
+        }
+        case 'C' => maybe = (Method.Connect, "CONNECT")
+        case 'O' => maybe = (Method.Options, "OPTIONS")
+        case 'T' => maybe = (Method.Trace, "TRACE")
+        default  => return (Method.Unknown, 0`u64)
+    }
+
+    var str = strview(maybe.1);
+    if (method.size() < str.size())
+        return (Method.Unknown, 0`u64)
+
+    method = method.substr(0, <i64>str.size())
+    if (EqualsCase{}(&method, &str))
+        return (maybe.0, str.size())
+
+    return (Method.Unknown, 0`u64)
+}
+
+/// Returns the full HTTP/1.1 status line string for `status` (e.g. `"HTTP/1.1 200 OK"`), or `"HTTP/1.1 500  "` if unrecognized.
+pub func statusText(status: Status) {
+    switch (status) {
+        case. Continue =>
+            return "HTTP/1.1 100 Continue"
+        case. SwitchingProtocols =>
+            return "HTTP/1.1 101 Switching Protocols"
+        case. Ok =>
+            return "HTTP/1.1 200 OK"
+        case. Create =>
+            return "HTTP/1.1 201 Created"
+        case. Accepted =>
+            return "HTTP/1.1 202 Accepted"
+        case. NonAuthoritative =>
+            return "HTTP/1.1 203 Non-Authoritative Information"
+        case. NoContent =>
+            return "HTTP/1.1 204 No Content"
+        case. ResetContent =>
+            return "HTTP/1.1 205 Reset Content"
+        case. PartialContent =>
+            return "HTTP/1.1 206 Partial Content"
+        case. MultipleChoices =>
+            return "HTTP/1.1 300 Multiple Choices"
+        case. MovedPermanently =>
+            return "HTTP/1.1 301 Moved Permanently"
+        case. Found =>
+            return "HTTP/1.1 302 Found"
+        case. SeeOther =>
+            return "HTTP/1.1 303 See Other"
+        case. NotModified =>
+            return "HTTP/1.1 304 Not Modified"
+        case. UseProxy =>
+            return "HTTP/1.1 305 Use Proxy"
+        case. TemporaryRedirect =>
+            return "HTTP/1.1 307 Temporary Redirect"
+        case. BadRequest =>
+            return "HTTP/1.1 400 Bad Request"
+        case. Unauthorized =>
+            return "HTTP/1.1 401 Unauthorized"
+        case. PaymentRequired =>
+            return "HTTP/1.1 402 Payment Required"
+        case. Forbidden =>
+            return "HTTP/1.1 403 Forbidden"
+        case. NotFound =>
+            return "HTTP/1.1 404 Not Found"
+        case. MethodNotAllowed =>
+            return "HTTP/1.1 405 Method Not Allowed"
+        case. NotAcceptable =>
+            return "HTTP/1.1 406 Not Acceptable"
+        case. ProxyAuthRequired =>
+            return "HTTP/1.1 407 Proxy Authentication Required"
+        case. RequestTimeout =>
+            return "HTTP/1.1 408 Request Time-out"
+        case. Conflict =>
+            return "HTTP/1.1 409 Conflict"
+        case. Gone =>
+            return "HTTP/1.1 410 Gone"
+        case. LengthRequired =>
+            return "HTTP/1.1 411 Length Required"
+        case. PreconditionFailed =>
+            return "HTTP/1.1 412 Precondition Failed"
+        case. RequestEntityTooLarge =>
+            return "HTTP/1.1 413 Request Entity Too Large"
+        case. RequestUriTooLarge =>
+            return "HTTP/1.1 414 Request-URI Too Large"
+        case. UnsupportedMediaType =>
+            return "HTTP/1.1 415 Unsupported Media Type"
+        case. RequestRangeInvalid =>
+            return "HTTP/1.1 416 Requested range not satisfiable"
+        case. ExpectationFailed =>
+            return "HTTP/1.1 417 Expectation Failed"
+        case. TooManyRequests =>
+            return "HTTP/1.1 429 Too Many Requests"
+        case. RequestHeaderFieldsTooLarge =>
+            return "HTTP/1.1 431 Request Header Fields Too Large"
+        case. InternalError =>
+            return "HTTP/1.1 500 Internal Server Error"
+        case. NotImplement =>
+            return "HTTP/1.1 501 Not Implemented"
+        case. BadGateway =>
+            return "HTTP/1.1 502 Bad Gateway"
+        case. ServiceUnavailable =>
+            return "HTTP/1.1 503 Service Unavailable"
+        case. GatewayTimeout =>
+            return "HTTP/1.1 504 Gateway Time-out"
+        case. BadVersion =>
+            return "HTTP/1.1 505 HTTP Version not supported"
+        default =>
+            return "HTTP/1.1 500  "
+    }
+}
+
+/// Returns the uppercase HTTP method name string (e.g. `"GET"`), or `"Invalid"` for `Method.Unknown`.
+pub func methodName(method: Method) {
+    switch(method) {
+        case .Delete =>
+            return "DELETE"
+        case .Get =>
+            return "GET"
+        case .Head =>
+            return "HEAD"
+        case .Post =>
+            return "POST"
+        case .Put =>
+            return "PUT"
+        case .Connect =>
+            return "CONNECT"
+        case .Options =>
+            return "OPTIONS"
+        case .Trace =>
+            return "TRACE"
+        case .Patch =>
+            return "PATCH"
+        default =>
+            return "Invalid"
+    }
+}
+
+/// Case-insensitive HTTP header map (`HashMap[String, String, HashCase, EqualsCase]`).
+pub type HeaderMap = HashMap[String, String, HashCase, EqualsCase];
+/// Pre-allocated `"Content-Length"` header name `String` constant.
+pub var CONTENT_LENGTH_S = String("Content-Length");
+/// Pre-allocated `"Content-Length"` header name `strview` constant.
+pub var CONTENT_LENGTH_CS = strview("Content-Length");
+/// Pre-allocated `"Date"` header name `String` constant.
+pub var DATE_S = String("Date");
+/// Pre-allocated `"Server"` header name `String` constant.
+pub var SERVER_S = String("Server");
+/// Pre-allocated `"Connection"` header name `String` constant.
+pub var CONNECTION_S = String("Connection");
+
+/// Descriptor for zero-copy streaming of `count` bytes starting at byte `offset` from an owned `FileDescriptor`.
+pub struct SendFile {
+    fd: FileDescriptor
+    count: u64
+    offset: u64
+
+    /// Constructs a `SendFile` taking ownership of `fd` (`&&`) to stream `count` bytes starting at byte `offset` (default `0`).
+    func `init`(fd: FileDescriptor, count: u64, offset: u64 = 0) {
+        this.fd = &&fd
+        this.count = count
+        this.offset = offset
+    }
+
+    /// Returns the underlying OS file descriptor integer.
+    func raw() => fd.fd
+}
+
+/// Descriptor for zero-copy streaming of an owned `TempFile` whose byte length is captured at creation.
+pub struct SendTempFile {
+    - tmp: TempFile
+    - count: u64
+
+    /// Captures `tmp.size()` and takes ownership of `tmp`; raises `IOError` on `fstat` failure.
+    @static
+    func create(tmp: TempFile): !This {
+        return This{
+            count: tmp.size(),
+            tmp: &&tmp
+        }
+    }
+
+    /// Returns the underlying OS file descriptor integer.
+    @inline
+    func raw() => tmp.fd
+
+    /// Returns the captured file size in bytes.
+    @inline
+    func size() => count
+}
+
+/// Union of body chunk types accepted by `Response.chunk`: `string`, `strview`, `String`, `SendTempFile`, or `SendFile`.
+pub type ResponseChunk = string | strview | String | SendTempFile | SendFile
+
+/// Base class for connection takeover handlers (e.g. WebSocket or Server-Sent Events) invoked after HTTP response headers are flushed.
+pub class Upgrade {
+    /// Virtual hook called with the moved client `TcpSocket` after HTTP response headers are sent; raised errors are caught and logged by the server.
+    virtual func start(sock: TcpSocket): !void
+}
+
+/// Outgoing HTTP/1.1 server response builder passed to route handlers and middlewares.
+/// Supports either a single buffered `String` body (`body()`) or a list of `ResponseChunk`s (`chunk()`), never both (mixing asserts).
+pub class Response {
+    @static
+    LOG_TAG = "RESPONSE";
+    - _status: Status = .Ok;
+    - _headers = HeaderMap();
+    - _chunks: Vector[ResponseChunk] = null;
+    - _body: String = null;
+    - _upgrade: Upgrade = null;
+    - _isComplete = false;
+
+    /// Constructs an empty `Response` with default status `Status.Ok`, empty headers, and no body or chunks.
+    func `init`() {
+    }
+
+    /// Returns a read-only reference to the case-insensitive response `HeaderMap`.
+    @[prop, inline]
+    const func headers() => &_headers
+    /// Lazily initializes and returns a mutable `&String` body buffer; asserts no chunks have been added.
+    @[prop, inline]
+    func body() {
+        if (_body == null) {
+            assert!(_chunks == null)
+            _body = String()
+        }
+        return &_body
+    }
+
+    /// Replaces the response body buffer with `str` (moves `str`).
+    @inline
+    func body(str: String) {
+        _body = &&str
+    }
+
+    /// Appends a `ResponseChunk` (moved) to the chunked body; asserts `body()` has not been initialized.
+    /// Non-owning `string`/`strview` chunks must outlive response streaming.
+    func chunk(ch: ResponseChunk) {
+        assert!(_body == null) // Cannot mix chunked body with string body
+        if (_chunks == null)
+            _chunks = Vector[ResponseChunk]()
+        _chunks.push(&&ch)
+    }
+
+    /// Appends a `SendFile` chunk transferring `count` bytes starting at byte `offset` (takes ownership of `fd`).
+    @inline
+    func chunk(fd: FileDescriptor, count: u64, offset: u64 = 0) {
+        chunk(SendFile(&&fd, count, offset))
+    }
+
+    /// Appends a `SendTempFile` chunk transferring the full temporary file (moves `tmp`); raises `IOError` if `tmp.size()` fails.
+    @inline
+    func chunk(tmp: TempFile): !void {
+        chunk(SendTempFile.create(&&tmp))
+    }
+
+    /// Writes the buffered body or all queued chunks (using zero-copy `sendFile` for file chunks) to `sos`.
+    func stream(sos: &BufferedSocketOutputStream) {
+        if (_body != null) {
+            sos << _body
+        }
+        else if (_chunks != null) {
+            for (var chunk, _: _chunks) {
+                match (chunk) {
+                    case string as s => sos << s
+                    case strview as s => sos << s
+                    case String as s => sos << s
+                    case SendFile as sf {
+                        // send the file
+                        sos.sendFile(sf.raw(), sf.offset, sf.count)
+                    }
+                    case SendTempFile as st {
+                        // Send temp file
+                        sos.sendFile(st.raw(), 0, st.size())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the current HTTP response `Status` (defaults to `Status.Ok`).
+    @[prop, inline]
+    const func status() => _status
+    /// Returns the total byte length of the buffered body or sum of all queued chunks (`0` if empty).
+    @[prop, inline]
+    const func size() {
+        if (_body != null)
+            return _body.size()
+        if (_chunks == null)
+            return 0
+        var sz = 0`u64;
+        for (const chunk, _: _chunks) {
+            match (chunk) {
+                case string as s => sz += len!(s)
+                case strview as s => sz += s.size()
+                case String as s => sz += s.size()
+                case SendFile as sf => sz += sf.count
+                case SendTempFile as st => sz += st.size()
+            }
+        }
+        return sz
+    }
+
+    /// Returns `true` only when `status()` is `Status.Ok` (`200`).
+    const func ok() => _status == .Ok
+
+    /// Returns `true` when neither a non-empty string body nor any chunks have been added.
+    const func empty() => (_body == null || _body.empty()) && (_chunks == null || _chunks.empty())
+
+    /// Sets the response `status` (default `200 OK`) and marks the response complete, short-circuiting remaining middlewares when called in `before`.
+    func end(status: Status = .Ok) {
+        _isComplete = true
+        _status = status
+    }
+
+    /// Sets the `Location` header (moves `location`) and ends the response with `status` (default `302 Found`).
+    @inline
+    func redirect(location: String, status: Status = .Found) {
+        _headers.[String("Location")] = &&location
+        end(status)
+    }
+
+    /// Sets the `Location` header (copies `location`) and ends the response with `status` (default `302 Found`).
+    @inline
+    func redirect(location: strview, status: Status = .Found) {
+        _headers.[String("Location")] = String(location)
+        end(status)
+    }
+
+    /// Sets or overwrites a case-insensitive response header (moves `name` and `value`).
+    @inline
+    func header(name: String, value: String) {
+        _headers.[&&name] = &&value
+    }
+
+    /// Looks up a case-insensitive response header by `name`, returning a borrowed `&String?` (`null` if absent).
+    @inline
+    const func header(name: String) => _headers.[&&name]
+
+    /// Returns `true` if `end()`, `redirect()`, `upgrade()`, or `sse()` has marked the response complete.
+    @[prop, inline]
+    const func isComplete() => _isComplete
+
+    /// Returns `true` if an `Upgrade` handler (protocol upgrade or SSE) is attached; non-`const`.
+    @[prop, inline]
+    func isUpgrade() => _upgrade != null
+
+    /// Returns the attached `Upgrade` handler, or `null` if none; non-`const`.
+    @[prop, inline]
+    func upgrade() => _upgrade
+
+    /// Attaches an `Upgrade` handler (moves `up`) and ends the response with `101 Switching Protocols` (omits `Content-Length`).
+    func upgrade(up: Upgrade) {
+        _upgrade = &&up
+        end(Status.SwitchingProtocols)
+    }
+
+    /// Configures Server-Sent Events headers (`text/event-stream`, `no-cache`, `keep-alive`), attaches `up` (moves `up`), and ends with `200 OK` (omits `Content-Length`).
+    func sse(up: Upgrade) {
+        _headers.["Content-Type".S] = "text/event-stream".S
+        _headers.["Cache-Control".S] = "no-cache".S
+        _headers.["Connection".S] = "keep-alive".S
+        _upgrade = &&up
+        end(Status.Ok)
+    }
+
+    /// Resets status to `200 OK` and clears headers, body, chunks, upgrade handler, and completion flag for keep-alive reuse.
+    @inline
+    func clear(): void {
+        _headers.clear()
+        _status = .Ok
+        if (_body != null)
+            _body = null
+        if (_chunks != null)
+            _chunks = null
+        if (_upgrade != null)
+            _upgrade = null
+        _isComplete = false
+    }
+}
+
+func methodToLlhttp(method: Method): u8 {
+    switch (method) {
+        case Method.Delete  => return 0`u8
+        case Method.Get     => return 1`u8
+        case Method.Head    => return 2`u8
+        case Method.Post    => return 3`u8
+        case Method.Put     => return 4`u8
+        case Method.Connect => return 5`u8
+        case Method.Options => return 6`u8
+        case Method.Trace   => return 7`u8
+        case Method.Patch   => return 28`u8
+        default             => return 1`u8
+    }
+}
+
+/// Incoming HTTP/1.1 server request holding headers, route parameters, query parameters, cookies, body, and client IP.
+/// Reused across keep-alive requests on a connection; all returned `strview`s borrow from `this` and are invalidated on `clear()` or destruction.
+/// For standalone unit tests without a server, construct with `Request(Method.Get, "/path?k=v".S)` and populate with `.header(...)`, `.cookie(...)`, `.param(...)`, `.body(...)`, or `.feed(...)`.
+pub class Request {
+    - LOG_TAG = "HTTP_REQUEST";
+
+    _headers = HeaderMap();
+    _params = HashMap[strview, strview]();
+    _cookies = HashMap[strview, strview]();
+    _qparams = HashMap[strview, strview]();
+    _path: String = null;
+    _uri: String = null;
+    _body: String = null;
+    _s1: String = null;
+    _s2: String = null;
+    _decodedParams: String = null;
+    _headersComplete = false;
+    _headerBytes: u64 = 0;
+    _isComplete = false;
+    _cookiesParsed = false;
+    _qparamsParsed = false;
+    _parser: ^parser.llhttp_t = null;
+    _middlewareContexts: ^void = null;
+    _route: &Route
+    _addr: &Address
+    _ip: String = null
+    _sock: &TcpSocket? = null
+
+    /// Constructs a standalone request for unit testing (default `GET /`, `127.0.0.1`) with internal `llhttp` parser settings installed.
+    /// Query parameters in `path` are parsed automatically; chain `.header(...)`, `.cookie(...)`, `.param(...)`, `.body(...)`, or call `.feed(...)` to populate raw HTTP bytes.
+    func `init`(method: Method = Method.Get, path: String = "/".S, body: String = null) {
+        _parser = parser.llhttp_alloc(parser.llhttp_type_t.HTTP_REQUEST, defaultRequestParserSettings())
+        _parser.data = this
+        _parser.method = methodToLlhttp(method)
+        _parser.http_major = 1`u8
+        _parser.http_minor = 1`u8
+        _ip = "127.0.0.1".S
+        _path = &&path
+        _body = &&body
+        _headersComplete = true
+        _isComplete = true
+        if (_path != null && !!_path.indexOf('?')) {
+            parseQParams()
+        }
+    }
+
+    /// Allocates an `llhttp` request parser for peer `addr` (borrowing `addr`, `settings`, and optional `sock`) and caches the formatted client IP.
+    @inline
+    func `init`(addr: &Address, settings: ^const parser.llhttp_settings_t, sock: &TcpSocket? = null) {
+        _addr = addr
+        _parser = parser.llhttp_alloc(parser.llhttp_type_t.HTTP_REQUEST, settings)
+        _parser.data = this
+        _sock = sock
+        _ip = String()
+        _addr.toString(&_ip, false)
+    }
+
+    @inline
+    func `deinit`() {
+        if (_parser) {
+            parser.llhttp_free(_parser)
+            _parser = null
+        }
+    }
+
+    /// Sets the HTTP `Method` on this request and returns `&this` for chaining.
+    @inline
+    func method(m: Method): &This {
+        if (_parser != null) {
+            _parser.method = methodToLlhttp(m)
+        }
+        return &this
+    }
+
+    /// Sets the request URL path (including optional `?query` string), re-parsing query parameters if present, and returns `&this` for chaining.
+    func path(p: String): &This {
+        _path = &&p
+        _qparams.clear()
+        _decodedParams = null
+        _qparamsParsed = false
+        if (_path != null && !!_path.indexOf('?')) {
+            parseQParams()
+        }
+        return &this
+    }
+
+    /// Sets a case-insensitive request header and returns `&this` for chaining; setting `"Cookie"` automatically re-parses cookies.
+    func header(name: String, value: String): &This {
+        var nameView = name.s()
+        var cookieKey = "Cookie".s
+        var isCookie = EqualsCase{}(&nameView, &cookieKey)
+        _headers.[&&name] = &&value
+        if (isCookie) {
+            _cookies.clear()
+            _cookiesParsed = false
+            parseCookies()
+        }
+        return &this
+    }
+
+    /// Appends a `name=value` entry to the `Cookie` header and re-parses cookies so both `cookie(name)` and `header("Cookie".S)` see it; returns `&this` for chaining.
+    func cookie(name: strview, value: strview): &This {
+        var existing = _headers.["Cookie"]
+        if (existing) {
+            if (!existing&.empty()) {
+                *existing << "; "
+            }
+            *existing << name << "=" << value
+        } else {
+            var s = String()
+            s << name << "=" << value
+            _headers.["Cookie".S] = &&s
+        }
+        _cookies.clear()
+        _cookiesParsed = false
+        parseCookies()
+        return &this
+    }
+
+    /// Sets the buffered request body and returns `&this` for chaining.
+    @inline
+    func body(data: String): &This {
+        _body = &&data
+        return &this
+    }
+
+    /// Sets the client IP string (returned by `ip()`) and returns `&this` for chaining.
+    @inline
+    func ip(addr: String): &This {
+        _ip = &&addr
+        return &this
+    }
+
+    /// Stores a dynamic route parameter view (borrows from the request path) and returns `&this` for chaining.
+    @inline
+    func param(name: strview, value: strview): &This {
+        _params.[name] = value
+        return &this
+    }
+
+    /// Returns `true` if a client `TcpSocket` is attached and still connected; `false` otherwise.
+    @inline
+    const func isConnected() {
+        if _sock {
+            return _sock&.isConnected()
+        }
+        return false
+    }
+
+    /// Returns `&strview?` for a matched dynamic route `{name}` parameter (`null` if absent); view borrows from `this`.
+    @inline
+    const func param(name: strview) => _params.[name]
+
+    /// Returns a read-only reference to the raw request URL path (including any `?query` string).
+    @[prop, inline]
+    const func path() => &_path
+
+    /// Returns a read-only reference to the formatted client IP address string (without port).
+    @[prop, inline]
+    const func ip() => &_ip
+
+    /// Returns the parsed HTTP `Method` (`Method.Unknown` if unrecognized).
+    @[prop, inline]
+    const func method() {
+        switch(_parser.method) {
+            case 0`u8 /* HTTP_DELETE */ => return Method.Delete
+            case 1`u8 /* HTTP_GET */ => return Method.Get
+            case 2`u8 /* HTTP_HEAD */ => return Method.Head
+            case 3`u8 /* HTTP_POST */ => return Method.Post
+            case 4`u8 /* HTTP_PUT */ => return Method.Put
+            case 5`u8 /* HTTP_CONNECT */ => return Method.Connect
+            case 6`u8 /* HTTP_OPTIONS */ => return Method.Options
+            case 7`u8 /* HTTP_TRACE */ => return Method.Trace
+            case 28`u8 /* HTTP_PATCH */ => return Method.Patch
+            default => return Method.Unknown
+        }
+    }
+
+    /// Returns the `llhttp` parser's `content_length` (remaining body bytes to consume; `0` once complete).
+    @[prop, inline]
+    const func contentLength() => _parser.content_length
+
+    /// Returns the parsed HTTP major version number (e.g. `1`).
+    @[prop, inline]
+    const func majorVersion() => _parser.http_major
+
+    /// Returns the parsed HTTP minor version number (e.g. `1` for HTTP/1.1).
+    @[prop, inline]
+    const func minorVersion() => _parser.http_minor
+
+    /// Returns `true` if the parser detected an HTTP `Upgrade` request.
+    @[prop, inline]
+    const func isUpgrade() => _parser.upgrade != 0
+
+    /// Returns `true` once all request headers have been parsed.
+    @[prop, inline]
+    const func isHeadersComplete() => _headersComplete
+
+    /// Returns the cumulative number of raw bytes received during the header-reading phase.
+    @[prop, inline]
+    const func headerBytes() => _headerBytes
+
+    /// Returns `true` once the full request (headers and body, or upgrade pause) has been parsed.
+    @[prop, inline]
+    const func isComplete() => _isComplete
+
+    /// Returns a `strview` over the buffered request body, or empty `""` if none; valid until `clear()` or destruction.
+    @[prop, inline]
+    const func body() => (_body == null)? "".s : _body.s()
+
+    /// Returns `true` if the buffered body is non-empty or remaining `contentLength() > 0`.
+    @[prop, inline]
+    const func hasContent() {
+        if _body != null {
+            return !_body.empty()
+        }
+        return contentLength() > 0
+    }
+
+    /// Looks up a case-insensitive request header by `name`, returning a borrowed `&String?` (`null` if absent).
+    @[prop, inline]
+    const func header(name: String) => _headers.[name]
+
+    /// Returns a reference to the matched `Route` (valid only after routing).
+    @[inline, prop]
+    const func route() => _route
+
+    /// Associates the matched `Route` with this request.
+    @[inline]
+    func route(it: &Route) {
+        _route = it
+    }
+
+    /// Returns the remaining sub-path captured for `isStatic` routes (`null` for non-static routes).
+    @[inline, prop]
+    const func uri() => &_uri
+
+    /// Sets the remaining sub-path `String` for a static route.
+    @[inline]
+    func uri(it: String) {
+        _uri = it
+    }
+
+    /// Returns the raw pointer (`^void`) to the active request's middleware context tuple (used by `Server.context`).
+    @[inline, prop]
+    const func middlewareContexts() => _middlewareContexts
+
+    /// Resets parsed request state and the `llhttp` parser for the next keep-alive request on the connection.
+    func clear(): void {
+        _headers.clear()
+        _params.clear()
+        _cookies.clear()
+        _qparams.clear()
+        _s1 = null
+        _s2 = null
+        _uri = null
+        _path = null
+        _body = null
+        _decodedParams = null
+        _headersComplete = false
+        _headerBytes = 0
+        _isComplete = false
+        _cookiesParsed = false
+        _qparamsParsed = false
+        if (_parser != null)
+            parser.llhttp_reset(_parser)
+    }
+
+    /// Feeds `len` raw bytes into the `llhttp` request parser; returns `false` on HTTP syntax error.
+    /// Marks the request complete immediately if `llhttp` pauses for a protocol upgrade.
+    func feed(buf: ^const char, len: u64) {
+        const ret = parser.llhttp_execute(_parser, buf !: ^const char, len)
+        if (ret == parser.llhttp_errno.HPE_PAUSED_UPGRADE) {
+            _isComplete = true
+            return true
+        }
+        if (ret != parser.llhttp_errno.HPE_OK) {
+            const s = parser.llhttp_errno_name(ret) !: string
+            const reason = parser.llhttp_get_error_reason(_parser) !: string;
+            DBG!("parsing request failed - error: " << s << ", reason: " << reason )
+            return false
+        }
+        return true
+    }
+
+    /// Lazily parses the `Cookie` header into trimmed key/value views valid for this request.
+    /// Returns `false` if no `Cookie` header is present on the first call; subsequent calls return `true`.
+    func parseCookies(): bool {
+        if _cookiesParsed {
+            return true
+        }
+        _cookiesParsed = true
+
+        var cookie = _headers.["Cookie"]
+        if !cookie {
+            return false
+        }
+
+        var cookieStr = cookie&.s()
+        var pos = 0`i64
+        var len = cookieStr.size() as i64
+
+        while pos < len {
+            var remaining = cookieStr.substr(pos)
+            var semicolonPos = remaining.indexOf(';')
+
+            // Determine the end of this cookie pair
+            var pairEnd = !!semicolonPos ? *semicolonPos : len - pos
+            var pair = remaining.substr(0, <i64>pairEnd)
+
+            // Parse the key=value pair
+            var eqPos = pair.indexOf('=')
+            if eqPos {
+                var key = pair.substr(0, <i64>*eqPos).trim()
+                var value = pair.substr(*eqPos + 1).trim()
+                _cookies.[key] = value
+            } else {
+                _cookies.[pair.trim()] = strview()
+            }
+
+            // Move to next pair (skip semicolon)
+            pos += <i64>pairEnd
+            if pos < len && cookieStr.[pos] == ';' {
+                pos++  // skip semicolon
+            }
+            // Skip leading whitespace after semicolon
+            while pos < len && cookieStr.[pos] == ' ' {
+                pos++
+            }
+        }
+
+        return true
+    }
+
+    /// Returns a borrowed `&strview?` for a parsed cookie (`null` if absent); requires `parseCookies()` or `RouteAttrs.parseCookies` first.
+    @inline
+    const func cookie(name: strview) => _cookies.[name]
+
+    /// Lazily percent-decodes query parameters after `?` in `path()` into views owned by `this`.
+    /// Returns `false` if `path()` has no `?` on the first call; subsequent calls return `true`.
+    func parseQParams(): bool {
+        if _qparamsParsed {
+            return true
+        }
+
+        // Find the '?' in the path
+        var queryStart = _path.indexOf('?')
+        if !queryStart {
+            _qparamsParsed = true
+            return false
+        }
+
+        // Extract query string after '?'
+        var queryString = _path.substr(*queryStart + 1)
+
+        // Create decode buffer and reserve space
+        _decodedParams = String()
+        _decodedParams.reserve(queryString.size())
+
+        var pos = 0`i64
+        var len = queryString.size() as i64
+
+        while pos < len {
+            // Find the '=' and '&' separators
+            var remaining = queryString.substr(pos)
+            var eqPos = remaining.indexOf('=')
+            var ampPos = remaining.indexOf('&')
+
+            if !!eqPos {
+                // We have key=value
+                var keyPart = remaining.substr(0, <i64>*eqPos)
+
+                var start = _decodedParams.size()
+                percentDecode(&_decodedParams, &keyPart)
+                var key = _decodedParams.substr(start)
+
+                var valueEnd = !!ampPos ? *ampPos : len - pos
+                var valuePart = remaining.substr(*eqPos + 1, <i64>(valueEnd - *eqPos - 1))
+
+                start = _decodedParams.size()
+                percentDecode(&_decodedParams, &valuePart)
+                var value = _decodedParams.substr(start)
+
+                _qparams.[key] = value
+
+                pos += <i64>(valueEnd + 1)
+            } else if !!ampPos {
+                // We have key without value
+                var keyPart = remaining.substr(0, <i64>*ampPos)
+
+                var start = _decodedParams.size()
+                percentDecode(&_decodedParams, &keyPart)
+                var key = _decodedParams.substr(start)
+
+                _qparams.[key] = strview()
+
+                pos += <i64>(*ampPos + 1)
+            } else {
+                // Last key without value
+                var start = _decodedParams.size()
+                percentDecode(&_decodedParams, &remaining)
+                var key = _decodedParams.substr(start)
+
+                _qparams.[key] = strview()
+                break
+            }
+        }
+
+        _qparamsParsed = true
+        return true
+    }
+
+    /// Returns a borrowed `&strview?` for a parsed query parameter (`null` if absent); requires `parseQParams()`, `qparams()`, or `RouteAttrs.parseQueryParams` first.
+    @inline
+    const func qparam(name: strview) => _qparams.[name]
+
+    /// Returns a borrowed `strview` for the parsed query parameter (valid until `clear()` or destruction) or `def` if absent; requires query parameters to be parsed first.
+    @inline
+    const func qparam(name: strview, def: strview) {
+        var q = _qparams.[name]
+        if !q {
+            return def
+        }
+        return @copy *q
+    }
+
+    /// Lazily parses query parameters (calling `parseQParams()`) and returns a mutable reference to the parameter map.
+    @inline
+    func qparams() {
+        parseQParams()
+        return &_qparams
+    }
+
+    /// Returns a read-only reference to already-parsed query parameters without triggering parsing.
+    @inline
+    const func qparams() {
+        return &_qparams
+    }
+}
+
+func requestParserOnMessageBegin(p: ^parser.llhttp_t) {
+    var req = &(p.data !: Request);
+    req.clear()
+    return 0`i32
+}
+
+func requestParserOnUrl(p: ^parser.llhttp_t, at: ^const char, len: u64) {
+    var req = &(p.data !: Request);
+    if (req._path == null) {
+        req._path = String(at, len)
+    }
+    else {
+        req._path << strview(at !: string, len)
+    }
+    return 0`i32
+}
+
+func requestParserOnHeaderField(p: ^parser.llhttp_t, at: ^const char, len: u64) {
+    var req = &(p.data !: Request);
+    if (req._s2 != null) {
+        // We have seen a new header
+        assert!(req._s1 != null)
+        TRC3!("    Header: " << req._s1 << " = " << req._s2)
+        req._headers.[&&req._s1] = &&req._s2
+    }
+    if (req._s1 == null) {
+        req._s1 = String(at, len)
+    }
+    else {
+        req._s1 << strview(at !: string, len)
+    }
+    return 0`i32
+}
+
+func requestParserOnHeaderValue(p: ^parser.llhttp_t, at: ^const char, len: u64) {
+    var req = &(p.data !: Request);
+    assert!(req._s1 != null)
+    if (req._s2 == null) {
+        req._s2 = String(at, len)
+    }
+    else {
+        req._s2 << strview(at !: string, len)
+    }
+    return 0`i32
+}
+
+func requestParserOnHeadersComplete(p: ^parser.llhttp_t) {
+    var req = &(p.data !: Request);
+    if (req._s1 != null) {
+        assert!(req._s1 != null)
+        req._headers.[&&req._s1] = &&req._s2
+        req._s1 = null
+        req._s2 = null
+    }
+    req._headersComplete = true;
+    return 0
+}
+
+func requestParserOnBody(p: ^parser.llhttp_t, at: ^const char, len: u64) {
+    var req = &(p.data !: Request);
+    if (req._body == null) {
+        req._body = String(at, len)
+    }
+    else {
+        req._body << strview(at !: string, len)
+    }
+    return 0
+}
+
+func requestParserOnMessageComplete(p: ^parser.llhttp_t) {
+    var req = &(p.data !: Request);
+    req._isComplete = true;
+    return 0
+}
+
+const HTTP_PARSER_SETTINGS = parser.llhttp_settings_t{
+    on_message_begin: requestParserOnMessageBegin,
+    on_url: requestParserOnUrl,
+    on_header_field: requestParserOnHeaderField,
+    on_header_value: requestParserOnHeaderValue,
+    on_headers_complete: requestParserOnHeadersComplete,
+    on_body: requestParserOnBody,
+    on_message_complete: requestParserOnMessageComplete
+};
+
+func defaultRequestParserSettings(): ^const parser.llhttp_settings_t => ptrof HTTP_PARSER_SETTINGS
+
+type HandlerFn = func(req: &const Request, res: &Response) -> void
+
+/// Per-route configuration flags applied via `Route.setAttrs({...})`.
+pub struct RouteAttrs {
+    /// When `true`, matches any sub-path under the route prefix (stored in `req.uri()`) and rejects request bodies with `400 Bad Request`.
+    isStatic = false
+    /// When `true`, automatically parses the `Cookie` header before invoking the route handler.
+    parseCookies = false
+    /// When `true`, automatically parses URL query parameters before invoking the route handler.
+    parseQueryParams = false
+    /// Reserved flag for form parsing (currently unused by the server).
+    parseForm = false
+    /// Optional reply MIME type metadata (not automatically written as a response header).
+    replyType: String = null
+}
+
+enum SegmentType {
+    Static,
+    Dynamic
+}
+
+struct RouteSegment {
+    kind: SegmentType
+    value: strview
+
+    func `init`(kind: SegmentType, value: strview) {
+        this.kind = kind
+        this.value = value
+    }
+}
+
+class RouteLeaf {
+    _routes: Vector[Route]
+
+    func `init`() {
+        _routes = Vector[Route]()
+    }
+
+    func add(route: Route) {
+        _routes.push(&&route)
+        return _routes.back()
+    }
+
+    @private
+    func matchPattern(remainingPath: strview, pattern: &Vector[RouteSegment], req: &Request, isStatic: bool = false) {
+        var pos = 0`i64
+        var len = remainingPath.size() as i64
+
+        for segment, _ in pattern {
+            if segment.kind == SegmentType.Static {
+                // Must match exactly
+                var segLen = segment.value.size() as i64
+                if pos + segLen > len {
+                    return false
+                }
+                for (const j: 0..segLen) {
+                    if remainingPath.[pos + j] != segment.value.[j] {
+                        return false
+                    }
+                }
+                pos += segLen
+            } else {
+                // Dynamic segment - extract until next '/' or '?' or end
+                if pos >= len || remainingPath.[pos] != '/' {
+                    return false
+                }
+                pos++  // skip '/'
+                var start = pos
+                while pos < len && remainingPath.[pos] != '/' && remainingPath.[pos] != '?' {
+                    pos++
+                }
+                if start == pos {
+                    return false  // empty param
+                }
+                var value = remainingPath.substr(start, pos - start)
+                req.param(segment.value, value)
+            }
+        }
+
+        // Check we consumed the entire path (or stopped at query string)
+        // Static routes own their entire subtree, so any remaining path is allowed
+        return pos == len || (pos < len && remainingPath.[pos] == '?') || isStatic
+    }
+
+    func find(method: Method, remainingPath: strview, req: &Request): &Route? {
+        // Try to find matching route - prioritize exact matches (fewer dynamic segments)
+        var bestMatch: &Route
+        var found = false
+
+        var bestDynamicCount = 999999 as i32
+        for route, _ in _routes {
+            if !route.isMethodSupported(method) {
+                continue
+            }
+
+            // Count dynamic segments
+            var dynamicCount = 0 as i32
+            for seg, _ in route.pattern {
+                if seg.kind == SegmentType.Dynamic {
+                    dynamicCount++
+                }
+            }
+
+            // Try to match this route
+            if matchPattern(remainingPath, &route.pattern, req, route.attrs().isStatic) {
+                // Prefer routes with fewer dynamic segments (more specific)
+                if dynamicCount < bestDynamicCount {
+                    bestMatch = route
+                    bestDynamicCount = dynamicCount
+                }
+                found = true
+            }
+        }
+
+        if !found {
+            return null
+        }
+        return bestMatch
+    }
+}
+
+/// Registered HTTP route binding a URL prefix/pattern, allowed HTTP methods bitmask, `RouteAttrs`, and handler function.
+/// Returned by `Server("METHOD /path", handler)` for chaining allowed methods and `setAttrs(...)`.
+pub class Route {
+    prefix: strview
+    handler: HandlerFn
+    pattern: Vector[RouteSegment]
+    _methods: u32
+    _attrs = RouteAttrs{};
+    _id: u64 = 0
+
+    /// Constructs a `Route` with route `id`, allowed `methods` bitmask, `prefix`, moving `fn` (`&&`) and compiled `pattern` segments (`&&`).
+    func `init`(
+        id: u64,
+        methods: u32,
+        prefix: strview,
+        @escaping fn: HandlerFn,
+        pattern: Vector[RouteSegment],
+    ) {
+        handler = &&fn
+        this.prefix = prefix
+        this.pattern = &&pattern
+        _methods = methods
+        _id = id
+    }
+
+    /// Invokes the route's handler function with `req` and `res`.
+    @inline
+    func `()`(req: &const Request, res: &Response) {
+        handler(req, res)
+    }
+
+    /// Adds `methods` to this route's allowed HTTP methods bitmask and returns `&this` for chaining.
+    /// Example: `server("GET /items", handler)([Method.Post, Method.Put])`
+    @inline
+    func `()`(methods: [Method]) {
+        for (const m,_: methods)
+            _methods |= (1 << m)
+        return &this
+    }
+
+    /// Updates this route's `RouteAttrs` from struct `attrs` and returns `&this` for chaining.
+    /// Example: `route.setAttrs({ parseQueryParams: true, parseCookies: true })`
+    @inline
+    func setAttrs[T](attrs: T) {
+        update[RouteAttrs, T](&_attrs, &&attrs)
+        return &this
+    }
+
+    /// Compares two routes for equality by `prefix` only (ignoring `methods`, `id`, and handler).
+    @inline
+    const func `==`(other: &This) => prefix == other.prefix
+
+    /// Formats the route as `"route: <prefix>"` to `os`.
+    @inline
+    const func `str`(os: &OutputStream) { os << "route: " << prefix }
+
+    /// Returns `true` if `method` is enabled in this route's allowed methods bitmask.
+    @inline
+    const func isMethodSupported(method: Method) => (_methods & (1`u32 << (<u32>method))) != 0
+
+    /// Returns a read-only reference to this route's `RouteAttrs`.
+    @inline
+    const func attrs() => &_attrs
+
+    /// Returns the unique sequential numeric ID assigned to this route by the router.
+    @[inline, prop]
+    const func id() => _id
+}
+
+class Router {
+    @static
+    - LOG_TAG = "HTTP_ROUTER";
+    - routes: Trie[RouteLeaf]
+    - _idGenerator = 0 as u64
+
+    func `init`() {
+        routes = Trie[RouteLeaf]();
+    }
+
+    func add(methods: u32, path: string, idx: i64, @escaping fn: HandlerFn) {
+        assert!(path.[idx] == '/')
+        var i = idx;
+        while path.[i] != '\0' && path.[i] != '{' {
+            i++
+        }
+
+        if path.[i] == '{' {
+            i--;
+        }
+        var prefix = strview(path, i).substr(idx);
+        var pattern = Vector[RouteSegment]();
+        parsePattern(&pattern, path, i)
+        var route = Route(_idGenerator++, methods, prefix, &&fn, &&pattern);
+
+        // Find or create RouteLeaf (must be exact match, not just prefix)
+        var leaf = routes.find(prefix.str(), prefix.size())
+        if leaf {
+            var consumed, leafData = &*leaf
+            if consumed == prefix.size() {
+                // Exact match - reuse existing leaf
+                return leafData.add(&&route)
+            }
+        }
+        // Not found or not exact match - create new leaf
+        var newLeaf = RouteLeaf()
+        routes.add(prefix, newLeaf)
+        return newLeaf.add(&&route)
+    }
+
+    func add(path: string, @escaping fn: HandlerFn) {
+        var methods = Method.Get;
+        var idx = 0`i64;
+        if (path.[0] != '/') {
+            var parsedMethod = methodFromString(path);
+            assert!(parsedMethod.0 != .Unknown)
+            methods = parsedMethod.0
+            idx = <i64>parsedMethod.1;
+            while (path.[idx] == ' ')
+                idx++
+        }
+
+        return add(1 << methods, path, idx, &&fn)
+    }
+
+    func handle(path: strview, req: &Request, resp: &Response) {
+        var found = routes.find(path.str(), path.size());
+        if (!found) {
+            TRC!("Route not found: " << path)
+            resp.end(Status.NotFound)
+            return;
+        }
+
+        var consumed, leaf = &&*found
+        var remainingPath = path.substr(consumed);
+
+        var route = leaf.find(req.method(), remainingPath, req)
+        if !route {
+            TRC!("Route not found: no matching pattern for method '" << req.method() << "'")
+            resp.end(Status.NotFound)
+            return;
+        }
+
+        if route&.attrs().isStatic {
+            req.uri(String(remainingPath))
+        }
+
+        if route&.attrs().parseCookies {
+            req.parseCookies()
+        }
+
+        if route&.attrs().parseQueryParams {
+            req.parseQParams()
+        }
+
+        (*route)(req, resp)
+    }
+
+    func find(req: &Request, resp: &Response): &Route? {
+        var path = req.path().s();
+        var found = routes.find(path.str(), path.size())
+        if (!found) {
+            TRC!("Route not found - path: " << req.path())
+            resp.end(Status.NotFound)
+            return null;
+        }
+
+        var consumed, leaf = &&*found
+        var remainingPath = path.substr(consumed)
+
+        var route = leaf.find(req.method(), remainingPath, req)
+        if !route {
+            TRC!("Route not found: no matching pattern for method '" << req.method() << "'")
+            resp.end(Status.NotFound)
+            return null;
+        }
+
+        if route&.attrs().isStatic {
+            req.uri(String(remainingPath))
+        }
+
+        return route
+    }
+
+    @private
+    func parsePattern(pattern: &Vector[RouteSegment], path: string, idx: i64) : void {
+        var s = strview(path)
+        var pathLen = s.size()
+
+        while idx < pathLen && path.[idx] != '\0' {
+            if path.[idx] == '/' {
+                // Check if this is a dynamic segment
+                if idx + 1 < pathLen && path.[idx + 1] == '{' {
+                    // Dynamic segment
+                    idx += 2  // skip "/{"
+                    var start = idx
+                    while idx < pathLen && path.[idx] != '\0' && path.[idx] != '}' {
+                        idx++
+                    }
+                    if idx >= pathLen || path.[idx] != '}' {
+                        ERR!("Unclosed parameter brace in route pattern: " << s)
+                        assert!(false)
+                    }
+                    var name = s.substr(start, idx - start)
+                    pattern.push(RouteSegment(SegmentType.Dynamic, name))
+                    idx++  // skip '}'
+                } else {
+                    // Static segment - collect until next '{' or end
+                    var start = idx
+                    idx++  // include the '/'
+                    while idx < pathLen && path.[idx] != '\0' && path.[idx] != '{' {
+                        idx++
+                    }
+                    if idx < pathLen && path.[idx] == '{' {
+                        idx--  // don't include the '/' before '{'
+                    }
+                    var staticPart = s.substr(start, idx - start)
+                    pattern.push(RouteSegment(SegmentType.Static, staticPart))
+                }
+            } else {
+                // Shouldn't happen if path starts with '/'
+                idx++
+            }
+        }
+    }
+}
+
+/// Action returned by `RequestFilter.filter` after request headers are parsed and before the body is read.
+pub enum FilterAction {
+    /// Proceed normally (ingest body and invoke middlewares/handler, or send 404 and close if unmatched).
+    Continue,
+    /// Skip reading the body, send the response (or 404/`notFound` handler if unmatched), and close the connection.
+    Close,
+    /// Immediately close the TCP socket silently without reading the body or sending any response.
+    Terminate
+}
+
+/// Base class for early per-request filtering configured on `Config.filter`, invoked after headers complete and before body ingestion.
+pub class RequestFilter {
+    /// Default constructor for `RequestFilter` base class.
+    func `init`() {}
+    /// Virtual hook called with parsed headers and the matched `route` (`null` if unmatched); defaults to `FilterAction.Continue`.
+    virtual func filter(req: &const Request, route: &const Route?): FilterAction
+        => FilterAction.Continue
+}
+
+/// Configuration for `PathThreatDetector` toggling built-in path/User-Agent rules and supplying extra case-insensitive patterns.
+/// Note: `additionalExtensions` expects extension names without a leading dot (e.g. `"zip"`); `additionalExtensions`/`additionalScanners` only apply when their `block*` flag is `true`.
+pub struct ThreatDetectorConfig {
+    blockTraversal: bool = true;
+    additionalTraversal: Vector[strview] = null;
+
+    blockCommonProbes: bool = true;
+    additionalProbes: Vector[strview] = null;
+
+    blockDangerousExtensions: bool = true;
+    additionalExtensions: Vector[strview] = null;
+
+    blockScanners: bool = true;
+    additionalScanners: Vector[strview] = null;
+}
+
+/// Aho-Corasick-based detector for common URL path traversal, admin/CMS probes, dangerous file extensions, and vulnerability scanner User-Agents.
+/// Construct with an optional `ThreatDetectorConfig` (all built-in rule groups enabled by default).
+pub class PathThreatDetector {
+    - pathMatcher: AhoCorasick;
+    - scannerMatcher: AhoCorasick = null;
+    - extensions: HashSet[String] = null;
+    - blockExtensions: bool = true;
+
+    /// Compiles Aho-Corasick matchers and dangerous-extension set from `config` (default enables traversal, common probes, dangerous extensions, and scanners).
+    func `init`(config: ThreatDetectorConfig = ThreatDetectorConfig{}) {
+        this.blockExtensions = config.blockDangerousExtensions
+
+        // 1. Build path threat signatures
+        var pathBuilder = AhoCorasickBuilder()
+
+        if (config.blockTraversal) {
+            pathBuilder.add("..".s)
+            pathBuilder.add("\\".s)
+            pathBuilder.add("/.".s)
+            pathBuilder.add("%2e".s)
+            pathBuilder.add("%2E".s)
+            pathBuilder.add("%00".s)
+        }
+        if (config.additionalTraversal != null) {
+            for (const item, i: config.additionalTraversal) {
+                var pat = String(strview(item.str(), item.size())).toLower()
+                pathBuilder.add(pat.s())
+            }
+        }
+
+        if (config.blockCommonProbes) {
+            pathBuilder.add("/etc".s, -1, MatchKind.Prefix)
+            pathBuilder.add("/wp-".s)
+            pathBuilder.add("/wp-admin".s)
+            pathBuilder.add("/wp-login".s)
+            pathBuilder.add("/phpmyadmin".s)
+            pathBuilder.add("/pma".s)
+            pathBuilder.add("/xmlrpc.php".s)
+            pathBuilder.add("/actuator".s)
+            pathBuilder.add("/console".s)
+            pathBuilder.add("/cgi-bin".s)
+            pathBuilder.add("/solr".s)
+            pathBuilder.add("/.env".s)
+            pathBuilder.add("/.git".s)
+            pathBuilder.add("/.aws".s)
+        }
+        if (config.additionalProbes != null) {
+            for (const item, i: config.additionalProbes) {
+                var pat = String(strview(item.str(), item.size())).toLower()
+                pathBuilder.add(pat.s())
+            }
+        }
+
+        this.pathMatcher = pathBuilder.compile()
+
+        // 2. Dangerous Extensions Set
+        if (config.blockDangerousExtensions) {
+            this.extensions = HashSet[String]()
+            var defaultExts = [
+                "php".s, "asp".s, "aspx".s, "jsp".s, "cgi".s,
+                "sql".s, "bak".s, "orig".s, "env".s, "old".s, "swp".s
+            ]
+            for (const ext, i: defaultExts) {
+                this.extensions.insert(String(strview(ext.str(), ext.size())))
+            }
+            if (config.additionalExtensions != null) {
+                for (const ext, i: config.additionalExtensions) {
+                    var lowerExt = String(strview(ext.str(), ext.size())).toLower()
+                    this.extensions.insert(lowerExt)
+                }
+            }
+        }
+
+        // 3. User-Agent Scanner Matcher
+        if (config.blockScanners) {
+            var uaBuilder = AhoCorasickBuilder()
+            uaBuilder.add("sqlmap".s)
+            uaBuilder.add("nikto".s)
+            uaBuilder.add("masscan".s)
+            uaBuilder.add("zgrab".s)
+            uaBuilder.add("nmap".s)
+            uaBuilder.add("gobuster".s)
+            uaBuilder.add("dirbuster".s)
+            uaBuilder.add("wprecon".s)
+            uaBuilder.add("hydra".s)
+
+            if (config.additionalScanners != null) {
+                for (const item, i: config.additionalScanners) {
+                    var pat = String(strview(item.str(), item.size())).toLower()
+                    uaBuilder.add(pat.s())
+                }
+            }
+
+            this.scannerMatcher = uaBuilder.compile()
+        }
+    }
+
+    /// Checks URL `path` case-insensitively for traversal patterns, common probes, or dangerous trailing file extensions; non-`const`.
+    /// Note: checks the substring after the last `.` in the full `path` (including any query string).
+    func isPathThreat(path: strview): bool {
+        var lower = String(path).toLower()
+        var s = lower.s()
+
+        if (pathMatcher.contains(s)) {
+            return true
+        }
+
+        if (blockExtensions && extensions != null) {
+            var dotIdx = s.rIndexOf('.'`char)
+            if (dotIdx) {
+                var ext = s.substr(*dotIdx + 1)
+                if (extensions.contains(String(ext))) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Checks a `User-Agent` value case-insensitively against known automated vulnerability scanner signatures; non-`const`.
+    func isScannerUserAgent(ua: strview): bool {
+        if (scannerMatcher != null) {
+            var lower = String(ua).toLower()
+            return scannerMatcher.contains(lower.s())
+        }
+        return false
+    }
+
+    /// Inspects both `req.path()` and the `User-Agent` header, returning `true` if either matches a configured threat rule; non-`const`.
+    func isThreat(req: &const Request): bool {
+        if (isPathThreat(req.path().s())) {
+            return true
+        }
+
+        if (var ua = req.header(String("User-Agent"))) {
+            if (isScannerUserAgent((*ua).s())) {
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+/// HTTP server configuration (JSON-serializable except `filter`).
+/// Defaults: `address = 0.0.0.0:8100`, `serverName = "cxy"`, `hstsEnable = 5000` (HSTS `max-age` seconds, `0` disables), `keepAliveTime = 5000` (`<= 0` disables), `maxHeaderSize = 8192` bytes (`0` = unlimited), `maxBodySize = 10485760` bytes (`0` = unlimited), `filter = null`.
+/// For `main`, set `address` to a public/configured bind address (e.g. `Address("0.0.0.0", 8080)`); for in-process tests, bind `Address("127.0.0.1", 0)` and read the OS-assigned port via `srv.port()` or `srv.address().port()` after `srv.listen()`.
+@json
+pub struct Config {
+    /// Local bind `Address` (defaults to `0.0.0.0:8100`); use `Address("127.0.0.1", 0)` in tests and a configured interface/port in `main`.
+    address = Address("0.0.0.0", 8100);
+    /// `Server` response header value (defaults to `"cxy"`).
+    serverName = String("cxy");
+    /// HSTS `max-age` in seconds (`0` disables; defaults to `5000`).
+    hstsEnable = 5000`u64;
+    /// Keep-alive timeout in milliseconds (`<= 0` disables; defaults to `5000`).
+    keepAliveTime = 5000`i64;
+    /// Maximum incoming header bytes (`0` = unlimited; defaults to `8192`).
+    maxHeaderSize = 8192`u64;
+    /// Maximum incoming body bytes (`0` = unlimited; defaults to `10485760`).
+    maxBodySize = 10485760`u64;
+    /// Optional early request filter hook invoked after headers complete (defaults to `null`).
+    @json(ignore: true)
+    filter: RequestFilter = null;
+}
+
+/// Compile-time container passed to middleware `before`/`after` hooks providing typed access to earlier middlewares' `Context` objects listed in `type Deps`.
+pub struct Dependencies[T] {
+    /// Tuple of `&M.Context` references for each dependency middleware `M` in `T`.
+    type TDeps = `T as M,i => &M.Context`;
+    contexts: TDeps;
+
+    /// Default-constructs an uninitialized `Dependencies` container before internal context references are populated.
+    @inline func `init`(){}
+
+    @private
+    func init[Mws, Contexts](ctxs: &Contexts) {
+        #const WithContexts = #`Mws as U,i => U, has_type!(U, :Context)`
+        #for (const i: 0..T.membersCount) {
+            #const Mw = typeat!(#T, i);
+            #const idx = indexof!(#WithContexts, #Mw);
+            require!(idx >= 0, "Dependency {t} must exist in list of middlewares {t} with contexts",
+                     #WithContexts, #Mw)
+            contexts.#{i} = &ctxs.#{idx}
+        }
+    }
+
+    /// Returns a mutable `&M.Context` for dependency middleware `M`; compile-time error if `M` is not in `T`.
+    func context[M]() {
+        #const idx = indexof!(#T, #M);
+        require!(idx >= 0, "Middleware {t} is not in the list of dependencies {t}", #M, #T)
+        return contexts.#{idx}
+    }
+}
+
+class Connection[Middlewares] {
+    type Contexts = `Middlewares as T, i => T.Context, has_type!(#T, :Context)`
+    @static
+    - LOG_TAG = "HTTP_CONNECTION";
+    - sock: TcpSocket
+    - mws:  ^Middlewares
+    - router: ^Router
+    - req: Request
+    - resp: Response
+    - config: ^Config
+    - _close: bool = false;
+    - _notFoundRoute: &Route? = null
+
+    func `init`(config: ^Config,
+                mws: ^Middlewares,
+                router: ^Router,
+                sock: TcpSocket,
+                notFoundRoute: &Route? = null) {
+        this.router = router
+        this.sock = &&sock
+        this.config = config
+        this.mws = mws
+        this._notFoundRoute = &&notFoundRoute
+    }
+
+    func handle() {
+        req = Request(sock.address(), ptrof HTTP_PARSER_SETTINGS, &sock)
+        resp = Response()
+        while (!_close && req.isConnected()) {
+            handleConnection()
+            if (resp.upgrade() != null) {
+                var up = resp.upgrade()
+                up.start(&&sock) catch {
+                    WRN!("Unhandled upgrade error: " << ex!.what())
+                }
+                break
+            }
+            req.clear()
+            resp.clear()
+        }
+    }
+
+    @private
+    func handleConnection(): void {
+        if (!receiveHeaders()) {
+            if (!resp.ok())
+                sendResponse()
+            return;
+        }
+
+        if (!resp.ok()) {
+            sendResponse()
+            return;
+        }
+
+        var start = timestamp()
+        var route = (*router).find(&req, &resp);
+
+        // Early Request Filter hook (invoked after headers complete, before body reading)
+        var action = FilterAction.Continue;
+        if (config.filter != null) {
+            action = config.filter.filter(&req, route);
+        }
+
+        switch (action) {
+            .Terminate => {
+                _close = true
+                return; // Silent teardown: close socket without sending any data
+            }
+            .Close => {
+                _close = true
+                if (!route) {
+                    if (!_notFoundRoute)
+                        resp.end(Status.NotFound)
+                    else
+                        (*_notFoundRoute)(&req, &resp)
+                }
+                sendResponse()
+                return;
+            }
+            .Continue => {
+                if (!route) {
+                    _close = true
+                    if (!_notFoundRoute)
+                        resp.end(Status.NotFound)
+                    else
+                        (*_notFoundRoute)(&req, &resp)
+                    sendResponse()
+                    return; // 404: skip body ingestion and return
+                }
+            }
+        }
+
+        // Ingest body for non-static routes only
+        if (route&.attrs().isStatic) {
+            if (!req.isComplete() || req.hasContent()) {
+                // Static routes reject payloads. If a body was sent, reject immediately with 400 Bad Request
+                resp.end(Status.BadRequest)
+                _close = true
+                sendResponse()
+                return;
+            }
+        }
+        else if (!receiveBody()) {
+            if (!resp.ok())
+                sendResponse()
+            return;
+        }
+
+        if (!resp.ok()) {
+            sendResponse()
+            return;
+        }
+
+        if route&.attrs().parseCookies {
+            req.parseCookies()
+        }
+
+        if route&.attrs().parseQueryParams {
+            req.parseQParams()
+        }
+
+        invokeRouteHandler(*route)
+        sendResponse()
+        TRC!( (methodName(req.method())) << " " << req.path() << " (" << (timestamp() - start) << "ms)" )
+    }
+
+    @private
+    func invokeRouteHandler(route: &Route) : void {
+        req.route(route)
+
+        @mm(valid: true) var ctxs: Contexts = null
+        @[unused, mm(valid: true)] var deps: `Middlewares as T,i => Dependencies[T.Deps], has_type!(#T, :Deps)` = null;
+        #const j = 0;
+        #for (const i: 0..Middlewares.membersCount) {
+            // invoke middlewares
+            #const M = typeat!(#Middlewares, i);
+            #if (has_type!(#M, :Deps)) {
+                deps.#{j}.init[Middlewares](&ctxs)
+                #if (has_type!(#M, :Context)) {
+                    #const idx = indexof!(#Contexts, M.Context);
+                    ctxs.#{idx} = M.Context()
+                    mws.#{i}.before(&req, &resp, &ctxs.#{idx}, &deps.#{j})
+                    defer mws.#{i}.after(&req, &resp, &ctxs.#{idx}, &deps.#{j})
+                }
+                else {
+                    mws.#{i}.before(&req, &resp, &deps.#{j})
+                    defer mws.#{i}.after(&req, &resp, &deps.#{j})
+                }
+                #{j += 1}
+            }
+            else #if (has_type!(#M, :Context)) {
+                #const idx = indexof!(#Contexts, M.Context);
+                ctxs.#{idx} = M.Context()
+                mws.#{i}.before(&req, &resp, &ctxs.#{idx})
+                defer mws.#{i}.after(&req, &resp, &ctxs.#{idx})
+            }
+            else {
+                mws.#{i}.before(&req, &resp)
+                defer mws.#{i}.after(&req, &resp)
+            }
+            if (resp.isComplete())
+                return;
+        }
+        // handle route
+        req._middlewareContexts = ptrof ctxs
+        route(&req, &resp)
+    }
+
+    @private
+    func receiveHeaders() : bool {
+        var buf: [char, 8192] = [];
+        while (!req.isHeadersComplete()) {
+            var received = sock.receive(buf, 8192);
+            if (!received)
+                return false;
+
+            var len = *received;
+            if (len > 0) {
+                req._headerBytes += len
+                if (config.maxHeaderSize > 0 && req._headerBytes > config.maxHeaderSize) {
+                    resp.end(Status.RequestHeaderFieldsTooLarge)
+                    _close = true
+                    return false
+                }
+                if (!req.feed(buf !: ^const char, len)) {
+                    resp.end(Status.BadRequest)
+                    _close = true
+                    return false
+                }
+            }
+        }
+        return req.isHeadersComplete()
+    }
+
+    @private
+    func receiveBody() : bool {
+        if (config.maxBodySize > 0 && req.contentLength() > config.maxBodySize) {
+            resp.end(Status.PayloadTooLarge)
+            _close = true
+            return false
+        }
+
+        var buf: [char, 8192] = [];
+        var bodyBytes = req.body().size();
+        while (!req.isComplete()) {
+            var received = sock.receive(buf, 8192);
+            if (!received)
+                return false;
+
+            var len = *received;
+            if (len > 0) {
+                bodyBytes += len
+                if (config.maxBodySize > 0 && bodyBytes > config.maxBodySize) {
+                    resp.end(Status.PayloadTooLarge)
+                    _close = true
+                    return false
+                }
+                if (!req.feed(buf !: ^const char, len)) {
+                    resp.end(Status.BadRequest)
+                    _close = true
+                    return false
+                }
+            }
+        }
+        return req.isComplete()
+    }
+
+    @private
+    func sendResponse() : void {
+        var sos = BufferedSocketOutputStream(sock);
+        var line0 = strview(statusText(resp.status()));
+        sos << line0 << "\r\n"
+        if (resp.status() != .Ok && resp.empty() && resp.status() != .NoContent && resp.status() != .SwitchingProtocols) {
+            resp.body() << line0.substr(9)
+        }
+
+        if (var conn = resp.header(CONNECTION_S)) {
+            _close = *conn == "Close"
+        }
+        else if (_close) {
+            sos << "Connection: close\r\n"
+        }
+        else if (config.keepAliveTime > 0) {
+            sos << "Connection: Keep-Alive\r\n"
+            sos << "Keep-Alive: " << config.keepAliveTime << "\r\n"
+        }
+
+        if (config.hstsEnable > 0) {
+            sos << "Strict-Transport-Security: max-age="
+                << config.hstsEnable << "; includeSubdomains\r\n"
+        }
+
+        for (var header: resp.headers()) {
+            sos << header.0 << ": " << header.1 << "\r\n"
+        }
+
+
+        if (!resp.header(SERVER_S)) {
+            sos << "Server: " << config.serverName << "\r\n"
+        }
+
+        if (!resp.header(DATE_S))
+            sos << "Date: " << Time() << "\r\n"
+
+        if (resp.status() != .SwitchingProtocols && !resp.isUpgrade() && !resp.header(CONTENT_LENGTH_S)) {
+            sos << "Content-Length: " << resp.size() << "\r\n"
+        }
+
+        sos << "\r\n"
+        resp.stream(&sos)
+        sos.sync()
+    }
+}
+
+/// Multi-threaded async HTTP/1.1 server parameterized by a variadic list of default-constructible middleware classes.
+/// Middlewares implement `before`/`after` (optionally declaring `type Context` and `type Deps` referencing earlier middlewares); each accepted connection runs in an async coroutine.
+pub class Server[...Middlewares] {
+    require!(Middlewares.isTuple, "requires a tuple of middlewares")
+    /// Filtered tuple of middleware types in `Middlewares` that declare a `Context` type.
+    type MwsWithContexts = `Middlewares as T, i => T, has_type!(#T, :Context)`
+    /// Per-request tuple of `M.Context` values for all middlewares in `MwsWithContexts`.
+    type Contexts = `MwsWithContexts as T, i => T.Context, has_type!(#T, :Context)`
+    @static
+    - LOG_TAG = "HTTP_SERVER";
+    - mws: Middlewares
+    - config: Config
+    - listener: TcpListener
+    - router: Router
+    - notFoundRoute: Route = null
+
+    /// Validates and default-constructs all `Middlewares` at compile time, initializes the router, and prepares a `TcpListener` bound to `config.address`.
+    func `init`(config: Config = Config{}) {
+        // initialize middlewares
+        #for (const i: 0..Middlewares.membersCount) {
+            #const M = typeat!(#Middlewares, #{i});
+            require!(M.isClass, "A middleware must be a class type")
+            require!(has_member!(#M, "op__init", #func() -> void),
+                                 "middle {t} must implement a default constructor",
+                                 #M)
+            #const Others = #`Middlewares as T,j => T, j != i`;
+            require!(indexof!(#Others, #M) < 0, "Middleware `{t}` duplicated in list `{t}`",
+                     #M, #Middlewares)
+            #if (has_type!(#M, :Deps)) {
+                // Validate middleware dependencies
+                #const Deps = M.Deps;
+                #for(const j: 0..Deps.membersCount) {
+                    #const Dep =  typeat!(#Deps, j);
+                    require!(has_type!(#Dep, :Context), "Middle {t} dependency {t} must have a Context type",
+                             #M, #Dep)
+                    #const idx = indexof!(#Middlewares, #Dep);
+                    require!(idx >= 0, "Dependency {t} is not in the list of middlewares `{t}`",
+                             #Dep, #Middlewares)
+                    require!(idx < i, "Dependency {t} must come before current middleware", #Dep)
+                }
+                #const DepsCtxs = Dependencies[Deps];
+                #if (has_type!(#M, :Context)) {
+                    #const Func = #func(_: &const Request, _: &Response, _: &M.Context, _: &DepsCtxs) -> void;
+                    require!(has_member!(#M, "before", #Func),
+                             "middleware {t} must implement `before` handler of type {t}", #M, #Func)
+                    require!(has_member!(#M, "after", #Func),
+                             "middleware {t} must implement `after` handler of type {t}", #M, #Func)
+                }
+                else {
+                    #const Func = #func(_: &const Request, _: &Response, _: &DepsCtxs) -> void;
+                    require!(has_member!(#M, "before", #Func),
+                             "middleware {t} must implement `before` handler of type {t}", #M, #Func)
+                    require!(has_member!(#M, "after", #Func),
+                             "middleware {t} must implement `after` handler of type {t}", #M, #Func)
+                }
+            }
+            else #if (has_type!(#M, :Context)) {
+                #const Func = #func(_: &const Request, _: &Response, _: &M.Context) -> void;
+                require!(has_member!(#M, "before", #Func),
+                      "middleware {t} must implement `before` handler of type {t}", #M, #Func)
+                require!(has_member!(#M, "after", #Func),
+                      "middleware {t} must implement `after` handler of type {t}", #M, #Func)
+            }
+            else {
+                #const Func = #func(_: &const Request, _: &Response) -> void;
+                require!(has_member!(#M, "before", #Func),
+                      "middleware {t} must implement `before` handler of type {t}", #M, #Func)
+                require!(has_member!(#M, "after", #Func),
+                      "middleware {t} must implement `after` handler of type {t}", #M, #Func)
+            }
+            mws.#{i} = #{M}()
+        }
+        // initialize other variables
+        this.config = config
+        router = Router()
+        listener = TcpListener(config.address)
+    }
+
+    /// Returns this server's instance of registered middleware class `M` (compile-time error if `M` is not in `Middlewares`).
+    @inline
+    func middleware[M]() {
+        #const idx = indexof!(#Middlewares, #M);
+        require!(idx >= 0, "type '{t}' is not a middleware, middlewares: {t}", #M, #Middlewares)
+        return mws.#{idx}
+    }
+
+    /// Retrieves middleware `M`'s per-request `Context` from `req` inside a route handler (compile-time error if `M` is not registered or lacks a `Context`).
+    @inline
+    func context[M](req: &const Request) {
+        #const idx = indexof!(#MwsWithContexts, #M);
+        require!(idx >= 0, "type '{t}' is not a middleware or does not have a context", #M, #Middlewares)
+        var ctxs = req.middlewareContexts() !: ^Contexts
+        return ctxs.#{idx}
+    }
+
+    /// Returns the listening socket's bound `Address` (after `listen()` on port `0`, `address().port()` holds the OS-assigned ephemeral port).
+    @inline
+    const func address() => listener.address()
+
+    /// Returns the bound port number (after `listen()` on port `0`, returns the OS-assigned ephemeral port).
+    @inline
+    const func port() => listener.address().port()
+
+    /// Binds and starts listening on `config.address` with backlog 1024 (use synchronously before `accept()` in tests; prefer `start()` in `main`); raises `HttpError` on failure.
+    /// In tests, pass `Address("127.0.0.1", 0)`, call `listen()` synchronously, then read the bound port via `port()` or `address().port()` (no fixed ports and no sleeps needed).
+    func listen(): !void {
+        DBG!( "listening at " << config.address )
+        if (!listener.listen(1024)) {
+            raise HttpError(f"listening failed: {strerr()}" )
+        }
+    }
+
+    /// Runs the blocking accept loop per accepted TCP connection (in tests, spawn in an `@task` after `listen()`; in `main`, use `start()`).
+    /// Spawns an async coroutine per connection until `stop()` closes the listener and wakes the accept loop cleanly.
+    func accept() {
+        DBG!( "accepting connection on thread: " << Thread.current().id() )
+        while (listener) {
+            var sock = listener.accept();
+            if (!sock)
+                continue;
+
+            async handleConnection(&&*sock)
+        }
+        DBG!( "server stopped" )
+    }
+
+    /// Starts listening, spawns `nThreads - 1` worker threads, and blocks in `accept()` until `stop()` (use in `main`; in tests, use `listen()` + `@task` `accept()` instead).
+    /// Clamps `nThreads` to `SysConfNumProcs` (must be `>= 1`), joins workers on stop, and raises `HttpError` if `listen()` fails. Do NOT call `start()` in tests (blocks the test or races `listen()` if spawned).
+    func start(nThreads: u32 = 1): !void {
+        if (nThreads > SysConfNumProcs) {
+            WRN!("`nThreads=" << nThreads << "` > `SysConfNumProcs=" << SysConfNumProcs
+                 << "` defaulting to SysConfNumProcs")
+             nThreads = min(<u32>SysConfNumProcs, nThreads)
+        }
+
+        listen()
+
+        var procs = Vector[Thread]();
+        if (nThreads > 1) {
+            for (const i: 0..nThreads-1) {
+                procs.push(launch this.accept())
+            }
+        }
+        accept()
+        for (const i: 0..nThreads-1) {
+            procs.[<i32>i].join()
+        }
+    }
+
+    /// Closes the listening socket and wakes any coroutine blocked in `accept()` so `accept()` exits cleanly.
+    func stop() {
+        DBG!("stopping server")
+        listener.close()
+    }
+
+    @[noinline, private]
+    func handleConnection(sock: TcpSocket): void {
+        // receive request
+        TRC!("Connection " << sock.address())
+        if notFoundRoute != null {
+            var connection = Connection[Middlewares](ptrof config, ptrof mws, ptrof router, &&sock, &notFoundRoute);
+            connection.handle()
+        }
+        else {
+            var connection = Connection[Middlewares](ptrof config, ptrof mws, ptrof router, &&sock);
+            connection.handle()
+        }
+    }
+
+    /// Registers a route (`"/path"` defaults to `GET`, or `"METHOD /path"`, supporting `{param}` dynamic segments) and returns `&Route` for chaining.
+    /// Example: `server("GET /users/{id}", handler).setAttrs({ parseQueryParams: true })`
+    func `()`(route: string, @escaping handler: HandlerFn) {
+        return router.add(route, &&handler)
+    }
+
+    /// Registers a custom handler invoked when no route matches instead of the default `404 Not Found` response.
+    func notFound(@escaping handler: HandlerFn) {
+        notFoundRoute = Route(
+            0,
+            0,
+            "",
+            &&handler,
+            null
+        )
+        notFoundRoute([Method.Get])
+    }
+}
+
+/// Built-in CORS middleware handling `OPTIONS` preflight requests (`before`) and attaching `Access-Control-*` response headers (`after`).
+/// Defaults: `allowOrigin = "*"`, `allowMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"`, `allowCredentials = false`, `maxAge = 86400` seconds.
+pub class Cors {
+    @static
+    - LOG_TAG = "HTTP_CORS";
+
+    - allowOrigin = String("*");
+    - allowHeaders = String("Origin, X-Requested-With, Content-Type, Accept, Authorization");
+    - allowMethods = String("GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD");
+    - exposeHeaders: String = null;
+    - allowCredentials: bool = false;
+    - maxAge: u64 = 86400;
+
+    /// Constructs a `Cors` middleware with default permissive policy (`*` origin, standard headers/methods, `allowCredentials = false`, `maxAge = 86400`s).
+    func `init`() { }
+
+    @private
+    func resolveOrigin(req: &const Request): String? {
+        var reqOrigin = req.header(String("Origin"));
+        if (allowOrigin == "*") {
+            if (allowCredentials && reqOrigin) {
+                return @copy *reqOrigin
+            }
+            return String("*")
+        }
+
+        if (reqOrigin) {
+            var originStr = (*reqOrigin).s()
+            if (allowOrigin.s() == originStr || allowOrigin.s().contains(originStr)) {
+                return @copy *reqOrigin
+            }
+            return null
+        }
+
+        return @copy allowOrigin
+    }
+
+    /// Intercepts `OPTIONS` preflight requests (and non-preflight `OPTIONS` on static routes), ending with `204 No Content`, `400 Bad Request`, or `405 Method Not Allowed`.
+    func before(req: &const Request, res: &Response) {
+        if (req.method() == .Options) {
+            /* Requesting options */
+            var requestMethod = req.header(String("Access-Control-Request-Method"));
+            if (requestMethod) {
+                var method = *requestMethod;
+                var corsMethod = methodFromString(method.s());
+                if (corsMethod.0 == .Unknown) {
+                    TRC!("bad request: unknown method " << method)
+                    res.end(Status.BadRequest)
+                    return
+                }
+
+                if (req.route() != null && !req.route().isMethodSupported(corsMethod.0)) {
+                    TRC!("method not allowed: " << method)
+                    res.end(Status.MethodNotAllowed)
+                    return
+                }
+
+                if (!allowMethods.empty()) {
+                    res.header(String("Access-Control-Allow-Methods"), @copy allowMethods)
+                } else {
+                    res.header(String("Access-Control-Allow-Methods"), @copy *requestMethod)
+                }
+
+                if (!allowHeaders.empty()) {
+                    res.header(String("Access-Control-Allow-Headers"), @copy allowHeaders)
+                } else if (var reqHeaders = req.header(String("Access-Control-Request-Headers"))) {
+                    res.header(String("Access-Control-Allow-Headers"), @copy *reqHeaders)
+                }
+
+                if (maxAge > 0) {
+                    res.header(String("Access-Control-Max-Age"), f"{maxAge}")
+                }
+
+                res.end(Status.NoContent)
+                return
+            }
+            else if (req.route() != null && req.route().attrs().isStatic) {
+                // Non-preflight OPTIONS on a static route: end with 204 No Content
+                res.end(Status.NoContent)
+                return
+            }
+        }
+    }
+
+    /// Attaches `Access-Control-Allow-Origin` (plus `Vary: Origin` when not `*`), `Access-Control-Allow-Credentials`, `Access-Control-Expose-Headers`, and `Access-Control-Allow-Headers` to `res`.
+    func after(req: &const Request, res: &Response) {
+        var origin = resolveOrigin(req);
+        if (origin) {
+            res.header(String("Access-Control-Allow-Origin"), @copy *origin)
+            if (*origin != "*") {
+                res.header(String("Vary"), String("Origin"))
+            }
+        }
+
+        if (allowCredentials) {
+            res.header(String("Access-Control-Allow-Credentials"), String("true"))
+        }
+
+        if (exposeHeaders != null && !exposeHeaders.empty()) {
+            res.header(String("Access-Control-Expose-Headers"), @copy exposeHeaders)
+        }
+
+        if (!allowHeaders.empty() && !res.header(String("Access-Control-Allow-Headers"))) {
+            res.header(String("Access-Control-Allow-Headers"), @copy allowHeaders)
+        }
+    }
+
+    /// Configures CORS policy from struct `cfg` with optional fields `allowOrigin`, `allowHeaders`, `allowMethods`, `exposeHeaders` (`String`/`string`), `allowCredentials` (`bool`), and `maxAge` (`u64` seconds).
+    /// Example: `server.middleware[Cors]().configure({ allowCredentials: true, maxAge: 3600`u64 })`
+    func configure[Cfg](cfg: Cfg) {
+        require!(Cfg.isStruct, "cfg must be a struct {t}", #Cfg)
+        #if (has_member!(#Cfg, "allowOrigin", #String))
+            allowOrigin = &&cfg.allowOrigin
+        #if (has_member!(#Cfg, "allowOrigin", #string))
+            allowOrigin = String(cfg.allowOrigin)
+        #if (has_member!(#Cfg, "allowHeaders", #String))
+            allowHeaders = &&cfg.allowHeaders
+        #if (has_member!(#Cfg, "allowHeaders", #string))
+            allowHeaders = String(cfg.allowHeaders)
+        #if (has_member!(#Cfg, "allowMethods", #String))
+            allowMethods = &&cfg.allowMethods
+        #if (has_member!(#Cfg, "allowMethods", #string))
+            allowMethods = String(cfg.allowMethods)
+        #if (has_member!(#Cfg, "exposeHeaders", #String))
+            exposeHeaders = &&cfg.exposeHeaders
+        #if (has_member!(#Cfg, "exposeHeaders", #string))
+            exposeHeaders = String(cfg.exposeHeaders)
+        #if (has_member!(#Cfg, "allowCredentials", #bool))
+            allowCredentials = cfg.allowCredentials
+        #if (has_member!(#Cfg, "maxAge", #u64))
+            maxAge = cfg.maxAge
+    }
+}
+
+
+test "Query parameter parsing" {
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._path = String("/search?q=hello+world&page=2&filter=new%26old")
+
+    req.parseQParams()
+
+    ok!(*req.qparam("q") == "hello world")
+    ok!(*req.qparam("page") == "2")
+    ok!(*req.qparam("filter") == "new&old")
+}
+
+test "Query parameter parsing without query string" {
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._path = String("/search")
+
+    var result = req.parseQParams()
+
+    ok!(!result)
+    ok!(req.qparams().empty())
+}
+
+test "Route pattern matching with different parameter counts" {
+    var router = Router()
+    var state = {called: 0}
+
+    // Add routes with same prefix but different patterns
+    router.add("GET /home/{arg1}/{arg2}", |&state|(@unused req: &const Request, @unused res: &Response) => {
+        state.called = 2
+    })
+    router.add("GET /home/{arg1}/{arg2}/{arg3}", |&state|(@unused req: &const Request, @unused res: &Response) => {
+        state.called = 3
+    })
+
+    var addr = Address()
+    var req1 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req1._path = String("/home/a/b")
+    req1._parser.method = 1`u8  // GET
+    var resp1 = Response()
+    router.handle(req1._path.s(), &req1, &resp1)
+    ok!(state.called == 2)
+
+    var req2 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req2._path = String("/home/x/y/z")
+    req2._parser.method = 1`u8  // GET
+    var resp2 = Response()
+    router.handle(req2._path.s(), &req2, &resp2)
+    ok!(state.called == 3)
+}
+
+test "Route pattern matching with middle parameters" {
+    var router = Router()
+    var params = {id: strview()}
+
+    router.add("GET /home/{id}/edit", |&params|(req: &const Request, @unused res: &Response) => {
+        var val = req.param("id")
+        if val {
+            params.id = @copy *val
+        }
+    })
+
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._path = String("/home/123/edit")
+    req._parser.method = 1`u8  // GET
+    var resp = Response()
+    router.handle(req._path.s(), &req, &resp)
+    ok!(params.id == "123")
+}
+
+test "Route pattern matching with different HTTP methods" {
+    var router = Router()
+    var params = {method: strview()}
+
+    router.add("GET /home", |&params|(@unused req: &const Request, @unused res: &Response) => {
+        params.method = "GET".s
+    })
+    router.add("POST /home", |&params|(@unused req: &const Request, @unused res: &Response) => {
+        params.method = "POST".s
+    })
+
+    var addr = Address()
+    var req1 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req1._path = String("/home")
+    req1._parser.method = 1`u8  // GET
+    var resp1 = Response()
+    router.handle(req1._path.s(), &req1, &resp1)
+    ok!(params.method == "GET")
+
+    var req2 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req2._path = String("/home")
+    req2._parser.method = 3`u8  // POST
+    var resp2 = Response()
+    router.handle(req2._path.s(), &req2, &resp2)
+    ok!(params.method == "POST")
+}
+
+test "Route pattern matching with multiple middle parameters" {
+    var router = Router()
+    var params = {id: strview(), commentId: strview()}
+
+    router.add("GET /home/{id}/comments/{commentId}", |&params|(req: &const Request, @unused res: &Response) => {
+        var val1 = req.param("id")
+        var val2 = req.param("commentId")
+        if val1 {
+            params.id = @copy *val1
+        }
+        if val2 {
+            params.commentId = @copy *val2
+        }
+    })
+
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._path = String("/home/user123/comments/comment456")
+    req._parser.method = 1`u8  // GET
+    var resp = Response()
+    router.handle(req._path.s(), &req, &resp)
+    ok!(params.id == "user123")
+    ok!(params.commentId == "comment456")
+}
+
+test "Route pattern matching with extension suffix" {
+    var router = Router()
+    var matchedProject = { namespace: strview(), name: strview() }
+
+    router.add("GET /projects/{namespace}/{name}/badge.svg", |&matchedProject|(req: &const Request, @unused res: &Response) => {
+        var ns = req.param("namespace")
+        if ns {
+            matchedProject.namespace = @copy *ns
+        }
+        var name = req.param("name")
+        if name {
+            matchedProject.name = @copy *name
+        }
+    })
+
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._path = String("/projects/acme/tagged/badge.svg")
+    req._parser.method = 1`u8  // GET
+    var resp = Response()
+    router.handle(req._path.s(), &req, &resp)
+    ok!(matchedProject.namespace == "acme")
+    ok!(matchedProject.name == "tagged")
+}
+
+test "Cookie parsing with simple values" {
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._headers.["Cookie"] = String("session=abc123; user=john; theme=dark")
+
+    req.parseCookies()
+
+    ok!(*req.cookie("session") == "abc123")
+    ok!(*req.cookie("user") == "john")
+    ok!(*req.cookie("theme") == "dark")
+}
+
+test "Cookie parsing with values containing equals signs" {
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    // Base64-encoded token with '=' characters
+    req._headers.["Cookie"] = String("token=eyJhbGc=iOiJIUzI1NiI=; data=key=value")
+
+    req.parseCookies()
+
+    ok!(*req.cookie("token") == "eyJhbGc=iOiJIUzI1NiI=")
+    ok!(*req.cookie("data") == "key=value")
+}
+
+test "Cookie parsing with whitespace" {
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._headers.["Cookie"] = String("  session = abc123 ;  user = john  ")
+
+    req.parseCookies()
+
+    ok!(*req.cookie("session") == "abc123")
+    ok!(*req.cookie("user") == "john")
+}
+
+test "Cookie parsing without values" {
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._headers.["Cookie"] = String("flag1; flag2=value; flag3")
+
+    req.parseCookies()
+
+    var flag1 = req.cookie("flag1")
+    ok!(!!flag1)
+    ok!(flag1&.size() == 0)
+    ok!(*req.cookie("flag2") == "value")
+    var flag3 = req.cookie("flag3")
+    ok!(!!flag3)
+    ok!(flag3&.size() == 0)
+}
+
+test "Route pattern matching with common prefix at different levels" {
+    var router = Router()
+    var state = {route: strview()}
+
+    router.add("GET /admin", |&state|(@unused req: &const Request, @unused res: &Response) => {
+        state.route = "admin".s
+    })
+    router.add("GET /admin/tokens", |&state|(@unused req: &const Request, @unused res: &Response) => {
+        state.route = "admin/tokens".s
+    })
+    router.add("GET /admin/packages", |&state|(@unused req: &const Request, @unused res: &Response) => {
+        state.route = "admin/packages".s
+    })
+
+    var addr = Address()
+
+    // Test /admin
+    var req1 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req1._path = String("/admin")
+    req1._parser.method = 1`u8  // GET
+    var resp1 = Response()
+    router.handle(req1._path.s(), &req1, &resp1)
+    ok!(state.route == "admin")
+
+    // Test /admin/tokens
+    var req2 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req2._path = String("/admin/tokens")
+    req2._parser.method = 1`u8  // GET
+    var resp2 = Response()
+    router.handle(req2._path.s(), &req2, &resp2)
+    ok!(state.route == "admin/tokens")
+
+    // Test /admin/packages
+    var req3 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req3._path = String("/admin/packages")
+    req3._parser.method = 1`u8  // GET
+    var resp3 = Response()
+    router.handle(req3._path.s(), &req3, &resp3)
+    ok!(state.route == "admin/packages")
+}
+
+test {
+    class TestSecurityFilter : RequestFilter {
+        func `init`() { super() }
+        func filter(req: &const Request, route: &const Route?): FilterAction {
+            if (req.path().s().endswith(".php")) {
+                return FilterAction.Terminate
+            }
+            if (!route) {
+                return FilterAction.Close
+            }
+            return FilterAction.Continue
+        }
+    }
+}
+
+test "RequestFilter and Config limits initialization" {
+    var filter = TestSecurityFilter()
+    var config = Config{
+        maxHeaderSize: 16384,
+        maxBodySize: 2097152,
+        filter: filter
+    }
+    ok!(config.maxHeaderSize == 16384)
+    ok!(config.maxBodySize == 2097152)
+    ok!(config.filter != null)
+
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._path = String("/index.php")
+    var action = filter.filter(&req, null)
+    ok!(action == FilterAction.Terminate)
+
+    req._path = String("/unknown")
+    action = filter.filter(&req, null)
+    ok!(action == FilterAction.Close)
+}
+
+test "Request headers complete and parsing lifecycle" {
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    ok!(!req.isHeadersComplete())
+    ok!(!req.isComplete())
+
+    // 1. Chunk with headers and partial body ("he")
+    var headerWithPartialBody = "POST /api/test HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhe".s
+    ok!(req.feed(headerWithPartialBody.str() !: ^const char, headerWithPartialBody.size()))
+    ok!(req.isHeadersComplete())
+    ok!(!req.isComplete())
+    // In llhttp, content_length tracks remaining body bytes to consume (5 - 2 = 3)
+    ok!(req.contentLength() == 3)
+    ok!(req.body() == "he".s)
+    ok!(*req.header("Content-Length") == "5")
+
+    // Remainder of body ("llo")
+    var remainderBody = "llo".s
+    ok!(req.feed(remainderBody.str() !: ^const char, remainderBody.size()))
+    ok!(req.isComplete())
+    ok!(req.body() == "hello".s)
+
+    // 2. Clear and test single chunk with headers + full body
+    req.clear()
+    ok!(!req.isHeadersComplete())
+    ok!(!req.isComplete())
+
+    var fullMessage = "PUT /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\ndata".s
+    ok!(req.feed(fullMessage.str() !: ^const char, fullMessage.size()))
+    ok!(req.isHeadersComplete())
+    ok!(req.isComplete())
+    ok!(req.body() == "data".s)
+}
+
+test "FilterAction routing with matched and unmatched routes" {
+    var router = Router()
+    router.add("GET /api/data", (@unused req: &const Request, res: &Response) => {
+        res.body() << "ok"
+    })
+
+    var filter = TestSecurityFilter()
+    var addr = Address()
+
+    // 1. Matched route with standard path -> FilterAction.Continue
+    var req1 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req1._path = String("/api/data")
+    req1._parser.method = 1`u8
+    var resp1 = Response()
+    var route1 = router.find(&req1, &resp1)
+    ok!(!!route1)
+    ok!(filter.filter(&req1, route1) == FilterAction.Continue)
+
+    // 2. Unmatched route -> FilterAction.Close
+    var req2 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req2._path = String("/non-existent")
+    req2._parser.method = 1`u8
+    var resp2 = Response()
+    var route2 = router.find(&req2, &resp2)
+    ok!(!route2)
+    ok!(filter.filter(&req2, route2) == FilterAction.Close)
+
+    // 3. Probing path ending with .php -> FilterAction.Terminate
+    var req3 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req3._path = String("/wp-login.php")
+    req3._parser.method = 1`u8
+    var resp3 = Response()
+    var route3 = router.find(&req3, &resp3)
+    ok!(filter.filter(&req3, route3) == FilterAction.Terminate)
+}
+
+test "Static routes have isStatic attribute set" {
+    var router = Router()
+    router.add("GET /assets", (@unused req: &const Request, res: &Response) => {
+        res.body() << "asset"
+    })([Method.Get]).setAttrs({isStatic: true})
+
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._path = String("/assets/style.css")
+    req._parser.method = 1`u8 // GET
+    var resp = Response()
+    var route = router.find(&req, &resp)
+    ok!(!!route)
+    ok!(route&.attrs().isStatic)
+}
+
+test "Cors middleware default behavior" {
+    var cors = Cors()
+    var addr = Address()
+
+    // 1. Regular GET request
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._path = String("/api/test")
+    req._parser.method = 1`u8 // GET
+    var resp = Response()
+
+    cors.before(&req, &resp)
+    cors.after(&req, &resp)
+    ok!(*resp.header("Access-Control-Allow-Origin") == "*")
+
+    // 2. Preflight OPTIONS request
+    var preflightReq = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    preflightReq._path = String("/api/test")
+    preflightReq._parser.method = 6`u8 // OPTIONS
+    preflightReq._headers.[String("Access-Control-Request-Method")] = String("POST")
+    var preflightResp = Response()
+
+    cors.before(&preflightReq, &preflightResp)
+    cors.after(&preflightReq, &preflightResp)
+    ok!(preflightResp.status() == Status.NoContent)
+    ok!(*preflightResp.header("Access-Control-Allow-Origin") == "*")
+    ok!(*preflightResp.header("Access-Control-Max-Age") == "86400")
+}
+
+test "Cors middleware configured with credentials and origin reflection" {
+    var cors = Cors()
+    cors.configure({
+        allowCredentials: true,
+        exposeHeaders: "X-Total-Count, ETag",
+        maxAge: 3600`u64
+    })
+
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._path = String("/api/users")
+    req._parser.method = 1`u8 // GET
+    req._headers.[String("Origin")] = String("https://app.example.com")
+    var resp = Response()
+
+    cors.before(&req, &resp)
+    cors.after(&req, &resp)
+
+    ok!(*resp.header("Access-Control-Allow-Origin") == "https://app.example.com")
+    ok!(*resp.header("Vary") == "Origin")
+    ok!(*resp.header("Access-Control-Allow-Credentials") == "true")
+    ok!(*resp.header("Access-Control-Expose-Headers") == "X-Total-Count, ETag")
+}
+
+test "Cors middleware with static route OPTIONS" {
+    var router = Router()
+    router.add("GET /assets", (@unused req: &const Request, res: &Response) => {
+        res.body() << "asset"
+    })([Method.Get, Method.Head, Method.Options]).setAttrs({isStatic: true})
+
+    var cors = Cors()
+    var addr = Address()
+
+    // 1. Preflight OPTIONS on static route
+    var req1 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req1._path = String("/assets/font.woff2")
+    req1._parser.method = 6`u8 // OPTIONS
+    req1._headers.[String("Access-Control-Request-Method")] = String("GET")
+    var resp1 = Response()
+    var route1 = router.find(&req1, &resp1)
+    ok!(!!route1)
+    if (route1) {
+        req1.route(*route1)
+    }
+
+    cors.before(&req1, &resp1)
+    cors.after(&req1, &resp1)
+    ok!(resp1.status() == Status.NoContent)
+    ok!(*resp1.header("Access-Control-Allow-Origin") == "*")
+
+    // 2. Non-preflight OPTIONS on static route
+    var req2 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req2._path = String("/assets/font.woff2")
+    req2._parser.method = 6`u8 // OPTIONS
+    var resp2 = Response()
+    var route2 = router.find(&req2, &resp2)
+    ok!(!!route2)
+    if (route2) {
+        req2.route(*route2)
+    }
+
+    cors.before(&req2, &resp2)
+    cors.after(&req2, &resp2)
+    ok!(resp2.status() == Status.NoContent)
+}
+
+test "PathThreatDetector default patterns" {
+    var detector = PathThreatDetector()
+
+    // 1. Path traversal attacks
+    ok!(detector.isPathThreat("/api/v1/../../etc/passwd".s))
+    ok!(detector.isPathThreat("/images\\avatar.png".s))
+    ok!(detector.isPathThreat("/.env".s))
+    ok!(detector.isPathThreat("/app/.git/config".s))
+    ok!(detector.isPathThreat("/files/%2e%2e/secret".s))
+    ok!(detector.isPathThreat("/download%00.txt".s))
+
+    // 2. Probed admin / CMS endpoints & system paths
+    ok!(detector.isPathThreat("/etc/passwd".s))
+    ok!(detector.isPathThreat("/etc/shadow".s))
+    ok!(detector.isPathThreat("/wp-admin/index.php".s))
+    ok!(detector.isPathThreat("/wp-login.php".s))
+    ok!(detector.isPathThreat("/phpmyadmin/setup".s))
+    ok!(detector.isPathThreat("/actuator/env".s))
+    ok!(detector.isPathThreat("/cgi-bin/test.cgi".s))
+
+    // 3. Dangerous file extensions
+    ok!(detector.isPathThreat("/uploads/shell.php".s))
+    ok!(detector.isPathThreat("/backup.sql".s))
+    ok!(detector.isPathThreat("/site.bak".s))
+
+    // 4. Benign paths allowed
+    ok!(!detector.isPathThreat("/api/v1/users".s))
+    ok!(!detector.isPathThreat("/api/v1/etc/config".s))
+    ok!(!detector.isPathThreat("/assets/style.css".s))
+    ok!(!detector.isPathThreat("/images/logo.png".s))
+    ok!(!detector.isPathThreat("/search?q=cxy".s))
+
+    // 5. Scanner User-Agents
+    ok!(detector.isScannerUserAgent("sqlmap/1.5".s))
+    ok!(detector.isScannerUserAgent("Nikto/2.1".s))
+    ok!(detector.isScannerUserAgent("masscan/1.0".s))
+    ok!(detector.isScannerUserAgent("Mozilla/5.0 (compatible; Nmap Scripting Engine)".s))
+    ok!(!detector.isScannerUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)".s))
+
+    // 6. Request inspection helper
+    var addr = Address()
+    var req1 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req1._path = String("/wp-admin")
+    ok!(detector.isThreat(&req1))
+
+    var req2 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req2._path = String("/api/data")
+    req2._headers.[String("User-Agent")] = String("sqlmap/1.4")
+    ok!(detector.isThreat(&req2))
+
+    var req3 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req3._path = String("/api/data")
+    req3._headers.[String("User-Agent")] = String("Mozilla/5.0")
+    ok!(!detector.isThreat(&req3))
+}
+
+test "PathThreatDetector configurable additional patterns" {
+    var addProbes = Vector[strview]()
+    addProbes.push("/secret-api".s)
+    addProbes.push("/internal-admin".s)
+
+    var addExts = Vector[strview]()
+    addExts.push("zip".s)
+    addExts.push("tar".s)
+
+    var addScanners = Vector[strview]()
+    addScanners.push("CustomEvilBot".s)
+
+    var config = ThreatDetectorConfig{
+        additionalProbes: addProbes,
+        additionalExtensions: addExts,
+        additionalScanners: addScanners
+    }
+    var detector = PathThreatDetector(config)
+
+    // Configured additional patterns detected
+    ok!(detector.isPathThreat("/secret-api/keys".s))
+    ok!(detector.isPathThreat("/internal-admin".s))
+    ok!(detector.isPathThreat("/backup.zip".s))
+    ok!(detector.isPathThreat("/archive.tar".s))
+    ok!(detector.isScannerUserAgent("CustomEvilBot/2.0".s))
+
+    // Defaults still work
+    ok!(detector.isPathThreat("/wp-login.php".s))
+    ok!(detector.isPathThreat("/../../etc/passwd".s))
+    ok!(detector.isScannerUserAgent("sqlmap".s))
+
+    // Benign
+    ok!(!detector.isPathThreat("/api/normal".s))
+}
+
+test "Request standalone constructor and chainable setters" {
+    var req = Request(Method.Post, "/items/42?page=2&q=hello%20world".S, "{\"ok\":true}".S)
+    req.header("Content-Type".S, "application/json".S)
+       .header("X-Custom".S, "abc".S)
+       .cookie("theme".s, "dark".s)
+       .cookie("sidebar".s, "1".s)
+       .param("id".s, "42".s)
+       .ip("10.0.0.5".S)
+
+    ok!(req.method() == Method.Post)
+    ok!(req.path() == "/items/42?page=2&q=hello%20world")
+    ok!(req.body() == "{\"ok\":true}".s)
+    ok!(req.ip() == "10.0.0.5")
+    ok!(req.header("content-type".S) && req.header("content-type".S)&.s() == "application/json".s)
+    ok!(req.header("X-Custom".S) && req.header("X-Custom".S)&.s() == "abc".s)
+    ok!(req.cookie("theme".s) && *req.cookie("theme".s) == "dark".s)
+    ok!(req.cookie("sidebar".s) && *req.cookie("sidebar".s) == "1".s)
+    ok!(req.header("Cookie".S) && req.header("Cookie".S)&.s() == "theme=dark; sidebar=1".s)
+    ok!(req.param("id".s) && *req.param("id".s) == "42".s)
+    ok!(req.qparam("page".s) && *req.qparam("page".s) == "2".s)
+    ok!(req.qparam("q".s) && *req.qparam("q".s) == "hello world".s)
+
+    // Raw HTTP feed also works on default-constructed Request
+    var rawReq = Request()
+    var raw = "GET /ping?ok=1 HTTP/1.1\r\nHost: localhost\r\nCookie: sid=xyz\r\n\r\n".s
+    ok!(rawReq.feed(raw.data() !: ^const char, raw.size()))
+    ok!(rawReq.isComplete())
+    ok!(rawReq.method() == Method.Get)
+    ok!(rawReq.path() == "/ping?ok=1")
+    ok!(rawReq.parseCookies())
+    ok!(rawReq.cookie("sid".s) && *rawReq.cookie("sid".s) == "xyz".s)
+    ok!(rawReq.parseQParams())
+    ok!(rawReq.qparam("ok".s) && *rawReq.qparam("ok".s) == "1".s)
+}
+
+@task
+func runTestServerAccept(srv: &Server[]): void {
+    srv.accept()
+}
+
+test "Server port 0, address(), and stop() waking accept cleanly" {
+    var cfg = Config{ address: Address("127.0.0.1", 0) }
+    ok!(cfg.address.port() == 0)
+    var srv = Server[](cfg)
+    srv("GET /ping", (_: &const Request, res: &Response) => {
+        res.body() << "pong"
+        res.end(Status.Ok)
+    })
+    srv.listen()
+    var port = srv.port()
+    ok!(port > 0`u16)
+    ok!(srv.address().port() == port)
+
+    var task = @async runTestServerAccept(&srv)
+    defer {
+        srv.stop()
+        task.join() catch discard
+    }
+
+    var sock = TcpSocket(tcpConnect(Address("127.0.0.1", port), 2000), Address("127.0.0.1", port))
+    var reqStr = "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".s
+    var sent = sock.sendBuffer(reqStr.data() !: ^const void, reqStr.size())
+    ok!(!!sent && *sent > 0)
+    var buf: [char, 512] = []
+    var got = sock.receive(buf, 512)
+    ok!(!!got && *got > 0)
+    var respView = strview(buf !: string, *got)
+    ok!(respView.contains("200 OK".s))
+    ok!(respView.contains("pong".s))
+    sock.close()
+}

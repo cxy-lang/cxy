@@ -1,0 +1,937 @@
+/// Redis RESP client, transactions, and optional idle connection pool (`RedisDb`, `RedisClient`, `RedisConnection`, `RedisTransaction`, `RedisConfig`, `RedisError`).
+/// Example:
+///   import { RedisDb, RedisConfig, RedisError } from "stdlib/redis.cxy"
+///   var db = RedisDb(RedisConfig{ host: "127.0.0.1".S, port: 6379`u16, keepAlive: 30000 })
+///   var conn = db.connection()
+///   conn&.set("greeting", "hello")
+///   var val = conn&.get("greeting") catch as ex { if (ex is RedisError) { println(ex.what()) }; yield "".S }
+module redis
+
+import { Address, Socket, getRemoteAddress } from "./net.cxy"
+import { tcpConnect, TcpSocket } from "./tcp.cxy"
+import { Vector } from "./vector.cxy"
+import { HashMap } from "./hash.cxy"
+import { split } from "./utils.cxy"
+import { LinkedList } from "./list.cxy"
+import { Channel, yld } from "./coro.cxy"
+
+/// Error raised on Redis connection, protocol, or reply conversion failures.
+pub exception RedisError(msg: String) => msg.empty() ? "Redis error" : msg.str()
+
+/// Connection and pool settings for `RedisDb`.
+/// Durations (`timeout`, `keepAlive`, `retryDelay`) are in milliseconds; `keepAlive == 0` disables connection pooling.
+pub struct RedisConfig {
+    host: String = "127.0.0.1".S
+    port =  6379 as u16
+    password: String = null
+    database = 0 as i32
+    /// Socket connect/read/write timeout in milliseconds.
+    timeout = 5000 as i64
+    /// Idle pool TTL in milliseconds (`0` disables pooling).
+    keepAlive = 0 as i64
+    maxRetries = 3 as i32
+    /// Retry delay in milliseconds.
+    retryDelay = 100 as i64
+}
+
+enum RedisType {
+    @str("+") Value,
+    @str("-") Error,
+    @str(":") Integer,
+    @str(",") Double,
+    @str("#") Boolean,
+    @str("$") String,
+    @str("*") Array,
+    @str("[]") Special,
+}
+
+struct ArgumentFormat[T] {
+    require!(T.isNumber || T.isBoolean, "type {t} must be a number or boolean", #T)
+    value: T
+    func `init`(value: T) {
+        this.value = value
+    }
+
+    const func `str`(os: &OutputStream) {
+        var tmp: [char, 256] = []
+        var count = snprintf(tmp, 256, "%g", value as f64)
+        os << RedisType.String << count << "\r\n"
+           << strview(tmp !: string, count)
+    }
+}
+
+struct RedisCommand {
+    os: String
+    func `init`(command: strview, ...args: auto) {
+        os = String()
+        os << RedisType.Array << 1 + len!(args) << "\r\n"
+        addArgument(&command)
+        #for arg: args {
+            addArgument(&#{arg})
+        }
+    }
+
+    @inline
+    func addArgument[T](arg: &const T): void {
+        #if T.isNumber || T.isBoolean {
+            os << ArgumentFormat[T](@copy arg)
+               << "\r\n"
+        } else #if T.isString {
+            os << RedisType.String << arg.size() << "\r\n"
+               << arg << "\r\n"
+        } else {
+            error!("Unsupported type for Redis argument")
+        }
+    }
+}
+
+struct Reply {
+    _buffer: String = null
+    _data: strview
+    _prefix: RedisType = .Value
+
+    func `init`(prefix: char, buffer: String, data: strview) {
+        _prefix = getPrefix(prefix)
+        _buffer = &&buffer
+        _data = data
+    }
+
+    func `init`(prefix: RedisType, data: strview) {
+        _prefix = prefix
+        _data = data
+    }
+
+    @[static]
+    func getPrefix(data: wchar): RedisType {
+        switch data as wchar {
+            '+' => return RedisType.Value
+            '-' => return RedisType.Error
+            ':' => return RedisType.Integer
+            ',' => return RedisType.Double
+            '#' => return RedisType.Boolean
+            '$' => return RedisType.String
+            '*' => return RedisType.Array
+            ']', '[' => return RedisType.Special
+            ... => return RedisType.Value
+        }
+    }
+
+    const func `!!`() {
+        if _prefix == .Error {
+            return false
+        }
+        return (_prefix == .Array) || !_data.empty()
+    }
+
+    const func status(expect: strview) =>
+        (_prefix == .Value || _prefix == .String) && _data == expect
+
+    @inline
+    const func special() => _prefix == .Special
+    @inline
+    const func isNumber() => _prefix == .Integer || _prefix == .Double
+    @inline
+    const func isString() => _prefix == .Value || _prefix == .String
+
+    const func asString() => _data
+    const func asNumber(): !f64 {
+        if isNumber() && !_data.empty() {
+            return _data.tof[f64]()
+        }
+        raise RedisError(f"invalid number value: {_data}")
+    }
+
+    const func asBool(): !bool {
+        if _data.empty() {
+            return false
+        }
+        if _prefix == .Boolean {
+            if 't' != _data.[0] && 'f' != _data.[0] {
+                raise RedisError(f"invalid boolean value: {_data}")
+            }
+            return 't' == _data.[0]
+        }
+        if _prefix == .Integer {
+            if _data.[0] != '0' && _data.[0] != '1' {
+                raise RedisError(f"invalid boolean value: {_data}")
+            }
+            return '1' == _data.[0]
+        }
+        raise RedisError(f"invalid data type: {_data}")
+    }
+
+    func get[T](): !T {
+        #if T.isNumber {
+            return <T>asNumber()
+        }
+        else #if T.isBoolean {
+            return asBool()
+        }
+        else #if T.isString {
+            #if T.isStruct {
+                return _data
+            }
+            else #if T.isClass {
+                if _buffer != _data.str() {
+                    // Copy the data into a new buffer
+                    _buffer = String(_data.data(), _data.size())
+                    _data = _buffer.s()
+                }
+                return _buffer
+            }
+            else {
+                error!("native string type is unsupported")
+            }
+        }
+        else {
+            error!("type {t} is unsupported", #T)
+        }
+    }
+
+    const func buffer() => _buffer
+}
+
+struct Response {
+    buffer = String()
+    entries = Vector[Reply]()
+
+    func `init`() {}
+
+    func `init`(reply: Reply) {
+        entries.push(&&reply)
+    }
+
+    func `init`(buffer: String, entries: Vector[Reply]) {
+        this.buffer = &&buffer
+        this.entries = &&entries
+    }
+
+    @inline
+    const func `!!`() => entries != null && entries.size() > 0
+
+    func get[T](idx: i32 = 0): !T {
+        if idx >= entries.size() {
+            raise RedisError("index out of range")
+        }
+        return entries.[idx].get[T]()
+    }
+
+    @inline
+    func `[]`(idx: i32 = 0) => entries.[idx]
+
+    @inline
+    const func status(expect: strview = "OK".s) =>
+        entries.empty()? false: entries.[0].status(expect)
+}
+
+struct ServerInfo {
+    version = strview()
+    data: HashMap[strview, strview] = null
+    _buffer: String = null
+    func `init`() {}
+    func `init`(buffer: String) {
+        _buffer = &&buffer
+        data = HashMap[strview, strview]()
+    }
+
+    @inline
+    const func `!!`() => !version.empty()
+}
+
+/// Low-level Redis client speaking RESP over a `Socket`.
+/// Takes ownership of `sock` (`&&`) in `init` and uses `_timeout` (milliseconds) for all socket I/O.
+pub class RedisClient {
+    _sock: Socket = null
+    _timeout: i64
+
+    /// Constructs a `RedisClient` taking ownership of `sock` (`&&`) with socket I/O `timeout` in milliseconds.
+    func `init`(sock: Socket, timeout: i64) {
+        _sock = &&sock
+        _timeout = timeout
+    }
+
+    /// Closes the underlying socket (or returns a pooled connection to `RedisDb`).
+    virtual func close() {
+        _sock.close()
+    }
+
+    func _send(cmd: RedisCommand, nrps: u32 = 1): !Response {
+        var nsent = _sock.send(cmd.os, _timeout)
+        if *nsent != cmd.os.size() {
+            raise RedisError(f"send failed: {strerr()}")
+        }
+
+        var resp = Response()
+        while nrps > 0 {
+            _receive(&resp)
+            nrps -= 1
+        }
+
+        return &&resp
+    }
+
+    func _receive(resp: &Response): !void {
+        var prefix: [char, 1] = []
+        var nbytes = _sock.receive(prefix, 1, _timeout)
+        if nbytes && *nbytes != 1 {
+            raise RedisError(f"recv failed: {strerr()}")
+        }
+
+        var start = resp.buffer.size()
+        switch prefix.[0] as wchar {
+            '+', '-', ':', '#' => {
+                _receiveLine(&resp.buffer)
+                var data = resp.buffer.substr(start)
+                resp.entries.push(
+                    Reply(prefix.[0], resp.buffer, data)
+                )
+            }
+            case '$' => {
+                var len = _receiveLen()
+                if len > 0 {
+                    var size = len + 2
+                    var tmp = String()
+                    tmp.reserve(size)
+                    var nread = _sock.receive(tmp.data() !: ^void, size, _timeout)
+                    if nread && *nread != size {
+                        raise RedisError(f"recv failed: {strerr()}")
+                    }
+                    tmp.resize(len)
+                    var data = tmp.s()
+                    resp.entries.push(
+                        Reply('$', &&tmp, data)
+                    )
+                }
+                else {
+                    // This will just be an empty string reply
+                    resp.entries.push(
+                        Reply(RedisType.String, strview())
+                    )
+                }
+            }
+            case '*' => {
+                var count = _receiveLen()
+                for _ in 0..count {
+                    _receive(resp)
+                }
+            }
+            ... =>
+                raise RedisError(f"unsupported reply type: {prefix.[0]}")
+        }
+    }
+
+    func _receiveLine(buffer: &String): !void {
+        buffer.reserve(255)
+        var cap = buffer.capacity()
+        var p = ptrof buffer.data().[buffer.size()]
+
+        var bytes = 0 as u64
+        while true {
+            if bytes >= cap {
+                cap *= 2
+                buffer.resize(bytes + buffer.size())
+                buffer.reserve(cap)
+                p = ptrof buffer.data().[buffer.size()]
+            }
+            var nbytes = _sock.receive(ptroff!(p + bytes), 1, _timeout)
+            if nbytes && *nbytes != 1 {
+                raise RedisError(f"receive failed: {strerr()}")
+            }
+            bytes += 1
+            if p.[bytes - 1] == '\r' {
+                nbytes = _sock.receive(ptroff!(p + bytes), 1, _timeout)
+                if nbytes && *nbytes != 1 {
+                    raise RedisError(f"receive failed: {strerr()}")
+                }
+                bytes += 1
+                if p.[bytes - 1] == '\n' {
+                    break
+                }
+            }
+        }
+        buffer.resize(buffer.size() + bytes - 2)
+    }
+
+    func _receiveLen(): !u64 {
+        var buffer = String()
+        _receiveLine(&buffer)
+        return buffer.s().toi[u64]()
+    }
+
+    /// Sends `INFO` and parses `key:value` pairs into a `ServerInfo` (`version` holds `redis_version`).
+    /// Returns an empty `ServerInfo` (`!info`) if the server response is empty; raises `RedisError` on I/O or malformed line.
+    func info(): !ServerInfo {
+        var resp = send("INFO")
+        if !resp {
+            return ServerInfo()
+        }
+
+        var reply = resp.[0]
+        var parts = split(reply.get[strview](), "\r")
+        // We need to keep reference to buffer, helps avoid unncessary copying
+        var info = ServerInfo(reply.buffer())
+        for part, _ : parts {
+            if part.empty() {
+                continue
+            }
+            var line = @copy part
+            if line.[0] == '\n' {
+                line = part.substr(1)
+            }
+            if line.empty() || line.[0] == '#' {
+                continue
+            }
+            var pos = line.indexOf(':')
+            if !pos {
+                raise RedisError("invalid info line: {line}")
+            }
+            var key = line.substr(0, (*pos) as i64)
+            var value = line.substr(*pos+1)
+            if key == "redis_version" {
+                info.version = value
+            }
+            else {
+                info.data.[key] = value
+            }
+        }
+
+        return &&info
+    }
+
+    /// Encodes and sends an arbitrary Redis command with number, boolean, or string arguments and reads one RESP reply.
+    /// Raises `RedisError` on socket I/O failure or unsupported RESP prefix.
+    func send(cmd: strview, ...args: auto): !Response {
+        var command = RedisCommand(cmd, ...&&args)
+        return _send(command)
+    }
+
+    /// Shorthand for `send(cmd, ...args)` accepting `strview` arguments and returning the RESP `Response` (or raising `RedisError`).
+    @inline
+    func `()`(cmd: strview, ...args: strview): !Response =>
+        send(cmd, ...&&args)
+
+    /// Authenticates the connection with `AUTH <password>`; returns `true` on `OK`, `false` otherwise.
+    /// Raises `RedisError` on socket or protocol failure.
+    func auth(password: strview): !bool {
+        var resp = send("AUTH", password)
+        return resp.status()
+    }
+
+    /// Sends `PING` and returns `true` if the reply is `PONG`.
+    /// Raises `RedisError` on socket or protocol failure.
+    func ping(): !bool {
+        var resp = send("PING")
+        return resp.status("PONG")
+    }
+
+    /// Increments the integer stored at `key` by 1 (`INCR`) and returns the new value.
+    /// Raises `RedisError` on I/O error or non-numeric reply.
+    func incr(key: strview): !u64 {
+        var resp = send("INCR", key)
+        return resp.get[u64]()
+    }
+
+    /// Decrements the integer stored at `key` by 1 (`DECR`) and returns the new value.
+    /// Raises `RedisError` on I/O error or non-numeric reply.
+    func decr(key: strview): !u64 {
+        var resp = send("DECR", key)
+        return resp.get[u64]()
+    }
+
+    /// Increments the integer stored at `key` by `value` (`INCRBY`) and returns the new value.
+    /// Raises `RedisError` on I/O error or non-numeric reply.
+    func incrby(key: strview, value: i64): !u64 {
+        var resp = send("INCRBY", key, value)
+        return resp.get[u64]()
+    }
+
+    /// Decrements the integer stored at `key` by `value` (`DECRBY`) and returns the new value.
+    /// Raises `RedisError` on I/O error or non-numeric reply.
+    func decrby(key: strview, value: i64): !u64 {
+        var resp = send("DECRBY", key, value)
+        return resp.get[u64]()
+    }
+
+    /// Sends `INCRBYFLOAT key value` and parses the reply as `f64`.
+    /// Raises `RedisError` on I/O error or if the reply is not a RESP numeric type (note: Redis replies with a bulk string `$`).
+    func incrbyfloat(key: strview, value: f64): !f64 {
+        var resp = send("INCRBYFLOAT", key, value)
+        return resp.get[f64]()
+    }
+
+    /// Sends `DECRBYFLOAT key value` and parses the reply as `f64`.
+    /// Raises `RedisError` on I/O error or server error (standard Redis has no `DECRBYFLOAT` command).
+    func decrbyfloat(key: strview, value: f64): !f64 {
+        var resp = send("DECRBYFLOAT", key, value)
+        return resp.get[f64]()
+    }
+
+    /// Checks whether `key` exists (`EXISTS`), returning `true` for 1 and `false` for 0.
+    /// Raises `RedisError` on I/O error or invalid boolean reply.
+    func exists(key: strview): !bool {
+        var resp = send("EXISTS", key)
+        return resp.get[bool]()
+    }
+
+    /// Returns the substring of `key` between inclusive byte indices `start` and `end` (`SUBSTR`).
+    /// Allocates and returns an owned `String`; raises `RedisError` on I/O failure.
+    func substr(key: strview, start: i64, end: i64): !String {
+        var resp = send("SUBSTR", key, start, end)
+        // We get the allocated string
+        return resp.get[String]()
+    }
+
+    /// Fetches the string value of `key` (`GET`) as an owned `String`.
+    /// Raises `RedisError` on I/O failure or null bulk reply (`$-1`).
+    func get(key: strview): !String {
+        var resp = send("GET", key)
+        // We get the allocated string
+        return resp.get[String]()
+    }
+
+    /// Sets `key` to `value` (`SET`) and returns `true` on `OK`.
+    /// Raises `RedisError` on I/O or protocol failure.
+    func set(key: strview, value: strview): !bool {
+        var resp = send("SET", key, value)
+        return resp.status()
+    }
+
+    /// Sends `DELETE key` and converts the reply to `bool` (note: standard Redis uses `DEL`).
+    /// Raises `RedisError` on I/O error or non-boolean reply.
+    func del(key: strview): !bool {
+        var resp = send("DELETE", key)
+        return resp.get[bool]()
+    }
+
+    /// Returns all keys matching glob `pattern` (`KEYS`) as owned `String`s.
+    /// Raises `RedisError` on I/O or protocol failure.
+    func keys(pattern: strview): !Vector[String] {
+        var resp = send("KEYS", pattern)
+        var keys = Vector[String]()
+        for item, _ in resp.entries {
+            keys.push(item.get[String]())
+        }
+        return &&keys
+    }
+
+    /// Sets a timeout on `key` in `seconds` (`EXPIRE`), returning `true` if the timeout was set.
+    /// Raises `RedisError` on I/O or protocol failure.
+    func expire(key: strview, seconds: u64): !bool {
+        var resp = send("EXPIRE", key, seconds)
+        return resp.get[bool]()
+    }
+
+    /// Returns remaining time-to-live of `key` in seconds (`TTL`), or `-1`/`-2` per Redis semantics.
+    /// Raises `RedisError` on I/O error or non-numeric reply.
+    func ttl(key: strview): !i64 {
+        var resp = send("TTL", key)
+        return resp.get[i64]()
+    }
+
+    /// Returns the length of the list at `key` (`LLEN`), or `0` if the key does not exist.
+    /// Raises `RedisError` on I/O error or non-numeric reply.
+    func llen(key: strview): !i64 {
+        var resp = send("LLEN", key)
+        return resp.get[i64]()
+    }
+
+    /// Appends one or more elements to the tail of list `key` (`RPUSH`) and parses the reply as `bool`.
+    /// Raises `RedisError` on I/O error or if the returned list length does not start with `'0'` or `'1'`.
+    func rpush(key: strview, ...args: auto): !bool {
+        var resp = send("RPUSH", key, ...&&args)
+        return resp.get[bool]()
+    }
+
+    /// Prepends one or more elements to the head of list `key` (`LPUSH`) and parses the reply as `bool`.
+    /// Raises `RedisError` on I/O error or if the returned list length does not start with `'0'` or `'1'`.
+    func lpush(key: strview, ...args: auto): !bool {
+        var resp = send("LPUSH", key, ...&&args)
+        return resp.get[bool]()
+    }
+
+    /// Returns elements `[start..end]` (inclusive; `-1` is end of list) of list `key` (`LRANGE`) converted to `T`.
+    /// For string elements, `T` must be owned `String` (not `strview`, enforced at compile time); raises `RedisError` on I/O or conversion error.
+    func lrange[T](key: strview, start: i64, end: i64 = -1): !Vector[T] {
+        require!(!(T.isString && T.isStruct),
+            "If T is a string, it must be an allocated string String"
+        )
+        var resp = send("LRANGE", key, start, end)
+        var values = Vector[T]()
+        for item, _ in resp.entries {
+            values.push(item.get[T]())
+        }
+        return &&values
+    }
+
+    /// Trims list `key` to `[start..end]` (`LTRIM`) and parses the reply as `bool`.
+    /// Raises `RedisError` on I/O error or non-boolean reply (note: Redis replies `+OK`, which `get[bool]()` rejects).
+    func ltrim(key: strview, start: i64, end: i64): !bool {
+        var resp = send("LTRIM", key, start, end)
+        return resp.get[bool]()
+    }
+
+    /// Returns the element at `index` of list `key` (`LINDEX`) converted to `T`.
+    /// For string elements, `T` must be owned `String` (not `strview`); raises `RedisError` on I/O or conversion error.
+    func lindex[T](key: strview, index: i64): !T {
+        require!(!(T.isString && T.isStruct),
+            "If T is a string, it must be an allocated string String"
+        )
+        var resp = send("LINDEX", key, index)
+        return resp.get[T]()
+    }
+
+    /// Removes `field` from hash `key` (`HDEL`), returning `true` if removed and `false` if absent.
+    /// Raises `RedisError` on I/O or protocol failure.
+    func hdel(key: strview, field: strview): !bool {
+        var resp = send("HDEL", key, field)
+        return resp.get[bool]()
+    }
+
+    /// Returns `true` if `field` exists in hash `key` (`HEXISTS`), `false` otherwise.
+    /// Raises `RedisError` on I/O or protocol failure.
+    func hexists(key: strview, field: strview): !bool {
+        var resp = send("HEXISTS", key, field)
+        return resp.get[bool]()
+    }
+
+    /// Returns all field names in hash `key` (`HKEYS`) as owned `String`s.
+    /// Raises `RedisError` on I/O or protocol failure.
+    func hkeys(key: strview): !Vector[String] {
+        var resp = send("HKEYS", key)
+        var values = Vector[String]()
+        for item, _ in resp.entries {
+            values.push(item.get[String]())
+        }
+        return &&values
+    }
+
+    /// Fetches `field` from hash `key` (`HGET`) converted to `T`.
+    /// Use owned `String` (not `strview`) for strings to avoid dangling views; raises `RedisError` on I/O or conversion failure.
+    func hget[T](key: strview, field: strview): !T {
+        var resp = send("HGET", key, field)
+        return resp.get[T]()
+    }
+
+    /// Sets `field` to `value` (moved via `&&`) in hash `key` (`HSET`); returns `true` if a new field was created, `false` if updated.
+    /// Raises `RedisError` on I/O or protocol failure.
+    func hset[T](key: strview, field: strview, value: T): !bool {
+        var resp = send("HSET", key, field, &&value)
+        return resp.get[bool]()
+    }
+
+    /// Returns the number of fields in hash `key` (`HLEN`), or `0` if `key` does not exist.
+    /// Raises `RedisError` on I/O error or non-numeric reply.
+    func hlen(key: strview): !u64 {
+        var resp = send("HLEN", key)
+        return resp.get[u64]()
+    }
+
+    /// Adds `value` (moved via `&&`) to set `key` (`SADD`); returns `true` if added, `false` if already present.
+    /// Raises `RedisError` on I/O or protocol failure.
+    func sadd[T](key: strview, value: T): !bool {
+        var resp = send("SADD", key, &&value)
+        return resp.get[bool]()
+    }
+
+    /// Returns all members of set `key` (`SMEMBERS`) converted to `T`.
+    /// Use owned `String` (not `strview`) for strings to avoid dangling views; raises `RedisError` on I/O or conversion failure.
+    func smembers[T](key: strview): !Vector[T] {
+        var resp = send("SMEMBERS", key)
+        var values = Vector[T]()
+        for item, _ in resp.entries {
+            values.push(item.get[T]())
+        }
+        return &&values
+    }
+
+    /// Removes and returns one random member from set `key` (`SPOP`) converted to `T`.
+    /// Use owned `String` (not `strview`) for strings to avoid dangling views; raises `RedisError` on I/O or conversion failure.
+    func spop[T](key: strview): !T {
+        var resp = send("SPOP", key)
+        return resp.get[T]()
+    }
+
+    /// Returns the cardinality (member count) of set `key` (`SCARD`), or `0` if `key` does not exist.
+    /// Raises `RedisError` on I/O error or non-numeric reply.
+    func scard(key: strview): !i64 {
+        var resp = send("SCARD", key)
+        return resp.get[i64]()
+    }
+}
+
+/// RAII wrapper for a Redis `MULTI`/`EXEC`/`DISCARD` transaction.
+/// Takes ownership of `client`, immediately sends `MULTI`, queues commands via `tx("CMD", ...)`, and auto-discards in `deinit` if unexecuted.
+pub class RedisTransaction {
+    _client: RedisClient = null
+    _inMulti = false
+
+    /// Takes ownership of `client` (`&&`) and immediately sends `MULTI` to start a transaction (auto-discards on `deinit` if unexecuted).
+    func `init`(client: RedisClient) {
+        _client = &&client
+        _inMulti = multi()
+    }
+
+    func `deinit`() {
+        if _inMulti {
+            Discard()
+        }
+    }
+
+    /// Sends `MULTI` to start a transaction block; returns `true` on `OK`, `false` on error or unexpected status.
+    func multi(): bool {
+        var resp = _client.send("MULTI") catch {
+            return false
+        }
+        return resp.status()
+    }
+
+    /// Executes all queued transaction commands (`EXEC`) and returns their `Response`, or `null` if not in `MULTI` or on error.
+    func exec(): Response? {
+        if !_inMulti {
+            return null
+        }
+        _inMulti = false
+        var resp = _client.send("EXEC") catch {
+            return null
+        }
+        return resp
+    }
+
+    /// Aborts the active transaction (`DISCARD`) and returns `true` on `OK`, `false` on error.
+    func Discard(): bool {
+        _inMulti = false
+        var resp = _client.send("DISCARD") catch {
+            return false
+        }
+        return resp.status()
+    }
+
+    /// Queues a command inside the transaction; returns `true` if Redis replies `QUEUED`, or raises `RedisError` on I/O failure.
+    func `()`(cmd: strview, ...args: auto): !bool {
+        var resp = _client.send(cmd, ...&&args)
+        return resp.status("QUEUED")
+    }
+}
+
+class CachedClient: RedisClient {
+    type OnClose = func(_: &This) -> void
+    _onClose: OnClose = null
+
+    alive: i64 = 0
+    handle: ^void = null
+    db: u64 = 0
+
+    func `init`(sock: Socket, timeout: i64, @escaping onClose: OnClose) {
+        super(&&sock, timeout)
+        _onClose = &&onClose
+    }
+
+    @override
+    func close() {
+        if _onClose != null {
+            _onClose(this)
+            handle = null
+        }
+    }
+}
+
+type Cache = LinkedList[CachedClient]
+
+/// RAII handle to a `RedisClient` returned by `RedisDb.connection()`.
+/// Dereferences to `RedisClient` via `&.` (e.g. `conn&.get("k")`) and calls `close()` (or returns to pool) in `deinit`.
+pub struct RedisConnection {
+    _client: RedisClient
+    /// Wraps `client` (taking ownership via `&&`) so `client.close()` is automatically invoked on `deinit`.
+    func `init`(client: RedisClient) {
+        _client = &&client
+    }
+
+    func `deinit`() {
+        if _client != null {
+            _client.close()
+        }
+    }
+
+    /// Dereferences this RAII handle to a mutable `&RedisClient`.
+    @inline
+    func `&.`() { return &_client }
+    /// Dereferences this `const` RAII handle to a read-only `&const RedisClient`.
+    @inline
+    const func `&.`() { return &_client }
+
+    /// Forwards `cmd` and `args` directly to the underlying `RedisClient` call operator, returning `!Response` (raises `RedisError` on I/O or protocol failure).
+    func `()`(cmd: strview, ...args: auto) => _client(cmd, ...&&args)
+}
+
+/// Redis connection factory and optional idle connection pool (enabled when `RedisConfig.keepAlive > 0`).
+/// Resolves `config.host`/`config.port` once in `init` and runs an async coroutine to prune expired idle connections.
+pub class RedisDb {
+    _config: RedisConfig
+    _addr: Address
+    _serverInfo = ServerInfo()
+    _cache: Cache = null
+    _notify = Channel[bool]()
+    _cleaning  = false
+
+    /// Resolves `config.host`/`config.port` via `getRemoteAddress` (must run in a coroutine for hostnames), moves `config` (`&&`), and enables the idle pool when `keepAlive > 0`.
+    func `init`(config: RedisConfig = RedisConfig{}) {
+        _addr = getRemoteAddress(config.host.str(), config.port)
+        _config = &&config
+        if _config.keepAlive {
+            _cache = Cache()
+        }
+    }
+
+    func _newConnection(): !RedisClient {
+        if !_addr {
+            raise RedisError("no address")
+        }
+
+        var fd = tcpConnect(_addr, _config.timeout)
+        if fd < 0 {
+            raise RedisError(f"failed to connect to {_addr}: {strerr()}")
+        }
+
+        var sock = TcpSocket(fd, _addr)
+        var client = RedisClient(&&sock, _config.timeout)
+
+        if _config.password {
+            client.auth(_config.password.s())
+        }
+        return client
+    }
+
+    func _newCachedConnection(): !CachedClient {
+        if !_addr {
+            raise RedisError("no address")
+        }
+
+        var fd = tcpConnect(_addr, _config.timeout)
+        if fd < 0 {
+            raise RedisError(f"failed to connect to {_addr}: {strerr()}")
+        }
+
+        var sock = TcpSocket(fd, _addr)
+        var client = CachedClient(&&sock, _config.timeout, (cli: &CachedClient) => {
+            this._returnConnection(cli)
+        })
+
+        if _config.password {
+            client.auth(_config.password.s())
+        }
+        return client
+    }
+
+    /// Acquires a `RedisConnection` (reusing a pooled connection if `keepAlive > 0`) and switches to `db` via `SELECT` if needed.
+    /// Raises `RedisError` if the address is unresolved, TCP connect fails, or `SELECT` fails.
+    func connection(db: u64 = 0): !RedisConnection {
+        var client: RedisClient = null
+        var selectDb = db != 0
+        if _config.keepAlive > 0 {
+            var cachedClient: CachedClient = null
+            if _cache.empty() {
+                cachedClient = _newCachedConnection()
+            } else {
+                cachedClient = _cache.shift()
+            }
+            cachedClient.handle = this
+            selectDb = cachedClient.db != db
+            cachedClient.db = db
+            client = &&cachedClient
+        }
+        else {
+            client = _newConnection()
+        }
+
+        if selectDb {
+            var resp = client("SELECT", db)
+            if !resp.status() {
+                var msg = resp.get[strview]()
+                raise RedisError(f"failed to select db {db}: {msg}")
+            }
+        }
+        return RedisConnection(&&client)
+    }
+
+    /// Lazily fetches and caches `ServerInfo` from Redis, returning a reference tied to `this`.
+    /// Sets `version` to `"NotFound"` if fetching `INFO` fails; mutates cached `_serverInfo` on first call.
+    func info(): &ServerInfo {
+        if !_serverInfo {
+            _loadServerInfo() catch {
+                _serverInfo.version = "NotFound".s
+            }
+        }
+        return &_serverInfo
+    }
+
+    /// Merges fields from `cfg` into `_config` and initializes a fresh connection pool if `keepAlive > 0`.
+    /// Does not re-resolve `_addr` if `host`/`port` changed.
+    func setup[Cfg](cfg: Cfg) {
+        // Just update the configuration
+        update(&_config, &&cfg)
+        if _config.keepAlive > 0 {
+            _cache = Cache()
+        }
+    }
+
+    func _loadServerInfo(): !void {
+        var client = connection()
+        _serverInfo = client&.info()
+    }
+
+    func _returnConnection(client: &CachedClient): void {
+        client.handle = null
+        client.alive = timestamp() + _config.keepAlive
+        _cache.push(@copy client)
+        if !_cleaning {
+            async cleanup()
+        }
+    }
+
+    /// Coroutine loop that evicts idle pooled connections expiring within 500 ms until the pool is empty or cancelled.
+    /// Spawned automatically when pooled connections are returned; yields via `yld()` every 100 evictions and waits on `_notify`.
+    func cleanup(): void {
+        if _cache.empty() {
+            return
+        }
+
+        _cleaning = true
+        while !_cache.empty() {
+                var it = _cache.begin()
+                // We want to cleanup expired connections and that will expire
+                // in the near future, so we scan up to 500ms ahead to avoid
+                // thrashing.
+                var t = timestamp() + 500
+                var prunned = 0 as u64
+                while it != null {
+                    var client = it.value()
+                    if client.alive <= t {
+                        _cache.erase(it)
+                        it = _cache.begin()
+                    }
+                    else {
+                        // Connection is still alive, break because all next connections
+                        // will also be alive.
+                        break
+                    }
+
+                    if ++prunned % 100 == 0 {
+                        // Yield to avoid blocking the event loop for too long.
+                        yld()
+                    }
+                }
+
+                if it != null {
+                    // Ensure that the cleanup routine will be rescheduled after at least 3 seconds
+                    var expires = it.value().alive - t
+                    var status = _notify.receive(expires)
+                    if !!status && !*status {
+                        // We we explicitly cancelled
+                        break
+                    }
+                }
+        }
+
+        _cleaning = false
+    }
+}

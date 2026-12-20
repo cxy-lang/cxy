@@ -1,0 +1,1888 @@
+/// Linear-time NFA regular expression engine (`Regex`, `Match`, `Span`, `Options`, `VmScratch`, `RegexError`).
+/// Example:
+///   import { Regex, Options } from "stdlib/regex.cxy"
+///   var rx = Regex.compile("(?<year>\\d{4})-(?<month>\\d{2})", Options.None)
+///   var text = "date: 2026-12"
+///   var m = rx.find(text)
+///   if (m) { var year = m&.namedText(text, "year") }
+///   var clean = rx.replaceAll(text, "${month}/${year}")
+module regex
+
+import { Vector } from "./vector.cxy"
+import { asciiToLower } from "./utils.cxy"
+import "native/regex/compiler.h" as rc
+@__cc "native/regex/compiler.c"
+import "string.h" as cstr
+import test "./testing.cxy"
+
+/// Exception raised by `Regex.compile` when a pattern has invalid regular expression syntax.
+pub exception RegexError(msg: String) => msg != null ? msg.str() : "Regex error"
+
+/// Bitmask flags controlling regex compilation and matching; combine with `|` and cast to `Options`.
+/// `Global` only affects `Regex.matches()` (returning all matches instead of at most one).
+pub enum Options : u32 {
+    None            = 0`u32,
+    CaseInsensitive = 1`u32,
+    Multiline       = 2`u32,
+    DotAll          = 4`u32,
+    Global          = 8`u32,
+    Ungreedy        = 16`u32,
+}
+
+enum Op : u8 {
+    Byte = 0`u8,
+    Any = 1`u8,
+    Class = 2`u8,
+    Jump = 3`u8,
+    Split = 4`u8,
+    Save = 5`u8,
+    Assert = 6`u8,
+    Match = 7`u8,
+}
+
+const IFLAG_ICASE: u8 = 1`u8
+const IFLAG_DOT_ALL: u8 = 2`u8
+const IFLAG_MULTILINE: u8 = 4`u8
+
+enum AssertKind : i32 {
+    Start = 0`i32,
+    End = 1`i32,
+    WordBoundary = 2`i32,
+    NotWordBoundary = 3`i32,
+    TextStart = 4`i32,
+    TextEnd = 5`i32,
+}
+
+/// Low-level NFA bytecode instruction produced by the regex compiler and executed by the Pike VM.
+pub struct Inst {
+    op: u8 = 0`u8;
+    flags: u8 = 0`u8;
+    pad: u16 = 0`u16;
+    arg0: i32 = 0`i32;
+    arg1: i32 = 0`i32;
+}
+
+/// 256-bit byte-set character class (`[u64, 4]`) used by compiled regex instructions.
+pub struct CharClass {
+    bits: [u64, 4] = [0`u64, 0`u64, 0`u64, 0`u64];
+
+    /// Returns `true` if byte `b` is present in this character class.
+    @inline
+    const func contains(b: u8): bool {
+        const word = (b >> 6) !: i64;
+        const bit = (b & 63`u8) !: u64;
+        return ((bits.[word] >> bit) & 1`u64) != 0`u64
+    }
+
+    /// Writes the four raw `u64` bitmask words to `os` for debugging.
+    const func `str`(os: &OutputStream): void {
+        os << "[" << bits.[0] << ", " << bits.[1] << ", " << bits.[2] << ", " << bits.[3] << "]"
+    }
+}
+
+/// Half-open byte range `[start, end)` within a searched haystack string.
+pub struct Span {
+    start: u64 = 0`u64;
+    end: u64 = 0`u64;
+
+    /// Returns the byte length of this span (`0` if `end < start`).
+    @inline
+    const func len(): u64 => end >= start ? end - start : 0`u64
+
+    /// Returns `true` if the span is empty or unset (`start >= end`).
+    @inline
+    const func empty(): bool => start >= end
+
+    /// Returns a borrowed `strview` slicing `text` at `[start, end)`, or `""` if the span is invalid or out of bounds.
+    @inline
+    const func slice(text: strview): strview {
+        if (start > end || end > text.size())
+            return strview("")
+        return text.substr(start, (end - start) !: i64)
+    }
+}
+
+const UNSET_POS = 0xFFFFFFFFFFFFFFFF`u64
+
+class GroupNameTable {
+    names: Vector[String];
+
+    func `init`(names: Vector[String]) {
+        this.names = &&names
+    }
+}
+
+const INLINE_GROUPS: u64 = 4`u64
+
+/// Result of a single regex match holding the full match span (group `0`) and all capture group spans.
+/// Pass the same `haystack` string searched to `text()`, `groupText()`, or `namedText()` to slice matched substrings.
+pub struct Match {
+    - _s0: Span = Span{};
+    - _s1: Span = Span{};
+    - _s2: Span = Span{};
+    - _s3: Span = Span{};
+    - _extra: Vector[Span]? = null;
+    - _count: u64 = 0`u64;
+    - _groupNames: GroupNameTable;
+
+    /// Constructs a `Match` from inline capture spans `s0..s3`, total group `count`, moved `extra` spans (`&&`), and shared `groupNames` table.
+    func `init`(s0: Span, s1: Span, s2: Span, s3: Span, count: u64, extra: Vector[Span]?, groupNames: GroupNameTable) {
+        this._s0 = s0
+        this._s1 = s1
+        this._s2 = s2
+        this._s3 = s3
+        this._count = count
+        this._extra = &&extra
+        this._groupNames = groupNames
+    }
+
+    /// Returns the raw `Span` for group `idx` (`0` = full match) without bounds checking; unmatched optional groups have `start > end`.
+    @inline
+    const func getRaw(idx: u64): Span {
+        if (idx == 0`u64) return _s0
+        if (idx == 1`u64) return _s1
+        if (idx == 2`u64) return _s2
+        if (idx == 3`u64) return _s3
+        const ext = &_extra;
+        return @copy (*ext).[(idx - INLINE_GROUPS) !: i32]
+    }
+
+    /// Returns the byte `Span` of the entire match (group `0`).
+    @inline
+    const func full(): Span => _s0
+
+    /// Returns a borrowed `strview` of the full match sliced from `haystack`.
+    @inline
+    const func text(haystack: strview): strview => _s0.slice(haystack)
+
+    /// Returns the `Span` of capture group `idx` (`0` = full match, `1..=groupCount()` = captures), or `null` if out of range or unmatched.
+    const func group(idx: u64): Span? {
+        if (idx >= _count)
+            return null
+        const sp = getRaw(idx);
+        if (sp.start > sp.end)
+            return null
+        return sp
+    }
+
+    /// Returns a borrowed `strview` of capture group `idx` sliced from `haystack`, or `null` if out of range or unmatched.
+    const func groupText(haystack: strview, idx: u64): strview? {
+        const sp = group(idx);
+        if (!sp)
+            return null
+        return (*sp).slice(haystack)
+    }
+
+    /// Returns the `Span` of the capture group named `name`, or `null` if no group has that name or it did not participate in the match.
+    const func named(name: strview): Span? {
+        if (_groupNames == null)
+            return null
+        const names = &_groupNames.names;
+        for (const i: 1..names.size()) {
+            const gname = &names.[i !: i32];
+            if (gname != null && gname.s() == name)
+                return group(i)
+        }
+        return null
+    }
+
+    /// Returns a borrowed `strview` of the named capture group sliced from `haystack`, or `null` if not found or unmatched.
+    const func namedText(haystack: strview, name: strview): strview? {
+        const sp = named(name);
+        if (!sp)
+            return null
+        return (*sp).slice(haystack)
+    }
+
+    /// Returns the number of parenthesized capture groups (excluding group `0`).
+    @inline
+    const func groupCount(): u64 {
+        if (_count > 0`u64)
+            return _count - 1`u64
+        return 0`u64
+    }
+}
+
+struct BoundsThread {
+    pc: i32;
+    startPos: u64;
+}
+
+struct CaptureThread {
+    pc: i32;
+    slotOffset: u64;
+}
+
+struct ClosureFrame {
+    pc: i32 = 0`i32;
+    isUndo: bool = false;
+    slot: i32 = 0`i32;
+    prevPos: u64 = 0`u64;
+}
+
+/// Reusable non-copyable Pike VM working memory allocated via `Regex.newScratch()` to avoid per-search heap allocations in `findWith`/`findInto`.
+/// Not thread-safe; keep one instance per concurrent caller.
+@nocopy
+pub struct VmScratch {
+    bCurr: Vector[BoundsThread];
+    bNext: Vector[BoundsThread];
+    visited: Vector[u32];
+    bStack: Vector[i32];
+    cCurr: Vector[CaptureThread];
+    cNext: Vector[CaptureThread];
+    cStack: Vector[ClosureFrame];
+    slotsA: ^u64 = null;
+    slotsACap: u64 = 0`u64;
+    slotsALen: u64 = 0`u64;
+    slotsB: ^u64 = null;
+    slotsBCap: u64 = 0`u64;
+    slotsBLen: u64 = 0`u64;
+    tmpSlots: ^u64 = null;
+    tmpCap: u64 = 0`u64;
+    gen: u32 = 1`u32;
+
+    /// Pre-allocates Pike VM thread queues, visited table, and capture-slot pools for a regex with `nInsts` instructions and `groupCount` capture groups.
+    func `init`(nInsts: u64, groupCount: u64) {
+        const cap = (nInsts > 0`u64) ? nInsts : 1`u64;
+        const numSlots = (groupCount + 1`u64) * 2`u64;
+        this.bCurr = Vector[BoundsThread](cap)
+        this.bNext = Vector[BoundsThread](cap)
+        this.visited = Vector[u32](cap)
+        for (const _: 0..cap) {
+            this.visited.push(0`u32)
+        }
+        this.bStack = Vector[i32](cap)
+        this.cCurr = Vector[CaptureThread](cap)
+        this.cNext = Vector[CaptureThread](cap)
+        this.cStack = Vector[ClosureFrame](cap * 2`u64)
+        const poolCap = cap * numSlots;
+        this.slotsACap = (poolCap > 0`u64) ? poolCap : 1`u64
+        this.slotsBCap = this.slotsACap
+        this.slotsA = <^u64>__alloc_buffer(this.slotsACap * 8`u64)
+        this.slotsB = <^u64>__alloc_buffer(this.slotsBCap * 8`u64)
+        this.tmpCap = (numSlots > 0`u64) ? numSlots : 1`u64
+        this.tmpSlots = <^u64>__alloc_buffer(this.tmpCap * 8`u64)
+    }
+
+    func `deinit`() {
+        if (slotsA != null) {
+            __free_buffer(slotsA !: ^void)
+            slotsA = null
+        }
+        if (slotsB != null) {
+            __free_buffer(slotsB !: ^void)
+            slotsB = null
+        }
+        if (tmpSlots != null) {
+            __free_buffer(tmpSlots !: ^void)
+            tmpSlots = null
+        }
+    }
+
+    /// Internal VM helper appending a copy of `numSlots` capture-slot values to pool A (`useA = true`) or B, growing if needed, and returning its starting offset.
+    @inline
+    func pushSlotBlock(useA: bool, src: ^const u64, numSlots: u64): u64 {
+        if (useA) {
+            const off = slotsALen;
+            const need = off + numSlots;
+            if (need > slotsACap) {
+                var newCap = slotsACap * 2`u64;
+                while (newCap < need) newCap *= 2`u64
+                slotsA = <^u64>__realloc_buffer(slotsA !: ^void, newCap * 8`u64)
+                slotsACap = newCap
+            }
+            var dst = slotsA + off;
+            for (const s: 0..numSlots) {
+                dst.[s !: i64] = src.[s !: i64]
+            }
+            slotsALen = need
+            return off
+        }
+        const off = slotsBLen;
+        const need = off + numSlots;
+        if (need > slotsBCap) {
+            var newCap = slotsBCap * 2`u64;
+            while (newCap < need) newCap *= 2`u64
+            slotsB = <^u64>__realloc_buffer(slotsB !: ^void, newCap * 8`u64)
+            slotsBCap = newCap
+        }
+        var dst = slotsB + off;
+        for (const s: 0..numSlots) {
+            dst.[s !: i64] = src.[s !: i64]
+        }
+        slotsBLen = need
+        return off
+    }
+
+    /// Advances and returns the visited-state generation tag, resetting the `visited` array on `u32` wraparound.
+    func nextGen(): u32 {
+        gen++
+        if (gen == 0`u32) {
+            for (const i: 0..visited.size()) {
+                visited.[i !: i32] = 0`u32
+            }
+            gen = 1`u32
+        }
+        return gen
+    }
+}
+
+struct CompileSinkState {
+    insts: Vector[Inst];
+    classes: Vector[CharClass];
+    groupNames: Vector[String];
+    hasNamedGroups: bool = false;
+    errorMsg: String = null;
+    errorOffset: u64 = 0`u64;
+
+    func `init`() {
+        this.insts = Vector[Inst](32`u64)
+        this.classes = Vector[CharClass](8`u64)
+        this.groupNames = Vector[String](4`u64)
+        this.groupNames.push(null as String)
+    }
+}
+
+func cxyReAlloc(ctx: ^void, size: u64): ^void {
+    if (size > 0`u64)
+        return __alloc_buffer(size)
+    return __alloc_buffer(1`u64)
+}
+
+func cxyReCalloc(ctx: ^void, count: u64, size: u64): ^void {
+    const total = count * size;
+    if (total > 0`u64)
+        return __calloc_buffer(total)
+    return __calloc_buffer(1`u64)
+}
+
+func cxyReRealloc(ctx: ^void, ptr: ^void, size: u64): ^void {
+    const sz = (size > 0`u64) ? size : 1`u64;
+    if (ptr == null)
+        return __alloc_buffer(sz)
+    return __realloc_buffer(ptr, sz)
+}
+
+func cxyReFree(ctx: ^void, ptr: ^void): void {
+    if (ptr != null)
+        __free_buffer(ptr)
+}
+
+func sinkEmitInst(ctx: ^void, op: u8, flags: u8, arg0: i32, arg1: i32): i32 {
+    var st = ctx !: ^CompileSinkState;
+    const pc = st.insts.size() !: i32;
+    st.insts.push(Inst{op: op, flags: flags, pad: 0`u16, arg0: arg0, arg1: arg1})
+    return pc
+}
+
+func sinkPatchInst(ctx: ^void, pc: i32, arg0: i32, arg1: i32): void {
+    var st = ctx !: ^CompileSinkState;
+    const cur = @copy st.insts.[pc];
+    st.insts.[pc] = Inst{op: cur.op, flags: cur.flags, pad: cur.pad, arg0: arg0, arg1: arg1}
+}
+
+func sinkAddClass(ctx: ^void, cls: ^const rc.RegexCharClass): i32 {
+    var st = ctx !: ^CompileSinkState;
+    for (const i: 0..st.classes.size()) {
+        const existing = &st.classes.[i !: i32];
+        if (existing.bits.[0] == cls.bits.[0] &&
+            existing.bits.[1] == cls.bits.[1] &&
+            existing.bits.[2] == cls.bits.[2] &&
+            existing.bits.[3] == cls.bits.[3])
+            return i !: i32
+    }
+    const idx = st.classes.size() !: i32;
+    var copy = CharClass{};
+    copy.bits.[0] = cls.bits.[0];
+    copy.bits.[1] = cls.bits.[1];
+    copy.bits.[2] = cls.bits.[2];
+    copy.bits.[3] = cls.bits.[3];
+    st.classes.push(&&copy)
+    return idx
+}
+
+func sinkAddGroup(ctx: ^void, name: ^const char, nameLen: u64): void {
+    var st = ctx !: ^CompileSinkState;
+    if (name != null && nameLen > 0`u64) {
+        st.hasNamedGroups = true
+        st.groupNames.push(String(name, nameLen))
+    }
+    else {
+        st.groupNames.push(null as String)
+    }
+}
+
+func sinkOnError(ctx: ^void, offset: u64, msg: ^const char): void {
+    var st = ctx !: ^CompileSinkState;
+    if (st.errorMsg == null) {
+        st.errorOffset = offset
+        st.errorMsg = msg != null ? String(msg !: string) : String("regex syntax error")
+    }
+}
+
+@inline
+func isWordByte(b: u8): bool {
+    return (b >= 'a'`u8 && b <= 'z'`u8) ||
+           (b >= 'A'`u8 && b <= 'Z'`u8) ||
+           (b >= '0'`u8 && b <= '9'`u8) ||
+           b == '_'`u8
+}
+
+func checkAssert(kind: i32, flags: u8, text: strview, pos: u64): bool {
+    const len = text.size();
+    const data = text.data();
+    switch (kind !: AssertKind) {
+        case .TextStart => return pos == 0`u64
+        case .TextEnd => return pos == len
+        case .Start => {
+            if (pos == 0`u64)
+                return true
+            return ((flags & IFLAG_MULTILINE) != 0`u8) &&
+                   ((data.[(pos - 1`u64) !: i64] !: u8) == '\n'`u8)
+        }
+        case .End => {
+            if (pos == len)
+                return true
+            return ((flags & IFLAG_MULTILINE) != 0`u8) &&
+                   ((data.[pos !: i64] !: u8) == '\n'`u8)
+        }
+        case .WordBoundary => {
+            const left = pos > 0`u64 && isWordByte(data.[(pos - 1`u64) !: i64] !: u8);
+            const right = pos < len && isWordByte(data.[pos !: i64] !: u8);
+            return left != right
+        }
+        case .NotWordBoundary => {
+            const left = pos > 0`u64 && isWordByte(data.[(pos - 1`u64) !: i64] !: u8);
+            const right = pos < len && isWordByte(data.[pos !: i64] !: u8);
+            return left == right
+        }
+        default => return false
+    }
+}
+
+/// Lazy iterable yielding non-overlapping `Match` values across `text` via `for (const m: rx.findIter(text))`.
+/// Borrows both the `Regex` and `text`; neither may be destroyed while iterating.
+pub struct MatchIter[R] {
+    - rx: &const R;
+    - text: strview;
+
+    /// Returns an `iterator[Match]` yielding all non-overlapping matches across `text`, advancing by 1 byte after empty matches to ensure termination.
+    const func `..`() {
+        var vm0 = rx.newScratch();
+        var initialMatch = rx.findWith(&vm0, text, 0`u64);
+        return iterator[Match](rx, text, &&vm0: vm, &&initialMatch: nextMatch) {
+            `()` => {
+                if (!nextMatch)
+                    return null
+                var cur = &&(*nextMatch);
+                var nextStart = cur.full().end;
+                if (cur.full().empty())
+                    nextStart += 1`u64;
+                if (nextStart <= text.size())
+                    nextMatch = rx.findWith(&vm, text, nextStart)
+                else
+                    nextMatch = null
+                return &&cur
+            }
+            `!!` => !!nextMatch
+        }
+    }
+}
+
+const ONE_PASS_MATCH_BIT: u64 = 1`u64 << 63`u64
+
+struct OnePassFrame {
+    pc: i32 = 0`i32;
+    mask: u64 = 0`u64;
+}
+
+@inline
+func applySlotMask(slots: ^u64, mask: u64, pos: u64): void {
+    var m = mask;
+    var s = 0`i64;
+    while (m != 0`u64) {
+        if ((m & 1`u64) != 0`u64)
+            slots.[s] = pos
+        m >>= 1`u64
+        s++
+    }
+}
+
+/// Compiled byte-oriented NFA regular expression using a linear-time Pike VM with a deterministic one-pass fast path.
+/// Immutable after construction; reuse across searches, allocating separate `VmScratch` instances for concurrent `findWith`/`findInto` calls.
+pub class Regex {
+    - _pattern: String;
+    - _options: Options;
+    - _insts: Vector[Inst];
+    - _classes: Vector[CharClass];
+    - _groupCount: u64;
+    - _groupNames: GroupNameTable;
+    - _prefixByte: i16;
+    - _hasStartSet: bool = false;
+    - _startSet: CharClass = CharClass{};
+    - _isOnePass: bool = false;
+    - _onePassInitPc: i32 = 0`i32;
+    - _onePassInitMask: u64 = 0`u64;
+    - _onePassTable: ^u64 = null;
+    - _onePassMatchMask: ^u64 = null;
+
+    /// Constructs a compiled `Regex` moving `pattern`, `insts`, and `classes` (`&&`), then precomputes the start-byte set and optional one-pass transition table.
+    func `init`(
+        pattern: String,
+        options: Options,
+        insts: Vector[Inst],
+        classes: Vector[CharClass],
+        groupCount: u64,
+        groupNames: GroupNameTable,
+        prefixByte: i16
+    ) {
+        this._pattern = &&pattern
+        this._options = options
+        this._insts = &&insts
+        this._classes = &&classes
+        this._groupCount = groupCount
+        this._groupNames = groupNames
+        this._prefixByte = prefixByte
+        this.computeStartSet()
+        this.buildOnePass()
+    }
+
+    func `deinit`() {
+        if (_onePassTable != null) {
+            __free_buffer(_onePassTable !: ^void)
+            _onePassTable = null
+        }
+        if (_onePassMatchMask != null) {
+            __free_buffer(_onePassMatchMask !: ^void)
+            _onePassMatchMask = null
+        }
+    }
+
+    @private
+    func buildOnePass(): void {
+        const nInsts = _insts.size();
+        const numSlots = (_groupCount + 1`u64) * 2`u64;
+        if (nInsts == 0`u64 || nInsts > 128`u64 || numSlots > 48`u64)
+            return
+
+        for (const i: 0..nInsts) {
+            if ((_insts.[i !: i32].op !: Op) == Op.Assert)
+                return
+        }
+
+        // Follow initial deterministic Save/Jump chain from pc = 0
+        var initPc = 0`i32;
+        var initMask = 0`u64;
+        var steps = 0`u32;
+        while (true) {
+            if (initPc < 0`i32 || (initPc !: u64) >= nInsts || steps > 256`u32) {
+                return
+            }
+            steps++
+            const inst = &_insts.[initPc];
+            const op = inst.op !: Op;
+            if (op == Op.Jump) {
+                initPc = inst.arg0
+            }
+            else if (op == Op.Save) {
+                initMask |= (1`u64 << (inst.arg0 !: u64))
+                initPc++
+            }
+            else if (op == Op.Byte || op == Op.Any || op == Op.Class) {
+                break
+            }
+            else {
+                return
+            }
+        }
+
+        var table = <^u64>__calloc_buffer(nInsts * 256`u64 * 8`u64);
+        var matchMask = <^u64>__calloc_buffer(nInsts * 8`u64);
+        var queued = Vector[bool](nInsts);
+        for (const _: 0..nInsts) {
+            queued.push(false)
+        }
+        var queue = Vector[i32](nInsts);
+        var dfs = Vector[OnePassFrame](nInsts * 2`u64);
+
+        queued.[initPc] = true
+        queue.push(initPc)
+
+        var ok = true;
+        var qIdx = 0`u64;
+        while (ok && qIdx < queue.size()) {
+            const pc = queue.[qIdx !: i32];
+            qIdx++
+            var row = table + ((pc !: u64) * 256`u64);
+
+            dfs.clear()
+            dfs.push(OnePassFrame{pc: pc + 1`i32, mask: 0`u64})
+            var dfsSteps = 0`u32;
+            var seenMatch = false;
+
+            while (!dfs.empty()) {
+                if (++dfsSteps > 512`u32) {
+                    ok = false
+                    break
+                }
+                const f = dfs.pop();
+                if (f.pc < 0`i32 || (f.pc !: u64) >= nInsts) {
+                    ok = false
+                    break
+                }
+                const inst = &_insts.[f.pc];
+                switch (inst.op !: Op) {
+                    case .Jump => dfs.push(OnePassFrame{pc: inst.arg0, mask: f.mask})
+                    case .Split => {
+                        dfs.push(OnePassFrame{pc: inst.arg1, mask: f.mask})
+                        dfs.push(OnePassFrame{pc: inst.arg0, mask: f.mask})
+                    }
+                    case .Save => {
+                        const bit = 1`u64 << (inst.arg0 !: u64);
+                        dfs.push(OnePassFrame{pc: f.pc + 1`i32, mask: f.mask | bit})
+                    }
+                    case .Match => {
+                        if (seenMatch || (matchMask.[pc !: i64] & ONE_PASS_MATCH_BIT) != 0`u64) {
+                            ok = false
+                            break
+                        }
+                        seenMatch = true
+                        matchMask.[pc !: i64] = ONE_PASS_MATCH_BIT | f.mask
+                    }
+                    case .Byte, .Any, .Class => {
+                        if (seenMatch) {
+                            ok = false
+                            break
+                        }
+                        const val = (f.mask << 16`u64) | ((f.pc + 1`i32) !: u64);
+                        for (const b: 0..256) {
+                            if (matchInst(inst, b !: u8)) {
+                                if (row.[b !: i64] != 0`u64) {
+                                    ok = false
+                                    break
+                                }
+                                row.[b !: i64] = val
+                            }
+                        }
+                        if (!ok)
+                            break
+                        if (!queued.[f.pc]) {
+                            queued.[f.pc] = true
+                            queue.push(f.pc)
+                        }
+                    }
+                    default => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+        }
+
+        // Ensure any state that can Match only transitions to another Match-capable state
+        if (ok) {
+            for (const i: 0..queue.size()) {
+                const pc = queue.[i !: i32];
+                if ((matchMask.[pc !: i64] & ONE_PASS_MATCH_BIT) != 0`u64) {
+                    const row = table + ((pc !: u64) * 256`u64);
+                    for (const b: 0..256) {
+                        const e = row.[b !: i64];
+                        if (e != 0`u64) {
+                            const targetPc = ((e & 0xFFFF`u64) - 1`u64) !: i64;
+                            if ((matchMask.[targetPc] & ONE_PASS_MATCH_BIT) == 0`u64) {
+                                ok = false
+                                break
+                            }
+                        }
+                    }
+                    if (!ok)
+                        break
+                }
+            }
+        }
+
+        if (!ok) {
+            __free_buffer(table !: ^void)
+            __free_buffer(matchMask !: ^void)
+            return
+        }
+
+        this._onePassTable = table
+        this._onePassMatchMask = matchMask
+        this._onePassInitPc = initPc
+        this._onePassInitMask = initMask
+        this._isOnePass = true
+    }
+
+    @private
+    func computeStartSet(): void {
+        if (_prefixByte >= 0`i16 || _insts.empty())
+            return
+        const nInsts = _insts.size();
+        var visited = Vector[bool](nInsts);
+        for (const _: 0..nInsts) {
+            visited.push(false)
+        }
+        var stack = Vector[i32](nInsts);
+        stack.push(0`i32)
+
+        var cls = CharClass{};
+        while (!stack.empty()) {
+            const pc = stack.pop();
+            if (pc < 0`i32 || (pc !: u64) >= nInsts)
+                continue
+            if (visited.[pc])
+                continue
+            visited.[pc] = true
+
+            const inst = &_insts.[pc];
+            switch (inst.op !: Op) {
+                case .Jump => stack.push(inst.arg0)
+                case .Split => {
+                    stack.push(inst.arg1)
+                    stack.push(inst.arg0)
+                }
+                case .Save, .Assert => stack.push(pc + 1`i32)
+                case .Match => {
+                    // Empty match possible; cannot safely skip bytes
+                    return
+                }
+                case .Byte => {
+                    const b = inst.arg0 !: u8;
+                    if ((inst.flags & IFLAG_ICASE) != 0`u8) {
+                        const lo = asciiToLower(b);
+                        cls.bits.[(lo >> 6) !: i64] |= (1`u64 << ((lo & 63`u8) !: u64))
+                        if (lo >= 'a'`u8 && lo <= 'z'`u8) {
+                            const up = lo - 'a'`u8 + 'A'`u8;
+                            cls.bits.[(up >> 6) !: i64] |= (1`u64 << ((up & 63`u8) !: u64))
+                        }
+                    }
+                    else {
+                        cls.bits.[(b >> 6) !: i64] |= (1`u64 << ((b & 63`u8) !: u64))
+                    }
+                }
+                case .Class => {
+                    const c = &_classes.[inst.arg0];
+                    for (const w: 0..4) {
+                        cls.bits.[w] |= c.bits.[w]
+                    }
+                }
+                case .Any => {
+                    if ((inst.flags & IFLAG_DOT_ALL) != 0`u8)
+                        return
+                    for (const w: 0..4) {
+                        cls.bits.[w] = 0xFFFFFFFFFFFFFFFF`u64
+                    }
+                    cls.bits.[0] &= ~(1`u64 << 10`u64) // exclude '\n'
+                }
+            }
+        }
+        this._startSet = &&cls
+        this._hasStartSet = true
+    }
+
+    /// Allocates reusable `VmScratch` working memory sized for this regex, for passing to `findWith` or `findInto`.
+    @inline
+    const func newScratch(): VmScratch => VmScratch(_insts.size(), _groupCount)
+
+    /// Compiles `pattern` with `options` into a `Regex`.
+    /// Raises `RegexError` (containing the byte offset and message) if the pattern has invalid syntax.
+    @static
+    func compile(pattern: strview, options: Options = Options.None): !Regex {
+        var st = CompileSinkState();
+        var alloc = rc.RegexAlloc{
+            ctx: null,
+            alloc: cxyReAlloc,
+            calloc: cxyReCalloc,
+            realloc: cxyReRealloc,
+            free: cxyReFree
+        };
+        var sink = rc.RegexCompileSink{
+            ctx: (ptrof st) !: ^void,
+            emitInst: sinkEmitInst,
+            patchInst: sinkPatchInst,
+            addClass: sinkAddClass,
+            addGroup: sinkAddGroup,
+            onError: sinkOnError
+        };
+
+        const status = rc.regexCompileWithSink(
+            pattern.data(),
+            pattern.size(),
+            options !: u32,
+            ptrof alloc,
+            ptrof sink
+        );
+
+        if (!status.ok) {
+            var msg = st.errorMsg != null
+                ? f"regex error at offset {st.errorOffset}: {st.errorMsg.s()}"
+                : f"regex syntax error at offset {st.errorOffset}";
+            raise RegexError(&&msg)
+        }
+
+        var namesTable: GroupNameTable = null;
+        if (st.hasNamedGroups)
+            namesTable = GroupNameTable(&&st.groupNames)
+
+        return Regex(
+            String(pattern),
+            options,
+            &&st.insts,
+            &&st.classes,
+            status.groupCount !: u64,
+            namesTable,
+            status.prefixByte
+        )
+    }
+
+    /// Reconstructs a `Regex` directly from precompiled bytecode tuples, character class bitmasks, and group names (used for compile-time regex literals).
+    @static
+    func fromCompiled(
+        pattern: strview,
+        options: u32,
+        instSlice: [(u8, u8, i32, i32)],
+        classSlice: [(u64, u64, u64, u64)],
+        classCount: u64,
+        groupCount: u64,
+        groupNameSlice: [string],
+        prefixByte: i16 = -1`i16
+    ): Regex {
+        var insts = Vector[Inst](len!(instSlice));
+        for (const it: instSlice) {
+            insts.push(Inst{
+                op: it.0,
+                flags: it.1,
+                pad: 0`u16,
+                arg0: it.2,
+                arg1: it.3
+            })
+        }
+        var classes = Vector[CharClass](classCount);
+        for (const i: 0..classCount) {
+            const c = &classSlice.[i !: i64];
+            var cls = CharClass{};
+            cls.bits.[0] = c.0;
+            cls.bits.[1] = c.1;
+            cls.bits.[2] = c.2;
+            cls.bits.[3] = c.3;
+            classes.push(&&cls)
+        }
+        var hasNamed = false;
+        for (const nm: groupNameSlice) {
+            if (nm != null && !strview(nm).empty()) {
+                hasNamed = true;
+                break
+            }
+        }
+        var namesTable: GroupNameTable = null;
+        if (hasNamed) {
+            var names = Vector[String](len!(groupNameSlice));
+            for (const nm: groupNameSlice) {
+                if (nm != null && !strview(nm).empty())
+                    names.push(String(nm))
+                else
+                    names.push(null as String)
+            }
+            namesTable = GroupNameTable(&&names)
+        }
+        return Regex(
+            String(pattern),
+            options !: Options,
+            &&insts,
+            &&classes,
+            groupCount,
+            namesTable,
+            prefixByte
+        )
+    }
+
+    /// Escapes all regex metacharacters (`.+*?()|[]{}^$\`) in `literal` with backslashes so it matches literally.
+    @static
+    func escape(literal: strview): String {
+        var out = String();
+        const data = literal.data();
+        for (const i: 0..literal.size()) {
+            const ch = data.[i !: i64];
+            switch (ch) {
+                case '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$', '\\' => {
+                    out << '\\' << ch
+                }
+                default => out << ch
+            }
+        }
+        return &&out
+    }
+
+    /// Returns a borrowed `strview` of the original pattern string (must not outlive `this`).
+    @inline
+    const func pattern(): strview => _pattern.s()
+
+    /// Returns the `Options` flags this regex was compiled with.
+    @inline
+    const func options(): Options => _options
+
+    /// Returns the number of parenthesized capture groups in the pattern (excluding group `0`).
+    @inline
+    const func groupCount(): u64 => _groupCount
+
+    /// Returns `true` if this regex qualified for the deterministic one-pass execution fast path.
+    @inline
+    const func isOnePass(): bool => _isOnePass
+
+    @[inline, private]
+    const func matchInst(inst: &const Inst, b: u8): bool {
+        switch (inst.op !: Op) {
+            case .Byte => {
+                if ((inst.flags & IFLAG_ICASE) != 0`u8)
+                    return asciiToLower(b) == asciiToLower(inst.arg0 !: u8)
+                return b == (inst.arg0 !: u8)
+            }
+            case .Any => {
+                if ((inst.flags & IFLAG_DOT_ALL) != 0`u8)
+                    return true
+                return b != '\n'`u8
+            }
+            case .Class => {
+                return _classes.[inst.arg0].contains(b)
+            }
+            default => return false
+        }
+    }
+
+    @private
+    const func addBoundsThread(
+        pc: i32,
+        startPos: u64,
+        pos: u64,
+        text: strview,
+        queue: &Vector[BoundsThread],
+        visited: &Vector[u32],
+        gen: u32,
+        stack: &Vector[i32]
+    ): void {
+        stack.clear()
+        stack.push(pc)
+        while (!stack.empty()) {
+            const curPc = stack.pop();
+            if (curPc < 0 || (curPc !: u64) >= _insts.size())
+                continue
+            if (visited.[curPc] == gen)
+                continue
+            visited.[curPc] = gen
+
+            const inst = &_insts.[curPc];
+            switch (inst.op !: Op) {
+                case .Jump => stack.push(inst.arg0)
+                case .Split => {
+                    stack.push(inst.arg1)
+                    stack.push(inst.arg0)
+                }
+                case .Save => stack.push(curPc + 1`i32)
+                case .Assert => {
+                    if (checkAssert(inst.arg0, inst.flags, text, pos))
+                        stack.push(curPc + 1`i32)
+                }
+                default => {
+                    queue.push(BoundsThread{pc: curPc, startPos: startPos})
+                }
+            }
+        }
+    }
+
+    @private
+    const func runBoundsWith(
+        vm: &VmScratch,
+        text: strview,
+        start: u64,
+        anchored: bool,
+        requireFullEnd: bool
+    ): Span? {
+        const len = text.size();
+        if (start > len || _insts.empty())
+            return null
+
+        vm.bCurr.clear()
+        vm.bNext.clear()
+        var useA = true;
+
+        var matched = false;
+        var bestStart = 0`u64;
+        var bestEnd = 0`u64;
+        var pos = start;
+        const data = text.data();
+
+        while (pos <= len) {
+            var curr = useA ? &vm.bCurr : &vm.bNext;
+            var next = useA ? &vm.bNext : &vm.bCurr;
+
+            if (!anchored && curr.empty() && !matched && pos < len) {
+                if (_prefixByte >= 0) {
+                    const found = cstr.memchr((data + pos) !: ^const void, _prefixByte !: i32, len - pos);
+                    if (found == null)
+                        break
+                    pos = ((found !: ^const char) - data) !: u64
+                }
+                else if (_hasStartSet) {
+                    while (pos < len && !_startSet.contains(data.[pos !: i64] !: u8)) {
+                        pos++
+                    }
+                    if (pos >= len)
+                        break
+                }
+            }
+
+            if (!anchored && !matched) {
+                const g = vm.nextGen();
+                addBoundsThread(0`i32, pos, pos, text, curr, &vm.visited, g, &vm.bStack)
+            }
+            else if (anchored && pos == start) {
+                const g = vm.nextGen();
+                addBoundsThread(0`i32, pos, pos, text, curr, &vm.visited, g, &vm.bStack)
+            }
+
+            const stepGen = vm.nextGen();
+            for (const i: 0..curr.size()) {
+                const th = @copy curr.[i !: i32];
+                const inst = &_insts.[th.pc];
+                if ((inst.op !: Op) == Op.Match) {
+                    if (!requireFullEnd || pos == len) {
+                        matched = true
+                        bestStart = th.startPos
+                        bestEnd = pos
+                        break
+                    }
+                    continue
+                }
+                if (pos < len && matchInst(inst, data.[pos !: i64] !: u8)) {
+                    const nextPc = th.pc + 1`i32;
+                    const nextOp = _insts.[nextPc].op !: Op;
+                    if (nextOp == Op.Byte || nextOp == Op.Any || nextOp == Op.Class || nextOp == Op.Match) {
+                        if (vm.visited.[nextPc] != stepGen) {
+                            vm.visited.[nextPc] = stepGen
+                            next.push(BoundsThread{pc: nextPc, startPos: th.startPos})
+                        }
+                    }
+                    else {
+                        addBoundsThread(nextPc, th.startPos, pos + 1`u64, text, next, &vm.visited, stepGen, &vm.bStack)
+                    }
+                }
+            }
+
+            if (pos == len || (curr.empty() && matched) || (next.empty() && (anchored || matched)))
+                break
+
+            curr.clear()
+            useA = !useA
+            pos++
+        }
+
+        if (matched)
+            return Span{start: bestStart, end: bestEnd}
+        return null
+    }
+
+    @private
+    const func runBounds(
+        text: strview,
+        start: u64,
+        anchored: bool,
+        requireFullEnd: bool
+    ): Span? {
+        var vm = newScratch();
+        return runBoundsWith(&vm, text, start, anchored, requireFullEnd)
+    }
+
+    @private
+    const func addCaptureThread(
+        vm: &VmScratch,
+        pc: i32,
+        pos: u64,
+        text: strview,
+        numSlots: u64,
+        queue: &Vector[CaptureThread],
+        dstUseA: bool,
+        gen: u32
+    ): void {
+        var stack = &vm.cStack;
+        var visited = &vm.visited;
+        var tmpSlots = vm.tmpSlots;
+        stack.clear()
+        stack.push(ClosureFrame{pc: pc})
+        while (!stack.empty()) {
+            const frame = stack.pop();
+            if (frame.isUndo) {
+                tmpSlots.[frame.slot !: i64] = frame.prevPos
+                continue
+            }
+            const curPc = frame.pc;
+            if (curPc < 0 || (curPc !: u64) >= _insts.size())
+                continue
+            if (visited.[curPc] == gen)
+                continue
+            visited.[curPc] = gen
+
+            const inst = &_insts.[curPc];
+            switch (inst.op !: Op) {
+                case .Jump => stack.push(ClosureFrame{pc: inst.arg0})
+                case .Split => {
+                    stack.push(ClosureFrame{pc: inst.arg1})
+                    stack.push(ClosureFrame{pc: inst.arg0})
+                }
+                case .Save => {
+                    const slotIdx = inst.arg0;
+                    const oldVal = tmpSlots.[slotIdx !: i64];
+                    stack.push(ClosureFrame{
+                        isUndo: true,
+                        slot: slotIdx,
+                        prevPos: oldVal
+                    })
+                    tmpSlots.[slotIdx !: i64] = pos
+                    stack.push(ClosureFrame{pc: curPc + 1`i32})
+                }
+                case .Assert => {
+                    if (checkAssert(inst.arg0, inst.flags, text, pos))
+                        stack.push(ClosureFrame{pc: curPc + 1`i32})
+                }
+                default => {
+                    const off = vm.pushSlotBlock(dstUseA, tmpSlots !: ^const u64, numSlots);
+                    queue.push(CaptureThread{pc: curPc, slotOffset: off})
+                }
+            }
+        }
+    }
+
+    @private
+    const func runCapturesWith(
+        vm: &VmScratch,
+        text: strview,
+        matchStart: u64,
+        matchEnd: u64,
+        groups: &Vector[Span]
+    ): bool {
+        const numSlots = (_groupCount + 1`u64) * 2`u64;
+        for (const s: 0..numSlots) {
+            vm.tmpSlots.[s !: i64] = UNSET_POS
+        }
+
+        vm.cCurr.clear()
+        vm.cNext.clear()
+        vm.slotsALen = 0`u64
+        vm.slotsBLen = 0`u64
+        var useA = true;
+
+        const initGen = vm.nextGen();
+        addCaptureThread(vm, 0`i32, matchStart, text, numSlots, &vm.cCurr, true, initGen)
+
+        var matched = false;
+        const data = text.data();
+        var pos = matchStart;
+        while (pos <= matchEnd) {
+            var curr = useA ? &vm.cCurr : &vm.cNext;
+            var next = useA ? &vm.cNext : &vm.cCurr;
+            const srcPool = useA ? vm.slotsA : vm.slotsB;
+
+            const stepGen = vm.nextGen();
+            for (const i: 0..curr.size()) {
+                const th = @copy curr.[i !: i32];
+                const inst = &_insts.[th.pc];
+                if ((inst.op !: Op) == Op.Match) {
+                    groups.clear()
+                    const winPtr = (srcPool + th.slotOffset) !: ^const u64;
+                    for (const g: 0..(_groupCount + 1`u64)) {
+                        const gs = winPtr.[(g * 2`u64) !: i64];
+                        const ge = winPtr.[(g * 2`u64 + 1`u64) !: i64];
+                        if (gs == UNSET_POS || ge == UNSET_POS)
+                            groups.push(Span{start: UNSET_POS, end: 0`u64})
+                        else
+                            groups.push(Span{start: gs, end: ge})
+                    }
+                    matched = true
+                    break
+                }
+                if (pos < matchEnd && matchInst(inst, data.[pos !: i64] !: u8)) {
+                    const nextPc = th.pc + 1`i32;
+                    const nextOp = _insts.[nextPc].op !: Op;
+                    const srcPtr = (srcPool + th.slotOffset) !: ^const u64;
+                    if (nextOp == Op.Byte || nextOp == Op.Any || nextOp == Op.Class || nextOp == Op.Match) {
+                        if (vm.visited.[nextPc] != stepGen) {
+                            vm.visited.[nextPc] = stepGen
+                            const off = vm.pushSlotBlock(!useA, srcPtr, numSlots);
+                            next.push(CaptureThread{pc: nextPc, slotOffset: off})
+                        }
+                    }
+                    else {
+                        for (const s: 0..numSlots) {
+                            vm.tmpSlots.[s !: i64] = srcPtr.[s !: i64]
+                        }
+                        addCaptureThread(vm, nextPc, pos + 1`u64, text, numSlots, next, !useA, stepGen)
+                    }
+                }
+            }
+
+            if (pos == matchEnd || next.empty())
+                break
+
+            curr.clear()
+            if (useA)
+                vm.slotsALen = 0`u64
+            else
+                vm.slotsBLen = 0`u64
+            useA = !useA
+            pos++
+        }
+        return matched
+    }
+
+    @private
+    const func runCapturesInline(
+        vm: &VmScratch,
+        text: strview,
+        matchStart: u64,
+        matchEnd: u64,
+        s0: &Span,
+        s1: &Span,
+        s2: &Span,
+        s3: &Span
+    ): bool {
+        const numSlots = (_groupCount + 1`u64) * 2`u64;
+        for (const s: 0..numSlots) {
+            vm.tmpSlots.[s !: i64] = UNSET_POS
+        }
+
+        vm.cCurr.clear()
+        vm.cNext.clear()
+        vm.slotsALen = 0`u64
+        vm.slotsBLen = 0`u64
+        var useA = true;
+
+        const initGen = vm.nextGen();
+        addCaptureThread(vm, 0`i32, matchStart, text, numSlots, &vm.cCurr, true, initGen)
+
+        var matched = false;
+        const data = text.data();
+        var pos = matchStart;
+        while (pos <= matchEnd) {
+            var curr = useA ? &vm.cCurr : &vm.cNext;
+            var next = useA ? &vm.cNext : &vm.cCurr;
+            const srcPool = useA ? vm.slotsA : vm.slotsB;
+
+            const stepGen = vm.nextGen();
+            for (const i: 0..curr.size()) {
+                const th = @copy curr.[i !: i32];
+                const inst = &_insts.[th.pc];
+                if ((inst.op !: Op) == Op.Match) {
+                    const winPtr = (srcPool + th.slotOffset) !: ^const u64;
+                    const g0s = winPtr.[0];
+                    const g0e = winPtr.[1];
+                    s0 = (g0s == UNSET_POS || g0e == UNSET_POS) ? Span{start: UNSET_POS, end: 0`u64} : Span{start: g0s, end: g0e}
+                    if (_groupCount >= 1`u64) {
+                        const g1s = winPtr.[2];
+                        const g1e = winPtr.[3];
+                        s1 = (g1s == UNSET_POS || g1e == UNSET_POS) ? Span{start: UNSET_POS, end: 0`u64} : Span{start: g1s, end: g1e}
+                    }
+                    if (_groupCount >= 2`u64) {
+                        const g2s = winPtr.[4];
+                        const g2e = winPtr.[5];
+                        s2 = (g2s == UNSET_POS || g2e == UNSET_POS) ? Span{start: UNSET_POS, end: 0`u64} : Span{start: g2s, end: g2e}
+                    }
+                    if (_groupCount >= 3`u64) {
+                        const g3s = winPtr.[6];
+                        const g3e = winPtr.[7];
+                        s3 = (g3s == UNSET_POS || g3e == UNSET_POS) ? Span{start: UNSET_POS, end: 0`u64} : Span{start: g3s, end: g3e}
+                    }
+                    matched = true
+                    break
+                }
+                if (pos < matchEnd && matchInst(inst, data.[pos !: i64] !: u8)) {
+                    const nextPc = th.pc + 1`i32;
+                    const nextOp = _insts.[nextPc].op !: Op;
+                    const srcPtr = (srcPool + th.slotOffset) !: ^const u64;
+                    if (nextOp == Op.Byte || nextOp == Op.Any || nextOp == Op.Class || nextOp == Op.Match) {
+                        if (vm.visited.[nextPc] != stepGen) {
+                            vm.visited.[nextPc] = stepGen
+                            const off = vm.pushSlotBlock(!useA, srcPtr, numSlots);
+                            next.push(CaptureThread{pc: nextPc, slotOffset: off})
+                        }
+                    }
+                    else {
+                        for (const s: 0..numSlots) {
+                            vm.tmpSlots.[s !: i64] = srcPtr.[s !: i64]
+                        }
+                        addCaptureThread(vm, nextPc, pos + 1`u64, text, numSlots, next, !useA, stepGen)
+                    }
+                }
+            }
+
+            if (pos == matchEnd || next.empty())
+                break
+
+            curr.clear()
+            if (useA)
+                vm.slotsALen = 0`u64
+            else
+                vm.slotsBLen = 0`u64
+            useA = !useA
+            pos++
+        }
+        return matched
+    }
+
+    /// Returns `true` if the pattern matches anywhere inside `text`.
+    const func isMatch(text: strview): bool {
+        return !!runBounds(text, 0`u64, false, false)
+    }
+
+    /// Returns `true` only if the pattern matches the entire `text` from byte `0` to `text.size()`.
+    const func isExactMatch(text: strview): bool {
+        const sp = runBounds(text, 0`u64, true, true);
+        return !!sp && (*sp).start == 0`u64 && (*sp).end == text.size()
+    }
+
+    // Returns 1 if matched, 0 if no match, -1 to fall back to Pike VM.
+    @private
+    const func onePassRun(
+        text: strview,
+        start: u64,
+        slots: ^u64,
+        numSlots: u64
+    ): i32 {
+        if (!_isOnePass)
+            return -1`i32
+
+        const len = text.size();
+        const data = text.data();
+        const table = _onePassTable;
+        const matchMask = _onePassMatchMask;
+        const initPc = _onePassInitPc;
+        const initMask = _onePassInitMask;
+        const initInst = &_insts.[initPc];
+
+        var pos = start;
+        var fails = 0`u32;
+        var work = 0`u64;
+        const workBudget = (len - start) * 2`u64 + 256`u64;
+
+        while (pos < len) {
+            if (_prefixByte >= 0`i16) {
+                const found = cstr.memchr((data + pos) !: ^const void, _prefixByte !: i32, len - pos);
+                if (found == null)
+                    return 0`i32
+                pos = ((found !: ^const char) - data) !: u64
+            }
+            else if (_hasStartSet) {
+                while (pos < len && !_startSet.contains(data.[pos !: i64] !: u8)) {
+                    pos++
+                }
+                if (pos >= len)
+                    return 0`i32
+            }
+
+            if (!matchInst(initInst, data.[pos !: i64] !: u8)) {
+                pos++
+                continue
+            }
+
+            if (slots != null) {
+                for (const s: 0..numSlots) {
+                    slots.[s !: i64] = UNSET_POS
+                }
+                applySlotMask(slots, initMask, pos)
+            }
+
+            var pc = initPc;
+            var p = pos + 1`u64;
+            while (p < len) {
+                const entry = table.[((pc !: u64) * 256`u64 + (data.[p !: i64] !: u8) !: u64) !: i64];
+                if (entry == 0`u64)
+                    break
+                const mask = entry >> 16`u64;
+                if (slots != null && mask != 0`u64)
+                    applySlotMask(slots, mask, p)
+                pc = ((entry & 0xFFFF`u64) - 1`u64) !: i32
+                p++
+            }
+
+            const mm = matchMask.[pc !: i64];
+            if ((mm & ONE_PASS_MATCH_BIT) != 0`u64) {
+                if (slots != null) {
+                    const endMask = mm & ~ONE_PASS_MATCH_BIT;
+                    if (endMask != 0`u64)
+                        applySlotMask(slots, endMask, p)
+                }
+                return 1`i32
+            }
+
+            work += (p - pos)
+            fails++
+            if (fails > 64`u32 && work > workBudget) {
+                // Fall back to Pike VM to preserve O(N*M) guarantee
+                return -1`i32
+            }
+            pos++
+        }
+
+        return 0`i32
+    }
+
+    /// Searches `text` from byte offset `start` using reusable `vm`, clearing and writing matched spans into `groups` (`groups.[0]` = full match, plus capture spans if `needCaptures`).
+    /// Returns `false` if no match is found; unmatched optional groups are stored with `start > end`.
+    const func findInto(
+        vm: &VmScratch,
+        text: strview,
+        start: u64,
+        groups: &Vector[Span],
+        needCaptures: bool
+    ): bool {
+        if (_isOnePass) {
+            const numSlots = (_groupCount + 1`u64) * 2`u64;
+            const res = onePassRun(text, start, vm.tmpSlots, numSlots);
+            if (res >= 0`i32) {
+                if (res == 0`i32)
+                    return false
+                groups.clear()
+                if (!needCaptures || _groupCount == 0`u64) {
+                    groups.push(Span{start: vm.tmpSlots.[0], end: vm.tmpSlots.[1]})
+                    return true
+                }
+                for (const g: 0..(_groupCount + 1`u64)) {
+                    const gs = vm.tmpSlots.[(g * 2`u64) !: i64];
+                    const ge = vm.tmpSlots.[(g * 2`u64 + 1`u64) !: i64];
+                    if (gs == UNSET_POS || ge == UNSET_POS)
+                        groups.push(Span{start: UNSET_POS, end: 0`u64})
+                    else
+                        groups.push(Span{start: gs, end: ge})
+                }
+                return true
+            }
+        }
+
+        const spOpt = runBoundsWith(vm, text, start, false, false);
+        if (!spOpt)
+            return false
+        const s = (*spOpt).start;
+        const e = (*spOpt).end;
+
+        groups.clear()
+        if (!needCaptures || _groupCount == 0`u64) {
+            groups.push(Span{start: s, end: e})
+            return true
+        }
+
+        if (!runCapturesWith(vm, text, s, e, groups)) {
+            groups.clear()
+            groups.push(Span{start: s, end: e})
+            for (const _: 0.._groupCount) {
+                groups.push(Span{start: UNSET_POS, end: 0`u64})
+            }
+        }
+        return true
+    }
+
+    /// Searches `text` from byte offset `start` using reusable `vm` and returns the first `Match` with captures, or `null` if none.
+    const func findWith(vm: &VmScratch, text: strview, start: u64 = 0`u64): Match? {
+        const total = _groupCount + 1`u64;
+        if (_isOnePass && total <= INLINE_GROUPS) {
+            const numSlots = total * 2`u64;
+            const res = onePassRun(text, start, vm.tmpSlots, numSlots);
+            if (res >= 0`i32) {
+                if (res == 0`i32)
+                    return null
+                var s0 = Span{start: vm.tmpSlots.[0], end: vm.tmpSlots.[1]};
+                var s1 = Span{start: UNSET_POS, end: 0`u64};
+                var s2 = Span{start: UNSET_POS, end: 0`u64};
+                var s3 = Span{start: UNSET_POS, end: 0`u64};
+                if (_groupCount == 0`u64)
+                    return Match(s0, s1, s2, s3, 1`u64, null, null)
+                if (_groupCount >= 1`u64 && vm.tmpSlots.[2] != UNSET_POS && vm.tmpSlots.[3] != UNSET_POS)
+                    s1 = Span{start: vm.tmpSlots.[2], end: vm.tmpSlots.[3]}
+                if (_groupCount >= 2`u64 && vm.tmpSlots.[4] != UNSET_POS && vm.tmpSlots.[5] != UNSET_POS)
+                    s2 = Span{start: vm.tmpSlots.[4], end: vm.tmpSlots.[5]}
+                if (_groupCount >= 3`u64 && vm.tmpSlots.[6] != UNSET_POS && vm.tmpSlots.[7] != UNSET_POS)
+                    s3 = Span{start: vm.tmpSlots.[6], end: vm.tmpSlots.[7]}
+                return Match(s0, s1, s2, s3, total, null, _groupNames)
+            }
+        }
+
+        if (total <= INLINE_GROUPS) {
+            const spOpt = runBoundsWith(vm, text, start, false, false);
+            if (!spOpt)
+                return null
+            const s = (*spOpt).start;
+            const e = (*spOpt).end;
+
+            var s0 = Span{start: s, end: e};
+            var s1 = Span{start: UNSET_POS, end: 0`u64};
+            var s2 = Span{start: UNSET_POS, end: 0`u64};
+            var s3 = Span{start: UNSET_POS, end: 0`u64};
+            if (_groupCount == 0`u64) {
+                return Match(s0, s1, s2, s3, 1`u64, null, null)
+            }
+            if (!runCapturesInline(vm, text, s, e, &s0, &s1, &s2, &s3)) {
+                s0 = Span{start: s, end: e}
+            }
+            return Match(s0, s1, s2, s3, total, null, _groupNames)
+        }
+
+        var groups = Vector[Span](total);
+        if (!findInto(vm, text, start, &groups, true))
+            return null
+        var extra = Vector[Span](total - INLINE_GROUPS);
+        for (const i: INLINE_GROUPS..total) {
+            extra.push(@copy groups.[i !: i32])
+        }
+        return Match(
+            @copy groups.[0],
+            @copy groups.[1],
+            @copy groups.[2],
+            @copy groups.[3],
+            total,
+            &&extra,
+            _groupNames
+        )
+    }
+
+    /// Searches `text` from byte offset `start` and returns the first `Match` with captures, or `null` if none.
+    const func find(text: strview, start: u64 = 0`u64): Match? {
+        var vm = newScratch();
+        return findWith(&vm, text, start)
+    }
+
+    /// Returns all non-overlapping matches in `text` (advancing by 1 byte after zero-length matches).
+    const func findAll(text: strview): Vector[Match] {
+        var results = Vector[Match]();
+        var vm = newScratch();
+        var pos = 0`u64;
+        const len = text.size();
+        while (pos <= len) {
+            var m = findWith(&vm, text, pos);
+            if (!m)
+                break
+            const sp = (*m).full();
+            results.push(&&(*m))
+            if (sp.empty()) {
+                pos = sp.end + 1`u64
+            } else {
+                pos = sp.end
+            }
+        }
+        return &&results
+    }
+
+    /// Returns all non-overlapping matches when compiled with `Options.Global`, or at most the first match otherwise.
+    const func matches(text: strview): Vector[Match] {
+        if (((_options !: u32) & (Options.Global !: u32)) != 0`u32) {
+            return findAll(text)
+        }
+        var results = Vector[Match](1`u64);
+        var m = find(text, 0`u64);
+        if (m)
+            results.push(&&(*m))
+        return &&results
+    }
+
+    /// Returns a lazy `MatchIter[Regex]` yielding all non-overlapping matches in `text`; borrows both `this` and `text`.
+    const func findIter(text: strview) => MatchIter[Regex]{rx: this, text: text}
+
+    @private
+    const func appendReplacementGroups(
+        out: &String,
+        text: strview,
+        groups: &const Vector[Span],
+        rep: strview
+    ): void {
+        const data = rep.data();
+        const rlen = rep.size();
+        const gCount = (groups.size() > 0`u64) ? (groups.size() - 1`u64) : 0`u64;
+        var i = 0`u64;
+        while (i < rlen) {
+            const ch = data.[i !: i64];
+            if (ch != '$' || i + 1`u64 >= rlen) {
+                out << ch
+                i++
+                continue
+            }
+            const next = data.[(i + 1`u64) !: i64];
+            if (next == '$') {
+                out << '$'
+                i += 2`u64
+            } else if (next == '&') {
+                out << groups.[0].slice(text)
+                i += 2`u64
+            } else if (next >= '0' && next <= '9') {
+                var idx = (next - '0') !: u64;
+                var j = i + 2`u64;
+                while (j < rlen && data.[j !: i64] >= '0' && data.[j !: i64] <= '9') {
+                    const candidate = idx * 10`u64 + ((data.[j !: i64] - '0') !: u64);
+                    if (candidate <= gCount) {
+                        idx = candidate
+                        j++
+                    } else {
+                        break
+                    }
+                }
+                if (idx < groups.size()) {
+                    const sp = @copy groups.[idx !: i32];
+                    if (sp.start <= sp.end)
+                        out << sp.slice(text)
+                }
+                i = j
+            } else if (next == '{') {
+                var j = i + 2`u64;
+                while (j < rlen && data.[j !: i64] != '}')
+                    j++
+                if (j < rlen) {
+                    const name = rep.substr(i + 2`u64, (j - (i + 2`u64)) !: i64);
+                    if (_groupNames != null) {
+                        const names = &_groupNames.names;
+                        for (const k: 1..names.size()) {
+                            const gname = &names.[k !: i32];
+                            if (gname != null && gname.s() == name && k < groups.size()) {
+                                const sp = @copy groups.[k !: i32];
+                                if (sp.start <= sp.end)
+                                    out << sp.slice(text)
+                                break
+                            }
+                        }
+                    }
+                    i = j + 1`u64
+                } else {
+                    out << '$'
+                    i++
+                }
+            } else {
+                out << '$'
+                i++
+            }
+        }
+    }
+
+    /// Replaces the first match in `text` with `replacement`, expanding `$$`, `$&`, `$0`–`$N`, and `${name}` capture references; returns a copy of `text` if unmatched.
+    const func replace(text: strview, replacement: strview): String {
+        var vm = newScratch();
+        var groups = Vector[Span](_groupCount + 1`u64);
+        const needCaps = replacement.contains('$');
+        if (!findInto(&vm, text, 0`u64, &groups, needCaps))
+            return String(text)
+        const sp = @copy groups.[0];
+        var out = String();
+        if (sp.start > 0`u64)
+            out << text.substr(0`u64, sp.start !: i64)
+        appendReplacementGroups(&out, text, &groups, replacement)
+        if (sp.end < text.size())
+            out << text.substr(sp.end, (text.size() - sp.end) !: i64)
+        return &&out
+    }
+
+    /// Replaces all non-overlapping matches in `text` with `replacement`, expanding `$$`, `$&`, `$0`–`$N`, and `${name}` capture references.
+    const func replaceAll(text: strview, replacement: strview): String {
+        var out = String();
+        var vm = newScratch();
+        var groups = Vector[Span](_groupCount + 1`u64);
+        const needCaps = replacement.contains('$');
+        var lastCopied = 0`u64;
+        var pos = 0`u64;
+        const len = text.size();
+        while (pos <= len) {
+            if (!findInto(&vm, text, pos, &groups, needCaps))
+                break
+            const sp = @copy groups.[0];
+            if (sp.start > lastCopied)
+                out << text.substr(lastCopied, (sp.start - lastCopied) !: i64)
+            appendReplacementGroups(&out, text, &groups, replacement)
+            lastCopied = sp.end
+            pos = sp.empty() ? sp.end + 1`u64 : sp.end
+        }
+        if (lastCopied < len)
+            out << text.substr(lastCopied, (len - lastCopied) !: i64)
+        return &&out
+    }
+
+    /// Splits `text` around non-overlapping matches into borrowed `strview` slices.
+    /// Returns at most `limit` pieces when `limit > 0`, an empty vector when `limit == 0`, or all pieces when `limit < 0`.
+    const func split(text: strview, limit: i64 = -1`i64): Vector[strview] {
+        var parts = Vector[strview]();
+        if (limit == 0`i64)
+            return &&parts
+        if (limit == 1`i64) {
+            parts.push(text)
+            return &&parts
+        }
+
+        var vm = newScratch();
+        var lastSplit = 0`u64;
+        var pos = 0`u64;
+        const len = text.size();
+        while (pos <= len) {
+            if (limit > 0`i64 && (parts.size() !: i64) + 1`i64 >= limit)
+                break
+            const spOpt = runBoundsWith(&vm, text, pos, false, false);
+            if (!spOpt)
+                break
+            const sp = *spOpt;
+            parts.push(text.substr(lastSplit, (sp.start - lastSplit) !: i64))
+            lastSplit = sp.end
+            pos = sp.empty() ? sp.end + 1`u64 : sp.end
+        }
+        parts.push(text.substr(lastSplit, (len - lastSplit) !: i64))
+        return &&parts
+    }
+}
+
+test "Regex basic literal and isMatch / isExactMatch" {
+    var rx = Regex.compile("hello")
+    ok!(rx.isMatch("say hello world"))
+    ok!(!rx.isMatch("say hi world"))
+    ok!(rx.isExactMatch("hello"))
+    ok!(!rx.isExactMatch("hello world"))
+
+    var alt = Regex.compile("a|ab")
+    ok!(alt.isExactMatch("ab"))
+    ok!(alt.isExactMatch("a"))
+}
+
+test "Regex captures, named groups, and optionals" {
+    var rx = Regex.compile("(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?")
+    var text = "date: 2026-12"
+    var m = rx.find(text)
+    ok!(!!m)
+    ok!(m&.text(text) == "2026-12")
+    const g1 = m&.groupText(text, 1`u64);
+    ok!(!!g1 && *g1 == "2026")
+    const gMonth = m&.namedText(text, "month");
+    ok!(!!gMonth && *gMonth == "12")
+    ok!(!m&.named("day"))
+
+    var text2 = "2026-12-07"
+    var m2 = rx.find(text2)
+    ok!(!!m2)
+    const gDay = m2&.namedText(text2, "day");
+    ok!(!!gDay && *gDay == "07")
+}
+
+test "Regex greedy vs lazy quantifiers and alternation" {
+    var greedy = Regex.compile("\".*\"")
+    var lazy = Regex.compile("\".*?\"")
+    var s = "\"a\" and \"b\""
+    ok!(greedy.find(s)&.text(s) == "\"a\" and \"b\"")
+    ok!(lazy.find(s)&.text(s) == "\"a\"")
+}
+
+test "Regex character classes, shorthands, anchors, and flags" {
+    var words = Regex.compile("\\b[a-z]+\\b", Options.CaseInsensitive)
+    var text = "Hello 123 WORLD"
+    var all = words.findAll(text)
+    ok!(all.size() == 2`u64)
+    ok!(all.[0].text(text) == "Hello")
+    ok!(all.[1].text(text) == "WORLD")
+
+    var ml = Regex.compile("^item", Options.Multiline)
+    var lines = ml.findAll("first\nitem1\nitem2")
+    ok!(lines.size() == 2`u64)
+
+    var combined = Regex.compile("^foo", Options.CaseInsensitive | Options.Multiline)
+    ok!(combined.findAll("bar\nFOO\nfoo").size() == 2`u64)
+
+    var dot = Regex.compile("a.b", Options.DotAll)
+    ok!(dot.isExactMatch("a\nb"))
+}
+
+test "Regex replace, replaceAll, split, findIter, and escape" {
+    var rx = Regex.compile("(\\d+) years")
+    ok!(rx.replace("I am 10 years, you 20 years", "$1 yrs") == "I am 10 yrs, you 20 years")
+    ok!(rx.replaceAll("I am 10 years, you 20 years", "[$1]") == "I am [10], you [20]")
+
+    var sp = Regex.compile("\\s*,\\s*")
+    var parts = sp.split("a, b ,c")
+    ok!(parts.size() == 3`u64)
+    ok!(parts.[0] == "a" && parts.[1] == "b" && parts.[2] == "c")
+
+    var limited = sp.split("a, b, c, d", 2`i64)
+    ok!(limited.size() == 2`u64)
+    ok!(limited.[0] == "a" && limited.[1] == "b, c, d")
+
+    var count = 0
+    for (const m: rx.findIter("1 years 2 years")) {
+        count++
+    }
+    ok!(count == 2)
+
+    var esc = Regex.escape("a+b*(c)?")
+    var lit = Regex.compile(esc.s())
+    ok!(lit.isExactMatch("a+b*(c)?"))
+}
+
+test "Regex syntax errors raise RegexError" {
+    var failed = false
+    Regex.compile("[unclosed") catch {
+        failed = true
+    }
+    ok!(failed)
+
+    var failed2 = false
+    Regex.compile("*abc") catch {
+        failed2 = true
+    }
+    ok!(failed2)
+}
+
+test "Regex bounded quantifiers, inline flags, zero-width, and ReDoS immunity" {
+    var rep = Regex.compile("a{2,4}")
+    ok!(rep.isExactMatch("aa"))
+    ok!(rep.isExactMatch("aaaa"))
+    ok!(!rep.isExactMatch("a"))
+    ok!(!rep.isExactMatch("aaaaa"))
+
+    var inl = Regex.compile("(?i:hello) world")
+    ok!(inl.isExactMatch("HeLLo world"))
+    ok!(!inl.isExactMatch("HeLLo WORLD"))
+
+    var neg = Regex.compile("[^0-9]+")
+    ok!(neg.find("123abc456")&.text("123abc456") == "abc")
+
+    var rxNamed = Regex.compile("(?<y>\\d{4})-(?<m>\\d{2})")
+    ok!(rxNamed.replaceAll("2026-12", "${m}/${y} ($& $$)") == "12/2026 (2026-12 $)")
+
+    var glb = Regex.compile("\\d+", Options.Global)
+    ok!(glb.matches("a1 b22 c333").size() == 3`u64)
+    var sgl = Regex.compile("\\d+")
+    ok!(sgl.matches("a1 b22 c333").size() == 1`u64)
+
+    var emptySplit = Regex.compile("").split("ab")
+    ok!(emptySplit.size() == 4`u64)
+    ok!(emptySplit.[0] == "" && emptySplit.[1] == "a" && emptySplit.[2] == "b" && emptySplit.[3] == "")
+
+    // Linear-time immunity against catastrophic backtracking
+    var redos = Regex.compile("(a+)+b")
+    ok!(!redos.isMatch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    ok!(redos.isMatch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"))
+}
+
+test "Regex.fromCompiled constructs runnable matcher directly" {
+    // Pattern: (\d+)
+    var rx = Regex.fromCompiled(
+        "(\\d+)",
+        0`u32,
+        [
+            (5`u8, 0`u8, 0`i32, 0`i32),
+            (5`u8, 0`u8, 2`i32, 0`i32),
+            (2`u8, 0`u8, 0`i32, 0`i32),
+            (4`u8, 0`u8, 2`i32, 5`i32),
+            (3`u8, 0`u8, 3`i32, 0`i32),
+            (5`u8, 0`u8, 3`i32, 0`i32),
+            (5`u8, 0`u8, 1`i32, 0`i32),
+            (7`u8, 0`u8, 0`i32, 0`i32)
+        ],
+        [
+            (0x03FF000000000000`u64, 0`u64, 0`u64, 0`u64)
+        ],
+        1`u64,
+        1`u64,
+        ["", ""],
+        -1`i16
+    )
+    var m = rx.find("age 42!")
+    ok!(!!m)
+    const g1 = m&.groupText("age 42!", 1`u64);
+    ok!(!!g1 && *g1 == "42")
+}

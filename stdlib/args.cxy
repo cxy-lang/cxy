@@ -1,0 +1,2967 @@
+/// Hierarchical CLI command, flag, positional argument, validation, help, and shell completion framework (`Command`, `Flag`, `PositionalArg`, `FlagGroup`, `FlagValues`).
+/// Example:
+///   import { Command, Flag } from "stdlib/args.cxy"
+///   var root = Command("app", "Demo CLI")
+///   root.addFlag(Flag("port", 'p', "Listen port", 8080`i64))
+///   var cmd, ok = root.parse(["--port", "9000"])
+///   if (ok) { println(cmd.flagValues.getInt("port")) }
+module args
+
+import { Vector }  from "./vector.cxy"
+import { HashMap } from "./hash.cxy"
+import { getenv, readPrompt }  from "./os.cxy"
+
+import test { setenv, unsetenv } from "./os.cxy"
+import test "unistd.h" as unistd
+/// Exception raised when CLI argument parsing encounters malformed syntax, unknown flags, or invalid values.
+pub exception ParseError(msg: String) => msg != null? msg.str() : ""
+
+/// Exception raised when CLI flag or positional argument validation fails (missing required values, flag group conflicts, interactive prompt failures, or excess arguments).
+pub exception ValidationError(msg: String) => msg != null? msg.str() : ""
+
+/// Union of stored CLI flag value types (`strview`, `String`, `bool`, `i64`, repeatable `Vector[strview]`, or map `HashMap[strview, strview]`).
+pub type FlagValue = strview | String | bool | i64 | Vector[strview] | HashMap[strview, strview]
+
+/// Constraint type enforced across a `FlagGroup` during `Command.parse`.
+pub enum FlagGroupType {
+    MutuallyExclusive,
+    RequiredTogether
+}
+
+/// Named group of flags validated together during `Command.parse` (`MutuallyExclusive` or `RequiredTogether`); set `required = true` to require at least one flag from the group.
+pub struct FlagGroup {
+    name: strview
+    flags = Vector[strview]()
+    groupType: FlagGroupType = .MutuallyExclusive
+    required: bool = false
+
+    /// Creates an empty `FlagGroup` with `name` and constraint `groupType` (`required` defaults to `false`).
+    func `init`(name: strview, groupType: FlagGroupType) {
+        this.name = name
+        this.groupType = groupType
+    }
+
+    /// No-op stream formatter (writes nothing to `os`).
+    func `str`(@unused os: &OutputStream) { }
+
+    /// Creates a `MutuallyExclusive` `FlagGroup` named `name` containing two or more flag names (`a`, `b`, and any additional names).
+    @static
+    func mutuallyExclusive(name: strview, a: strview, b: strview, ...args: strview): This {
+        var group = This(name, FlagGroupType.MutuallyExclusive)
+        group.flags.push(a)
+        group.flags.push(b)
+        #for arg in args {
+            group.flags.push(#{arg})
+        }
+        return &&group
+    }
+}
+
+/// CLI flag definition specifying name, optional shorthand, help text, typed default value, environment variable fallback, and behavior modifiers.
+pub struct Flag {
+    name: strview
+    shorthand: char = '\0'
+    usage: strview
+    defaultValue: FlagValue
+    required = false
+    envVar = strview()
+    isSecret = false
+    isPrompt = false
+    confirm = false
+    /// Terminal flags (like `--help` or `--version`) short-circuit validation and cause `Command.parse` to return `(cmd, false)` so the caller handles them directly.
+    terminal = false
+    /// Repeatable flags (e.g. `--param p1 --param p2`) accumulate occurrences into a `Vector[strview]`; read back with `FlagValues.getList`.
+    multiple = false
+    /// Map-valued flags accept `--name:key value` or `--name:key=value` entries into a `HashMap[strview, strview]`; read back with `FlagValues.getMap`.
+    isMap = false
+
+    /// Creates a string-valued `Flag` with `name`, help `usage`, and optional `defaultValue` (defaults to `""`).
+    func `init`(name: strview, usage: strview, defaultValue: strview = "".s) {
+        this.name = name
+        this.usage = usage
+        this.defaultValue = defaultValue
+    }
+
+    /// Creates a string-valued `Flag` with `name`, help `usage`, `defaultValue`, and `envVar` fallback.
+    func `init`(name: strview, usage: strview, defaultValue: strview, envVar: strview) {
+        this.name = name
+        this.usage = usage
+        this.defaultValue = defaultValue
+        this.envVar = envVar
+    }
+
+    /// Creates a string-valued `Flag` with `name`, single-character `shorthand`, help `usage`, and optional `defaultValue` (defaults to `""`).
+    func `init`(name: strview, shorthand: char, usage: strview, defaultValue: strview = "".s) {
+        this.name = name
+        this.shorthand = shorthand
+        this.usage = usage
+        this.defaultValue = defaultValue
+    }
+
+    /// Creates a string-valued `Flag` with `name`, single-character `shorthand`, help `usage`, `defaultValue`, and `envVar` fallback.
+    func `init`(name: strview, shorthand: char, usage: strview, defaultValue: strview, envVar: strview) {
+        this.name = name
+        this.shorthand = shorthand
+        this.usage = usage
+        this.defaultValue = defaultValue
+        this.envVar = envVar
+    }
+
+    /// Creates a boolean `Flag` with `name`, help `usage`, and optional `defaultValue` (defaults to `false`).
+    func `init`(name: strview, usage: strview, defaultValue: bool = false) {
+        this.name = name
+        this.usage = usage
+        this.defaultValue = defaultValue
+    }
+
+    /// Creates a boolean `Flag` with `name`, help `usage`, `defaultValue`, and `envVar` fallback.
+    func `init`(name: strview, usage: strview, defaultValue: bool, envVar: strview) {
+        this.name = name
+        this.usage = usage
+        this.defaultValue = defaultValue
+        this.envVar = envVar
+    }
+
+    /// Creates a boolean `Flag` with `name`, single-character `shorthand`, help `usage`, and optional `defaultValue` (defaults to `false`).
+    func `init`(name: strview, shorthand: char, usage: strview, defaultValue: bool = false) {
+        this.name = name
+        this.shorthand = shorthand
+        this.usage = usage
+        this.defaultValue = defaultValue
+    }
+
+    /// Creates a boolean `Flag` with `name`, single-character `shorthand`, help `usage`, `defaultValue`, and `envVar` fallback.
+    func `init`(name: strview, shorthand: char, usage: strview, defaultValue: bool, envVar: strview) {
+        this.name = name
+        this.shorthand = shorthand
+        this.usage = usage
+        this.defaultValue = defaultValue
+        this.envVar = envVar
+    }
+
+    /// Creates an `i64` integer `Flag` with `name`, help `usage`, and optional `defaultValue` (defaults to `0`).
+    func `init`(name: strview, usage: strview, defaultValue: i64 = 0) {
+        this.name = name
+        this.usage = usage
+        this.defaultValue = defaultValue
+    }
+
+    /// Creates an `i64` integer `Flag` with `name`, help `usage`, `defaultValue`, and `envVar` fallback.
+    func `init`(name: strview, usage: strview, defaultValue: i64, envVar: strview) {
+        this.name = name
+        this.usage = usage
+        this.defaultValue = defaultValue
+        this.envVar = envVar
+    }
+
+    /// Creates an `i64` integer `Flag` with `name`, single-character `shorthand`, help `usage`, and optional `defaultValue` (defaults to `0`).
+    func `init`(name: strview, shorthand: char, usage: strview, defaultValue: i64 = 0) {
+        this.name = name
+        this.shorthand = shorthand
+        this.usage = usage
+        this.defaultValue = defaultValue
+    }
+
+    /// Creates an `i64` integer `Flag` with `name`, single-character `shorthand`, help `usage`, `defaultValue`, and `envVar` fallback.
+    func `init`(name: strview, shorthand: char, usage: strview, defaultValue: i64, envVar: strview) {
+        this.name = name
+        this.shorthand = shorthand
+        this.usage = usage
+        this.defaultValue = defaultValue
+        this.envVar = envVar
+    }
+
+    @private
+    func `init`(name: strview, shorthand: char, usage: strview, defaultValue: FlagValue) {
+        this.name = name
+        this.shorthand = shorthand
+        this.usage = usage
+        this.defaultValue = &&defaultValue
+    }
+
+    /// Creates a map-valued `Flag` accepting `--name:key value` or `--name:key=value` entries; read values with `FlagValues.getMap`.
+    @static func map(name: strview, usage: strview): This {
+        var flag = This(name, '\0', usage, HashMap[strview, strview]())
+        flag.isMap = true
+        return &&flag
+    }
+
+    /// Creates a repeatable list-valued `Flag` accumulating each `--name value` occurrence; read values with `FlagValues.getList`.
+    @static func list(name: strview, usage: strview): This {
+        var flag = This(name, '\0', usage, Vector[strview]())
+        flag.multiple = true
+        return &&flag
+    }
+
+    /// Creates a secret `Flag` whose value cannot be passed on the command line (reads from `envVar` or interactive no-echo prompt when flagged or `required`).
+    /// Set `confirm = true` to prompt twice and verify both entries match.
+    @static func secret(name: strview, usage: strview, envVar: strview = "".s, confirm: bool = false): This {
+        var flag = This(name, usage)
+        flag.isSecret = true
+        flag.envVar = envVar
+        flag.confirm = confirm
+        return &&flag
+    }
+
+    /// Creates a secret `Flag` with a single-character `shorthand` (reads from `envVar` or interactive no-echo prompt; rejects values passed in `argv`).
+    /// Set `confirm = true` to prompt twice and verify both entries match.
+    @static func secret(name: strview, shorthand: char, usage: strview, envVar: strview = "".s, confirm: bool = false): This {
+        var flag = This(name, shorthand, usage)
+        flag.isSecret = true
+        flag.envVar = envVar
+        flag.confirm = confirm
+        return &&flag
+    }
+
+    /// Creates an interactive prompt `Flag` that falls back to reading a visible line from stdin during `parse()` if not set via `argv` or `envVar`.
+    @static func prompt(name: strview, usage: strview, defaultValue: strview = "".s, envVar: strview = "".s): This {
+        var flag = This(name, usage, defaultValue, envVar)
+        flag.isPrompt = true
+        return &&flag
+    }
+
+    /// Creates an interactive prompt `Flag` with a single-character `shorthand` that prompts on stdin during `parse()` if not set via `argv` or `envVar`.
+    @static func prompt(name: strview, shorthand: char, usage: strview, defaultValue: strview = "".s, envVar: strview = "".s): This {
+        var flag = This(name, shorthand, usage, defaultValue, envVar)
+        flag.isPrompt = true
+        return &&flag
+    }
+}
+
+/// Positional argument specification validated during `Command.parse` and rendered in `Command.help`.
+pub struct PositionalArg {
+    name: strview
+    usage: strview
+    required: bool = true
+    variadic: bool = false
+    defaultValue = strview()
+
+    /// Creates a `PositionalArg` named `name` with help `usage`, optional `required` (default `true`), and `variadic` (default `false`) flags.
+    func `init`(name: strview, usage: strview, required: bool = true, variadic: bool = false) {
+        this.name = name
+        this.usage = usage
+        this.required = required
+        this.variadic = variadic
+    }
+
+    // Declaring a default value implies the argument is optional
+    func `init`(name: strview, usage: strview, defaultValue: strview) {
+        this.name = name
+        this.usage = usage
+        this.required = false
+        this.defaultValue = defaultValue
+    }
+}
+
+/// Container for parsed flag values populated by `Command.parse`.
+pub struct FlagValues {
+    values = HashMap[strview, FlagValue]()
+    /// Stores or overwrites `value` (moving it) for flag `name`.
+    func set(name: strview, value: FlagValue): void {
+        values.[name] = &&value
+    }
+
+    /// Appends `value` to the `Vector[strview]` stored for repeatable flag `name`, creating the list on first call.
+    func append(name: strview, value: strview): void {
+        var existing = values.[name]
+        if existing {
+            match (*existing) {
+                Vector[strview] as list => list.push(value)
+                ... => {}
+            }
+        } else {
+            var list = Vector[strview]()
+            list.push(value)
+            values.[@copy name] = &&list
+        }
+    }
+
+    /// Returns `true` if any value has been recorded for flag `name` (non-const).
+    @inline
+    func has(name: strview) => values.contains(name)
+
+    /// Returns the number of values recorded for repeatable list flag `name`, or `0` if unset or not a list (non-const).
+    func count(name: strview): u64 {
+        var val = values.[name]
+        if val {
+            match (*val) {
+                Vector[strview] as list => return list.size()
+                ... => {}
+            }
+        }
+        return 0
+    }
+
+    /// Returns the stored `Vector[strview]` for repeatable flag `name` (entries borrow from `argv`), or `null` if never set or not a list (non-const).
+    func getList(name: strview): Vector[strview] {
+        var val = values.[name]
+        if val {
+            match (*val) {
+                Vector[strview] as list => return list
+                ... => {}
+            }
+        }
+        return null
+    }
+
+    /// Sets entry `key = value` in the `HashMap[strview, strview]` stored for map-valued flag `name`, creating the map on first call.
+    func set(name: strview, key: strview, value: strview): void {
+        var existing = values.[name]
+        if existing {
+            match (*existing) {
+                HashMap[strview, strview] as m => m.[key] = value
+                ... => {}
+            }
+        } else {
+            var m = HashMap[strview, strview]()
+            m.[key] = value
+            values.[@copy name] = &&m
+        }
+    }
+
+    /// Returns the stored `HashMap[strview, strview]` for map-valued flag `name` (keys and values borrow from `argv`), or `null` if never set or not a map (non-const).
+    func getMap(name: strview): HashMap[strview, strview] {
+        var val = values.[name]
+        if val {
+            match (*val) {
+                HashMap[strview, strview] as m => return m
+                ... => {}
+            }
+        }
+        return null
+    }
+
+    /// Returns the string value of flag `name` as a borrowed `strview` (from `argv`, env, or `this`), or an empty `strview` if unset or not a string (non-const).
+    func getString(name: strview): strview {
+        var val = values.[name]
+        if (val) {
+            match (*val) {
+                strview as s => return s
+                String as s => return s.s()
+                ... => return strview()
+            }
+        }
+        return strview()
+    }
+
+    /// Returns the boolean value of flag `name`, or `false` if unset or not a `bool` (non-const).
+    func getBool(name: strview): bool {
+        var val = values.[name]
+        if (val) {
+            match (*val) {
+                bool as b => return b
+                ... => return false
+            }
+        }
+        return false
+    }
+
+    /// Returns the `i64` integer value of flag `name`, or `0` if unset or not an `i64` (non-const).
+    func getInt(name: strview): i64 {
+        var val = values.[name]
+        if (val) {
+            match (*val) {
+                i64 as i => return i
+                ... => return 0
+            }
+        }
+        return 0
+    }
+}
+
+/// Hierarchical CLI command supporting local and persistent flags, subcommands, positional arguments, validation, help text, and shell completions.
+pub class Command {
+    name: strview
+    description: strview
+    version = strview()
+    flags = HashMap[strview, Flag]()
+    flagsByShorthand = HashMap[char, strview]()
+    flagValues = FlagValues{}
+    args = Vector[strview]()
+    positionalArgs = Vector[PositionalArg]()
+
+    // Hierarchical command structure
+    parent: &This? = null
+    detached: bool = false
+    commands = HashMap[strview, Command]()
+
+    // Persistent flags (inherited by subcommands)
+    persistentFlags = HashMap[strview, Flag]()
+    persistentFlagsByShorthand = HashMap[char, strview]()
+
+    // Flag groups for validation
+    flagGroups = Vector[FlagGroup]()
+    /// Callback signature invoked by `Command.execute`, receiving the matched `&Command` and returning a process exit code.
+    type Handler = func(cmd: &This) -> i32
+    // Action handler for this command
+    action: Handler = null
+
+    /// Creates a `Command` with `name` and help `description` (with no flags, subcommands, or action handler).
+    func `init`(name: strview, description: strview) {
+        this.name = name
+        this.description = description
+    }
+
+    /// Registers the action callback executed by `execute()` (moves `handler`).
+    func setAction(@escaping handler: Handler): void {
+        action = &&handler
+    }
+
+    /// Runs the registered `action` handler and returns its exit code, or prints `help(&stdout)` and returns `0` if no action is set.
+    func execute(): i32 {
+        if action != null {
+            return action(this)
+        } else {
+            help(&stdout)
+            return 0
+        }
+    }
+
+    // Repeatable flags (multiple = true) only make sense for string flags
+    @private
+    func checkFlagModifiers(flag: &Flag): !void {
+        if flag.multiple && flag.isMap {
+            raise ParseError(f"flag '{flag.name}' cannot be both multiple and map")
+        }
+        if flag.multiple {
+            match (flag.defaultValue) {
+                Vector[strview] as _ => {}
+                ... => raise ParseError(f"flag '{flag.name}' is marked multiple but only list flags support that")
+            }
+        }
+        if flag.isMap {
+            match (flag.defaultValue) {
+                HashMap[strview, strview] as _ => {}
+                ... => raise ParseError(f"flag '{flag.name}' is marked map but only map flags support that")
+            }
+        }
+    }
+
+    /// Registers a local `Flag` on this command (not inherited by subcommands); raises `ParseError` on duplicate name/shorthand or invalid modifiers.
+    func addFlag(flag: Flag): !void {
+        if flags.contains(flag.name) {
+            raise ParseError(f"flag '{flag.name}' already exists")
+        }
+        if flag.shorthand != '\0' && flagsByShorthand.contains(flag.shorthand) {
+            raise ParseError(f"shorthand '{flag.shorthand}' already exists")
+        }
+        checkFlagModifiers(&flag)
+        if flag.shorthand != '\0' {
+            flagsByShorthand.[flag.shorthand] = flag.name
+        }
+        flags.[flag.name] = &&flag
+    }
+
+    /// Convenience wrapper registering a local string flag; raises `ParseError` on duplicate name/shorthand. Note: forwards `(name, shorthand, def, help)` to `Flag(name, shorthand, usage, defaultValue)`, swapping `def` and `help`.
+    @inline
+    func addFlag(name: strview, shorthand: char, def: strview, help: strview): !void {
+        addFlag(Flag(name, shorthand, def, help))
+    }
+
+    /// Convenience wrapper registering a local string flag with `envVar`; raises `ParseError` on duplicate name/shorthand. Note: forwards `(name, shorthand, def, help, envVar)` to `Flag(name, shorthand, usage, defaultValue, envVar)`, swapping `def` and `help`.
+    @inline
+    func addFlag(name: strview, shorthand: char, def: strview, help: strview, envVar: strview): !void {
+        addFlag(Flag(name, shorthand, def, help, envVar))
+    }
+
+    /// Registers a `Flag` configured from compile-time `opts` struct fields (`env: strview`, `required: bool`, `persistent: bool`, `shorthand`); only `T == Flag` is supported. Raises `ParseError` on duplicate name/shorthand.
+    @inline
+    func add[T, Opts](name: strview, help: strview, def: strview, @unused opts: Opts): !void {
+        require!(T.isStruct, "conf must be a struct")
+        #if #T == #Flag {
+            var flag = Flag(name, '\0', help, def)
+            #if (has_member!(#Opts, "shorthand", #strview)) {
+                flag.shorthand = opts.shorthand
+            }
+            #if (has_member!(#Opts, "env", #strview)) {
+                flag.envVar = opts.env
+            }
+            #if (has_member!(#Opts, "required", #bool)) {
+                flag.required = opts.required
+            }
+            #if (has_member!(#Opts, "persistent", #bool)) {
+                if opts.persistent {
+                    addPersistentFlag(&&flag)
+                }
+                else {
+                    addFlag(&&flag)
+                }
+            }
+            else {
+                addFlag(&&flag)
+            }
+        }
+        else {
+            error!("type must be Flag, got {t}", #T)
+        }
+    }
+
+    // Find flag by shorthand character
+    @private
+    func findFlagByShorthand(shorthand: char): &Flag? {
+        // First check local flags
+        var flagName = flagsByShorthand.[shorthand]
+        if flagName {
+            var name = *flagName
+            return flags.[@copy name]
+        }
+
+        // Then check persistent flags
+        var persistentFlagName = persistentFlagsByShorthand.[shorthand]
+        if persistentFlagName {
+            var name = *persistentFlagName
+            return persistentFlags.[@copy name]
+        }
+
+        return null
+    }
+
+    /// Registers a persistent `Flag` on this command and propagates it to all existing non-detached subcommands (and future ones).
+    /// Raises `ParseError` on duplicate persistent name/shorthand or invalid modifiers.
+    func addPersistentFlag(flag: Flag): !void {
+        if persistentFlags.contains(flag.name) {
+            raise ParseError(f"persistent flag '{flag.name}' already exists")
+        }
+        if flag.shorthand != '\0' && persistentFlagsByShorthand.contains(flag.shorthand) {
+            raise ParseError(f"persistent shorthand '{flag.shorthand}' already exists")
+        }
+        checkFlagModifiers(&flag)
+
+        if flag.shorthand != '\0' {
+            persistentFlagsByShorthand.[flag.shorthand] = flag.name
+        }
+        persistentFlags.[flag.name] = @copy flag
+
+        // Propagate persistent flag down to all registered non-detached subcommands
+        for (name, subCmd: commands) {
+            if !subCmd.detached {
+                subCmd.addPersistentFlag(@copy flag) catch discard
+            }
+        }
+    }
+
+    /// Registers a persistent terminal `--version` flag (with optional `shorthand`) and stores `version` on this command; raises `ParseError` if `--version` or `shorthand` is already registered.
+    /// Like `--help`, passing `--version` bypasses validation and causes `parse()` to return `(cmd, false)`.
+    func addVersionFlag(version: strview, shorthand: char = '\0'): !void {
+        this.version = version
+        var flag = Flag("version", shorthand, "Show version information", false)
+        flag.terminal = true
+        addPersistentFlag(flag)
+    }
+
+    /// Writes `"<name> <version>\n"` to `os` (non-const).
+    func printVersion(os: &OutputStream): void {
+        os << name << " " << version << "\n"
+    }
+
+    /// Declares a `PositionalArg` validated during `parse()`; required args must precede optional ones and any variadic arg must be last.
+    /// Raises `ParseError` on duplicate name or invalid ordering.
+    func addArg(arg: PositionalArg): !void {
+        var hasVariadic = false
+        var hasOptional = false
+        for existing, _ : positionalArgs {
+            if existing.name == arg.name {
+                raise ParseError(f"positional argument '{arg.name}' already exists")
+            }
+            if existing.variadic {
+                hasVariadic = true
+            }
+            if !existing.required {
+                hasOptional = true
+            }
+        }
+        if hasVariadic {
+            raise ParseError(f"cannot add positional argument '{arg.name}' after a variadic argument")
+        }
+        if hasOptional && arg.required {
+            raise ParseError(f"required positional argument '{arg.name}' cannot follow an optional argument")
+        }
+        positionalArgs.push(arg)
+    }
+
+    /// Registers a subcommand (moving `cmd`) and inherits persistent flags from `this`; raises `ParseError` if a subcommand with the same name exists.
+    /// When `detached` is `true` (or `cmd.detached` is already `true`), `cmd` starts an isolated group inheriting only `--help` (if present).
+    func addCommand(cmd: Command, detached: bool = false): !void {
+        if commands.contains(cmd.name) {
+            raise ParseError(f"command '{cmd.name}' already exists")
+        }
+        cmd.parent = this
+        if detached {
+            cmd.detached = true
+        }
+
+        if cmd.detached {
+            var helpFlag = persistentFlags.["help".s]
+            if helpFlag {
+                cmd.addPersistentFlag(@copy *helpFlag) catch discard
+            }
+        } else {
+            // Inherit persistent flags from parent. Re-registering them as
+            // persistent (not local) on the child ensures they keep propagating
+            // to grandchildren when the child later adds its own subcommands.
+            for (const _, flag: persistentFlags) {
+                cmd.addPersistentFlag(flag) catch discard  // Ignore conflicts
+            }
+        }
+
+        commands.[cmd.name] = &&cmd
+    }
+
+    /// Registers `cmd` as a detached subcommand group (shorthand for `addCommand(&&cmd, true)`); raises `ParseError` if a subcommand with the same name exists.
+    @inline
+    func addDetachedCommand(cmd: Command): !void {
+        addCommand(&&cmd, true)
+    }
+
+    /// Appends a `FlagGroup` constraint to be validated during `parse()`.
+    func addFlagGroup(group: FlagGroup): void {
+        flagGroups.push(group)
+    }
+
+    // Find subcommand by name
+    @private
+    func findCommand(name: strview): This {
+        var cmd = commands.[name]
+        if cmd {
+            var tmp = *cmd
+            return @copy tmp
+        }
+        return null
+    }
+
+    // Check if any terminal flag (local or persistent) was set, e.g. --help
+    // or a user-declared --version. Terminal flags bypass validation and
+    // signal that the caller should handle the request instead of running
+    // the command's action.
+    @private
+    func hasTerminalFlagSet(): bool {
+        for (const _, flag: flags) {
+            if flag.terminal && flagValues.getBool(flag.name) {
+                return true
+            }
+        }
+        for (const _, flag: persistentFlags) {
+            if flag.terminal && flagValues.getBool(flag.name) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Check if string looks like a boolean value
+    @private
+    func isBooleanValue(s: strview): bool {
+        return s == "true" || s == "false" || s == "1" || s == "0"
+    }
+
+    // Parse integer from string
+    @private
+    func parseInt(s: strview): i64? {
+        if s.empty() { return null }
+
+        var result = 0`i64
+        var negative = false
+        var start = 0
+
+        if s.[0] == '-' {
+            negative = true
+            start = 1
+        }
+
+        for i : start..s.size() {
+            var c = s.[i]
+            if c < '0' || c > '9' {
+                return null
+            }
+            result = result * 10 + (c - '0')
+        }
+
+        return negative ? -result : result
+    }
+
+    /// Returns `true` if this command has any subcommands other than the built-in `"help"` subcommand (non-const).
+    @inline
+    func hasSubcommands(): bool {
+        if commands.empty() {
+            return false
+        }
+        if commands.size() == 1 && commands.contains("help") {
+            return false
+        }
+        return true
+    }
+
+    /// Parses `argv` (mutating flag values and `args` on the matched command), resolving subcommands, env vars, interactive prompts, defaults, and validation.
+    /// Returns `(finalCommand, shouldExecute)`: `shouldExecute` is `false` when a terminal flag (e.g. `--help`/`--version`) short-circuits validation; raises `ParseError` or `ValidationError` on failure.
+    func parse(argv: [string]): !(This, bool) {
+        var i = 0 as i64
+        while (i < len!(argv)) {
+            var arg = strview(argv.[i]);
+
+            // Check for subcommands before treating as positional args
+            if !arg.startswith("-") {
+                var subCmd = findCommand(arg)
+                if subCmd {
+                    if !subCmd.detached {
+                        // Copy already-parsed persistent flag values to subcommand
+                        for (const name, value: flagValues.values) {
+                            if persistentFlags.contains(name) {
+                                subCmd.flagValues.values.[name] = value
+                            }
+                        }
+                    }
+
+                    // Parse subcommand with remaining args
+                    var remaining = Vector[string]()
+                    for (j : (i + 1)..len!(argv)) {
+                        remaining.push(argv.[j])
+                    }
+                    var remainingArray = slice!(remaining.data(), remaining.size())
+                    return subCmd.parse(remainingArray)
+                } else if hasSubcommands() && positionalArgs.empty() {
+                    raise ParseError(f"unknown command '{arg}' for '{name}'")
+                } else {
+                    // Not a subcommand, store as positional arg
+                    args.push(arg)
+                    i++
+                    continue
+                }
+            }
+
+            // Handle long flags (--flag)
+            if arg.startswith("--") {
+                i = parseLongFlagArg(argv, i)
+                continue
+            }
+
+            // Handle short flags (-f)
+            if arg.size() > 1 {
+                i = parseShortFlagArg(argv, i)
+                continue
+            }
+
+            // Single dash is treated as positional argument
+            args.push(arg)
+            i++
+        }
+
+        // Apply environment variable values for flags not set by command line
+        applyEnvVars()
+
+        // Check if a terminal flag (e.g. --help, --version) was requested
+        // before validating, so it isn't blocked by missing required
+        // flags/arguments or a missing subcommand
+        if hasTerminalFlagSet() {
+            return (@copy this, false)  // Don't execute, let the caller handle it
+        }
+
+        // If this command has subcommands, require one only if this command has no action
+        // of its own and has user-defined subcommands (ignoring the built-in "help" command).
+        if hasSubcommands() && action == null {
+            raise ParseError(f"'{name}' requires a subcommand")
+        }
+
+        // Fill in defaults for optional positional args not provided
+        applyPositionalArgs()
+
+        // Resolve interactive flags (secret and prompt)
+        resolveInteractiveFlags()
+
+        // Ensure required flags were provided before filling in defaults
+        validateRequiredFlags()
+
+        // Validate flag groups before filling in defaults so defaults don't trigger conflicts
+        validateFlagGroups()
+
+        // Fill in default values for flags not set via command line or env var
+        applyFlagDefaults()
+
+        // Validate declared positional arguments
+        validatePositionalArgs()
+
+        return (@copy this, true)  // Execute this command
+    }
+
+    // Parse long flag arguments
+    @private
+    func parseLongFlagArg(argv: [string], index: i64): !i64 {
+        var arg = strview(argv.[index]);
+
+        // Parse --flag=value format
+        var eqPos = arg.indexOf('=')
+        if eqPos {
+            var flagName = arg.substr(2, <i64>*eqPos - 2)
+            var flagValue = arg.substr(*eqPos + 1);
+            parseLongFlag(flagName, flagValue, true)
+            return index + 1
+        }
+
+        // Parse --flag format (value might be next arg)
+        var flagName = arg.substr(2)
+        var flagValue = strview()
+        var hasValue = false
+
+        // Check if next arg is the value (not another flag)
+        if (index + 1 < len!(argv)) {
+            var nextArg = strview(argv.[index + 1])
+            if !nextArg.startswith("-") {
+                // Only treat as value if this flag type requires a value.
+                // Look up by the base name, stripping any ":key" suffix
+                // used for map-valued flags (e.g. "params:a" -> "params").
+                var baseName = baseFlagName(flagName)
+                var flag = flags.[baseName]
+                if !flag {
+                    flag = persistentFlags.[baseName]
+                }
+                if flag {
+                    if flag&.isSecret {
+                        if !nextArg.startswith("-") {
+                            raise ParseError(f"flag '--{flagName}' is secret and cannot be passed on the command line")
+                        }
+                        flagValues.set(flagName, "".s)
+                        return index + 1
+                    }
+                    if flag&.isMap {
+                        // Map entries (--name:key value) always consume
+                        // the next arg as a raw string value.
+                        flagValue = nextArg
+                        hasValue = true
+                        parseLongFlag(flagName, flagValue, hasValue)
+                        return index + 2
+                    }
+                    match (flag&.defaultValue) {
+                        bool as _ => {
+                            // Check if next arg is a boolean value
+                            if isBooleanValue(nextArg) {
+                                flagValue = nextArg
+                                hasValue = true
+                                parseLongFlag(flagName, flagValue, hasValue)
+                                return index + 2  // Skip both flag and value
+                            } else {
+                                // Not a boolean, don't consume next arg
+                                parseLongFlag(flagName, flagValue, hasValue)
+                                return index + 1  // Just skip the flag
+                            }
+                        }
+                        ... => {
+                            // String/int flags do consume next arg as value
+                            flagValue = nextArg
+                            hasValue = true
+                            parseLongFlag(flagName, flagValue, hasValue)
+                            return index + 2  // Skip both flag and value
+                        }
+                    }
+                }
+            }
+        }
+
+        parseLongFlag(flagName, flagValue, hasValue)
+        return index + 1
+    }
+
+    // Parse short flag arguments
+    @private
+    func parseShortFlagArg(argv: [string], index: i64): !i64 {
+        var arg = strview(argv.[index])
+        var flags_str = arg.substr(1) // Skip the -
+
+        // Handle single short flag with potential attached value: -fvalue
+        if flags_str.size() == 1 {
+            var shorthand = flags_str.[0]
+            var flag = findFlagByShorthand(shorthand)
+            if !flag {
+                raise ParseError(f"unknown shorthand flag: -{shorthand}")
+            }
+
+            return parseShortFlag(argv, index, *flag)
+        }
+
+        // Check multiple short flags: -abc
+        for i : 0..flags_str.size() {
+            var shorthand = flags_str.[i]
+            var flag = findFlagByShorthand(shorthand)
+            if !flag {
+                raise ParseError(f"unknown shorthand flag: -{shorthand}")
+            }
+            if flag&.isSecret && flags_str.size() > 1 {
+                raise ParseError(f"flag '-{shorthand}' is secret and cannot be passed on the command line")
+            }
+
+            // For boolean flags, just set to true
+            match (flag&.defaultValue) {
+                bool as _ => {
+                    flagValues.set(flag&.name, true)
+                }
+                ... => {
+                    // Non-boolean flags in group need special handling
+                    if i < flags_str.size() - 1 {
+                        raise ParseError(f"flag -{shorthand} requires a value but is in a group")
+                    }
+                    // Last flag in group can have a value
+                    return parseShortFlag(argv, index, *flag)
+                }
+            }
+        }
+
+        return index + 1
+    }
+
+    // Parse individual short flag
+    @private
+    func parseShortFlag(argv: [string], index: i64, flag: &Flag): !i64 {
+        if flag.isSecret {
+            if (index + 1 < len!(argv)) {
+                var nextArg = strview(argv.[index + 1])
+                if !nextArg.startswith("-") {
+                    raise ParseError(f"flag '-{flag.shorthand}' is secret and cannot be passed on the command line")
+                }
+            }
+            flagValues.set(flag.name, "".s)
+            return index + 1
+        }
+
+        var flagValue = strview()
+        var hasValue = false
+
+        // Check if next arg is the value (not another flag)
+        if (index + 1 < len!(argv)) {
+            var nextArg = strview(argv.[index + 1])
+            if !nextArg.startswith("-") {
+                match (flag.defaultValue) {
+                    bool as _ => {
+                        // Check if next arg is a boolean value
+                        if isBooleanValue(nextArg) {
+                            flagValue = nextArg
+                            hasValue = true
+                            parseLongFlag(flag.name, flagValue, hasValue)
+                            return index + 2
+                        } else {
+                            // Not a boolean, don't consume next arg
+                            parseLongFlag(flag.name, flagValue, hasValue)
+                            return index + 1
+                        }
+                    }
+                    ... => {
+                        // String/int flags do consume next arg as value
+                        flagValue = nextArg
+                        hasValue = true
+                        parseLongFlag(flag.name, flagValue, hasValue)
+                        return index + 2
+                    }
+                }
+            }
+        }
+
+        parseLongFlag(flag.name, flagValue, hasValue)
+        return index + 1
+    }
+
+    // Parse a single long flag
+    // Strip a ":key" suffix (used for map-valued flags) from a flag name,
+    // e.g. "params:a" -> "params". Returns the name unchanged if there's
+    // no colon.
+    @private
+    func baseFlagName(flagName: strview): strview {
+        var colonPos = flagName.indexOf(':')
+        if colonPos {
+            return flagName.substr(0, <i64>*colonPos)
+        }
+        return flagName
+    }
+
+    @private
+    func parseLongFlag(flagName: strview, flagValue: strview, hasValue: bool): !void {
+        // Map entry syntax: --name:key (value) / --name:key=value
+        var colonPos = flagName.indexOf(':')
+        if colonPos {
+            var baseName = flagName.substr(0, <i64>*colonPos)
+            var key = flagName.substr(<i64>*colonPos + 1)
+            var flag = flags.[baseName]
+            if !flag {
+                flag = persistentFlags.[baseName]
+            }
+            if !flag {
+                raise ParseError(f"unknown flag: --{baseName}")
+            }
+            if !flag&.isMap {
+                raise ParseError(f"flag '--{baseName}' does not support ':key' syntax")
+            }
+            flagValues.set(baseName, key, flagValue)
+            return
+        }
+
+        // Check local flags first, then persistent flags
+        var flag = flags.[flagName]
+        if !flag {
+            flag = persistentFlags.[flagName]
+        }
+        if !flag {
+            raise ParseError(f"unknown flag: --{flagName}")
+        }
+        if flag&.isSecret {
+            if hasValue {
+                raise ParseError(f"flag '--{flagName}' is secret and cannot be passed on the command line")
+            }
+            flagValues.set(flagName, "".s)
+            return
+        }
+        // Handle different flag types
+        match (flag&.defaultValue) {
+            bool as _ => {
+                if hasValue {
+                    if flagValue == "true" || flagValue == "1" {
+                        flagValues.set(flagName, true)
+                    } else if flagValue == "false" || flagValue == "0" {
+                        flagValues.set(flagName, false)
+                    } else {
+                        raise ParseError(f"invalid boolean value for --{flagName}: {flagValue}")
+                    }
+                } else {
+                    // Boolean flag without value defaults to true
+                    flagValues.set(flagName, true)
+                }
+            }
+            i64 as _ => {
+                if !hasValue {
+                    raise ParseError(f"flag --{flagName} requires a value")
+                }
+                var intVal = parseInt(flagValue)
+                if !intVal {
+                    raise ParseError(f"invalid integer value for --{flagName}: {flagValue}")
+                }
+                flagValues.set(flagName, *intVal)
+            }
+            strview as _ => {
+                if !hasValue {
+                    raise ParseError(f"flag --{flagName} requires a value")
+                }
+                if flag&.multiple {
+                    flagValues.append(flagName, flagValue)
+                } else {
+                    flagValues.set(flagName, flagValue)
+                }
+            }
+            Vector[strview] as _ => {
+                if !hasValue {
+                    raise ParseError(f"flag --{flagName} requires a value")
+                }
+                flagValues.append(flagName, flagValue)
+            }
+            ... => {
+                raise ParseError(f"flag --{flagName} is invalid")
+            }
+        }
+    }
+
+    /// Formats usage, positional arguments, subcommands, and local/persistent flags for this command to `os` (non-const).
+    func help(os: &OutputStream): void {
+        os << description << "\n\n"
+
+        // Usage line
+        os << "Usage: " << name << " [flags]"
+        if !commands.empty() {
+            os << " [command]"
+        }
+        for arg, _ : positionalArgs {
+            os << " "
+            if arg.required {
+                os << "<" << arg.name
+            } else {
+                os << "[" << arg.name
+            }
+            if arg.variadic {
+                os << "..."
+            }
+            if arg.required {
+                os << ">"
+            } else {
+                os << "]"
+            }
+        }
+        os << "\n"
+
+        // Positional arguments
+        if !positionalArgs.empty() {
+            os << "\nArguments:\n"
+
+            var maxArgLen = 0 as u64
+            for arg, _ : positionalArgs {
+                if arg.name.size() > maxArgLen {
+                    maxArgLen = arg.name.size()
+                }
+            }
+            var argPadWidth = maxArgLen + 4
+
+            for arg, _ : positionalArgs {
+                os << "  " << arg.name
+                var padding = argPadWidth - arg.name.size()
+                for i : 0..padding {
+                    os << " "
+                }
+                os << arg.usage
+                if !arg.required {
+                    os << " (optional)"
+                }
+                os << "\n"
+            }
+        }
+
+        // Available commands
+        if !commands.empty() {
+            os << "\nAvailable Commands:\n"
+
+            // Find longest command name for alignment
+            var maxCmdLen = 0 as u64
+            for (const _, cmd: commands) {
+                if cmd.name.size() > maxCmdLen {
+                    maxCmdLen = cmd.name.size()
+                }
+            }
+            var cmdPadWidth = maxCmdLen + 4  // Add 4 spaces buffer
+
+            for (const _, cmd: commands) {
+                os << "  " << cmd.name
+                var padding = cmdPadWidth - cmd.name.size()
+                for i : 0..padding {
+                    os << " "
+                }
+                os << cmd.description << "\n"
+            }
+        }
+
+        // Flags
+        var hasLocalFlags = !flags.empty()
+        var hasPersistentFlags = !persistentFlags.empty()
+
+        if hasLocalFlags || hasPersistentFlags {
+            os << "\nFlags:\n"
+
+            // Find longest flag name for alignment
+            var maxFlagLen = 0 as u64
+            for (const _, flag: flags) {
+                var flagLen = flag.name.size() + 2  // +2 for "--"
+                if flagLen > maxFlagLen {
+                    maxFlagLen = flagLen
+                }
+            }
+            for (const _, flag: persistentFlags) {
+                var flagLen = flag.name.size() + 2  // +2 for "--"
+                if flagLen > maxFlagLen {
+                    maxFlagLen = flagLen
+                }
+            }
+            var flagPadWidth = maxFlagLen + 4  // Add 4 spaces buffer
+
+            // Show local flags first
+            for (const _, flag: flags) {
+                os << "  --" << flag.name
+                var padding = flagPadWidth - (flag.name.size() + 2)
+                for i : 0..padding {
+                    os << " "
+                }
+                os << flag.usage
+                if flag.multiple {
+                    os << " (can be repeated)"
+                } else if flag.isMap {
+                    os << " (use --" << flag.name << ":key value, can be repeated)"
+                }
+                os << "\n"
+            }
+
+            // Show persistent flags
+            for (const _, flag: persistentFlags) {
+                os << "  --" << flag.name
+                var padding = flagPadWidth - (flag.name.size() + 2)
+                for i : 0..padding {
+                    os << " "
+                }
+                os << flag.usage
+                if flag.multiple {
+                    os << " (can be repeated)"
+                } else if flag.isMap {
+                    os << " (use --" << flag.name << ":key value, can be repeated)"
+                }
+                os << "\n"
+            }
+        }
+
+        // Help footer
+        if !commands.empty() {
+            os << "\nUse \"" << name << " [command] --help\" for more information about a command.\n"
+        }
+    }
+
+    // Validate flag groups for mutual exclusion and required together
+    @private
+    func validateFlagGroups(): !void {
+        for group, _ : flagGroups {
+            var setFlags = Vector[strview]()
+
+            // Find which flags in this group are set
+            for flagName, _ : group.flags {
+                if flagValues.has(flagName.str()) {
+                    setFlags.push(flagName.str())
+                }
+            }
+
+            switch (group.groupType) {
+                .MutuallyExclusive => {
+                    if setFlags.size() > 1 {
+                        raise ValidationError(f"flags in group '{group.name}' are mutually exclusive: {setFlags.[0]}, {setFlags.[1]}")
+                    }
+                }
+                .RequiredTogether => {
+                    if setFlags.size() > 0 && setFlags.size() != group.flags.size() {
+                        var missing = Vector[strview]()
+                        for flagName, _ : group.flags {
+                            if !flagValues.has(flagName.str()) {
+                                missing.push(flagName.str())
+                            }
+                        }
+                        raise ValidationError(f"flag group '{group.name}' requires all flags to be provided together, missing: {missing.[0]}")
+                    }
+                }
+            }
+
+            // Check if required group is satisfied
+            if group.required && setFlags.empty() {
+                raise ValidationError(f"required flag group '{group.name}' must have at least one flag set")
+            }
+        }
+    }
+
+    // Ensure every flag marked required was actually provided, either on the
+    // command line or via its bound environment variable. Must run before
+    // applyFlagDefaults(), otherwise every flag would appear "set" once its
+    // default is filled in and this check would never fire.
+    @private
+    func validateRequiredFlags(): !void {
+        for (const _, flag: flags) {
+            if flag.required && !flagValues.has(flag.name) {
+                raise ValidationError(f"required flag not provided: --{flag.name}")
+            }
+        }
+        for (const _, flag: persistentFlags) {
+            if flag.required && !flagValues.has(flag.name) {
+                raise ValidationError(f"required flag not provided: --{flag.name}")
+            }
+        }
+    }
+
+    // Fill in a single flag's registered default value if it wasn't set via
+    // the command line or an environment variable. Only scalar flag types
+    // have a meaningful default here - list/map flags are left unset so
+    // getList/getMap correctly report null when never provided.
+    @private
+    func applyFlagDefault(flag: Flag): void {
+        if flagValues.has(flag.name) {
+            return
+        }
+        match (flag.defaultValue) {
+            bool as b => flagValues.set(flag.name, b)
+            i64 as iv => flagValues.set(flag.name, iv)
+            strview as s => flagValues.set(flag.name, s)
+            ... => {}
+        }
+    }
+
+    // Fill in default values for flags not set via command line or env var
+    @private
+    func applyFlagDefaults(): void {
+        for (const _, flag: flags) {
+            applyFlagDefault(flag)
+        }
+        for (const _, flag: persistentFlags) {
+            applyFlagDefault(flag)
+        }
+    }
+
+    // Fill in default values for optional positional args that weren't provided
+    @private
+    func applyPositionalArgs(): void {
+        if positionalArgs.empty() {
+            return
+        }
+
+        var i = 0 as u64
+        for arg, _ : positionalArgs {
+            if !arg.required && !arg.variadic && i >= args.size() && !arg.defaultValue.empty() {
+                args.push(arg.defaultValue)
+            }
+            i++
+        }
+    }
+
+    // Validate declared positional arguments after parsing
+    @private
+    func validatePositionalArgs(): !void {
+        if positionalArgs.empty() {
+            return
+        }
+
+        var provided = args.size()
+        var declared = 0 as u64
+        var variadic = false
+
+        for arg, _ : positionalArgs {
+            if arg.required && declared >= provided {
+                raise ValidationError(f"missing required argument: {arg.name}")
+            }
+            variadic = arg.variadic
+            declared++
+        }
+
+        if !variadic && provided > declared {
+            raise ValidationError(f"too many arguments: expected at most {declared}, got {provided}")
+        }
+    }
+
+    // Apply environment variable values for flags not explicitly set
+    @private
+    func resolveInteractiveFlag(flag: &Flag): !void {
+        if flag.isSecret {
+            if flagValues.has(flag.name) {
+                var s = flagValues.getString(flag.name)
+                if !s.empty() {
+                    return
+                }
+            }
+
+            if flag.required || flagValues.has(flag.name) {
+                var promptText = flag.usage.empty() ? f"Enter {flag.name}: " : f"{flag.usage}: "
+                var val = readPrompt(promptText.s(), false) catch {
+                    raise ValidationError(f"flag '--{flag.name}' requires a value")
+                }
+                if flag.confirm {
+                    var confirmText = f"Confirm {flag.name}: "
+                    var val2 = readPrompt(confirmText.s(), false) catch {
+                        raise ValidationError(f"flag '--{flag.name}' confirmation failed")
+                    }
+                    if val != val2 {
+                        raise ValidationError(f"{flag.name} values do not match")
+                    }
+                }
+                if val.empty() && flag.required {
+                    raise ValidationError(f"flag '--{flag.name}' cannot be empty")
+                }
+                flagValues.set(flag.name, &&val)
+            }
+        } else if flag.isPrompt {
+            if flagValues.has(flag.name) {
+                return
+            }
+
+            var defaultStr = strview()
+            match (flag.defaultValue) {
+                strview as s => defaultStr = s
+                ... => {}
+            }
+            var promptText = !defaultStr.empty() ? f"{flag.name} [{defaultStr}]: " : f"{flag.name}: "
+            var val = readPrompt(promptText.s(), true) catch {
+                if !defaultStr.empty() {
+                    flagValues.set(flag.name, defaultStr)
+                    return
+                }
+                if flag.required {
+                    raise ValidationError(f"flag '--{flag.name}' requires a value")
+                }
+                return
+            }
+            if val.empty() && !defaultStr.empty() {
+                flagValues.set(flag.name, defaultStr)
+            } else if !val.empty() {
+                flagValues.set(flag.name, &&val)
+            } else if flag.required {
+                raise ValidationError(f"flag '--{flag.name}' cannot be empty")
+            }
+        }
+    }
+
+    @private
+    func resolveInteractiveFlags(): !void {
+        for (const _, flag: flags) {
+            resolveInteractiveFlag(&flag)
+        }
+        for (const _, flag: persistentFlags) {
+            resolveInteractiveFlag(&flag)
+        }
+    }
+
+    // Apply environment variable values for flags not explicitly set
+    @private
+    func applyEnvVars(): void {
+        // Check local flags
+        for (const _, flag: flags) {
+            if !flag.envVar.empty() && !flagValues.has(flag.name) {
+                var envValue = getenv(flag.envVar.str(), "") catch strview()
+                if !envValue.empty() {
+                    parseEnvValue(flag, envValue) catch discard
+                }
+            }
+        }
+
+        // Check persistent flags
+        for (const _, flag: persistentFlags) {
+            if !flag.envVar.empty() && !flagValues.has(flag.name) {
+                var envValue = getenv(flag.envVar.str(), "") catch strview()
+                if !envValue.empty() {
+                    parseEnvValue(flag, envValue) catch discard
+                }
+            }
+        }
+    }
+
+    // Parse environment variable value according to flag type
+    @private
+    func parseEnvValue(flag: Flag, envValue: strview): !void {
+        match (flag.defaultValue) {
+            bool as _ => {
+                if envValue == "true" || envValue == "1" || envValue == "yes" {
+                    flagValues.set(flag.name, true)
+                } else if envValue == "false" || envValue == "0" || envValue == "no" {
+                    flagValues.set(flag.name, false)
+                } else {
+                    raise ValidationError(f"invalid boolean value for env var {flag.envVar}: {envValue}")
+                }
+            }
+            i64 as _ => {
+                var intVal = parseInt(envValue)
+                if !intVal {
+                    raise ValidationError(f"invalid integer value for env var {flag.envVar}: {envValue}")
+                }
+                flagValues.set(flag.name, *intVal)
+            }
+            strview as _ => flagValues.set(flag.name, envValue)
+        }
+    }
+
+    // ================================================================== Shell Completion
+
+    @private
+    @static
+    func sanitizeShellIdent(s: strview): String {
+        var out = String()
+        for i : 0..s.size() {
+            var c = s.[i]
+            var okChar = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+            out << (okChar ? c : '_')
+        }
+        return &&out
+    }
+
+    @private
+    @static
+    func isBoolFlag(flag: &const Flag): bool {
+        match (flag.defaultValue) {
+            bool as _ => return true
+            ... => return false
+        }
+    }
+
+    @private
+    @static
+    func emitZshEscaped(os: &OutputStream, s: strview): void {
+        for i : 0..s.size() {
+            var c = s.[i]
+            if c == '\'' { os << "'\\''" }
+            else if c == '\\' || c == '[' || c == ']' || c == ':' { os << '\\' << c }
+            else if c == '\n' || c == '\r' { os << ' ' }
+            else { os << c }
+        }
+    }
+
+    @private
+    @static
+    func emitFishEscaped(os: &OutputStream, s: strview): void {
+        for i : 0..s.size() {
+            var c = s.[i]
+            if c == '\'' { os << "\\'" }
+            else if c == '\\' { os << "\\\\" }
+            else if c == '\n' || c == '\r' { os << ' ' }
+            else { os << c }
+        }
+    }
+
+    @private
+    const func emitBashFunc(os: &OutputStream, fnName: strview, depth: u64): void {
+        // Emit nested subcommand completion functions first
+        for (const subName, subCmd: commands) {
+            var subSan = sanitizeShellIdent(subName)
+            var childFn = f"{fnName}_{subSan.view()}"
+            subCmd.emitBashFunc(os, childFn.view(), depth + 1)
+        }
+
+        os << fnName << "() {\n"
+        os << "    local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
+
+        // Collect all flags (local + persistent)
+        os << "    local opts=\""
+        var firstOpt = true
+        for (const _, flag: flags) {
+            if !firstOpt { os << " " }
+            os << "--" << flag.name
+            firstOpt = false
+            if flag.shorthand != '\0' { os << " -" << flag.shorthand }
+        }
+        for (const _, flag: persistentFlags) {
+            if flags.contains(flag.name) { continue }
+            if !firstOpt { os << " " }
+            os << "--" << flag.name
+            firstOpt = false
+            if flag.shorthand != '\0' { os << " -" << flag.shorthand }
+        }
+        os << "\"\n"
+
+        if !commands.empty() {
+            os << "    local cmds=\""
+            var firstCmd = true
+            for (const subName, _: commands) {
+                if !firstCmd { os << " " }
+                os << subName
+                firstCmd = false
+            }
+            os << "\"\n"
+            os << "    local i\n"
+            os << "    for ((i = " << depth << "; i < COMP_CWORD; i++)); do\n"
+            os << "        case \"${COMP_WORDS[i]}\" in\n"
+            for (const subName, _: commands) {
+                var subSan = sanitizeShellIdent(subName)
+                os << "            " << subName << ") " << fnName << "_" << subSan.view() << "; return ;;\n"
+            }
+            os << "        esac\n"
+            os << "    done\n"
+        }
+
+        os << "    if [[ \"$cur\" == -* ]]; then\n"
+        os << "        COMPREPLY=( $(compgen -W \"$opts\" -- \"$cur\") )\n"
+        os << "        return\n"
+        os << "    fi\n"
+        if !commands.empty() {
+            os << "    COMPREPLY=( $(compgen -W \"$cmds\" -- \"$cur\") )\n"
+        } else {
+            os << "    COMPREPLY=( $(compgen -f -- \"$cur\") )\n"
+        }
+        os << "}\n\n"
+    }
+
+    /// Writes a bash completion script for this command tree to `os`, using `progName` (or `this.name` if empty) as the command name.
+    const func generateBashCompletion(os: &OutputStream, progName: strview = "".s): void {
+        var prog = progName.empty() ? name : progName
+        var progSan = sanitizeShellIdent(prog)
+        var rootFn = f"_{progSan.view()}_completions"
+        os << "# bash completion for " << prog << "\n\n"
+        emitBashFunc(os, rootFn.view(), 1)
+        os << "complete -F " << rootFn.view() << " " << prog << "\n"
+    }
+
+    @private
+    const func emitZshFlagSpec(os: &OutputStream, flag: &const Flag): void {
+        var takesVal = !isBoolFlag(flag)
+        if flag.shorthand != '\0' {
+            os << "        '-" << flag.shorthand << "["
+            emitZshEscaped(os, flag.usage)
+            os << "]"
+            if takesVal { os << ":value:" }
+            os << "' \\\n"
+        }
+        os << "        '--" << flag.name << "["
+        emitZshEscaped(os, flag.usage)
+        os << "]"
+        if takesVal { os << ":value:" }
+        os << "' \\\n"
+    }
+
+    @private
+    const func emitZshFunc(os: &OutputStream, fnName: strview): void {
+        for (const subName, subCmd: commands) {
+            var subSan = sanitizeShellIdent(subName)
+            var childFn = f"{fnName}_{subSan.view()}"
+            subCmd.emitZshFunc(os, childFn.view())
+        }
+
+        os << fnName << "() {\n"
+        if !commands.empty() {
+            os << "    local -a commands\n"
+            os << "    local state\n"
+        }
+        os << "    _arguments -C \\\n"
+        for (const _, flag: flags) {
+            emitZshFlagSpec(os, &flag)
+        }
+        for (const _, flag: persistentFlags) {
+            if flags.contains(flag.name) { continue }
+            emitZshFlagSpec(os, &flag)
+        }
+        if !commands.empty() {
+            os << "        '1:command:->cmds' \\\n"
+            os << "        '*::arg:->args'\n"
+            os << "    case \"$state\" in\n"
+            os << "        cmds)\n"
+            os << "            commands=(\n"
+            for (const subName, subCmd: commands) {
+                os << "                '" << subName << ":"
+                emitZshEscaped(os, subCmd.description)
+                os << "'\n"
+            }
+            os << "            )\n"
+            os << "            _describe 'command' commands\n"
+            os << "            ;;\n"
+            os << "        args)\n"
+            os << "            case \"$line[1]\" in\n"
+            for (const subName, _: commands) {
+                var subSan = sanitizeShellIdent(subName)
+                os << "                " << subName << ") " << fnName << "_" << subSan.view() << " ;;\n"
+            }
+            os << "            esac\n"
+            os << "            ;;\n"
+            os << "    esac\n"
+        } else {
+            os << "        '*:file:_files'\n"
+        }
+        os << "}\n\n"
+    }
+
+    /// Writes a zsh `#compdef` completion script for this command tree to `os`, using `progName` (or `this.name` if empty) as the command name.
+    const func generateZshCompletion(os: &OutputStream, progName: strview = "".s): void {
+        var prog = progName.empty() ? name : progName
+        var progSan = sanitizeShellIdent(prog)
+        var rootFn = f"_{progSan.view()}"
+        os << "#compdef " << prog << "\n\n"
+        emitZshFunc(os, rootFn.view())
+        os << "if [ \"$funcstack[1]\" = \"" << rootFn.view() << "\" ]; then\n"
+        os << "    " << rootFn.view() << " \"$@\"\n"
+        os << "else\n"
+        os << "    compdef " << rootFn.view() << " " << prog << "\n"
+        os << "fi\n"
+    }
+
+    @private
+    const func emitFishFlags(os: &OutputStream, prog: strview, cond: strview): void {
+        for (const _, flag: flags) {
+            os << "complete -c " << prog << " -n '" << cond << "' -l " << flag.name
+            if flag.shorthand != '\0' { os << " -s " << flag.shorthand }
+            if !isBoolFlag(&flag) { os << " -r" }
+            os << " -d '"; emitFishEscaped(os, flag.usage); os << "'\n"
+        }
+        for (const _, flag: persistentFlags) {
+            if flags.contains(flag.name) { continue }
+            os << "complete -c " << prog << " -n '" << cond << "' -l " << flag.name
+            if flag.shorthand != '\0' { os << " -s " << flag.shorthand }
+            if !isBoolFlag(&flag) { os << " -r" }
+            os << " -d '"; emitFishEscaped(os, flag.usage); os << "'\n"
+        }
+    }
+
+    @private
+    const func emitFishNode(os: &OutputStream, prog: strview, parentCond: strview): void {
+        // Build exclusion clause if this node has child subcommands
+        var nodeCond = String(parentCond)
+        if !commands.empty() && parentCond != "__fish_use_subcommand".s {
+            nodeCond << "; and not __fish_seen_subcommand_from"
+            for (const subName, _: commands) {
+                nodeCond << " " << subName
+            }
+        }
+        emitFishFlags(os, prog, nodeCond.view())
+        for (const subName, subCmd: commands) {
+            os << "complete -c " << prog << " -n '" << nodeCond.view()
+               << "' -f -a '" << subName << "' -d '"
+            emitFishEscaped(os, subCmd.description)
+            os << "'\n"
+        }
+        for (const subName, subCmd: commands) {
+            var childCond = parentCond == "__fish_use_subcommand".s
+                ? f"__fish_seen_subcommand_from {subName}"
+                : f"{parentCond}; and __fish_seen_subcommand_from {subName}"
+            subCmd.emitFishNode(os, prog, childCond.view())
+        }
+    }
+
+    /// Writes a fish completion script for this command tree to `os`, using `progName` (or `this.name` if empty) as the command name.
+    const func generateFishCompletion(os: &OutputStream, progName: strview = "".s): void {
+        var prog = progName.empty() ? name : progName
+        os << "# fish completion for " << prog << "\n\n"
+        emitFishNode(os, prog, "__fish_use_subcommand".s)
+    }
+
+    /// Writes a shell completion script for `shell` (`"bash"`, `"zsh"`, or `"fish"`) to `os`; raises `ParseError` for unsupported shell names.
+    const func generateCompletion(shell: strview, os: &OutputStream, progName: strview = "".s): !void {
+        if shell == "bash" {
+            generateBashCompletion(os, progName)
+        } else if shell == "zsh" {
+            generateZshCompletion(os, progName)
+        } else if shell == "fish" {
+            generateFishCompletion(os, progName)
+        } else {
+            raise ParseError(f"unsupported shell '{shell}' (supported: bash, zsh, fish)")
+        }
+    }
+
+    /// Registers a `completion <shell>` subcommand on this command that prints a completion script to `stdout`.
+    /// When `useRoot` is `true`, walks up `parent` pointers to the root command so detached groups still emit completions for the top-level binary; raises `ParseError` if `"completion"` already exists.
+    func addCompletionCommand(useRoot: bool = false): !void {
+        var compCmd = Command("completion", "Generate shell completion script (bash, zsh, fish)")
+        compCmd.addArg(PositionalArg("shell", "Target shell (bash, zsh, fish)", true))
+        compCmd.setAction((c: &Command): i32 => {
+            if !c.parent {
+                stderr << "error: completion command has no parent command\n"
+                return 1
+            }
+            var target: &Command = *c.parent
+            if useRoot {
+                while target.parent {
+                    target = *target.parent
+                }
+            }
+            var shell = c.args.empty() ? "".s : @copy c.args.[0]
+            target.generateCompletion(shell, &stdout) catch {
+                stderr << "error: " << ex!.what() << "\n"
+                return 1
+            }
+            return 0
+        })
+        addCommand(&&compCmd)
+    }
+}
+
+// Module level tests
+test "Flag creation and storage" {
+    var stringFlag = Flag("name", "Service name", "default".s)
+    ok!(stringFlag.name == "name")
+    ok!(stringFlag.usage == "Service name")
+
+    var boolFlag = Flag("verbose", "Enable verbose output", false)
+    ok!(boolFlag.name == "verbose")
+
+    var intFlag = Flag("port", "Port number", 8080 as i64)
+    ok!(intFlag.name == "port")
+}
+
+test "FlagValues type safety" {
+    var values = FlagValues{}
+    values.set("str", "hello".s)
+    values.set("bool", true)
+    values.set("int", 42 as i64)
+
+    ok!(values.getString("str") == "hello")
+    ok!(values.getBool("bool") == true)
+    ok!(values.getInt("int") == 42)
+
+    // Type mismatches return defaults
+    ok!(values.getString("bool") == strview())
+    ok!(values.getBool("str") == false)
+    ok!(values.getInt("str") == 0)
+}
+
+test "Command flag parsing --flag=value" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", "Enable verbose", false)) catch discard
+    cmd.addFlag(Flag("port", "Port number", 8080)) catch discard
+    cmd.addFlag(Flag("name", "Service name", "default".s)) catch discard
+
+    var args = ["--verbose=true", "--port=9000", "--name=myservice"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("verbose") == true)
+    ok!(cmd.flagValues.getInt("port") == 9000)
+    ok!(cmd.flagValues.getString("name") == "myservice")
+}
+
+test "Command flag parsing --flag value" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", "Enable verbose", false)) catch discard
+    cmd.addFlag(Flag("count", "Item count", 10)) catch discard
+
+    var args = ["--verbose", "--count", "25"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("verbose") == true)
+    ok!(cmd.flagValues.getInt("count") == 25)
+}
+
+test "Repeated flag accumulates values" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag.list("param", "Parameter")
+    cmd.addFlag(flag) catch discard
+
+    var args = ["--param", "p1", "--param", "p2=100"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.count("param") == 2)
+    var values = cmd.flagValues.getList("param")
+    ok!(values.size() == 2)
+    ok!(values.[0] == "p1")
+    ok!(values.[1] == "p2=100")
+}
+
+test "Repeated flag with --flag=value syntax" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag.list("param", "Parameter")
+    cmd.addFlag(flag) catch discard
+
+    var args = ["--param=p1", "--param=p2"]
+    cmd.parse(args) catch discard
+
+    var values = cmd.flagValues.getList("param")
+    ok!(values.size() == 2)
+    ok!(values.[0] == "p1")
+    ok!(values.[1] == "p2")
+}
+
+test "Repeated flag not provided returns empty list" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag.list("param", "Parameter")
+    cmd.addFlag(flag) catch discard
+
+    var args: [string] = []
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.count("param") == 0)
+    ok!(cmd.flagValues.getList("param") == null)
+}
+
+test "Map flag builds entries from --name:key value" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag.map("params", "Parameters")
+    cmd.addFlag(flag) catch discard
+
+    var args = ["--params:key", "value", "--params:key2", "--params:key3", "10"]
+    cmd.parse(args) catch discard
+
+    var params = cmd.flagValues.getMap("params")
+    ok!(params.size() == 3)
+    var keyVal = params.["key"]
+    ok!(!!keyVal && *keyVal == "value")
+    var key2Val = params.["key2"]
+    ok!(!!key2Val && *key2Val == "")
+    var key3Val = params.["key3"]
+    ok!(!!key3Val && *key3Val == "10")
+}
+
+test "Map flag supports --name:key=value syntax" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag.map("params", "Parameters")
+    cmd.addFlag(flag) catch discard
+
+    var args = ["--params:a=1", "--params:b=2"]
+    cmd.parse(args) catch discard
+
+    var params = cmd.flagValues.getMap("params")
+    ok!(params.size() == 2)
+    var aVal = params.["a"]
+    ok!(!!aVal && *aVal == "1")
+    var bVal = params.["b"]
+    ok!(!!bVal && *bVal == "2")
+}
+
+test "Map flag not provided returns null" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag.map("params", "Parameters")
+    cmd.addFlag(flag) catch discard
+
+    var args: [string] = []
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getMap("params") == null)
+}
+
+test "Colon syntax on a non-map flag fails" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("name", "Service name", "".s)) catch discard
+
+    var args = ["--name:key", "value"]
+    var _, failed = cmd.parse(args) catch (null as Command, true)
+    ok!(failed)
+}
+
+test "addFlag rejects a flag that is both multiple and map" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag.map("params", "Parameters")
+    flag.multiple = true
+
+    var failed = false
+    cmd.addFlag(flag) catch {
+        failed = true
+    }
+    ok!(failed)
+}
+
+test "Command positional arguments" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", "Enable verbose", false)) catch discard
+
+    var args = ["--verbose", "file1.txt", "file2.txt"]
+    cmd.parse(args) catch discard
+    ok!(cmd.flagValues.getBool("verbose") == true)
+    ok!(cmd.args.size() == 2)
+    ok!(cmd.args.[0] == "file1.txt")
+    ok!(cmd.args.[1] == "file2.txt")
+}
+
+test "Declared required positional argument is captured" {
+    var cmd = Command("test", "Test command")
+    cmd.addArg(PositionalArg("file", "Input file")) catch discard
+
+    var args = ["input.txt"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.args.size() == 1)
+    ok!(cmd.args.[0] == "input.txt")
+}
+
+test "Missing required positional argument fails validation" {
+    var cmd = Command("test", "Test command")
+    cmd.addArg(PositionalArg("file", "Input file")) catch discard
+
+    var args: [string] = []
+    var _, failed = cmd.parse(args) catch (null as Command, true)
+    ok!(failed)
+}
+
+test "Too many positional arguments fails validation" {
+    var cmd = Command("test", "Test command")
+    cmd.addArg(PositionalArg("file", "Input file")) catch discard
+
+    var args = ["a.txt", "b.txt"]
+    var _, failed = cmd.parse(args) catch (null as Command, true)
+    ok!(failed)
+}
+
+test "Optional positional argument uses default value when omitted" {
+    var cmd = Command("test", "Test command")
+    cmd.addArg(PositionalArg("src", "Source file")) catch discard
+    cmd.addArg(PositionalArg("dst", "Destination file", "out.txt".s)) catch discard
+
+    var args = ["in.txt"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.args.size() == 2)
+    ok!(cmd.args.[0] == "in.txt")
+    ok!(cmd.args.[1] == "out.txt")
+}
+
+test "Variadic positional argument captures remaining args" {
+    var cmd = Command("test", "Test command")
+    cmd.addArg(PositionalArg("action", "Action to run")) catch discard
+    cmd.addArg(PositionalArg("files", "Files to process", true, true)) catch discard
+
+    var args = ["run", "a.txt", "b.txt", "c.txt"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.args.size() == 4)
+    ok!(cmd.args.[0] == "run")
+    ok!(cmd.args.[3] == "c.txt")
+}
+
+test "addArg rejects invalid declarations" {
+    var cmd = Command("test", "Test command")
+    cmd.addArg(PositionalArg("file", "Input file")) catch discard
+    ok!(cmd.positionalArgs.size() == 1)
+
+    // Duplicate name is rejected
+    cmd.addArg(PositionalArg("file", "Duplicate")) catch discard
+    ok!(cmd.positionalArgs.size() == 1)
+
+    // Required argument cannot follow an optional one
+    cmd.addArg(PositionalArg("opt", "Optional file", "default.txt".s)) catch discard
+    ok!(cmd.positionalArgs.size() == 2)
+    cmd.addArg(PositionalArg("required", "Should fail")) catch discard
+    ok!(cmd.positionalArgs.size() == 2)
+
+    // Nothing can be declared after a variadic argument
+    var cmd2 = Command("test2", "Test command 2")
+    cmd2.addArg(PositionalArg("files", "Files", true, true)) catch discard
+    ok!(cmd2.positionalArgs.size() == 1)
+    cmd2.addArg(PositionalArg("extra", "Should fail")) catch discard
+    ok!(cmd2.positionalArgs.size() == 1)
+}
+
+test "Boolean flag without value defaults to true" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", "Enable verbose", false)) catch discard
+
+    var args = ["--verbose"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("verbose") == true)
+    ok!(cmd.args.empty())
+}
+
+test "Boolean flag with explicit true value" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("debug", "Enable debug", false)) catch discard
+
+    var args = ["--debug", "true"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("debug") == true)
+    ok!(cmd.args.empty())
+}
+
+test "Boolean flag with explicit false value" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("quiet", "Quiet mode", true)) catch discard
+
+    var args = ["--quiet", "false"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("quiet") == false)
+    ok!(cmd.args.empty())
+}
+
+test "Boolean flag with numeric values" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("enable", "Enable feature", false)) catch discard
+    cmd.addFlag(Flag("disable", "Disable feature", true)) catch discard
+
+    var args = ["--enable", "1", "--disable", "0"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("enable") == true)
+    ok!(cmd.flagValues.getBool("disable") == false)
+    ok!(cmd.args.empty())
+}
+
+test "Boolean flag ignores non-boolean next argument" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", "Enable verbose", false)) catch discard
+
+    var args = ["--verbose", "filename.txt", "another.txt"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("verbose") == true)
+    ok!(cmd.args.size() == 2)
+    ok!(cmd.args.[0] == "filename.txt")
+    ok!(cmd.args.[1] == "another.txt")
+}
+
+test "Mixed boolean and non-boolean flags" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", "Enable verbose", false)) catch discard
+    cmd.addFlag(Flag("port", "Port number", 3000)) catch discard
+    cmd.addFlag(Flag("debug", "Enable debug", false)) catch discard
+
+    var args = ["--verbose", "--port", "8080", "--debug", "false", "file.txt"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("verbose") == true)
+    ok!(cmd.flagValues.getInt("port") == 8080)
+    ok!(cmd.flagValues.getBool("debug") == false)
+    ok!(cmd.args.size() == 1)
+    ok!(cmd.args.[0] == "file.txt")
+}
+
+test "Short flag parsing basic" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", 'v', "Enable verbose", false)) catch discard
+    cmd.addFlag(Flag("port", 'p', "Port number", 3000)) catch discard
+    cmd.addFlag(Flag("name", 'n', "Service name", "default".s)) catch discard
+
+    var args = ["-v", "-p", "8080", "-n", "myservice"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("verbose") == true)
+    ok!(cmd.flagValues.getInt("port") == 8080)
+    ok!(cmd.flagValues.getString("name") == "myservice")
+}
+
+test "Short flag with boolean values" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("debug", 'd', "Enable debug", false)) catch discard
+    cmd.addFlag(Flag("quiet", 'q', "Quiet mode", true)) catch discard
+
+    var args = ["-d", "true", "-q", "false"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("debug") == true)
+    ok!(cmd.flagValues.getBool("quiet") == false)
+}
+
+test "Combined short flags -abc" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", 'v', "Enable verbose", false)) catch discard
+    cmd.addFlag(Flag("all", 'a', "Show all", false)) catch discard
+    cmd.addFlag(Flag("force", 'f', "Force operation", false)) catch discard
+
+    var args = ["-vaf"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("verbose") == true)
+    ok!(cmd.flagValues.getBool("all") == true)
+    ok!(cmd.flagValues.getBool("force") == true)
+}
+
+test "Mixed short and long flags" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", 'v', "Enable verbose", false)) catch discard
+    cmd.addFlag(Flag("port", 'p', "Port number", 3000)) catch discard
+    cmd.addFlag(Flag("debug", "Enable debug", false)) catch discard
+
+    var args = ["-v", "--debug", "-p", "9000", "file.txt"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("verbose") == true)
+    ok!(cmd.flagValues.getBool("debug") == true)
+    ok!(cmd.flagValues.getInt("port") == 9000)
+    ok!(cmd.args.size() == 1)
+    ok!(cmd.args.[0] == "file.txt")
+}
+
+test "Short flag ignores non-boolean next argument" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", 'v', "Enable verbose", false)) catch discard
+
+    var args = ["-v", "filename.txt", "another.txt"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("verbose") == true)
+    ok!(cmd.args.size() == 2)
+    ok!(cmd.args.[0] == "filename.txt")
+    ok!(cmd.args.[1] == "another.txt")
+}
+
+test "Basic subcommand support" {
+    var rootCmd = Command("docker", "Container management")
+    var containerCmd = Command("container", "Manage containers")
+    rootCmd.addCommand(containerCmd) catch discard
+
+    var subCmd = rootCmd.findCommand("container")
+    ok!(subCmd != null)
+    ok!(subCmd.name == "container")
+    ok!(!!subCmd.parent)
+}
+
+test "Persistent flags inheritance" {
+    var rootCmd = Command("docker", "Container management")
+    rootCmd.addPersistentFlag(Flag("debug", 'd', "Debug mode", false)) catch discard
+
+    var containerCmd = Command("container", "Manage containers")
+    rootCmd.addCommand(containerCmd) catch discard
+
+    var args = ["--debug", "true"]
+    containerCmd.parse(args) catch discard
+
+    ok!(containerCmd.flagValues.getBool("debug") == true)
+}
+
+test "Subcommand routing" {
+    var rootCmd = Command("docker", "Container management")
+    var containerCmd = Command("container", "Manage containers")
+    containerCmd.addFlag(Flag("all", 'a', "Show all", false)) catch discard
+    rootCmd.addCommand(containerCmd) catch discard
+
+    var args = ["container", "--all"]
+    rootCmd.parse(args) catch discard
+
+    ok!(containerCmd.flagValues.getBool("all") == true)
+    ok!(rootCmd.args.empty())
+}
+
+test "Command with subcommands requires one to be specified" {
+    var rootCmd = Command("docker", "Container management")
+    var containerCmd = Command("container", "Manage containers")
+    rootCmd.addCommand(containerCmd) catch discard
+
+    var args: [string] = []
+    var _, failed = rootCmd.parse(args) catch (null as Command, true)
+    ok!(failed)
+
+    // Specifying the subcommand still works fine
+    var args2 = ["container"]
+    var finalCmd, shouldExecute = rootCmd.parse(args2) catch (null as Command, false)
+    ok!(finalCmd != null)
+    ok!(shouldExecute)
+    ok!(finalCmd.name == "container")
+}
+
+test "Unregistered --version flag fails with unknown flag error" {
+    var rootCmd = Command("docker", "Container management")
+    var containerCmd = Command("container", "Manage containers")
+    rootCmd.addCommand(containerCmd) catch discard
+
+    var args = ["--version"]
+    var _, failed = rootCmd.parse(args) catch (null as Command, true)
+    ok!(failed)
+}
+
+test "--version flag bypasses the required-subcommand check" {
+    var rootCmd = Command("docker", "Container management")
+    rootCmd.addVersionFlag("1.2.3".s) catch discard
+
+    var containerCmd = Command("container", "Manage containers")
+    rootCmd.addCommand(containerCmd) catch discard
+
+    var args = ["--version"]
+    var finalCmd, shouldExecute = rootCmd.parse(args) catch (null as Command, false)
+
+    ok!(finalCmd != null)
+    ok!(!shouldExecute)
+    ok!(finalCmd.flagValues.getBool("version") == true)
+    ok!(finalCmd.version == "1.2.3")
+
+    var versionOutput = String()
+    finalCmd.printVersion(&versionOutput)
+    ok!(!!versionOutput.s().find("1.2.3"))
+}
+
+test "Custom terminal flag bypasses validation" {
+    var cmd = Command("test", "Test command")
+    cmd.addArg(PositionalArg("file", "Input file")) catch discard
+
+    var listFlag = Flag("list-plugins", "List available plugins", false)
+    listFlag.terminal = true
+    cmd.addFlag(listFlag) catch discard
+
+    // Normally, a missing required positional arg fails validation...
+    var args1: [string] = []
+    var _, failed = cmd.parse(args1) catch (null as Command, true)
+    ok!(failed)
+
+    // ...but a terminal flag bypasses that validation entirely
+    var args2 = ["--list-plugins"]
+    var finalCmd, shouldExecute = cmd.parse(args2) catch (null as Command, false)
+    ok!(finalCmd != null)
+    ok!(!shouldExecute)
+    ok!(finalCmd.flagValues.getBool("list-plugins") == true)
+}
+
+test "Multi-level command hierarchy" {
+    var rootCmd = Command("kubectl", "Kubernetes CLI")
+    var getCmd = Command("get", "Get resources")
+    var podsCmd = Command("pods", "Get pods")
+
+    getCmd.addCommand(podsCmd) catch discard
+    rootCmd.addCommand(getCmd) catch discard
+
+    var subCmd = rootCmd.findCommand("get")
+    ok!(subCmd != null)
+    ok!(subCmd.name == "get")
+
+    var subSubCmd = subCmd.findCommand("pods")
+    ok!(subSubCmd != null)
+    ok!(subSubCmd.name == "pods")
+}
+
+test "Persistent flags with subcommand execution" {
+    var rootCmd = Command("myapp", "My application")
+    rootCmd.addPersistentFlag(Flag("config", 'c', "Config file", "default.conf".s)) catch discard
+
+    var serveCmd = Command("serve", "Start server")
+    serveCmd.addFlag(Flag("port", 'p', "Port", 8080)) catch discard
+    rootCmd.addCommand(serveCmd) catch discard
+
+    var args = ["--config", "/etc/app.conf", "serve", "--port", "9000"]
+    rootCmd.parse(args) catch discard
+
+
+
+    ok!(serveCmd.flagValues.getString("config") == "/etc/app.conf")
+    ok!(serveCmd.flagValues.getInt("port") == 9000)
+}
+
+test "Persistent flags propagate to grandchildren" {
+    var rootCmd = Command("kubectl", "Kubernetes CLI")
+    rootCmd.addPersistentFlag(Flag("namespace", 'n', "Namespace", "default".s)) catch discard
+
+    var getCmd = Command("get", "Get resources")
+    rootCmd.addCommand(getCmd) catch discard
+
+    var podsCmd = Command("pods", "Get pods")
+    getCmd.addCommand(podsCmd) catch discard
+
+    // Flag declared two levels up should still be recognized by the
+    // grandchild, whether passed before or after the nested subcommands.
+    var args = ["get", "pods", "--namespace", "kube-system"]
+    var finalCmd, shouldExecute = rootCmd.parse(args) catch (null as Command, false)
+    ok!(shouldExecute)
+    ok!(finalCmd.name == "pods")
+    ok!(finalCmd.flagValues.getString("namespace") == "kube-system")
+
+    // Also works when set before the subcommand chain
+    var args2 = ["--namespace", "kube-system", "get", "pods"]
+    var finalCmd2, shouldExecute2 = rootCmd.parse(args2) catch (null as Command, false)
+    ok!(shouldExecute2)
+    ok!(finalCmd2.flagValues.getString("namespace") == "kube-system")
+}
+
+test "Mutually exclusive flag groups" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("json", 'j', "JSON output", false)) catch discard
+    cmd.addFlag(Flag("yaml", 'y', "YAML output", false)) catch discard
+    cmd.addFlag(Flag("table", 't', "Table output", false)) catch discard
+
+    var outputGroup = FlagGroup("output", FlagGroupType.MutuallyExclusive)
+    outputGroup.flags.push("json")
+    outputGroup.flags.push("yaml")
+    outputGroup.flags.push("table")
+    cmd.addFlagGroup(outputGroup)
+
+    // This should work - only one flag set
+    var args1 = ["--json"]
+    cmd.parse(args1) catch discard
+    ok!(cmd.flagValues.getBool("json") == true)
+
+    // Reset for next test
+    cmd.flagValues.values.clear()
+
+    // This should fail - multiple flags set
+    var args2 = ["--json", "--yaml"]
+    var _, failed = cmd.parse(args2) catch (null as Command, true)
+    ok!(failed)
+}
+
+test "Environment variable binding" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("config", "Config file", "default.conf".s, "MYAPP_CONFIG")) catch discard
+    cmd.addFlag(Flag("debug", "Debug mode", false, "MYAPP_DEBUG")) catch discard
+    cmd.addFlag(Flag("port", "Port number", 8080, "MYAPP_PORT")) catch discard
+
+    // Note: This test would need actual environment variable setting
+    // For now it just tests the structure
+    ok!(cmd.flags.contains("config"))
+    ok!(cmd.flags.["config"]&.envVar == "MYAPP_CONFIG")
+    ok!(cmd.flags.["debug"]&.envVar == "MYAPP_DEBUG")
+    ok!(cmd.flags.["port"]&.envVar == "MYAPP_PORT")
+}
+
+test "Required together flag groups" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("username", 'u', "Username", "".s)) catch discard
+    cmd.addFlag(Flag("password", 'p', "Password", "".s)) catch discard
+
+    var authGroup = FlagGroup("auth", FlagGroupType.RequiredTogether)
+    authGroup.flags.push("username")
+    authGroup.flags.push("password")
+    cmd.addFlagGroup(authGroup)
+
+    // This should work - both flags provided
+    var args1 = ["--username", "user", "--password", "pass"]
+    cmd.parse(args1) catch discard
+    ok!(cmd.flagValues.getString("username") == "user")
+    ok!(cmd.flagValues.getString("password") == "pass")
+
+    // Reset for next test
+    cmd.flagValues.values.clear()
+
+    // This should fail - only one flag provided
+    var args2 = ["--username", "user"]
+    var _, failed = cmd.parse(args2) catch (null as Command, true)
+    ok!(failed)
+}
+
+test "Required flag group" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("input", 'i', "Input file", "".s)) catch discard
+    cmd.addFlag(Flag("output", 'o', "Output file", "".s)) catch discard
+
+    var ioGroup = FlagGroup("io", FlagGroupType.MutuallyExclusive)
+    ioGroup.flags.push("input")
+    ioGroup.flags.push("output")
+    ioGroup.required = true
+    cmd.addFlagGroup(ioGroup)
+
+    // This should work - one required flag provided
+    var args1 = ["--input", "file.txt"]
+    cmd.parse(args1) catch discard
+    ok!(cmd.flagValues.getString("input") == "file.txt")
+
+    // Reset for next test
+    cmd.flagValues.values.clear()
+
+    // This should fail - no flags from required group provided
+    var args2:[string] = []
+    var _, failed = cmd.parse(args2) catch (null as Command, true)
+    ok!(failed)
+}
+
+test "Required flag fails validation when missing" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag("name", "Name flag", "".s)
+    flag.required = true
+    cmd.addFlag(flag) catch discard
+
+    var args: [string] = []
+    var _, failed = cmd.parse(args) catch (null as Command, true)
+    ok!(failed)
+}
+
+test "Required flag passes validation when provided" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag("name", "Name flag", "".s)
+    flag.required = true
+    cmd.addFlag(flag) catch discard
+
+    var args = ["--name", "value"]
+    cmd.parse(args) catch discard
+    ok!(cmd.flagValues.getString("name") == "value")
+}
+
+test "Required flag satisfied by environment variable" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag("name", "Name flag", "".s, "CXY_TEST_REQUIRED_NAME".s)
+    flag.required = true
+    cmd.addFlag(flag) catch discard
+
+    setenv("CXY_TEST_REQUIRED_NAME", "env-value", true) catch discard
+    var args: [string] = []
+    cmd.parse(args) catch discard
+    ok!(cmd.flagValues.getString("name") == "env-value")
+    unsetenv("CXY_TEST_REQUIRED_NAME") catch discard
+}
+
+test "Required persistent flag is validated on subcommand" {
+    var rootCmd = Command("root", "Root command")
+    var flag = Flag("token", "Auth token", "".s)
+    flag.required = true
+    rootCmd.addPersistentFlag(flag) catch discard
+
+    var runCmd = Command("run", "Run command")
+    rootCmd.addCommand(runCmd) catch discard
+
+    var args: [string] = ["run"]
+    var _, failed = rootCmd.parse(args) catch (null as Command, true)
+    ok!(failed)
+
+    var args2 = ["run", "--token", "abc"]
+    var finalCmd, shouldExecute = rootCmd.parse(args2) catch (null as Command, false)
+    ok!(shouldExecute)
+    ok!(finalCmd.flagValues.getString("token") == "abc")
+}
+
+test "Terminal flag bypasses required flag validation" {
+    var cmd = Command("test", "Test command")
+    var flag = Flag("name", "Name flag", "".s)
+    flag.required = true
+    cmd.addFlag(flag) catch discard
+    cmd.addVersionFlag("1.0.0".s) catch discard
+
+    var args = ["--version"]
+    var finalCmd, shouldExecute = cmd.parse(args) catch (null as Command, true)
+    ok!(finalCmd != null)
+    ok!(!shouldExecute)
+}
+
+test "Optional string flag default value is applied when not provided" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("output", "Output path", "out.txt".s)) catch discard
+
+    var args: [string] = []
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getString("output") == "out.txt")
+}
+
+test "Optional bool flag default value is applied when not provided" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("verbose", "Enable verbose", true)) catch discard
+
+    var args: [string] = []
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getBool("verbose") == true)
+}
+
+test "Optional int flag default value is applied when not provided" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("port", "Port number", 8080 as i64)) catch discard
+
+    var args: [string] = []
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getInt("port") == 8080)
+}
+
+test "Explicit flag value overrides its default value" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("port", "Port number", 8080 as i64)) catch discard
+
+    var args = ["--port", "9000"]
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getInt("port") == 9000)
+}
+
+test "Environment variable overrides default value" {
+    var cmd = Command("test", "Test command")
+    cmd.addFlag(Flag("port", "Port number", 8080 as i64, "CXY_TEST_PORT".s)) catch discard
+
+    setenv("CXY_TEST_PORT", "9500", true) catch discard
+    var args: [string] = []
+    cmd.parse(args) catch discard
+    ok!(cmd.flagValues.getInt("port") == 9500)
+    unsetenv("CXY_TEST_PORT") catch discard
+}
+
+test "Persistent flag default value is inherited by subcommand" {
+    var rootCmd = Command("root", "Root command")
+    rootCmd.addPersistentFlag(Flag("retries", "Retry count", 3 as i64)) catch discard
+
+    var runCmd = Command("run", "Run command")
+    rootCmd.addCommand(runCmd) catch discard
+
+    var args = ["run"]
+    var finalCmd, shouldExecute = rootCmd.parse(args) catch (null as Command, false)
+    ok!(shouldExecute)
+    ok!(finalCmd.flagValues.getInt("retries") == 3)
+}
+
+test "Repeatable and map flag defaults are not eagerly filled in" {
+    var cmd = Command("test", "Test command")
+    var listFlag = Flag("tag", "Tag", "".s)
+    listFlag.multiple = true
+    cmd.addFlag(listFlag) catch discard
+
+    var mapFlag = Flag("label", "Label", "".s)
+    mapFlag.isMap = true
+    cmd.addFlag(mapFlag) catch discard
+
+    var args: [string] = []
+    cmd.parse(args) catch discard
+
+    ok!(cmd.flagValues.getList("tag") == null)
+    ok!(cmd.flagValues.getMap("label") == null)
+}
+
+/// Registers a built-in `help [subcommand...]` subcommand on `rootCmd` that prints help for `rootCmd` or a nested subcommand path to `stdout`.
+pub func createHelpCommand(rootCmd: &Command): void {
+    var helpCmd = Command("help", "Show help for commands")
+
+    // Set the action that executes help logic
+    helpCmd.setAction((cmd: &Command) => {
+        var helpArgs = cmd.args
+
+        if helpArgs.empty() {
+            // Show root command help
+            rootCmd.help(&stdout)
+        } else {
+            // Navigate to the specified command
+            var currentCmd = rootCmd
+            var found = true
+
+            for subCmdName, _ : helpArgs {
+                var subCmd = currentCmd.findCommand(subCmdName.str())
+                if subCmd == null {
+                    // Error: command not found
+                    stdout << "Error: command '" << subCmdName << "' not found\n"
+                    found = false
+                    break
+                }
+                currentCmd = &subCmd
+            }
+
+            if found {
+                currentCmd.help(&stdout)
+            }
+        }
+        return 0
+    })
+
+    rootCmd.addCommand(helpCmd) catch discard
+}
+
+/// Creates a root `Command` preconfigured with a persistent terminal `--help`/`-h` flag and the built-in `help` subcommand.
+pub func RootCommand(name: strview, description: strview): Command {
+    var cmd = Command(name, description)
+
+    // Add persistent help flag that all subcommands inherit
+    var helpFlag = Flag("help", 'h', "Show help for this command", false)
+    helpFlag.terminal = true
+    cmd.addPersistentFlag(helpFlag) catch discard
+
+    // Add built-in help command
+    createHelpCommand(&cmd)
+
+    return cmd
+}
+
+test "Help generation validation" {
+    var rootCmd = Command("myapp", "My awesome application")
+    rootCmd.addFlag(Flag("config", 'c', "Config file", "app.conf".s)) catch discard
+    rootCmd.addFlag(Flag("verbose", 'v', "Verbose output", false)) catch discard
+    rootCmd.addPersistentFlag(Flag("debug", 'd', "Debug mode", false)) catch discard
+
+    var containerCmd = Command("container", "Manage containers")
+    containerCmd.addFlag(Flag("all", 'a', "Show all", false)) catch discard
+    rootCmd.addCommand(containerCmd) catch discard
+
+    // Test root command help
+    var helpOutput = String()
+    rootCmd.help(&helpOutput)
+    var s = helpOutput.s()
+
+
+
+    // Validate help contains expected elements
+    ok!(!!s.find("My awesome application"))
+    ok!(!!s.find("Usage: myapp [flags] [command]"))
+    ok!(!!s.find("Available Commands:"))
+    ok!(!!s.find("container    Manage containers"))
+    ok!(!!s.find("Flags:"))
+    ok!(!!s.find("--config"))
+    ok!(!!s.find("--verbose"))
+    ok!(!!s.find("--debug"))
+    ok!(!!s.find("Use \"myapp [command] --help\" for more information"))
+}
+
+test "Help output includes positional arguments" {
+    var cmd = Command("cp", "Copy files")
+    cmd.addArg(PositionalArg("src", "Source file")) catch discard
+    cmd.addArg(PositionalArg("dst", "Destination path", "".s)) catch discard
+
+    var helpOutput = String()
+    cmd.help(&helpOutput)
+    var s = helpOutput.s()
+
+    ok!(!!s.find("Usage: cp [flags] <src> [dst]"))
+    ok!(!!s.find("Arguments:"))
+    ok!(!!s.find("Source file"))
+    ok!(!!s.find("Destination path"))
+    ok!(!!s.find("(optional)"))
+}
+
+test "Help flag detection" {
+    var rootCmd = RootCommand("myapp", "My awesome application")
+
+    // Add a subcommand
+    var containerCmd = Command("container", "Manage containers")
+    rootCmd.addCommand(containerCmd) catch discard
+
+    // Test help flag parsing on root command
+    var args1 = ["--help"]
+    var finalCmd1, shouldExecute1 = rootCmd.parse(args1) catch (null as Command, false)
+    ok!(finalCmd1 != null)
+    ok!(!shouldExecute1)  // Should not execute when help requested
+    ok!(finalCmd1.flagValues.getBool("help"))
+
+    // Test short help flag
+    var args2 = ["-h"]
+    var rootCmd2 = RootCommand("myapp", "My awesome application")
+    var finalCmd2, shouldExecute2 = rootCmd2.parse(args2) catch (null as Command, false)
+    ok!(finalCmd2 != null)
+    ok!(!shouldExecute2)  // Should not execute when help requested
+    ok!(finalCmd2.flagValues.getBool("help"))
+}
+
+test "Built-in help command" {
+    var rootCmd = RootCommand("myapp", "My awesome application")
+
+    // Add some subcommands
+    var containerCmd = Command("container", "Manage containers")
+    var runCmd = Command("run", "Run a container")
+    containerCmd.addCommand(runCmd) catch discard
+    rootCmd.addCommand(containerCmd) catch discard
+
+    // Test help command exists
+    var foundHelp = rootCmd.findCommand("help")
+    ok!(foundHelp != null)
+
+    // Test help command parsing from root (proper routing)
+    var args = ["help", "container"]
+    var finalCmd, shouldExecute = rootCmd.parse(args) catch (null as Command, false)
+
+    // Should return the help command as final command
+    ok!(finalCmd != null)
+    ok!(shouldExecute)  // Help command should execute its action
+    ok!(finalCmd.name == "help")
+
+    // The help command should have the container arg
+    ok!(finalCmd.args.size() == 1)
+    ok!(finalCmd.args.[0] == "container")
+}
+
+test "Action system with lambdas" {
+    var rootCmd = Command("myapp", "My awesome application")
+
+    // Add a command with an action
+    var runCmd = Command("run", "Run something")
+    runCmd.setAction((cmd: &Command) => {
+        // Access parsed arguments and flags
+        if cmd.args.size() > 0 {
+            return 0  // Success
+        }
+        return 1  // Error
+    })
+
+    rootCmd.addCommand(runCmd) catch discard
+
+    // Test that action executes after parsing
+    var args = ["run", "target"]
+    var finalCmd, shouldExecute = runCmd.parse(args) catch (null as Command, false)
+    ok!(finalCmd != null)
+    ok!(shouldExecute)
+    var exitCode = finalCmd.execute()
+    ok!(exitCode == 0)
+
+    // Test command without action shows help
+    var containerCmd = Command("container", "Manage containers")
+    rootCmd.addCommand(containerCmd) catch discard
+    var helpExitCode = containerCmd.execute()
+    ok!(helpExitCode == 0)  // Help returns 0
+}
+
+test "Persistent flags propagate to grandchildren regardless of declaration order" {
+    // Bottom-up declaration: grandchild added to child BEFORE child added to root,
+    // and persistent flag added to root AFTER subcommands exist.
+    var userCmd = Command("user", "User management")
+    var listCmd = Command("list", "List users")
+    listCmd.setAction((cmd: &Command) => 0)
+    var detailCmd = Command("detail", "Detail user")
+    detailCmd.setAction((cmd: &Command) => 0)
+    listCmd.addCommand(detailCmd) catch discard
+    userCmd.addCommand(listCmd) catch discard
+
+    var cyber = RootCommand("cyber", "Cyber CLI")
+    cyber.addCommand(userCmd) catch discard
+    cyber.addPersistentFlag(Flag("json", 'j', "JSON output", false)) catch discard
+
+    // Both flag placements must work
+    var args1 = ["user", "--json", "list"]
+    var finalCmd1, ok1 = cyber.parse(args1) catch (null as Command, false)
+    ok!(ok1)
+    ok!(finalCmd1.name == "list")
+    ok!(finalCmd1.flagValues.getBool("json") == true)
+
+    var args2 = ["user", "list", "--json"]
+    var finalCmd2, ok2 = cyber.parse(args2) catch (null as Command, false)
+    ok!(ok2)
+    ok!(finalCmd2.name == "list")
+    ok!(finalCmd2.flagValues.getBool("json") == true)
+
+    // Great-grandchild also inherits
+    var args3 = ["user", "list", "detail", "--json"]
+    var finalCmd3, ok3 = cyber.parse(args3) catch (null as Command, false)
+    ok!(ok3)
+    ok!(finalCmd3.name == "detail")
+    ok!(finalCmd3.flagValues.getBool("json") == true)
+}
+
+test "RootCommand can run without subcommand" {
+    var root = RootCommand("cyber-server", "Cyber server daemon")
+    var flagPort = Flag("port", 'p', "Port to listen on", 8080)
+    root.addFlag(flagPort) catch discard
+
+    root.setAction((cmd: &Command) => {
+        if cmd.flagValues.getInt("port") == 9090 {
+            return 77
+        }
+        return 1
+    })
+
+    var args = ["--port", "9090"]
+    var finalCmd, shouldExecute = root.parse(args) catch (null as Command, false)
+    ok!(finalCmd != null)
+    ok!(shouldExecute)
+    ok!(finalCmd.flagValues.getInt("port") == 9090)
+    var code = finalCmd.execute()
+    ok!(code == 77)
+}
+
+test "Command with subcommands executes root action if no subcommand is given" {
+    var root = RootCommand("app", "Application with subcommands")
+    var subCmd = Command("worker", "Run worker process")
+    root.addCommand(subCmd) catch discard
+
+    root.setAction((cmd: &Command) => {
+        return 42
+    })
+
+    var args: [string] = []
+    var finalCmd, shouldExecute = root.parse(args) catch (null as Command, false)
+    ok!(finalCmd != null)
+    ok!(shouldExecute)
+    var code = finalCmd.execute()
+    ok!(code == 42)
+}
+
+test "Command with subcommands rejects unknown subcommand instead of running root action" {
+    var root = RootCommand("api-cli", "CLI tool with subcommands and root action")
+    var subCmd = Command("status", "Show status")
+    root.addCommand(subCmd) catch discard
+
+    var executed = false
+    root.setAction((c: &Command) => {
+        executed = true
+        return 0
+    })
+
+    var args = ["nonsense"]
+    var failed = false
+    root.parse(args) catch {
+        failed = true
+    }
+    ok!(failed)
+    ok!(!executed)
+}
+
+test "Secret flag rejects value passed on command line" {
+    var cmd = Command("login", "Login command")
+    cmd.addFlag(Flag.secret("password", 'p', "Password")) catch discard
+
+    var args1 = ["--password=hunter2"]
+    var failed1 = false
+    cmd.parse(args1) catch {
+        failed1 = true
+    }
+    ok!(failed1)
+
+    var args2 = ["--password", "hunter2"]
+    var failed2 = false
+    cmd.parse(args2) catch {
+        failed2 = true
+    }
+    ok!(failed2)
+
+    var args3 = ["-p", "hunter2"]
+    var failed3 = false
+    cmd.parse(args3) catch {
+        failed3 = true
+    }
+    ok!(failed3)
+}
+
+test "Secret flag satisfies value from environment variable" {
+    var cmd = Command("login", "Login command")
+    cmd.addFlag(Flag.secret("password", 'p', "Password", "CLI_TEST_PWD".s)) catch discard
+
+    setenv("CLI_TEST_PWD", "secret123", true) catch discard
+    var args: [string] = []
+    var finalCmd, ok = cmd.parse(args) catch (null as Command, false)
+    ok!(ok)
+    ok!(finalCmd.flagValues.getString("password") == "secret123")
+    unsetenv("CLI_TEST_PWD") catch discard
+}
+
+test "Prompt flag uses command line value when provided" {
+    var cmd = Command("login", "Login command")
+    cmd.addFlag(Flag.prompt("username", "Username", "admin".s)) catch discard
+
+    var args = ["--username", "bob"]
+    var finalCmd, ok = cmd.parse(args) catch (null as Command, false)
+    ok!(ok)
+    ok!(finalCmd.flagValues.getString("username") == "bob")
+}
+
+test "Prompt flag satisfies value from environment variable when not on command line" {
+    var cmd = Command("login", "Login command")
+    cmd.addFlag(Flag.prompt("username", "Username", "admin".s, "CLI_TEST_USER".s)) catch discard
+
+    setenv("CLI_TEST_USER", "alice", true) catch discard
+    var args: [string] = []
+    var finalCmd, ok = cmd.parse(args) catch (null as Command, false)
+    ok!(ok)
+    ok!(finalCmd.flagValues.getString("username") == "alice")
+    unsetenv("CLI_TEST_USER") catch discard
+}
+
+test "Secret flag reads value from piped stdin and survives parse lifetime" {
+    var fds: [i32, 2] = [0, 0]
+    ok!(unistd.pipe(ptrof fds.[0]) == 0)
+
+    var input = "piped_secret_pass\n".s
+    unistd.write(fds.[1], input.str() !: ^const void, input.size())
+    unistd.close(fds.[1])
+
+    var savedStdin = unistd.dup(0)
+    unistd.dup2(fds.[0], 0)
+    unistd.close(fds.[0])
+
+    var cmd = Command("login", "Login command")
+    var flag = Flag.secret("password", 'p', "Password")
+    flag.required = true
+    cmd.addFlag(flag) catch discard
+
+    var args: [string] = []
+    var finalCmd, ok = cmd.parse(args) catch (null as Command, false)
+
+    unistd.dup2(savedStdin, 0)
+    unistd.close(savedStdin)
+
+    ok!(ok)
+    ok!(finalCmd != null)
+    var pass = finalCmd.flagValues.getString("password")
+    ok!(pass == "piped_secret_pass")
+}
+
+test "Detached command group isolates persistent flags from parent" {
+    var root = RootCommand("cxy", "Compiler")
+    root.addPersistentFlag(Flag("optimization", 'O', "Opt level", "d".s)) catch discard
+    root.addPersistentFlag(Flag("no-pie", "Disable PIE", false)) catch discard
+
+    var pkg = Command("package", "Package manager")
+    root.addDetachedCommand(@copy pkg) catch discard
+    pkg.addPersistentFlag(Flag("verbose", 'v', "Verbose", false)) catch discard
+
+    var build = Command("build", "Build package")
+    build.addFlag(Flag("release", "Release mode", false)) catch discard
+    pkg.addCommand(&&build) catch discard
+
+    // Parent persistent flags added later must also not leak into detached groups
+    root.addPersistentFlag(Flag("late-global", "Late flag", false)) catch discard
+
+    // Detached group keeps --help and its own persistent flags, not root's
+    ok!(pkg.persistentFlags.contains("help".s))
+    ok!(pkg.persistentFlags.contains("verbose".s))
+    ok!(!pkg.persistentFlags.contains("optimization".s))
+    ok!(!pkg.persistentFlags.contains("no-pie".s))
+    ok!(!pkg.persistentFlags.contains("late-global".s))
+
+    // Parsing a detached subcommand accepts its own persistent & local flags
+    var argv1 = ["package", "build", "-v", "--release"]
+    var final1, ok1 = root.parse(argv1) catch (null as Command, false)
+    ok!(ok1 && final1 != null)
+    ok!(final1.flagValues.getBool("verbose".s))
+    ok!(final1.flagValues.getBool("release".s))
+
+    // Root's persistent flags are rejected inside the detached group
+    var argv2 = ["package", "build", "--no-pie"]
+    var rejected = false
+    var _ = root.parse(argv2) catch {
+        rejected = true
+        yield (null as Command, false)
+    }
+    ok!(rejected)
+}
+
+test "Shell completion generation (bash, zsh, fish)" {
+    var root = RootCommand("mycli", "Sample CLI")
+    root.addPersistentFlag(Flag("verbose", 'v', "Enable verbose output", false)) catch discard
+
+    var build = Command("build", "Build project")
+    build.addFlag(Flag("output", 'o', "Output path", "".s)) catch discard
+    root.addCommand(&&build) catch discard
+
+    var pkg = Command("package", "Manage packages")
+    root.addDetachedCommand(@copy pkg) catch discard
+    pkg.addPersistentFlag(Flag("quiet", 'q', "Quiet mode", false)) catch discard
+    var pkgTest = Command("test", "Run package tests")
+    pkg.addCommand(&&pkgTest) catch discard
+    pkg.addCompletionCommand(true) catch discard
+    root.addCompletionCommand() catch discard
+
+    var bashOut = String()
+    root.generateCompletion("bash".s, &bashOut) catch discard
+    ok!(bashOut.view().contains("_mycli_completions()".s))
+    ok!(bashOut.view().contains("_mycli_completions_package()".s))
+    ok!(bashOut.view().contains("_mycli_completions_package_test()".s))
+    ok!(bashOut.view().contains("complete -F _mycli_completions mycli".s))
+    ok!(bashOut.view().contains("--output".s))
+    ok!(bashOut.view().contains("--quiet".s))
+
+    var zshOut = String()
+    root.generateCompletion("zsh".s, &zshOut) catch discard
+    ok!(zshOut.view().contains("#compdef mycli".s))
+    ok!(zshOut.view().contains("_mycli_package()".s))
+    ok!(zshOut.view().contains("--output[Output path]:value:".s))
+    ok!(zshOut.view().contains("compdef _mycli mycli".s))
+
+    var fishOut = String()
+    root.generateCompletion("fish".s, &fishOut) catch discard
+    ok!(fishOut.view().contains("complete -c mycli".s))
+    ok!(fishOut.view().contains("__fish_seen_subcommand_from package".s))
+    ok!(fishOut.view().contains("-l output -s o -r".s))
+
+    var badShell = false
+    var dummy = String()
+    root.generateCompletion("powershell".s, &dummy) catch { badShell = true }
+    ok!(badShell)
+}

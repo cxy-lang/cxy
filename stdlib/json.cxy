@@ -1,0 +1,1332 @@
+/// JSON lexer, parser, and serializer supporting dynamic `Value` trees and compile-time `@json` structs (`parse`, `toJSON`, `fromJSON`, `JsonString`, `JsonError`).
+/// Example:
+///   import { parse, toJSON } from "stdlib/json.cxy"
+///   import { Value } from "stdlib/value.cxy"
+///   var doc = parse[Value]("{\"name\": \"cxy\", \"ok\": true}".s)
+///   var out = String(); toJSON(&out, &doc)
+///   println(doc.get("name")&.asString(), out)
+module json
+
+import { Value, Null } from "./value.cxy"
+import { Vector } from "./vector.cxy"
+import { HashMap } from "./hash.cxy"
+import "./base64.cxy"
+import test "./testing.cxy"
+
+// JSON Tokens
+enum JsonToken {
+    String,
+    Number,
+    True,
+    False,
+    Null,
+    @str("{")
+    LeftBrace,      // {
+    @str("}")
+    RightBrace,     // }
+    @str("[")
+    LeftBracket,    // [
+    @str("]")
+    RightBracket,   // ]
+    @str(":")
+    Colon,          // :
+    @str(",")
+    Comma,          // ,
+    EOF,
+    Invalid
+}
+
+/// Exception raised on JSON syntax, serialization, or deserialization errors.
+pub exception JsonError(msg: String) => msg != null ? msg.str() : "JSON error"
+
+// JSON Lexer
+class JsonLexer {
+    - _input: strview;
+    - _position = 0 as u64;
+    - _line = 1 as u64;
+    - _column = 1 as u64;
+    - _tokenValue = String()
+
+    func `init`(input: strview) {
+        _input = input
+    }
+
+    func nextToken(): JsonToken {
+        this.skipWhitespace()
+
+        if this.isAtEnd() {
+            return JsonToken.EOF
+        }
+
+        var c = this.peek()
+
+        switch (c) {
+            case '{' as char => {
+                this.advance()
+                return JsonToken.LeftBrace
+            }
+            case '}' as char => {
+                this.advance()
+                return JsonToken.RightBrace
+            }
+            case '[' as char => {
+                this.advance()
+                return JsonToken.LeftBracket
+            }
+            case ']' as char => {
+                this.advance()
+                return JsonToken.RightBracket
+            }
+            case ':' as char => {
+                this.advance()
+                return JsonToken.Colon
+            }
+            case ',' as char => {
+                this.advance()
+                return JsonToken.Comma
+            }
+            case '"' as char => {
+                return this.scanString()
+            }
+            case 't' as char => {
+                return this.scanKeyword("true", JsonToken.True)
+            }
+            case 'f' as char => {
+                return this.scanKeyword("false", JsonToken.False)
+            }
+            case 'n' as char => {
+                return this.scanKeyword("null", JsonToken.Null)
+            }
+            default => {
+                if (this.isDigit(c) || c == '-' as char) {
+                    return this.scanNumber()
+                }
+                return JsonToken.Invalid
+            }
+        }
+    }
+
+    @inline
+    func getTokenValue() => &&_tokenValue
+
+    @inline
+    func getCurrentPosition() => (_line, _column)
+
+    // Private methods
+    - func peek(offset: u32 = 0): char {
+        var pos = _position + offset
+        if (pos >= _input.size()) {
+            return '\0' as char
+        }
+        return _input.[<u32>pos]
+    }
+
+    - func advance(): char {
+        if (this.isAtEnd()) return '\0' as char
+
+        var c = _input.[<u32>_position]
+        _position++
+
+        if (c == '\n' as char) {
+            _line++
+            _column = 1
+        } else {
+            _column++
+        }
+
+        return c
+    }
+
+    @inline
+    - func isAtEnd() : bool => _position >= _input.size()
+
+    - func skipWhitespace(): void {
+        while (!this.isAtEnd()) {
+            var c = this.peek()
+            if (c == ' ' as char || c == '\r' as char || c == '\t' as char || c == '\n' as char) {
+                this.advance()
+            } else {
+                break
+            }
+        }
+    }
+
+    - func scanString(): JsonToken {
+        _tokenValue = String()
+        this.advance() // Skip opening quote
+
+        while (!this.isAtEnd() && this.peek() != '"' as char) {
+            var c = this.advance()
+
+            if (c == '\\' as char) {
+                if (this.isAtEnd()) {
+                    return JsonToken.Invalid
+                }
+
+                var escaped = this.advance()
+                switch escaped {
+                    '"' as char => _tokenValue << "\""
+                    '\\' as char => _tokenValue << '\\'
+                    '/' as char => _tokenValue << "/"
+                    'b' as char => _tokenValue << "\b"
+                    'f' as char => _tokenValue << "\f"
+                    'n' as char => _tokenValue << "\n"
+                    'r' as char => _tokenValue << "\r"
+                    't' as char => _tokenValue << "\t"
+                    'u' as char => {
+                        // Unicode escape \uXXXX
+                        var first = this.readHex4()
+                        if (first < 0) {
+                            return JsonToken.Invalid
+                        }
+                        var codePoint = first as u32
+                        if (codePoint >= 0xD800 && codePoint <= 0xDBFF) {
+                            // a high surrogate must be followed by a low one
+                            if (this.peek() != '\\' as char || this.peek(1) != 'u' as char) {
+                                return JsonToken.Invalid
+                            }
+                            this.advance()
+                            this.advance()
+                            var second = this.readHex4()
+                            if (second < 0xDC00 || second > 0xDFFF) {
+                                return JsonToken.Invalid
+                            }
+                            codePoint = 0x10000 + ((codePoint - 0xD800) << 10) + ((second as u32) - 0xDC00)
+                        } else if (codePoint >= 0xDC00 && codePoint <= 0xDFFF) {
+                            // a lone low surrogate
+                            return JsonToken.Invalid
+                        }
+
+                        // Convert Unicode code point to UTF-8
+                        if (codePoint <= 0x7F) {
+                            _tokenValue << (codePoint as char)
+                        } else if (codePoint <= 0x7FF) {
+                            _tokenValue << ((0xC0 | (codePoint >> 6)) as char)
+                            _tokenValue << ((0x80 | (codePoint & 0x3F)) as char)
+                        } else if (codePoint <= 0xFFFF) {
+                            _tokenValue << ((0xE0 | (codePoint >> 12)) as char)
+                            _tokenValue << ((0x80 | ((codePoint >> 6) & 0x3F)) as char)
+                            _tokenValue << ((0x80 | (codePoint & 0x3F)) as char)
+                        } else {
+                            _tokenValue << ((0xF0 | (codePoint >> 18)) as char)
+                            _tokenValue << ((0x80 | ((codePoint >> 12) & 0x3F)) as char)
+                            _tokenValue << ((0x80 | ((codePoint >> 6) & 0x3F)) as char)
+                            _tokenValue << ((0x80 | (codePoint & 0x3F)) as char)
+                        }
+                    }
+                    default => return JsonToken.Invalid
+                }
+            } else {
+                // control characters must be escaped
+                var code = c as u8
+                if (code < 0x20) {
+                    return JsonToken.Invalid
+                }
+                _tokenValue << c
+            }
+        }
+
+        if (this.isAtEnd()) {
+            return JsonToken.Invalid
+        }
+
+        this.advance() // Skip closing quote
+        return JsonToken.String
+    }
+
+    // The four hex digits of a `\u` escape, -1 when they are not valid
+    - func readHex4(): i64 {
+        var codePoint = 0 as u32
+        for (i: 0..4) {
+            if (this.isAtEnd()) {
+                return -1
+            }
+            var digit = this.advance()
+            var hexValue = 0 as u32
+            if (digit >= '0' && digit <= '9') {
+                hexValue = (digit - '0') as u32
+            } else if (digit >= 'a' && digit <= 'f') {
+                hexValue = (digit - 'a' + 10) as u32
+            } else if (digit >= 'A' && digit <= 'F') {
+                hexValue = (digit - 'A' + 10) as u32
+            } else {
+                return -1
+            }
+            codePoint = (codePoint << 4) | hexValue
+        }
+        return codePoint as i64
+    }
+
+    - func scanNumber(): JsonToken {
+        _tokenValue = String()
+
+        if (this.peek() == '-' as char) {
+            _tokenValue << this.advance()
+        }
+
+        if (!this.isDigit(this.peek())) {
+            return JsonToken.Invalid
+        }
+
+        if (this.peek() == '0' as char) {
+            _tokenValue << this.advance()
+        } else {
+            while (this.isDigit(this.peek())) {
+                _tokenValue << this.advance()
+            }
+        }
+
+        if (this.peek() == '.' as char) {
+            _tokenValue << this.advance()
+
+            if (!this.isDigit(this.peek())) {
+                return JsonToken.Invalid
+            }
+
+            while (this.isDigit(this.peek())) {
+                _tokenValue << this.advance()
+            }
+        }
+
+        if (this.peek() == 'e' as char || this.peek() == 'E' as char) {
+            _tokenValue << this.advance()
+
+            if (this.peek() == '+' as char || this.peek() == '-' as char) {
+                _tokenValue << this.advance()
+            }
+
+            if (!this.isDigit(this.peek())) {
+                return JsonToken.Invalid
+            }
+
+            while (this.isDigit(this.peek())) {
+                _tokenValue << this.advance()
+            }
+        }
+
+        return JsonToken.Number
+    }
+
+    - func scanKeyword(expected: String, token: JsonToken): JsonToken {
+        for i: 0..expected.size() {
+            if (this.isAtEnd() || this.advance() != expected.[<u32>i]) {
+                return JsonToken.Invalid
+            }
+        }
+
+        _tokenValue = &&expected
+        return token
+    }
+
+    @inline
+    - func isDigit(c: char): bool {
+        return c >= '0' as char && c <= '9' as char
+    }
+}
+
+// JSON Parser
+class JsonParser {
+    - _lexer: JsonLexer;
+    - _currentToken: JsonToken = .Invalid;
+    - _tokenValue: String = null;
+    - _depth = 0 as u32;
+    - _maxDepth = 1000 as u32;
+
+    func `init`(input: strview) {
+        _lexer = JsonLexer(input)
+        this.advance()
+    }
+
+    func parse(): !Value {
+        var result = this.parseValue()
+
+        if (_currentToken != JsonToken.EOF) {
+            raise JsonError(f"Expected end of input, got unexpected token '{_currentToken}'")
+        }
+
+        return &&result
+    }
+
+    // Core parsing methods
+    - func parseValue(): !Value {
+        this.checkDepth()
+
+        switch _currentToken {
+            .Null => {
+                this.advance()
+                return Value()
+            }
+            .True => {
+                this.advance()
+                return Value(true)
+            }
+            .False => {
+                this.advance()
+                return Value(false)
+            }
+            .Number => {
+                return this.parseNumber()
+            }
+            .String => {
+                var value = Value(&&_tokenValue)
+                this.advance()
+                return &&value
+            }
+            .LeftBracket => {
+                return this.parseArray()
+            }
+            .LeftBrace => {
+                return this.parseObject()
+            }
+            ... => {
+                raise JsonError(f"Unexpected token: {_currentToken}")
+            }
+        }
+    }
+
+    - func parseObject(): !Value {
+        _depth++
+        var obj = Value.Object()
+
+        this.advance() // Skip '{'
+
+        if (_currentToken == JsonToken.RightBrace) {
+            this.advance()
+            _depth--
+            return &&obj
+        }
+
+        while (true) {
+            if (_currentToken != JsonToken.String) {
+                raise JsonError("Expected string key in object")
+            }
+
+            var key = &&_tokenValue
+            this.advance()
+
+            if (_currentToken != JsonToken.Colon) {
+                raise JsonError("Expected ':' after object key")
+            }
+            this.advance()
+
+            var value = this.parseValue()
+            obj.set(&&key, &&value)
+
+            if (_currentToken == JsonToken.RightBrace) {
+                this.advance()
+                break
+            }
+
+            if (_currentToken != JsonToken.Comma) {
+                raise JsonError("Expected ',' or '}' in object")
+            }
+            this.advance()
+        }
+
+        _depth--
+        return &&obj
+    }
+
+    - func parseArray(): !Value {
+        _depth++
+        var arr = Value.Array()
+
+        this.advance() // Skip '['
+
+        if (_currentToken == JsonToken.RightBracket) {
+            this.advance()
+            _depth--
+            return &&arr
+        }
+
+        while (true) {
+            var value = this.parseValue()
+            arr.push(&&value)
+
+            if (_currentToken == JsonToken.RightBracket) {
+                this.advance()
+                break
+            }
+
+            if (_currentToken != JsonToken.Comma) {
+                raise JsonError("Expected ',' or ']' in array")
+            }
+            this.advance()
+        }
+
+        _depth--
+        return &&arr
+    }
+
+    // A number without a fraction or exponent is an i64 when it fits, every
+    // other number (and an integer that overflows) is an f64
+    - func parseNumber(): !Value {
+        var numStr = &&_tokenValue
+        this.advance()
+        var s = numStr.s()
+
+        var integral = true
+        for (i: 0..s.size()) {
+            var c = s.[i as u32]
+            if (c == '.' || c == 'e' || c == 'E') {
+                integral = false
+                break
+            }
+        }
+
+        if (integral) {
+            var negative = s.[0 as u32] == '-'
+            var acc = 0 as u64
+            var fits = true
+            var i = (negative ? 1 : 0) as u32
+            while (i < s.size()) {
+                var digit = (s.[i] - '0') as u64
+                // acc * 10 + digit must fit in u64
+                if (acc > (#u64.max - digit) / 10) {
+                    fits = false
+                    break
+                }
+                acc = acc * 10 + digit
+                i++
+            }
+
+            // the magnitude of i64.min is i64.max + 1
+            var limit = (#i64.max) as u64
+            if (negative) {
+                limit = limit + 1
+            }
+            if (fits && acc <= limit) {
+                var value = ((0 as u64) - acc) as i64
+                if (!negative) {
+                    value = acc as i64
+                }
+                return Value(value)
+            }
+        }
+        return Value(s.tof[f64]())
+    }
+
+    // Utility methods
+    - func advance(): void {
+        _currentToken = _lexer.nextToken()
+        _tokenValue = _lexer.getTokenValue()
+    }
+
+    - func checkDepth(): !void {
+        if (_depth >= _maxDepth) {
+            raise JsonError("Maximum nesting depth exceeded")
+        }
+    }
+
+    - func expectToken(expected: JsonToken): !void {
+        if (_currentToken != expected) {
+            raise JsonError(f"Expected token {expected}, got {_currentToken}")
+        }
+    }
+
+    // Public accessors for private fields
+    const func currentToken() => _currentToken
+    const func tokenValue() => &_tokenValue
+
+    func moveTokenValue() => &&_tokenValue
+
+    func expectString(): !String {
+        if (_currentToken != JsonToken.String) {
+            raise JsonError("Expected string")
+        }
+        var result = &&_tokenValue
+        this.advance()
+        return &&result
+    }
+
+
+
+    func consumeToken(expected: JsonToken): bool {
+        if (_currentToken == expected) {
+            this.advance()
+            return true
+        }
+        return false
+    }
+
+    func tag() =>
+        _lexer.getCurrentPosition()
+
+    func skipValue(): !void {
+        // Skip over a complete JSON value - simplified implementation
+        switch (_currentToken) {
+            case JsonToken.String, JsonToken.Number, JsonToken.True, JsonToken.False, JsonToken.Null => {
+                this.advance()
+            }
+            case JsonToken.LeftBrace => {
+                this.advance()
+                var depth = 1
+                while (depth > 0 && _currentToken != JsonToken.EOF) {
+                    if (_currentToken == JsonToken.LeftBrace) {
+                        depth++
+                    } else if (_currentToken == JsonToken.RightBrace) {
+                        depth--
+                    }
+                    this.advance()
+                }
+            }
+            case JsonToken.LeftBracket => {
+                this.advance()
+                var depth = 1
+                while (depth > 0 && _currentToken != JsonToken.EOF) {
+                    if (_currentToken == JsonToken.LeftBracket) {
+                        depth++
+                    } else if (_currentToken == JsonToken.RightBracket) {
+                        depth--
+                    }
+                    this.advance()
+                }
+            }
+            default => {
+                raise JsonError(f"Cannot skip token: {_currentToken}")
+            }
+        }
+    }
+}
+
+func fieldFromJSONB64[T](
+    parser: &JsonParser
+): !T {
+    #if T.isOptional {
+        #const M = T.targetType;
+        if (parser.currentToken() == JsonToken.Null) {
+            parser.advance()
+            return null
+        }
+        else {
+            var value = fieldFromJSONB64[M](parser)
+            return value
+        }
+    }
+    else {
+        require!(T.isString && T.isClass, "JSON parser supports class string types only")
+        if parser.currentToken() == JsonToken.Null {
+            parser.advance()
+            return null as String
+        }
+        var jstr = parser.expectString()
+        var str = String()
+        base64.decode(&str, &jstr)
+        return &&str
+    }
+}
+
+// Field parsing function like existing json.cxy
+func fieldFromJSON[T](
+    parser: &JsonParser,
+    pos: (u64, u64),
+    @unused obj: &T,
+    key: strview,
+    partialAllowed: bool
+): !void {
+    #for (const member: T.members, member.isField) {
+        #const M = member.Tinfo;
+        #const jsonAttr = member.attributes.["json"]
+
+        #const name = member.name
+        #if jsonAttr && !!jsonAttr.[:name] {
+            #{name = jsonAttr.[:name]}
+        }
+
+        if (#{name} == key) {
+            #if jsonAttr && jsonAttr.[:ignore] {
+                // Ignore this field, skip the value in JSON
+                parser.skipValue()
+                return
+            } else {
+                #if (jsonAttr && jsonAttr.["b64"]) {
+                    obj.#{mk_ident!(member.name)} = fieldFromJSONB64[M](parser)
+                }
+                else #if jsonAttr && jsonAttr.[:optional] {
+                    if parser.currentToken() != JsonToken.Null {
+                        obj.#{mk_ident!(member.name)} = fromJSON[M](parser)
+                    }
+                    else {
+                        parser.advance()
+                    }
+                }
+                else {
+                    obj.#{mk_ident!(member.name)} = fromJSON[M](parser)
+                }
+                return
+            }
+        }
+    }
+
+    if (partialAllowed) {
+        parser.skipValue()
+        return
+    }
+
+    const typeName = #{T.name};
+    raise JsonError(f"{pos.0}:{pos.1} - JSON key '{key}' does not exist in type '{typeName}'")
+}
+
+/// Deserializes the next JSON value from `parser` into `T` (`Value`, primitives, `String`, optionals,
+/// `@json` structs, `Vector`/`Set`, string-keyed maps, or types with `fromJSON(p: &JsonParser)`).
+/// JSON `null` decodes to `null` for `String` and optionals; raises `JsonError` on syntax errors,
+/// type mismatches, nesting depth >= 1000, or unknown keys unless `@json(partial: true)` is set (or `Base64Error` for `@json(b64)` fields).
+pub func fromJSON[T](parser: &JsonParser): !T {
+    #if (#T == #Value) {
+        return parser.parseValue()
+    }
+    else #if (T.isBoolean) {
+        if (parser.currentToken() == JsonToken.True) {
+            parser.advance()
+            return true
+        } else if (parser.currentToken() == JsonToken.False) {
+            parser.advance()
+            return false
+        } else {
+            raise JsonError("Expected boolean")
+        }
+    }
+    else #if (T.isNumber) {
+        if (parser.currentToken() == JsonToken.Number) {
+            var numStr = parser.moveTokenValue()
+            parser.advance()
+            #if (T.isInteger) {
+                return <T>numStr.s().toi[i64]()
+            }
+            else {
+                return <T>numStr.s().tof[f64]()
+            }
+        } else {
+            raise JsonError("Expected number")
+        }
+    }
+    else #if (T.isString && T.isClass) {
+        if (parser.currentToken() == JsonToken.Null) {
+            parser.advance()
+            return null as String
+        }
+        if (parser.currentToken() == JsonToken.String) {
+            var result = parser.moveTokenValue()
+            parser.advance()
+            return &&result
+        } else {
+            raise JsonError("Expected string")
+        }
+    }
+    else #if (T.isOptional) {
+        #const M = T.targetType;
+        if (parser.currentToken() == JsonToken.Null) {
+            parser.advance()
+            return null
+        } else {
+            return fromJSON[M](parser)
+        }
+    }
+    else #if (T.isStruct || T.isClass) {
+        #if (has_member!(#T, "fromJSON", #func(p: &JsonParser) -> !void)) {
+            var result = T()
+            result.fromJSON(parser)
+            return result
+        }
+        else #if (T.isStruct && T.attributes.["json"]) {
+            #const attrs = T.attributes.["json"];
+            #const pa = attrs.["partial"];
+            var result = T{}
+            parser.expectToken(JsonToken.LeftBrace)
+            parser.advance()
+
+            var first = true;
+            while (parser.currentToken() != JsonToken.RightBrace) {
+                if !first {
+                    parser.expectToken(JsonToken.Comma)
+                    parser.advance()
+                }
+                var pos = parser.tag()
+                var keyStr = parser.expectString()
+                var key = keyStr.s()
+                parser.expectToken(JsonToken.Colon)
+                parser.advance()
+                #if (pa)
+                    fieldFromJSON[T](parser, pos, &result, key, true)
+                else
+                    fieldFromJSON[T](parser, pos, &result, key, false)
+                first = false
+            }
+            parser.expectToken(JsonToken.RightBrace)
+            parser.advance()
+            return result
+        }
+        else #if (T.annotations.[:isVector] || T.annotations.[:isSet]) {
+            var tmp = T()
+            parser.expectToken(JsonToken.LeftBracket)
+            parser.advance()
+            while (parser.currentToken() != JsonToken.RightBracket) {
+                if (tmp.size() != 0) {
+                    parser.expectToken(JsonToken.Comma)
+                    parser.advance()
+                }
+                #if (T.annotations.[:isSet]) {
+                    tmp.insert(fromJSON[T.ElementType](parser))
+                } else {
+                    tmp.push(fromJSON[T.ElementType](parser))
+                }
+            }
+            parser.expectToken(JsonToken.RightBracket)
+            parser.advance()
+            return tmp
+        }
+        else #if (T.annotations.[:isMap]) {
+            var tmp = T()
+            parser.expectToken(JsonToken.LeftBrace)
+            parser.advance()
+            while (parser.currentToken() != JsonToken.RightBrace) {
+                if (tmp.size() != 0) {
+                    parser.expectToken(JsonToken.Comma)
+                    parser.advance()
+                }
+                var keyStr = parser.expectString()
+                var key = keyStr.s()
+                parser.expectToken(JsonToken.Colon)
+                parser.advance()
+                tmp.[String(key)] = fromJSON[T.ValueType](parser)
+            }
+            parser.expectToken(JsonToken.RightBrace)
+            parser.advance()
+            return tmp
+        }
+        else {
+            error!(
+                "type `{t}` cannot be implicitly parsed from json, implement `{t}::fromJSON(p: &JsonParser)",
+                #T, #T)
+        }
+    }
+    else {
+        error!("Unsupported fromJson target type '{t}'", #T)
+    }
+}
+
+/// Parses a complete JSON document from `str` into `T` via `fromJSON[T]`.
+/// Raises `JsonError` on invalid JSON, trailing tokens, type mismatches, or unknown keys on non-partial `@json` structs (or `Base64Error` for `@json(b64)` fields).
+/// Example: `var val = parse[Value]("{\"a\": 1}")` or `var cfg = parse[Config](text)`.
+pub func parse[T](str: strview): !T {
+    var parser = JsonParser(str)
+    var result = fromJSON[T](&parser)
+    if (parser.currentToken() != JsonToken.EOF) {
+        raise JsonError("Unexpected tokens after parsing")
+    }
+    return &&result
+}
+
+@inline
+func getIndent(os: &OutputStream, level: u32) {
+    for (i: 0..level) {
+        os << "  "
+    }
+}
+
+func escapeJsonString(os: &OutputStream, s: strview) {
+    for i: 0..s.size() {
+        var c = s.[i as u32]
+        switch (c) {
+            case '"' as char => os << "\\\""
+            case '\\' as char => os << "\\\\"
+            case '\b' as char => os << "\\b"
+            case '\f' as char => os << "\\f"
+            case '\n' as char => os << "\\n"
+            case '\r' as char => os << "\\r"
+            case '\t' as char => os << "\\t"
+            default => {
+                var code = c as u8
+                if (code < 0x20) {
+                    // the other control characters are written as \u00XX
+                    var hex = strview("0123456789abcdef")
+                    os << "\\u00" << hex.[(code >> 4) as u32] << hex.[(code & 0x0F) as u32]
+                } else {
+                    os << c
+                }
+            }
+        }
+    }
+}
+
+func serializeValue(
+    os: &OutputStream,
+    value: &const Value,
+    indent: u32,
+    pretty: bool
+): void {
+    match value.raw() {
+        Null as _ => {
+            os << "null"
+        }
+        bool as b => {
+            os << (b ? "true" : "false")
+        }
+        i64 as i => {
+            os << i
+        }
+        f64 as f => {
+            os << f
+        }
+        String as s => {
+            os << "\""
+            escapeJsonString(os, s.s())
+            os << "\""
+        }
+        Vector[Value] as arr => {
+            os << "["
+            if (pretty && arr.size() > 0) {
+                os << "\n"
+            }
+
+            for item, i: arr {
+                if (pretty) {
+                    getIndent(os, indent + 1)
+                }
+                serializeValue(os, item, indent + 1, pretty)
+
+                if (i < arr.size() - 1) {
+                    os << ","
+                }
+                if (pretty) {
+                    os << "\n"
+                }
+            }
+
+            if (pretty && arr.size() > 0) {
+                getIndent(os, indent)
+            }
+            os << "]"
+        }
+        HashMap[String, Value] as obj => {
+            os << "{"
+            if (pretty && obj.size() > 0) {
+                os << "\n"
+            }
+
+            var first = true
+            for key, val: obj {
+                if (!first) {
+                    os << ","
+                    if (pretty) {
+                        os << "\n"
+                    }
+                }
+                first = false
+
+                if pretty {
+                    getIndent(os, indent + 1)
+                }
+
+                os << "\""
+                escapeJsonString(os, key.s())
+                os << "\":"
+                if (pretty) {
+                    os << " "
+                }
+
+                serializeValue(os, &val, indent + 1, pretty)
+            }
+
+            if (pretty && obj.size() > 0) {
+                os << "\n"
+                getIndent(os, indent)
+            }
+            os << "}"
+        }
+    }
+}
+
+func toJSONB64[T](os: &OutputStream, it: &const T) : void {
+    #if T.isOptional {
+        if (it) {
+            const value = *it;
+            toJSONB64[#{typeof!(value)}](os, &value)
+        }
+        else {
+            os << "null"
+            return
+        }
+    }
+    else {
+        require!(T.isString, "toJSONB64 only supports string types")
+        #if T.isClass || #T == #string {
+            if (it == null) {
+                os << "null"
+                return
+            }
+        }
+
+        os << '"'
+        base64.encode(os, it)
+        os << '"'
+    }
+}
+
+/// Serializes `it` as JSON into `os`.
+/// Supports `Value`, numbers, bools, `char` (as integer code point), strings, optionals, tuples,
+/// arrays/slices/`Vector`, maps, structs (with `@json` `name`/`ignore`/`optional`/`b64`), and classes with `toJSON`.
+/// Null strings, optionals, vectors, and maps emit `null`; `@json(optional: true)` struct fields are omitted when null.
+pub func toJSON[T](os: &OutputStream, it: &const T) : void {
+    #if #T == #Value {
+        serializeValue(os, it, 0, false)
+    }
+    else #if (T.isChar) {
+        os << <i64>it
+    }
+    else #if (T.isNumber || T.isBoolean) {
+        os << it
+    }
+    else #if (T.isString) {
+        #if T.isClass || #T == #string {
+            if (it == null) {
+                os << "null"
+                return
+            }
+        }
+        os << '"'
+        #if T.isClass {
+            escapeJsonString(os, it.s())
+        }
+        else #if T.isStruct {
+            escapeJsonString(os, @copy it)
+        }
+        else {
+            escapeJsonString(os, strview(it))
+        }
+        os << '"'
+    }
+    else #if (T.isOptional) {
+        if (it) {
+            toJSON[#{T.targetType}](os, &*it)
+        }
+        else {
+            os << "null"
+        }
+    }
+    else #if (T.isStruct) {
+        os << "{";
+        var first = true;
+        #for (const member: T.members, member.isField) {
+            #const M = member.Tinfo;
+            #const jsonAttr = member.attributes.["json"];
+            #if !jsonAttr || !jsonAttr.[:ignore] {
+                #const name = member.name
+                #if jsonAttr && !!jsonAttr.[:name] {
+                    #{name = jsonAttr.[:name]}
+                }
+                #const isOptField = jsonAttr && jsonAttr.[:optional] &&
+                    (M.isOptional || M.isClass || #M == #string || M.isPointer || #M == #Value);
+                #if isOptField {
+                    var shouldEmit = false
+                    #if M.isOptional {
+                        shouldEmit = !!it.#{mk_ident!(member.name)}
+                    }
+                    else #if #M == #Value {
+                        shouldEmit = !it.#{mk_ident!(member.name)}.isNull()
+                    }
+                    else {
+                        shouldEmit = it.#{mk_ident!(member.name)} != null
+                    }
+                    if (shouldEmit) {
+                        if (!first) os << ", "
+                        os << '"' << #{name} << "\": "
+                        #if (jsonAttr && jsonAttr.["b64"]) {
+                            toJSONB64[#{M}](os, &it.#{mk_ident!(member.name)})
+                        }
+                        else {
+                            toJSON[#{M}](os, &it.#{mk_ident!(member.name)})
+                        }
+                        first = false
+                    }
+                }
+                else {
+                    if (!first) os << ", "
+                    os << '"' << #{name} << "\": "
+                    #if (jsonAttr && jsonAttr.["b64"]) {
+                        toJSONB64[#{M}](os, &it.#{mk_ident!(member.name)})
+                    }
+                    else {
+                        toJSON[#{M}](os, &it.#{mk_ident!(member.name)})
+                    }
+                    first = false
+                }
+            }
+        }
+        os << "}"
+    }
+    else #if (T.isTuple) {
+        os << "["
+        @consistent
+        #for (const i: 0..T.membersCount) {
+            #if (i != 0) {
+                os << ", ";
+            }
+
+            var member = it.#{i};
+            toJSON(os, &member)
+        }
+        os << "]"
+    }
+    else #if (T.isSlice || T.isArray || T.annotations.[:isVector]) {
+        #if T.`isVector {
+            if it == null {
+                os << "null"
+                return
+            }
+        }
+        os << '[';
+        for (const member, i: it) {
+            if (i != 0) os << ", "
+            #if (T.annotations.[:isVector]) {
+                toJSON[typeof!(T.ElementType)](os, &member)
+            }
+            else {
+                #const M = T.elementType;
+                toJSON[#{M}](os, &member)
+            }
+        }
+        os << ']'
+    }
+    else #if T.annotations.[:isMap] {
+        if it == null {
+            os << "null"
+            return
+        }
+        os << '{'
+        var i = 0
+        for (const key, value: it) {
+            if (i != 0) os << ", "
+            toJSON(os, &key)
+            os << ": "
+            toJSON(os, &value)
+            i += 1
+        }
+        os << '}'
+    }
+    else #if (T.isClass && has_member!(#T, "toJSON", #const func(_: &OutputStream) -> void)) {
+        it.toJSON(os)
+    }
+    else {
+        // give up here
+        error!("type `{t}` is not a JSON-able type", T)
+    }
+}
+
+/// Wrapper holding a pre-formatted raw JSON string emitted verbatim by `toJSON` without quoting or escaping.
+/// Constructing from `String` moves it; `strview` and `string` constructors copy.
+pub class JsonString {
+    _str: String
+
+    /// Constructs a `JsonString` by taking ownership of raw JSON string `s` via move (`&&`).
+    func `init`(s: String) {
+        _str = &&s
+    }
+
+    /// Constructs a `JsonString` by copying raw JSON bytes from `s`.
+    func `init`(s: strview) {
+        _str = String(s)
+    }
+
+    /// Constructs a `JsonString` by copying raw JSON text from null-terminated C string `s`.
+    func `init`(s: string) {
+        _str = String(s)
+    }
+
+    /// Writes the wrapped raw JSON text verbatim to `os` without quoting or escaping.
+    const func toJSON(os: &OutputStream) {
+        // Encode the JSON string as it is
+        os << _str
+    }
+}
+
+// Test cases
+test "Basic JSON parsing" {
+    var json = parse[Value]("{\"name\": \"John\", \"age\": 30, \"active\": true}")
+
+    ok!(json.isObject())
+    var name = json.get("name")
+    ok!(!!name && name&.asString() == "John")
+    var age = json.get("age")
+    ok!(!!age && age&.asFloat() == 30)
+    var active = json.get("active")
+    ok!(!!active && active&.asBool() == true)
+}
+
+test "Array parsing" {
+    var json = parse[Value]("[1, \"hello\", true, null]")
+
+    ok!(json.isArray())
+    var arr = json.asArray()
+    ok!(arr.size() == 4)
+    var item0 = json.get(0)
+    ok!(!!item0 && item0&.asFloat() == 1)
+    var item1 = json.get(1)
+    ok!(!!item1 && item1&.asString() == "hello")
+    var item2 = json.get(2)
+    ok!(!!item2 && item2&.asBool() == true)
+    var item3 = json.get(3)
+    ok!(!!item3 && item3&.isNull())
+}
+
+test "Nested structure" {
+    var json = parse[Value]("{\"user\": {\"name\": \"Alice\", \"scores\": [95, 87, 92]}}")
+
+    var user = json.get("user")
+    ok!(!!user)
+    var name = user&.get("name")
+    ok!(!!name && name&.asString() == "Alice")
+    var scores = user&.get("scores")
+    ok!(!!scores)
+    var scoresArr = scores&.asArray()
+    ok!(scoresArr.size() == 3)
+    var score0 = scoresArr.[0]
+    ok!(score0.asFloat() == 95)
+}
+
+test "Empty structures" {
+    var emptyObj = parse[Value]("{}")
+    ok!(emptyObj.isObject())
+    ok!(emptyObj.empty())
+
+    var emptyArr = parse[Value]("[]")
+    ok!(emptyArr.isArray())
+    ok!(emptyArr.empty())
+}
+
+test "Json encode" {
+    var s = String();
+    toJSON(&s, 10`i32)
+    ok!(s == "10")
+
+    s.clear()
+    toJSON(&s, &{a: 10, b: true, c: "world", d: 'c'})
+    ok!(s == "{\"a\": 10, \"b\": true, \"c\": \"world\", \"d\": 99}")
+
+    s.clear()
+    toJSON(&s, &(10`u32, true, "World"))
+    ok!(s == "[10, true, \"World\"]")
+
+    s.clear()
+    toJSON(&s, &[10`u32, 20, 30])
+    assertEq!(s, "[10, 20, 30]")
+
+    var x:i32? = 100;
+    s.clear()
+    toJSON(&s, &x)
+    assertEq!(s, "100")
+
+    x = null
+    s.clear()
+    toJSON(&s, &x)
+    ok!(s == "null")
+
+    var z = Vector[i32]();
+    z.push(10)
+    z.push(20)
+    s.clear()
+    toJSON(&s, &z)
+    ok!(s == "[10, 20]")
+}
+
+test {
+    struct MyValue {
+        map: HashMap[String, String] = null
+    }
+}
+
+test "Map encoding" {
+    var m = HashMap[String, String]()
+    m.insert("a", "b")
+    m.insert("c", "d")
+    var s = String()
+    toJSON(&s, &m)
+    ok!(s == "{\"a\": \"b\", \"c\": \"d\"}")
+}
+
+test "Map decoding" {
+    var m = parse[HashMap[String, String]]("{\"a\": \"b\", \"c\": \"d\"}")
+    ok!(m.["a"]&.s() == "b")
+    ok!(m.["c"]&.s() == "d")
+}
+
+test {
+    @json
+    struct StrictJsonModel {
+        a: i32 = 0
+        b: String = null
+    }
+}
+
+test "Struct decoding comma strictness" {
+    var valid = parse[StrictJsonModel]("{\"a\": 10, \"b\": \"hello\"}")
+    ok!(valid.a == 10)
+    ok!(valid.b == "hello")
+
+    var trailingFailed = false
+    parse[StrictJsonModel]("{\"a\": 10, \"b\": \"hello\",}") catch {
+        trailingFailed = true
+    }
+    ok!(trailingFailed)
+
+    var missingFailed = false
+    parse[StrictJsonModel]("{\"a\": 10 \"b\": \"hello\"}") catch {
+        missingFailed = true
+    }
+    ok!(missingFailed)
+}
+
+test {
+    @json
+    struct OptionalFieldsModel {
+        @json(optional)
+        first: String = null
+        model: String = null
+        @json(optional, name: "max_tokens")
+        maxTokens: i32? = null
+        @json(optional)
+        temperature: f64? = null
+        @json(optional)
+        stop: Vector[String] = null
+        @json(optional)
+        meta: Value = null
+        @json(optional)
+        tag: string = null
+    }
+
+    @json
+    struct AllOptionalModel {
+        @json(optional)
+        a: i32? = null
+        @json(optional)
+        b: String = null
+    }
+}
+
+test "toJSON omits null/None @json(optional) fields" {
+    var m1 = OptionalFieldsModel{
+        model: "gpt-4".S,
+        maxTokens: 256
+    }
+    var out1 = String()
+    toJSON(&out1, &m1)
+    ok!(out1 == "{\"model\": \"gpt-4\", \"max_tokens\": 256}")
+
+    var stops = Vector[String]()
+    stops.push("END".S)
+    var m2 = OptionalFieldsModel{
+        first: "sys".S,
+        model: "claude".S,
+        stop: &&stops,
+        meta: Value("v1"),
+        tag: "t"
+    }
+    var out2 = String()
+    toJSON(&out2, &m2)
+    ok!(out2 == "{\"first\": \"sys\", \"model\": \"claude\", \"stop\": [\"END\"], \"meta\": \"v1\", \"tag\": \"t\"}")
+
+    var m3 = AllOptionalModel{}
+    var out3 = String()
+    toJSON(&out3, &m3)
+    ok!(out3 == "{}")
+}

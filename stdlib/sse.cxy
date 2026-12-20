@@ -1,0 +1,410 @@
+/// Server-Sent Events (SSE) wire formatting, HTTP upgrade server, and streaming client (`SseEvent`, `SseServer`, `SseConnection`, `SseStream`, `SseClient`, `SseError`).
+/// Example:
+///   import { SseStream, SseClient } from "stdlib/sse.cxy"
+///   class Listener {
+///       func onEvent(c: &SseClient, ev: strview, data: strview, id: strview) { println(ev, data) }
+///   }
+///   var stream = SseStream[Listener].connect("http://127.0.0.1:8080/events", Listener())
+///   stream.listen()
+module sse
+
+import { TcpSocket } from "./tcp.cxy"
+import { Socket, getRemoteAddress } from "./net.cxy"
+import { Session } from "./fetch.cxy"
+import { HashMap } from "./hash.cxy"
+import { Upgrade, Request, Response, Status, Method } from "./http.cxy"
+import "./log.cxy"
+
+const LOG_TAG = "sse"
+
+/// Error raised when an SSE connection fails or writing an event to the socket fails.
+pub exception SseError(msg: String) => msg == null ? "" : msg.str()
+
+/// Server-Sent Event payload formatted per the SSE text wire protocol (`event`, `id`, `retry`, `data`).
+/// `retry` is the client reconnection delay in milliseconds (`0` omits the field); `init` moves `data`, `event`, and `id` (`&&`).
+pub struct SseEvent {
+    event: String = null
+    data: String = null
+    id: String = null
+    /// Client reconnection interval in milliseconds (`0` omits the `retry:` line).
+    retry: u32 = 0
+
+    /// Constructs an `SseEvent` moving optional `data`, `event`, and `id` (`&&`), with client reconnection `retry` delay in milliseconds (`0` omits `retry:`).
+    func `init`(data: String = null, event: String = null, id: String = null, retry: u32 = 0) {
+        this.data = &&data
+        this.event = &&event
+        this.id = &&id
+        this.retry = retry
+    }
+
+    /// Formats this event in SSE wire format (`event:`, `id:`, `retry:`, per-line `data:`, terminated by a blank line) to `os`.
+    const func `str`(os: &OutputStream) {
+        if (event != null && !event.empty()) {
+            os << "event: " << event << "\n"
+        }
+        if (id != null && !id.empty()) {
+            os << "id: " << id << "\n"
+        }
+        if (retry > 0) {
+            os << "retry: " << retry << "\n"
+        }
+        if (data != null) {
+            var s = data.s()
+            var start = 0.u64
+            var len = s.size()
+            for (var i: 0.u64..len) {
+                if (s.[i] == '\n'.char) {
+                    os << "data: " << s.substr(start, (i - start) as i64) << "\n"
+                    start = i + 1
+                }
+            }
+            if (start < len) {
+                os << "data: " << s.substr(start) << "\n"
+            }
+            os << "\n"
+        } else {
+            os << "\n"
+        }
+    }
+}
+
+/// Server-side SSE stream connection wrapping a `TcpSocket` and per-connection `Context`.
+/// Takes ownership of `sock` (`&&`) and borrows `context`; send methods silently no-op when already closed.
+pub class SseConnection[Context] {
+    - _sock: TcpSocket
+    - _context: &Context
+    - _closed: bool = false
+
+    /// Constructs an `SseConnection` taking ownership of `sock` (`&&`) and borrowing per-connection `context`.
+    func `init`(sock: TcpSocket, context: &Context) {
+        _sock = &&sock
+        _context = context
+    }
+
+    /// Returns a borrowed reference to the per-connection `Context` created by `Application.createContext()`.
+    @[prop, inline]
+    func context() => _context
+
+    /// Returns a borrowed reference to the underlying `TcpSocket`.
+    @[prop, inline]
+    func socket() => &_sock
+
+    /// Returns `true` if `close()` was called or the underlying socket is disconnected.
+    @[prop, inline]
+    func isClosed() {
+        if _closed || _sock == null || !_sock {
+            return true
+        }
+        return !_sock.isConnected()
+    }
+
+    /// Sends a single `data: <data>\n\n` SSE frame (does not split embedded newlines; use `sendEvent()` for multi-line data).
+    /// No-ops if already closed; closes the connection and raises `SseError` on partial or failed write.
+    func send(data: strview): !void {
+        if isClosed() {
+            return
+        }
+
+        var buf = String()
+        buf << "data: " << data << "\n\n"
+        var sent = _sock.sendBuffer(buf.data() !: ^const void, buf.size())
+        if !sent || *sent != buf.size() {
+            close()
+            raise SseError(String("Failed to send SSE data"))
+        }
+    }
+
+    /// Sends a single `data: <data>\n\n` SSE frame from a `String`.
+    /// No-ops if already closed; closes the connection and raises `SseError` on write failure.
+    func send(data: String): !void {
+        send(data.s())
+    }
+
+    /// Sends a named SSE event (`event:`, optional `id:`, and single-line `data:` followed by `\n\n`).
+    /// No-ops if already closed; closes the connection and raises `SseError` on write failure.
+    func emit(event: strview, data: strview, id: strview = "".s): !void {
+        if isClosed() {
+            return
+        }
+        var buf = String()
+        buf << "event: " << event << "\n"
+        if !id.empty() {
+            buf << "id: " << id << "\n"
+        }
+        buf << "data: " << data << "\n\n"
+        var sent = _sock.sendBuffer(buf.data() !: ^const void, buf.size())
+        if !sent || *sent != buf.size() {
+            close()
+            raise SseError(String("Failed to emit SSE event"))
+        }
+    }
+
+    /// Serializes `ev` via `SseEvent.str` (supporting multi-line `data` and `retry`) and writes it to the socket.
+    /// No-ops if already closed; closes the connection and raises `SseError` on write failure.
+    func sendEvent(ev: &const SseEvent): !void {
+        if isClosed() {
+            return
+        }
+        var buf = String()
+        buf << ev
+        var sent = _sock.sendBuffer(buf.data() !: ^const void, buf.size())
+        if !sent || *sent != buf.size() {
+            close()
+            raise SseError(String("Failed to send SseEvent"))
+        }
+    }
+
+    /// Sends an SSE comment frame (`: <text>\n\n`), typically used as a keep-alive heartbeat.
+    /// No-ops if already closed; closes the connection on write failure without raising.
+    func comment(text: strview): !void {
+        if isClosed() {
+            return
+        }
+        var buf = String()
+        buf << ": " << text << "\n\n"
+        var sent = _sock.sendBuffer(buf.data() !: ^const void, buf.size())
+        if !sent || *sent != buf.size() {
+            close()
+        }
+    }
+
+    /// Marks the connection closed and closes the underlying TCP socket (idempotent).
+    func close(): void {
+        if _closed {
+            return
+        }
+        _closed = true
+        _sock.close()
+    }
+}
+
+/// HTTP `Upgrade` handler that turns an incoming HTTP request into a Server-Sent Events stream.
+/// `Application` must be a class defining `createContext() -> Context`, with optional `onOpen`, `onConnect`, `onStream`, and `onClose` hooks.
+pub class SseServer[Application, Context] : Upgrade {
+    require!(Application.isClass, "Application must be a class type")
+    require!(has_member!(#Application, "createContext", #func() -> Context), "Application must have a createContext method")
+
+    - _app: Application
+
+    /// Constructs an `SseServer` HTTP upgrade handler taking ownership of `app` (`&&`).
+    func `init`(app: Application) {
+        _app = &&app
+    }
+
+    /// Configures `resp` to upgrade to an SSE stream handled by this server; always returns `true`.
+    func upgrade(@unused req: &const Request, resp: &Response): bool {
+        resp.sse(@copy this)
+        return true
+    }
+
+    /// Runs the SSE connection lifecycle on upgraded `sock`: `createContext`, optional `onOpen`/`onConnect` (returning `false` aborts), `onStream`, `onClose`, then `close()`.
+    /// Does not raise directly (`!void` matches `Upgrade.start`).
+    @override
+    func start(sock: TcpSocket): !void {
+        var ctx = _app.createContext()
+        var client = SseConnection[Context](&&sock, &ctx)
+
+        #if (has_member!(#Application, "onOpen", #func(_: &SseConnection[Context]) -> bool)) {
+            if !_app.onOpen(&client) {
+                client.close()
+                return
+            }
+        }
+        #if (has_member!(#Application, "onConnect", #func(_: &SseConnection[Context]) -> bool)) {
+            if !_app.onConnect(&client) {
+                client.close()
+                return
+            }
+        }
+
+        #if (has_member!(#Application, "onStream", #func(_: &SseConnection[Context]) -> void)) {
+            _app.onStream(&client)
+        }
+
+        #if (has_member!(#Application, "onClose", #func(_: &SseConnection[Context]) -> void)) {
+            _app.onClose(&client)
+        }
+
+        client.close()
+    }
+}
+
+/// Client-side handle for an active SSE stream passed to `SseStream` application callbacks.
+/// Owns the underlying `Socket` (`&&` in `init`) and tracks the most recently received `id:` value.
+pub class SseClient {
+    _sock: Socket = null
+    _closed: bool = false
+    _lastEventId: String = null
+
+    /// Constructs an `SseClient` taking ownership of the connected stream `sock` (`&&`).
+    func `init`(sock: Socket) {
+        _sock = &&sock
+    }
+
+    /// Returns a borrowed reference to the underlying `Socket`.
+    @[prop, inline]
+    func socket() => &_sock
+
+    /// Returns `true` if `close()` was called or the socket is null/invalid.
+    @[prop, inline]
+    func isClosed() => _closed || _sock == null || !_sock
+
+    /// Returns the last `id:` value received from the stream, or `null` if none has arrived yet.
+    @[prop, inline]
+    func lastEventId() => _lastEventId
+
+    /// Closes and releases the underlying socket (idempotent).
+    func close(): void {
+        if (_closed) { return }
+        _closed = true
+        if (_sock != null) {
+            _sock.close()
+            _sock = null
+        }
+    }
+}
+
+/// Client-side Server-Sent Events consumer that connects over HTTP/HTTPS and dispatches parsed events to `Application` callbacks.
+/// Optional `Application` hooks: `headers()`, `onOpen(&SseClient) -> bool`, `onEvent(&SseClient, event, data, id)`, `onMessage(&SseClient, data)`, `onComment(&SseClient, text)`, `onClose(&SseClient)`.
+pub class SseStream[Application] {
+    _app: Application
+    _client: SseClient = null
+    _lineBuf = String()
+    _curEvent = String()
+    _curData = String()
+    _curId = String()
+    // Events that arrived in the same read as the response headers
+    _pending: String = null
+
+    /// Constructs an unconnected `SseStream` consumer taking ownership of `app` (`&&`); use `SseStream.connect()` to open a stream.
+    func `init`(app: Application) {
+        _app = &&app
+    }
+
+    /// Opens an SSE `GET` connection to `url` (sending `Accept: text/event-stream` and optional `app.headers()`), moving `app` (`&&`).
+    /// Raises `SseError` on non-200 HTTP status (or propagates underlying `Session` HTTP/network errors); invokes `app.onOpen` if defined (closing the client if it returns `false`). Call `listen()` to consume events.
+    @static
+    func connect(url: strview, app: Application): !This {
+        var engine = This(&&app)
+        engine._connect(url)
+        return &&engine
+    }
+
+    func _connect(url: strview): !void {
+        var sess = Session.create(url)
+        var path = "/".s
+        var idx = url.find("://")
+        if (idx) {
+            var hostAndPath = url.substr(*idx + 3)
+            var slashIdx = hostAndPath.find("/".s)
+            if (slashIdx) {
+                path = hostAndPath.substr(*slashIdx)
+            }
+        }
+
+        // Extra request headers from the application, if it provides any
+        #if (has_member!(#Application, "headers", #func() -> &HashMap[String, String])) {
+            for h in _app.headers() {
+                sess.header(@copy h.0, @copy h.1)
+            }
+        }
+
+        sess.header("Accept".S, "text/event-stream".S)
+        sess.header("Cache-Control".S, "no-cache".S)
+        sess.header("Connection".S, "keep-alive".S)
+
+        var resp = sess.perform(Method.Get, path)
+        if (resp.status() != .Ok) {
+            raise SseError(f"SSE connection failed: {resp.statusCode()}")
+        }
+
+        var taken = sess.takeSocketAndPending()
+        _pending = &&taken.1
+        _client = SseClient(&&taken.0)
+
+        #if (has_member!(#Application, "onOpen", #func(_: &SseClient) -> bool)) {
+            if !_app.onOpen(&_client) {
+                _client.close()
+                return
+            }
+        }
+    }
+
+    func _processChunk(chunk: strview): void {
+        for i in 0.u64..chunk.size() {
+            var ch = chunk.[i]
+            if ch == '\r'.char {
+                continue
+            }
+            if ch == '\n'.char {
+                var line = _lineBuf.s()
+                if line.empty() {
+                    if !_curData.empty() || !_curEvent.empty() {
+                        #if (has_member!(#Application, "onEvent", #func(_: &SseClient, _: strview, _: strview, _: strview) -> void)) {
+                            _app.onEvent(&_client, _curEvent.s(), _curData.s(), _curId.s())
+                        }
+                        #if (has_member!(#Application, "onMessage", #func(_: &SseClient, _: strview) -> void)) {
+                            _app.onMessage(&_client, _curData.s())
+                        }
+                        _curEvent.clear()
+                        _curData.clear()
+                        _curId.clear()
+                    }
+                }
+                else if line.startswith("data: ".s) {
+                    if (!_curData.empty()) {
+                        _curData << "\n"
+                    }
+                    _curData << line.substr(6)
+                }
+                else if line.startswith("event: ".s) {
+                    _curEvent.clear()
+                    _curEvent << line.substr(7)
+                }
+                else if line.startswith("id: ".s) {
+                    _curId.clear()
+                    _curId << line.substr(4)
+                    _client._lastEventId = _curId.clone()
+                }
+                else if line.startswith(":".s) {
+                    #if (has_member!(#Application, "onComment", #func(_: &SseClient, _: strview) -> void)) {
+                        _app.onComment(&_client, line.substr(1))
+                    }
+                }
+                _lineBuf.clear()
+            }
+            else {
+                _lineBuf.append(ptrof ch, 1)
+            }
+        }
+    }
+
+    /// Reads SSE frames in a loop until EOF or `client.close()`, dispatching `onEvent`/`onMessage`/`onComment` and finally `onClose`.
+    /// `strview` arguments passed to callbacks borrow from internal buffers and are only valid during the callback; returns immediately if already closed.
+    func listen(): void {
+        if _client == null || _client.isClosed() {
+            return
+        }
+        var rawBuf: [char, 4096] = []
+
+        // Deliver what came with the headers before reading the socket
+        if (_pending != null) {
+            var early = &&_pending
+            _pending = null
+            _processChunk(early.s())
+        }
+
+        while !_client.isClosed() {
+            var n = _client.socket().receive(rawBuf !: string, 4096)
+            if !n || *n == 0 {
+                break
+            }
+            _processChunk(strview(rawBuf !: string, *n))
+        }
+
+        #if (has_member!(#Application, "onClose", #func(_: &SseClient) -> void)) {
+            _app.onClose(&_client)
+        }
+        _client.close()
+    }
+}

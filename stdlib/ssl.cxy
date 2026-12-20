@@ -1,0 +1,414 @@
+/// OpenSSL TLS client context and non-blocking coroutine-friendly encrypted socket (`SslContext`, `SslSocket`, `SslError`).
+/// Example:
+///   import { SslContext, SslSocket } from "stdlib/ssl.cxy"
+///   import { tcpConnect } from "stdlib/tcp.cxy"
+///   import { getRemoteAddress } from "stdlib/net.cxy"
+///   var ctx = SslContext.create()
+///   var addr = getRemoteAddress("example.com", 443)
+///   var sock = SslSocket.create(tcpConnect(addr, 5000), &&addr, "example.com", ctx.raw())
+module ssl
+
+import { Socket, Address } from "./net.cxy"
+import { State } from "./coro.cxy"
+
+import "./log.cxy"
+
+import "unistd.h" as unistd
+import "sys/mman.h" as vmem
+import "openssl/bio.h" as BIO
+import "openssl/ssl.h" as SSL
+import "openssl/err.h" as ERR
+import "openssl/crypto.h" as CRYPTO
+import "openssl/types.h" as TYPES
+import "openssl/x509_vfy.h" as X509V
+import "openssl/x509.h" as X509
+import "sys/socket.h" as socket
+import "arpa/inet.h" as arpa
+
+@__cc:clib "crypto"
+@__cc:clib "ssl"
+
+@thread
+var initSslOnce = false;
+
+/// OpenSSL flag bit marking an OS/system error code (`INT_MAX + 1`).
+macro ERR_SYSTEM_FLAG                =(INT_MAX! + 1)
+/// OpenSSL bitmask extracting the underlying OS errno from a system error code (`INT_MAX`).
+macro ERR_SYSTEM_MASK                =(INT_MAX!)
+/// Returns `true` if OpenSSL error code `errcode` represents an OS/system error.
+macro ERR_SYSTEM_ERROR(errcode)      =(((errcode!) & ERR_SYSTEM_FLAG!) != 0)
+/// Initializes OpenSSL SSL and crypto error strings via `OPENSSL_init_ssl`.
+macro SSL_load_error_strings()       =(
+    SSL.OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS! | OPENSSL_INIT_LOAD_CRYPTO_STRINGS!, null)
+)
+/// Initializes the OpenSSL TLS library via `OPENSSL_init_ssl(0, null)`.
+macro SSL_library_init()             =( SSL.OPENSSL_init_ssl(0, null) )
+/// Registers all OpenSSL ciphers and digests via `OPENSSL_init_crypto`.
+macro OpenSSL_add_all_algorithms     =(
+     CRYPTO.OPENSSL_init_crypto(OPENSSL_INIT_ADD_ALL_CIPHERS! | OPENSSL_INIT_ADD_ALL_DIGESTS!, null)
+)
+
+/// Retrieves the underlying `SSL*` pointer from SSL BIO `b` into output pointer `sslp`.
+macro BIO_get_ssl(b, sslp)     =(
+    BIO.BIO_ctrl(b!, BIO_C_GET_SSL!, 0,(sslp! !: ^char))
+)
+
+/// Flushes buffered data on OpenSSL BIO `b` via `BIO_CTRL_FLUSH`.
+macro BIO_flush(b)             =(BIO.BIO_ctrl(b!, BIO_CTRL_FLUSH!,0, null))
+
+/// Sets OpenSSL mode bitmask `op` on `ssl` via `SSL_CTRL_MODE`.
+macro SSL_set_mode(ssl, op)    =(
+    SSL.SSL_ctrl((ssl!), SSL_CTRL_MODE! ,(op!), null)
+)
+
+/// Returns non-zero if OpenSSL BIO `a` indicates the last I/O operation should be retried.
+macro BIO_should_retry(a)      =(BIO.BIO_test_flags(a!, BIO_FLAGS_SHOULD_RETRY!))
+/// Returns non-zero if OpenSSL BIO `a` needs readable socket data to proceed.
+macro BIO_should_read(a)       =(BIO.BIO_test_flags(a!, BIO_FLAGS_READ!))
+/// Returns non-zero if OpenSSL BIO `a` needs writable socket capacity to proceed.
+macro BIO_should_write(a)      =(BIO.BIO_test_flags(a!, BIO_FLAGS_WRITE!))
+/// Drives the OpenSSL TLS handshake state machine on BIO `b` (`BIO_C_DO_STATE_MACHINE`).
+macro BIO_do_handshake(b)      =(BIO.BIO_ctrl(b!, BIO_C_DO_STATE_MACHINE!, 0, null))
+
+@inline
+func ERR_GET_LIB(code: u64) {
+    if (ERR_SYSTEM_ERROR!(code))
+        return <u64>ERR_LIB_SYS!
+    return (code >> ERR_LIB_OFFSET!) & ERR_LIB_MASK!
+}
+
+@thread
+var sslClientCtx = initialize();
+
+const LOG_TAG = "SSL_PROTO";
+
+// A client context that verifies the certificate of a server, and its host name,
+// against the roots of the system (the OpenSSL default paths, SSL_CERT_FILE and
+// SSL_CERT_DIR included)
+func newClientCtx() {
+    var ctx = SSL.SSL_CTX_new(SSL.TLS_client_method());
+    assert!(ctx != null)
+    SSL.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER!, null)
+    SSL.SSL_CTX_set_default_verify_paths(ctx)
+    return ctx
+}
+
+func initialize() {
+    assert!(!initSslOnce)
+    initSslOnce = true
+
+    SSL_load_error_strings!()
+    SSL_library_init!()
+    OpenSSL_add_all_algorithms!()
+    return newClientCtx()
+}
+
+// An IP address is not a host name: it is checked against the IP entries of a
+// certificate, and it is not sent as the server name
+func isIpLiteral(host: string): bool {
+    var buf: [u8, 16] = [];
+    return arpa.inet_pton(AF_INET!, host !: ^const char, buf !: ^void) == 1
+        || arpa.inet_pton(AF_INET6!, host !: ^const char, buf !: ^void) == 1
+}
+
+/// Error raised when OpenSSL context setup, certificate loading, or TLS handshake fails.
+pub exception SslError(msg: String) =>
+    msg != null? msg.str() : ""
+
+@inline
+func getSslError(): string {
+    var code = ERR.ERR_get_error()
+    if (code != 0)
+        return ERR.ERR_error_string(code, null) !: string
+    return null
+}
+
+/// TLS client trust and identity configuration wrapping an OpenSSL `SSL_CTX`.
+/// New contexts verify server certificates against system roots (including `SSL_CERT_FILE`/`SSL_CERT_DIR`) and free the `SSL_CTX` in `deinit`.
+pub class SslContext {
+    - _ctx: ^TYPES.ssl_ctx_st = null;
+
+    /// Constructs an `SslContext` taking ownership of raw OpenSSL context pointer `ctx` (freed via `SSL_CTX_free` in `deinit`).
+    func `init`(ctx: ^TYPES.ssl_ctx_st) {
+        _ctx = ctx
+    }
+
+    /// Creates a new TLS client `SslContext` with `SSL_VERIFY_PEER` and system default trust roots loaded.
+    /// Raises `SslError` if OpenSSL context allocation fails.
+    @static
+    func create(): !SslContext {
+        // the default context set the library up
+        @unused var started = sslClientCtx;
+        var ctx = newClientCtx();
+        if (ctx == null)
+            raise SslError(f"SSL_CTX_new failed: {getSslError()}")
+        return This(ctx)
+    }
+
+    /// Trusts additional CA certificates from PEM file `path` alongside system roots.
+    /// Raises `SslError` if the file cannot be read or parsed.
+    func trustFile(path: string): !void {
+        if (SSL.SSL_CTX_load_verify_locations(_ctx, path !: ^const char, null) != 1)
+            raise SslError(f"cannot load the CA file '{path}': {getSslError()}")
+    }
+
+    /// Trusts additional CA certificates from a hashed certificate directory `path` (`c_rehash`) alongside system roots.
+    /// Verifies `path` is readable/searchable before loading; raises `SslError` on failure.
+    func trustDir(path: string): !void {
+        // OpenSSL only looks in the directory when a certificate is checked, so a
+        // directory that is not there would be taken and nobody would be trusted
+        // 5 is R_OK | X_OK, the same on every system
+        if (unistd.access(path !: ^const char, 5) != 0)
+            raise SslError(f"cannot read the CA directory '{path}': {strerr()}")
+        if (SSL.SSL_CTX_load_verify_locations(_ctx, null, path !: ^const char) != 1)
+            raise SslError(f"cannot load the CA directory '{path}': {getSslError()}")
+    }
+
+    /// Configures a PEM client certificate chain (`certFile`) and matching PEM private key (`keyFile`) for mutual TLS.
+    /// Raises `SslError` if either file fails to load or the key does not match the certificate.
+    func clientCert(certFile: string, keyFile: string): !void {
+        if (SSL.SSL_CTX_use_certificate_chain_file(_ctx, certFile !: ^const char) != 1)
+            raise SslError(f"cannot load the client certificate '{certFile}': {getSslError()}")
+        if (SSL.SSL_CTX_use_PrivateKey_file(_ctx, keyFile !: ^const char, SSL_FILETYPE_PEM!) != 1)
+            raise SslError(f"cannot load the client key '{keyFile}': {getSslError()}")
+        if (SSL.SSL_CTX_check_private_key(_ctx) != 1)
+            raise SslError(f"the client key '{keyFile}' does not belong to '{certFile}'")
+    }
+
+    /// Enables (`SSL_VERIFY_PEER`) or disables (`SSL_VERIFY_NONE`) server certificate verification.
+    /// Disabling verification allows any peer to impersonate the server; use only for local development/testing.
+    func verify(on: bool): void {
+        SSL.SSL_CTX_set_verify(_ctx, on ? SSL_VERIFY_PEER! : SSL_VERIFY_NONE!, null)
+    }
+
+    /// Returns the raw OpenSSL `SSL_CTX*` owned by `this` (for passing to `SslSocket.create()`).
+    /// Do not free the returned pointer; valid until `this` is destroyed.
+    @inline
+    func raw() => _ctx
+
+    func `deinit`() {
+        if (_ctx != null) {
+            SSL.SSL_CTX_free(_ctx)
+            _ctx = null
+        }
+    }
+}
+
+/// TLS-encrypted `Socket` backed by an OpenSSL SSL BIO, performing coroutine-friendly non-blocking I/O.
+/// Performs `BIO_ssl_shutdown` and frees the BIO chain in `deinit`.
+pub class SslSocket: Socket {
+    - bio: ^TYPES.bio_st = null;
+
+    - func bioFlush(ssl: ^TYPES.ssl_st, timeout: u64) {
+        while {
+            var rc = BIO_flush!(bio)
+            if (rc >= 0)
+                return true
+
+            var err = SSL.SSL_get_error(ssl, <i32>rc)
+            if (err != SSL_ERROR_WANT_WRITE!) {
+                errno! = ECONNRESET!
+                TRC!( "BIO_get_ssl failed: " << getSslError() )
+                return false
+            }
+
+            if (!wait(timeout, State.AE_WRITABLE)) {
+                TRC!( "Waiting for socket to be writable failed during flush")
+                return false
+            }
+        }
+    }
+
+    /// Constructs an `SslSocket` taking ownership of file descriptor `fd`, moving `addr` (`&&`), and taking ownership of OpenSSL `bio` (freed in `deinit`).
+    func `init`(fd: i32, addr: Address, bio: ^TYPES.bio_st) {
+        super(fd, &&addr)
+        this.bio = bio
+    }
+
+    /// Wraps connected socket `fd` in TLS and completes the async handshake using `ctx` (defaults to the thread-local client context).
+    /// Takes ownership of `fd` (closes it on error) and moves `addr` (`&&`); in client mode, `hostname` configures SNI and hostname/IP cert verification. Raises `SslError` on failure.
+    @static
+    func create(fd: i32, addr: Address, hostname: string = null, ctx: ^TYPES.ssl_ctx_st = sslClientCtx, server: bool = false): !This {
+        var ssl: ^TYPES.ssl_st = null
+        var bio = SSL.BIO_new_ssl(ctx, server? 0 : 1)
+        if (bio == null) {
+            unistd.close(fd)
+            raise SslError(f"BIO_new_ssl failed: {getSslError()}")
+        }
+
+        BIO_get_ssl!(bio, ptrof ssl)
+        if (ssl == null) {
+            BIO.BIO_free(bio)
+            unistd.close(fd)
+            raise SslError(f"BIO_get_ssl failed: {getSslError()}")
+        }
+
+        if (!server && hostname != null) {
+            if (isIpLiteral(hostname)) {
+                // checked against the IP entries of the certificate
+                if (SSL.SSL_CTX_get_verify_mode(ctx) != 0 &&
+                    X509V.X509_VERIFY_PARAM_set1_ip_asc(SSL.SSL_get0_param(ssl), hostname !: ^const char) != 1) {
+                    BIO.BIO_free(bio)
+                    unistd.close(fd)
+                    raise SslError(f"cannot check the address '{hostname}': {getSslError()}")
+                }
+            }
+            else {
+                // Set SNI (Server Name Indication)
+                SSL.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME!, TLSEXT_NAMETYPE_host_name!, hostname !: ^void)
+                // and check the certificate was made for this host
+                if (SSL.SSL_CTX_get_verify_mode(ctx) != 0 &&
+                    SSL.SSL_set1_host(ssl, hostname !: ^const char) != 1) {
+                    BIO.BIO_free(bio)
+                    unistd.close(fd)
+                    raise SslError(f"cannot check the host name '{hostname}': {getSslError()}")
+                }
+            }
+        }
+
+        SSL_set_mode!(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE!|SSL_MODE_AUTO_RETRY!)
+        var cbio = BIO.BIO_new_socket(fd, BIO_NOCLOSE!)
+        if (cbio == null) {
+            BIO.BIO_free(bio)
+            unistd.close(fd)
+            raise SslError( f"BIO_new_socket failed: {getSslError()}")
+        }
+
+        BIO.BIO_push(bio, cbio)
+
+        while {
+            var rc = BIO_do_handshake!(bio);
+            if (rc <= 0) {
+                var err = SSL.SSL_get_error(ssl, <i32>rc);
+                if (err == SSL_ERROR_WANT_WRITE!) {
+                    if (fdWaitWrite(fd, 0) == State.AE_WRITABLE)
+                        continue
+                }
+                else if (err == SSL_ERROR_WANT_READ!) {
+                    if (fdWaitRead(fd, 0) == State.AE_READABLE)
+                        continue
+                }
+
+                // A certificate that was refused says why
+                var why = SSL.SSL_get_verify_result(ssl);
+                var reason = String();
+                if (why != 0)
+                    reason = f", certificate verify failed: {X509.X509_verify_cert_error_string(why) !: string}"
+                var detail = f"SSL handshake failed({err}): {getSslError()}{reason}";
+                BIO.BIO_free_all(bio)
+                unistd.close(fd)
+                raise SslError(detail)
+            }
+            TRC3!("SSL handshake done")
+            break
+        }
+        return This(fd, &&addr, bio)
+    }
+
+    /// Writes all `size` bytes of `buf` over TLS, yielding up to `timeout` ms (`0` = wait indefinitely) when the socket is not writable.
+    /// Passing `buf == null` (with `size == 0`) flushes the BIO; returns total bytes written, or `null` on timeout or TLS error.
+    func sendBuffer(buf: ^const void, size: u64, timeout: u64 = 0): u64? {
+        var ssl: ^TYPES.ssl_st = null;
+        BIO_get_ssl!(bio, ptrof ssl)
+        if (ssl == null) {
+            ERR!( "BIO_get_ssl failed: " << getSslError())
+            return null
+        }
+
+        if (buf == null) {
+            if (!bioFlush(ssl, timeout))
+                return null
+        }
+
+        var written = 0`u64
+        var p = buf !: ^u8
+        while (written < size) {
+            var rc = BIO.BIO_write(bio, ptroff!(p + written), <i32>(size - written))
+            if (rc <= 0) {
+                var err = SSL.SSL_get_error(ssl, <i32>rc)
+                if (err != SSL_ERROR_WANT_WRITE!) {
+                    errno! = ECONNRESET!
+                    TRC!( "BIO_get_ssl failed: " << getSslError())
+                    return null
+                }
+
+                if (!wait(timeout, State.AE_WRITABLE)) {
+                    TRC!( "Waiting for socket to be writable failed")
+                    return null
+                }
+                continue
+            }
+
+            written += rc
+        }
+        return written
+    }
+
+    /// Sends `count` bytes from file descriptor `fd` starting at page-aligned `offset` over TLS by `mmap`ing and calling `sendBuffer()`.
+    /// `timeout` is in milliseconds (`0` = no timeout); returns bytes written, or `null` if `mmap` or TLS write fails.
+    func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64? {
+        // Sendfile not supported for SSL
+        const len = ((count + (SysConfPageSize - 1)) & ~(SysConfPageSize - 1)) + SysConfPageSize;
+        var ptr  = vmem.mmap(null,
+                             len,
+                             PROT_READ!,
+                             MAP_PRIVATE!,
+                             fd,
+                             <i64>offset)
+        if (ptr == ((-1`u64) !: ^void)) {
+            TRC!("mmap(" << fd << ") failed: " << strerr())
+            return null
+        }
+
+        var ret = sendBuffer(ptr, count, timeout);
+        vmem.munmap(ptr, len)
+        return ret
+    }
+
+    /// Reads up to `size` decrypted bytes into `buf`, yielding up to `timeout` ms (`0` = wait indefinitely) when no data is immediately ready.
+    /// Returns `0` on clean TLS EOF, partial byte count on `WANT_READ`, or `null` on timeout or TLS error.
+    func receive(buf: ^void, size: u64, timeout: u64 = 0): u64? {
+        var ssl: ^TYPES.ssl_st = null;
+        BIO_get_ssl!(bio, ptrof ssl)
+        if (ssl == null) {
+            ERR!( "BIO_get_ssl failed: " << getSslError())
+            return null
+        }
+
+        var nRead = 0`u64
+        var p = buf !: ^u8;
+        while (nRead < size) {
+            var rc = BIO.BIO_read(bio, ptroff!(p + nRead), <i32>(size - nRead));
+            if (rc < 0) {
+                var err = SSL.SSL_get_error(ssl, <i32>rc);
+                if (err != SSL_ERROR_WANT_READ!) {
+                    ERR!( "BIO_get_ssl failed: " << getSslError())
+                    errno! = ECONNRESET!
+                    return null
+                }
+
+                if (nRead > 0)
+                    return nRead // Return what we have read so far
+
+                if (!wait(timeout, State.AE_READABLE)) {
+                    TRC!( f"Waiting for socket to be readable timed out")
+                    return null
+                }
+                continue
+            }
+            else if (rc == 0)
+                return nRead
+            nRead += rc
+        }
+
+        return nRead
+    }
+
+    func `deinit`() {
+        if (bio != null) {
+            SSL.BIO_ssl_shutdown(bio)
+            BIO.BIO_free_all(bio);
+            bio = null
+        }
+    }
+}

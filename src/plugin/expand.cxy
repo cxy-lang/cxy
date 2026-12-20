@@ -19,7 +19,7 @@ import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
 import {
     SourceFile, ImportDecl, PluginActionExpr, MacroCallExpr, ExprMember,
     ArgList, Expr, Literal, PathExpr, TupleExpr, SyntaxNode,
-    AttributeList
+    AttributeList, Attribute, AttributeArgList, FuncDecl, StructDecl, ClassDecl
 } from "@cxy-core/src/syntax/ast.cxy"
 import {
     CXY_PLUGIN_PHASE_PARSE,
@@ -184,7 +184,61 @@ func emitPluginDiags(dst: Diagnostics, entries: &const Vector[PluginDiagEntry]):
     }
 }
 
-// Expand all parse-phase `PluginActionExpr` calls in `rawTree`.
+// Build `PluginArgSpec` list for a `@plugin::action(args...)` declaration attribute:
+// arg(0) is the full raw source text of the decorated declaration; arg(1..) are the attribute arguments.
+func buildDeclAttrPluginArgs(
+    declNode: SyntaxNode,
+    attrArgsOpt: AttributeArgList?,
+    filePath: strview,
+    lineIdx: &const LineIndex
+): Vector[PluginArgSpec] {
+    var out = Vector[PluginArgSpec]()
+    var dsp = declNode.span()
+    var dlc = lineIdx.lineCol(dsp.start)
+    out.push(PluginArgSpec{
+        kind: CXY_PLUGIN_ARG_RAW,
+        rawText: String(declNode.text()),
+        filePath: String(filePath),
+        line: dlc.line,
+        col: dlc.col,
+        offset: dsp.start,
+        len: dsp.end - dsp.start
+    })
+    if !attrArgsOpt { return &&out }
+    for (const a, _: (*attrArgsOpt).args()) {
+        var sp = a.span()
+        var lc = lineIdx.lineCol(sp.start)
+        var raw = a.text().trim()
+        out.push(PluginArgSpec{
+            kind: CXY_PLUGIN_ARG_RAW,
+            rawText: String(raw),
+            filePath: String(filePath),
+            line: lc.line,
+            col: lc.col,
+            offset: sp.start,
+            len: sp.end - sp.start
+        })
+    }
+    return &&out
+}
+
+func declAttrList(tree: SyntaxTree, idx: u32, kind: SyntaxKind): AttributeList? {
+    if kind == SyntaxKind.FuncDecl {
+        var d = FuncDecl.cast(tree, idx)
+        return d ? (*d).attrs() : null
+    }
+    if kind == SyntaxKind.StructDecl {
+        var d = StructDecl.cast(tree, idx)
+        return d ? (*d).attrs() : null
+    }
+    if kind == SyntaxKind.ClassDecl {
+        var d = ClassDecl.cast(tree, idx)
+        return d ? (*d).attrs() : null
+    }
+    return null
+}
+
+// Expand all parse-phase `PluginActionExpr` calls and `@plugin::action` declaration attributes in `rawTree`.
 // Returns `rawTree` untouched if the file declares no plugins or has no parse-phase expansions.
 pub func expandParsePlugins(
     rawTree: SyntaxTree,
@@ -220,9 +274,90 @@ pub func expandParsePlugins(
 
     // Linear scan over all tree elements in pre-order (fast, non-recursive).
     var elemCount = rawTree.size()
+    var skipUntilEnd = 0.u32
     var idx = 0.u32
     while idx < elemCount {
-        if rawTree.kind(idx) != SyntaxKind.PluginActionExpr {
+        var curKind = rawTree.kind(idx)
+        if skipUntilEnd > 0 && rawTree.span(idx).start < skipUntilEnd {
+            idx += 1
+            continue
+        }
+        if curKind == SyntaxKind.FuncDecl || curKind == SyntaxKind.StructDecl || curKind == SyntaxKind.ClassDecl {
+            var attrsOpt = declAttrList(rawTree, idx, curKind)
+            var matchedAttr = false
+            if attrsOpt {
+                for (const attr, _: (*attrsOpt).attributes()) {
+                    var nmOpt = attr.name()
+                    var actOpt = attr.action()
+                    if !nmOpt || !actOpt { continue }
+                    var aliasStr = String((*nmOpt).text().trim())
+                    var loadedOpt = aliasMap.get(aliasStr)
+                    if !loadedOpt { continue }
+                    var loaded = @copy *loadedOpt
+                    var actName = (*actOpt).text()
+                    var actInfo = loaded.findAction(actName)
+                    if actInfo == null {
+                        extraDiags.push(PluginDiagEntry{
+                            severity: CXY_PLUGIN_DIAG_ERROR,
+                            span: attr.span(),
+                            message: f"plugin '{loaded.spec.view()}' has no action named '{actName}'"
+                        })
+                        continue
+                    }
+                    if (*actInfo).phase != CXY_PLUGIN_PHASE_PARSE {
+                        continue
+                    }
+                    var declNode = SyntaxNode.of(rawTree, idx)
+                    var dArgs = buildDeclAttrPluginArgs(declNode, attr.args(), filePath, &lineIdx)
+                    var callSpan = attr.span()
+                    var lc = lineIdx.lineCol(callSpan.start)
+                    var exp = pm.invokeAction(
+                        loaded,
+                        actName,
+                        CXY_PLUGIN_PHASE_PARSE,
+                        filePath,
+                        lc.line,
+                        lc.col,
+                        callSpan,
+                        &dArgs,
+                        names,
+                        null,
+                        "".s,
+                        rawTree,
+                        idx
+                    )
+                    for (const d, _: exp.diags) {
+                        extraDiags.push(PluginDiagEntry{
+                            severity: d.severity,
+                            span: d.span,
+                            message: String(d.message.view())
+                        })
+                    }
+                    if exp.ok && exp.hasEmission && exp.tree != null && exp.tree.size() > 0 {
+                        var replTree = exp.tree
+                        var isMultiItems = exp.emitKind == CXY_PLUGIN_EMIT_ITEMS && replTree.kind(0) == SyntaxKind.SourceFile
+                        var replRoot = 0.u32
+                        if !isMultiItems && replTree.kind(0) == SyntaxKind.SourceFile {
+                            var ch = replTree.firstChild(0)
+                            if ch != NO_ELEMENT { replRoot = ch }
+                        }
+                        treeSplices.push(TreeSplice{
+                            targetIdx: idx,
+                            replTree: replTree,
+                            replRoot: replRoot,
+                            spliceChildren: isMultiItems
+                        })
+                        skipUntilEnd = declNode.span().end
+                        matchedAttr = true
+                    }
+                    break
+                }
+            }
+            idx += 1
+            if matchedAttr { continue }
+            continue
+        }
+        if curKind != SyntaxKind.PluginActionExpr {
             idx += 1
             continue
         }
@@ -255,6 +390,20 @@ pub func expandParsePlugins(
         }
 
         var args = buildPluginArgSpecs(rawTree, pa.args(), filePath, &lineIdx)
+        if pa.block() {
+            var blk = *pa.block()
+            var bsp = blk.span()
+            var blc = lineIdx.lineCol(bsp.start)
+            args.push(PluginArgSpec{
+                kind: CXY_PLUGIN_ARG_RAW,
+                rawText: String(blk.text()),
+                filePath: String(filePath),
+                line: blc.line,
+                col: blc.col,
+                offset: bsp.start,
+                len: bsp.end - bsp.start
+            })
+        }
         var callSpan = pa.span()
         var lc = lineIdx.lineCol(callSpan.start)
         var exp = pm.invokeAction(
@@ -266,7 +415,11 @@ pub func expandParsePlugins(
             lc.col,
             callSpan,
             &args,
-            names
+            names,
+            null,
+            "".s,
+            rawTree,
+            paIdx
         )
         for (const d, _: exp.diags) {
             extraDiags.push(PluginDiagEntry{
@@ -292,10 +445,15 @@ pub func expandParsePlugins(
             if parentOpt && (*parentOpt).kind() == SyntaxKind.ExprStmt {
                 targetIdx = (*parentOpt).rawIndex()
             }
-            // If plugin emitted raw statements via `emit` (not wrapped in BlockStmt), wrap in BlockStmt
+            // If plugin emitted raw statements (not wrapped in BlockStmt), wrap in BlockStmt
             if replTree.kind(replRoot) != SyntaxKind.BlockStmt {
                 var wrapped = String("{ ")
-                wrapped << exp.emittedCode.view() << " }"
+                if !exp.emittedCode.empty() {
+                    wrapped << exp.emittedCode.view()
+                } else {
+                    wrapped << replTree.renderText().view()
+                }
+                wrapped << " }"
                 var wTree = parseSource(&&wrapped, names)
                 var wCh = wTree.firstChild(0)
                 if wCh != NO_ELEMENT {

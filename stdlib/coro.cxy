@@ -1,0 +1,1655 @@
+/// Stackful cooperative coroutines, `@task`/`@async` handles, and coroutine-aware synchronization primitives (`Task`, `Channel`, `CoWaitGroup`, `Mutex`, `ConditionVariable`, `Semaphore`, `WaitGroup`, `SharedChannel`, `yld`).
+/// Example:
+///   import { Task } from "stdlib/coro.cxy"
+///   @task func work(x: i32): i32 { sleepAsync(10); return x * 2 }
+///   var t = @async work(21)
+///   println(t.join())
+module coro
+
+import "unistd.h" as unistd
+import "sys/mman.h" as vmem
+import "native/evloop/ae.h" as ae
+
+##if (defined __CXY_THREADS_ENABLED__) {
+    import "native/thread/tinythread.h" as tinyThread
+    __cc "native/thread/tinythread.c"
+}
+
+import { Atomic } from "./atomic.cxy"
+import { List } from "./list.cxy"
+import { CircularBuffer } from "./buffer.cxy"
+
+@__cc "native/evloop/ae.c"
+
+type Stack = ^void
+
+/// Event-loop file descriptor readiness flags (`AE_READABLE`, `AE_WRITABLE`, etc.) from `ae.h`.
+pub type State = ae.State
+
+#if (defined __x86_64) {
+    /// Number of `u64` register save slots in `Coroutine.ctx` for the target CPU architecture.
+    macro CXY_CTX_SIZE 8
+
+    macro __cxy_coro_setjmp(ctx) =({
+        @volatile var ret: i32 = 0;
+        @volatile asm("""
+            lea LJMPRET$=(%rip), %rcx
+            xor $0, $0
+            movq %rbx,   ($1)
+            movq %rbp,  8($1)
+            movq %r12, 16($1)
+            movq %r13, 24($1)
+            movq %r14, 32($1)
+            movq %r15, 40($1)
+            movq %rsp, 48($1)
+            movq %rcx, 56($1)
+            LJMPRET$=:
+            """ :
+            "=&d"(ret) :
+            "r" (ctx!) :
+            "memory", "rax", "rcx", "rsi", "rdi", "r8", "r9", "r10", "r11",
+            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+            "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+            "cc"
+        )
+        ret;
+    })
+
+    macro __cxy_coro_longjmp(ctx) {
+        @volatile asm("""
+            movq    $$1, %rdx
+            movq 56($0), %rcx
+            movq 48($0), %rsp
+            movq 40($0), %r15
+            movq 32($0), %r14
+            movq 24($0), %r13
+            movq 16($0), %r12
+            movq  8($0), %rbp
+            movq   ($0), %rbx
+            .cfi_def_cfa %rdx, 0
+            .cfi_offset %rbx, 0
+            .cfi_offset %rbp, 8
+            .cfi_offset %r12, 16
+            .cfi_offset %r13, 24
+            .cfi_offset %r14, 32
+            .cfi_offset %r15, 40
+            .cfi_offset %rsp, 48
+            .cfi_offset %rip, 56
+            jmp    *%rcx
+            """ : :
+            "r"(ctx!) :
+            "rdx"
+        )
+    }
+
+    macro __cxy_coro_setsp(x) {
+        @volatile asm("": :"r"(alloca!(#u64)))
+        @volatile asm("movq $0, %rsp" : : "r"(x!) : "memory")
+    }
+
+}
+else #if (defined __aarch64__) {
+    /// Number of `u64` register save slots in `Coroutine.ctx` for the target CPU architecture (22 on aarch64).
+    macro CXY_CTX_SIZE 22
+
+    macro __cxy_coro_setjmp(ctx) =({
+        @[volatile, register("x0")] var ret: i64 = 0
+        @volatile asm("""
+            adr x17, LJMPRET$=
+            mov $0, #0
+            mov x16, $1
+            mov x2, sp
+            stp x17, x2, [x16]
+            stp x19, x20, [x16, #16]
+            stp x21, x22, [x16, #32]
+            stp x23, x24, [x16, #48]
+            stp x25, x26, [x16, #64]
+            stp x27, x28, [x16, #80]
+            stp x29, x30, [x16, #96]
+            stp d8,  d9,  [x16, #112]
+            stp d10, d11, [x16, #128]
+            stp d12, d13, [x16, #144]
+            stp d14, d15, [x16, #160]
+            LJMPRET$=:
+            """ :
+            "=&r"(ret) :
+            "r"(ctx!) :
+            "memory", "cc",
+            "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+            "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+            "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+            "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+            "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+        )
+        ret;
+    })
+
+    macro __cxy_coro_longjmp(ctx) {
+        @volatile asm("""
+            mov x16, $0
+            ldp x17, x2, [x16]
+            mov sp, x2
+            ldp x19, x20, [x16, #16]
+            ldp x21, x22, [x16, #32]
+            ldp x23, x24, [x16, #48]
+            ldp x25, x26, [x16, #64]
+            ldp x27, x28, [x16, #80]
+            ldp x29, x30, [x16, #96]
+            ldp d8,  d9,  [x16, #112]
+            ldp d10, d11, [x16, #128]
+            ldp d12, d13, [x16, #144]
+            ldp d14, d15, [x16, #160]
+            mov x0, #1
+            br x17
+            """ : :
+            "r"(ctx!) :
+            "memory"
+        )
+    }
+
+    macro __cxy_coro_setsp(x) {
+        @volatile asm("": :"r"(alloca!(#u64)))
+        @volatile asm("mov sp, $0" : : "r"(x!))
+    }
+
+}
+else #if (defined __arm__) {
+    /// Number of `u64` register save slots in `Coroutine.ctx` for the target CPU architecture (10 on arm32).
+    macro CXY_CTX_SIZE 10
+
+    #const _ = warn!("arm32 coroutine inline asm is untested - proceed with caution")
+
+    macro __cxy_coro_setjmp(ctx) =({
+        @volatile var ret: i32 = 0;
+        @volatile asm("""
+            adr r2, LJMPRET$=
+            mov $0, #0
+            mov r3, $1
+            str r2, [r3, #0]
+            str sp, [r3, #8]
+            str lr, [r3, #16]
+            str r4, [r3, #24]
+            str r5, [r3, #32]
+            str r6, [r3, #40]
+            str r7, [r3, #48]
+            str r8, [r3, #56]
+            str r9, [r3, #64]
+            str r10, [r3, #72]
+            str r11, [r3, #80]
+            LJMPRET$=:
+            """ :
+            "=&r"(ret) :
+            "r"(ctx!) :
+            "memory", "r2", "r3"
+        )
+        ret;
+    })
+
+    macro __cxy_coro_longjmp(ctx) {
+        @volatile asm("""
+            mov r3, $0
+            ldr r2, [r3, #0]
+            ldr sp, [r3, #8]
+            ldr lr, [r3, #16]
+            ldr r4, [r3, #24]
+            ldr r5, [r3, #32]
+            ldr r6, [r3, #40]
+            ldr r7, [r3, #48]
+            ldr r8, [r3, #56]
+            ldr r9, [r3, #64]
+            ldr r10, [r3, #72]
+            ldr r11, [r3, #80]
+            mov r0, #1
+            bx r2
+            """ : :
+            "r"(ctx!) :
+            "memory"
+        )
+    }
+
+    macro __cxy_coro_setsp(x) {
+        @volatile asm("": :"r"(alloca!(#u64)))
+        @volatile asm("mov sp, $0" : : "r"(x!))
+    }
+
+}
+else #if (defined __powerpc64__) {
+    /// Number of `u64` register save slots in `Coroutine.ctx` for the target CPU architecture (40 on ppc64v2).
+    macro CXY_CTX_SIZE 40
+
+    #const _ = warn!("ppc64v2 coroutine inline asm is untested - proceed with caution")
+
+    macro __cxy_coro_setjmp(ctx) =({
+        @volatile var ret: i64 = 0;
+        @volatile asm("""
+            mflr 0
+            std 0, 0($1)
+            std 1, 8($1)
+            li $0, 0
+            std 14, 16($1)
+            std 15, 24($1)
+            std 16, 32($1)
+            std 17, 40($1)
+            std 18, 48($1)
+            std 19, 56($1)
+            std 20, 64($1)
+            std 21, 72($1)
+            std 22, 80($1)
+            std 23, 88($1)
+            std 24, 96($1)
+            std 25, 104($1)
+            std 26, 112($1)
+            std 27, 120($1)
+            std 28, 128($1)
+            std 29, 136($1)
+            std 30, 144($1)
+            std 31, 152($1)
+            stfd 14, 160($1)
+            stfd 15, 168($1)
+            stfd 16, 176($1)
+            stfd 17, 184($1)
+            stfd 18, 192($1)
+            stfd 19, 200($1)
+            stfd 20, 208($1)
+            stfd 21, 216($1)
+            stfd 22, 224($1)
+            stfd 23, 232($1)
+            stfd 24, 240($1)
+            stfd 25, 248($1)
+            stfd 26, 256($1)
+            stfd 27, 264($1)
+            stfd 28, 272($1)
+            stfd 29, 280($1)
+            stfd 30, 288($1)
+            stfd 31, 296($1)
+            """ :
+            "=&r"(ret) :
+            "b"(ctx!) :
+            "memory", "0"
+        )
+        ret;
+    })
+
+    macro __cxy_coro_longjmp(ctx) {
+        @volatile asm("""
+            ld 0, 0($0)
+            ld 1, 8($0)
+            ld 14, 16($0)
+            ld 15, 24($0)
+            ld 16, 32($0)
+            ld 17, 40($0)
+            ld 18, 48($0)
+            ld 19, 56($0)
+            ld 20, 64($0)
+            ld 21, 72($0)
+            ld 22, 80($0)
+            ld 23, 88($0)
+            ld 24, 96($0)
+            ld 25, 104($0)
+            ld 26, 112($0)
+            ld 27, 120($0)
+            ld 28, 128($0)
+            ld 29, 136($0)
+            ld 30, 144($0)
+            ld 31, 152($0)
+            lfd 14, 160($0)
+            lfd 15, 168($0)
+            lfd 16, 176($0)
+            lfd 17, 184($0)
+            lfd 18, 192($0)
+            lfd 19, 200($0)
+            lfd 20, 208($0)
+            lfd 21, 216($0)
+            lfd 22, 224($0)
+            lfd 23, 232($0)
+            lfd 24, 240($0)
+            lfd 25, 248($0)
+            lfd 26, 256($0)
+            lfd 27, 264($0)
+            lfd 28, 272($0)
+            lfd 29, 280($0)
+            lfd 30, 288($0)
+            lfd 31, 296($0)
+            mtlr 0
+            li 3, 1
+            blr
+            """ : :
+            "b"(ctx!) :
+            "memory"
+        )
+    }
+
+    macro __cxy_coro_setsp(x) {
+        @volatile asm("": :"r"(alloca!(#u64)))
+        @volatile asm("mr 1, $0" : : "r"(x!))
+    }
+
+}
+else {
+    #const _ = error!("Unsupported platform for coroutine context switching - supported architectures: x86_64, aarch64, arm32, ppc64v2")
+}
+
+#if (defined __DEBUG && defined TRACE_CORO) {
+    @[pure, linkage("External")]
+    func __trace_coro_stdout(
+        tag: string,
+        path: string,
+        line: u64,
+        coro_name: string,
+        coro_id: i32,
+        sched_id: i32,
+        coro_ptr: ^void,
+        origin_file: string,
+        origin_line: u64,
+        tid: u64
+    ) {
+        if (coro_ptr != null) {
+            printf(" coro(%-7.7s: [tid=%llu] [sched=%d] '%s':%d at %p origin=%s:%llu) @ %s:%llu\n",
+                tag, tid, sched_id, (coro_name != null ? coro_name : "anon"), coro_id, coro_ptr,
+                (origin_file != null ? origin_file : "unknown"), origin_line, path, line)
+        } else {
+            printf(" coro(%-7.7s: (null)) @ %s:%llu\n", tag, path, line)
+        }
+    }
+
+    pub extern func __trace_coro_custom(
+        tag: string,
+        path: string,
+        line: u64,
+        coro_name: string,
+        coro_id: i32,
+        sched_id: i32,
+        coro_ptr: ^void,
+        origin_file: string,
+        origin_line: u64,
+        tid: u64
+    ): void
+}
+
+/// Low-level coroutine control block stored at the top of each coroutine's `mmap` stack.
+/// Holds saved CPU registers, scheduler ownership, and cooperative cancellation state.
+@align(16)
+pub struct Coroutine {
+    link: ^This = null;
+    scheduler: ^void = null;
+    id: i32 = -1;
+    result: i32 = 0;
+    /* When the coroutine is suspended 'ctx' holds the context (registers and such).*/
+    ctx: [u64, CXY_CTX_SIZE!]
+    ready : bool = false; /* Set when the coroutine has finished its execution. */
+    promise: ^void = null
+    name: string = null
+    file: string = null
+    line: u64 = 0
+    schedId: i32 = -1
+    /* Owning task, null when spawned without one */
+    task: ^void = null
+    /* Set only while blocked in a wait that cancel() may interrupt */
+    interruptible: bool = false
+    #if (defined __CXY_THREADS_ENABLED__) {
+        tid: u64 = 0;
+    }
+
+    #if (defined CORO_VALGRIND) {
+        /*
+         * Valgrind stack identifier. This way, valgrind knows which areas of
+         * memory are used as stacks, and so it doesn't produce spurious warnings.
+         * Well, sort of. The mechanism is not perfect, but it's still better
+         * than nothing.
+         */
+        sid: i32 = -1;
+    }
+
+    /// Initializes a `Coroutine` control block with optional debug `name` and numeric `id` (default `-1`).
+    func `init`(name: string = null, id: i32 = -1) {
+        this.name = name
+        this.id = id
+    }
+}
+
+#if (defined __DEBUG && defined TRACE_CORO) {
+    @inline
+    func __trace_coro_fwd(tag: string, cr: ^Coroutine, path: string, line: u64) {
+        if (cr != null) {
+            // `tid` only exists when threads are enabled
+            var tid = 0`u64
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tid = cr.tid
+            }
+            (TRACE_CORO!)(tag, path, line, cr.name, cr.id, cr.schedId, cr !: ^void, cr.file, cr.line, tid)
+        } else {
+            (TRACE_CORO!)(tag, path, line, null, -1, -1, null, null, 0`u64, 0`u64)
+        }
+    }
+    macro __TRACE_CORO(TAG, CR, FILE, LINE) __trace_coro_fwd(TAG!, CR!, FILE!, LINE!)
+} else {
+    macro __TRACE_CORO(TAG, CR, FILE, LINE) {}
+}
+
+@inline
+func stackAlign(size: u64, align: u64) =>
+    ((size + (align - 1)) & ~(align - 1)) + align
+
+#if (! defined CORO_STACK_SIZE) {
+    /// Default stack size in bytes (1 MB) allocated per coroutine; override with `-DCORO_STACK_SIZE=...`.
+    macro CORO_STACK_SIZE() 1024`u64 * 1024`u64
+}
+
+var stackSize = stackAlign(CORO_STACK_SIZE!, SysConfPageSize);
+
+var __cxy_coro_sched_id_gen = Atomic[i32]();
+
+struct CachedStack {
+    link: ^This
+}
+
+/// Maximum number of freed coroutine stacks cached in the thread-local pool before `munmap`.
+macro MAX_CACHED_STACKS 32`u64
+
+class CoroutineScheduler {
+    id: i32 = 0;
+    running: ^Coroutine = null; /* Currently running coroutine. */
+    /* List of coroutines ready for execution. */
+    - ready = List[Coroutine]{};
+    #if (defined __CXY_THREADS_ENABLED__) {
+        - pending = List[Coroutine]{};
+        - pendingMtx = tinyThread.mtx_t{};
+    }
+    - mainName: [char, 32];
+    /* Coroutine that we don't launch */
+    - main = Coroutine(null, 0);
+    /* Cache some stacks */
+    - stacks = List[CachedStack]{};
+    /* Coroutine ID generator */
+    - idGenerator: i32 = 1;
+    /* Counter used in rescheduling coroutines */
+    - counter : i32 = 0;
+    /* Event loop for handling IO events */
+    eventLoop : ^ae.aeEventLoop = null;
+    #if (defined __CXY_THREADS_ENABLED__) {
+        threadId: u64 = 0;
+    }
+
+    func `init`() {
+        this.id = __cxy_coro_sched_id_gen.fetchAdd(1)
+        sprintf(ptrof mainName.[0] !: ^char, "main-%d", this.id)
+        main.name = ptrof mainName.[0] !: string
+        main.id = 0
+        main.schedId = this.id
+        main.scheduler = (this !: ^void);
+        running = ptrof main
+        eventLoop = ae.aeCreateEventLoop(this !: ^void, 1024);
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_init(ptrof pendingMtx, mtx_plain!);
+            tinyThread.thrd_id(tinyThread.thrd_current(), ptrof threadId);
+            main.tid = threadId;
+        }
+    }
+
+    - func allocStack() {
+        var ptr: ^void = null;
+        var stack = stacks.pop();
+        if (stack != null) {
+            ptr = (stack !: ^void);
+        }
+        else {
+            ptr = vmem.mmap(
+                null,
+                stackSize,
+                PROT_READ! | PROT_WRITE!,
+                MAP_PRIVATE! | MAP_ANONYMOUS!,
+                -1,
+                0
+            );
+        }
+        var top = (ptr !: ^u8) + stackSize;
+        return top !: ^void
+    }
+
+    - func freeStack(ptr: ^void) {
+        if (stacks.count >= MAX_CACHED_STACKS!) {
+            // delete the oldest stack
+            var stack = stacks.pop();
+            vmem.munmap(stack !: ^void, stackSize)
+        }
+        else {
+            // cache the stack
+            var base = (ptr !: ^u8) + (-stackSize);
+            stacks.push(base !: ^CachedStack);
+        }
+    }
+
+    @inline
+    - func eventLoopWait(timeout: i64 = -1) {
+        ae.aeProcessEvents(
+            eventLoop,
+            ae.Flags.AE_FILE_EVENTS | ae.Flags.AE_TIME_EVENTS,
+            timeout
+        )
+    }
+
+    @private
+    func processPending() {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            // Fast path: check without locking
+            if pending.empty() {
+                return
+            }
+
+            // Lock and drain the queue
+            tinyThread.mtx_lock(ptrof pendingMtx)
+            defer tinyThread.mtx_unlock(ptrof pendingMtx)
+
+            while {
+                var coro = pending.pop()
+                if (coro == null)
+                    break
+
+                // Move to ready queue (Coroutine.link reused!)
+                coro.ready = true
+                ready.push(coro)
+            }
+        }
+        // noop if threads are disabled
+    }
+
+    @[static]
+    func eventLoopCallback(loop: ^ae.aeEventLoop, @unused fd: i32, arg: ^void, mask: i32) {
+        // resume the coroutine waiting for the event
+        var scheduler = &(loop.context !: This)
+        var cr = arg !: ^Coroutine;
+        // printf("    fev(%p, %s:%p)\n", scheduler.running, cr.name, cr)
+        scheduler.resume(cr, mask)
+    }
+
+    @[static]
+    func eventLoopTimerFired(loop: ^ae.aeEventLoop, id: i64, arg: ^void): ae.Status {
+        // resume the coroutine waiting for the timer
+        var scheduler = &(loop.context !: This)
+        var cr = arg !: ^Coroutine;
+        scheduler.resume(cr, <i32>id)
+        return ae.Status.AE_NO_MORE;
+    }
+
+    func suspend() : i32 {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            processPending()
+        }
+
+        if(counter >= 103) {
+            eventLoopWait(0)
+            counter = 0
+        }
+
+        if (running != null) {
+            __TRACE_CORO!("suspend", running, file!, line!)
+            if (__cxy_coro_setjmp!(ptrof this.running.ctx)) {
+                return running.result
+            }
+        }
+
+        while {
+            #if (defined __CXY_THREADS_ENABLED__) {
+                processPending()
+            }
+            var coro = ready.pop();
+            if (coro != null) {
+                counter++;
+                assert!(coro.ready)
+                coro.ready = false
+                __TRACE_CORO!("switch", coro, file!, line!)
+                running = coro
+                __cxy_coro_longjmp!(ptrof coro.ctx)
+            }
+
+            eventLoopWait();
+            counter = 0;
+        }
+        return 0;
+    }
+
+    /* Like suspend() but a cancel may resume the coroutine early */
+    func suspendInterruptible(): i32 {
+        var cr = running
+        cr.interruptible = true
+        var result = suspend()
+        cr.interruptible = false
+        return result
+    }
+
+    func resume(cr: ^Coroutine, res: i32): void {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            assert!((cr.scheduler !: ^void) == (this !: ^void))
+        }
+        // already queued, a second push would corrupt the ready list
+        if (cr.ready)
+            return
+        __TRACE_CORO!("resume", cr, file!, line!)
+        cr.ready = true;
+        cr.result = res
+        ready.push(cr)
+    }
+
+    /* A queued coroutine keeps its place, only its result is replaced */
+    func resumeCancel(cr: ^Coroutine): void {
+        if (cr.ready) {
+            cr.result = <i32>ae.Status.AE_CANCELLED
+            return
+        }
+        resume(cr, <i32>ae.Status.AE_CANCELLED)
+    }
+
+    #if (defined __CXY_THREADS_ENABLED__) {
+        func resumeAndWake(cr: ^Coroutine, res: i32): void {
+            __TRACE_CORO!("wake", cr, file!, line!)
+
+            // Add to pending queue (thread-safe), once
+            tinyThread.mtx_lock(ptrof pendingMtx)
+            if (!cr.ready) {
+                cr.ready = true;
+                cr.result = res
+                pending.push(cr)
+            }
+            tinyThread.mtx_unlock(ptrof pendingMtx)
+
+            // Wake up the event loop
+            ae.aeWakeup(eventLoop)
+        }
+    }
+
+    func yld() {
+        resume(running, 0)
+        suspend()
+    }
+
+    func prologue(name: string, file: string, line: u64) {
+        var stack = allocStack();
+        var cr = ptroff!((stack !: ^Coroutine) + (-1));
+        cr.link = null
+        cr.scheduler = (this !: ^void);
+        cr.schedId = this.id
+        cr.id = idGenerator++
+        cr.ready = false;
+        cr.task = null
+        cr.interruptible = false
+        cr.name = name
+        cr.file = file
+        cr.line = line
+        #if (defined __CXY_THREADS_ENABLED__) {
+            cr.tid = threadId;
+        }
+        __TRACE_CORO!("spawn", cr, file, line)
+        resume(running, 0)
+        running = cr
+        return cr
+    }
+
+    func epilogue() {
+        var cr = running;
+        var sp = ptroff!(cr + 1);
+        __TRACE_CORO!("exit", cr, file!, line!)
+        running = null
+        freeStack(sp !: ^void)
+
+        suspend()
+    }
+
+    func fdWaitWrite(fd: i32, timeout: u64) {
+        var status = ae.aeCreateFileEvent(
+            eventLoop,
+            fd,
+            ae.State.AE_WRITABLE,
+            eventLoopCallback,
+            running !: ^void,
+            timeout
+        );
+        if (status == ae.Status.AE_OK) {
+            // suspend the current coroutine
+            var result = suspendInterruptible();
+            ae.aeDeleteFileEvent(eventLoop, fd, ae.State.AE_WRITABLE)
+            return result
+        }
+        return status
+    }
+
+    func fdWaitRead(fd: i32, timeout: u64) {
+        var status = ae.aeCreateFileEvent(
+            eventLoop,
+            fd,
+            ae.State.AE_READABLE,
+            eventLoopCallback,
+            running !: ^void,
+            timeout
+        );
+        if (status == .AE_OK) {
+            // suspend the current coroutine
+            var result = suspendInterruptible();
+            ae.aeDeleteFileEvent(eventLoop, fd, ae.State.AE_READABLE)
+            return result
+        }
+        return status
+    }
+
+    // Waits for `pid` to exit through an fd that turns readable on exit
+    func pidWait(pid: i32, timeout: u64 = 0) {
+        var fd = ae.aeOpenPidFd(pid)
+        if (fd < 0)
+            return ae.Status.AE_ERR
+        var result = fdWaitRead(fd, timeout)
+        unistd.close(fd)
+        return result
+    }
+
+    func sleep(ms: i64) {
+        if (ms > 0) {
+            @unused var status = ae.aeCreateTimeEvent(
+                eventLoop,
+                ms,
+                eventLoopTimerFired,
+                running !: ^void,
+                null
+            );
+            assert!(status != .AE_ERR)
+            suspendInterruptible()
+            // an early wake must not leave the timer armed
+            ae.aeDeleteTimeEvent(eventLoop, status)
+        }
+    }
+
+    /* `interruptible` must be false while queued on a waiter list */
+    func timeout(ms: i64, interruptible: bool = true) {
+        if (ms > 0) {
+            @unused var status = ae.aeCreateTimeEvent(
+                eventLoop,
+                ms,
+                eventLoopTimerFired,
+                running !: ^void,
+                null
+            );
+            assert!(status != .AE_ERR)
+            var by = interruptible ? suspendInterruptible() : suspend()
+            ae.aeDeleteTimeEvent(eventLoop, status)
+            if (by == <i32>ae.Status.AE_CANCELLED)
+                return false
+            return by == status
+        }
+        else {
+            if (interruptible) {
+                suspendInterruptible()
+            } else {
+                suspend()
+            }
+            return false
+        }
+    }
+
+    func `deinit`() {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_destroy(ptrof pendingMtx)
+        }
+    }
+}
+
+// @global installs the variable into the global scope
+@[thread, linkage("External")]
+var __cxy_coro_scheduler: CoroutineScheduler = null;
+
+@[inline]
+func __get_scheduler() {
+    @unlikely if (__cxy_coro_scheduler == null) __cxy_coro_scheduler = CoroutineScheduler()
+    return &__cxy_coro_scheduler
+}
+
+/// Suspends the current coroutine until another coroutine or the event loop calls `resume()` on it; returns the integer result passed to `resume`.
+/// Must be called from a coroutine; does not automatically re-queue the caller.
+@inline
+pub func suspend() => __get_scheduler().suspend()
+/// Marks coroutine `co` ready and schedules it on the current thread's scheduler with resume value `res` (no-op if already queued).
+@inline
+pub func resume(co:  ^Coroutine, res: i32) { __get_scheduler().resume(co, res) }
+/// Voluntarily yields the current coroutine to the back of the ready queue so other ready coroutines or I/O events can run.
+@inline
+pub func yld() { __get_scheduler().yld() }
+/// Suspends the current coroutine in a cancel-safe wait that `cancelCoroutine` or `Task.cancel()` may interrupt early with `AE_CANCELLED`.
+@inline
+pub func suspendInterruptible() => __get_scheduler().suspendInterruptible()
+
+/// Returns `true` if the wait that most recently resumed the current coroutine was interrupted by cancellation (`AE_CANCELLED`).
+@inline
+pub func wasCancelled() => __get_scheduler().running.result == (<i32>ae.Status.AE_CANCELLED)
+
+/// Interrupts coroutine `cr` with `AE_CANCELLED` if it is currently blocked in a cancel-safe wait (`suspendInterruptible`); otherwise a no-op.
+/// Thread-safe when compiled with threads enabled (wakes the owning thread's event loop).
+pub func cancelCoroutine(cr: ^Coroutine) {
+    if (cr == null || !cr.interruptible)
+        return
+    #if (defined __CXY_THREADS_ENABLED__) {
+        var owner = &(cr.scheduler !: CoroutineScheduler)
+        if (__cxy_coro_scheduler == null || owner.id != __cxy_coro_scheduler.id) {
+            owner.resumeAndWake(cr, <i32>ae.Status.AE_CANCELLED)
+            return
+        }
+    }
+    __get_scheduler().resumeCancel(cr)
+}
+/// Returns a borrowed pointer to the currently executing coroutine on this thread's scheduler (valid while it runs).
+@inline
+pub func running() => __get_scheduler().running
+
+/// Returns the numeric scheduler-local ID of the currently executing coroutine (`0` for the main coroutine).
+@inline
+pub func id() => __get_scheduler().running.id
+
+// Exits the running coroutine. Called as a plain argument-less call by the
+// spawn macros so no compiler temporary of the spawning function is used after
+// the stack switch, the spawning function may have returned by then.
+pub func __coro_exit(): void {
+    __get_scheduler().epilogue()
+}
+
+macro __async(CALL, NAME) {
+    // Only create the scheduler when it's needed
+    var __sched = module.__get_scheduler();
+    if (__cxy_coro_setjmp!(ptrof __sched.running.ctx) == 0) {
+        var cr = __sched.prologue(NAME!, file!, line!);
+        __cxy_coro_setsp!(cr !: ^void)
+        CALL!
+        module.__coro_exit()
+    }
+}
+
+/// Returns the current monotonic OS clock time in milliseconds (not Unix wall-clock epoch time).
+/// Installed as a global builtin via `import "stdlib/coro.cxy"`.
+@[inline, __override_builtin("timestamp")]
+func __now() => ae.aeOsTime()
+
+/// Suspends the current coroutine until file descriptor `fd` is readable, cancelled, or `timeout` milliseconds elapse (`0` waits indefinitely).
+/// Must be called from a coroutine; installed as a global builtin via `import "stdlib/coro.cxy"`.
+@[inline, __override_builtin("fdWaitRead")]
+func __fdWaitRead(fd: i32, timeout: u64 = 0) => __get_scheduler().fdWaitRead(fd, timeout)
+
+/// Suspends the current coroutine until process `pid` exits, is cancelled, or `timeout` milliseconds elapse (`0` waits indefinitely).
+/// Returns `AE_ERR` if the pidfd cannot be opened; must be called from a coroutine (global builtin via `import "stdlib/coro.cxy"`).
+@[inline, __override_builtin("pidWait")]
+func __pidWait(pid: i32, timeout: u64 = 0) => __get_scheduler().pidWait(pid, timeout)
+
+/// Suspends the current coroutine until file descriptor `fd` is writable, cancelled, or `timeout` milliseconds elapse (`0` waits indefinitely).
+/// Must be called from a coroutine; installed as a global builtin via `import "stdlib/coro.cxy"`.
+@[inline, __override_builtin("fdWaitWrite")]
+func __fdWaitWrite(fd: i32, timeout: u64 = 0) => __get_scheduler().fdWaitWrite(fd, timeout)
+
+/// Suspends the current coroutine for `ms` milliseconds (`ms <= 0` returns immediately) without blocking other coroutines on the event loop.
+/// Interruptible by task cancellation; must be called from a coroutine (global builtin via `import "stdlib/coro.cxy"`).
+@[inline, __override_builtin("sleepAsync")]
+func __sleep(ms: i64) { __get_scheduler().sleep(ms) }
+
+/// Suspends the current coroutine until resumed, cancelled, or `ms` milliseconds elapse (`ms <= 0` waits indefinitely).
+/// Returns `true` if the timer expired or `false` if woken early or cancelled; must be called from a coroutine (global builtin via `import "stdlib/coro.cxy"`).
+@[inline, __override_builtin("timeout")]
+func __timeout(ms: i64) => __get_scheduler().timeout(ms)
+
+// Resume `cr` on the scheduler that owns it
+func resumeCoroutine(cr: ^Coroutine, res: i32) {
+    #if (defined __CXY_THREADS_ENABLED__) {
+        var owner = &(cr.scheduler !: CoroutineScheduler)
+        if (__cxy_coro_scheduler == null || owner.id != __cxy_coro_scheduler.id) {
+            owner.resumeAndWake(cr, res)
+            return
+        }
+    }
+    __get_scheduler().resume(cr, res)
+}
+
+/// Handle to a background coroutine started with `@async` on a `@task` function, resolving to a value of type `T` or an exception.
+/// Wait for completion with `join()`, cancel cooperatively with `cancel()`, or park/wake with `park()`/`wake()`.
+/// Thread-safe when compiled with threads enabled.
+@nodiscard
+pub class Task[T] {
+    _cr: ^Coroutine = null
+    _self: This = null
+    _cancelled = false
+    _permit = false
+    _parked = false
+    _done = false
+    _joiners = List[Coroutine]{}
+    _error: Exception = null
+    #if (#T != #void) {
+        _value: T? = null
+    }
+    // Guards the fields above and the joiners against other threads. Never held
+    // while suspending.
+    #if (defined __CXY_THREADS_ENABLED__) {
+        _mtx = tinyThread.mtx_t{}
+    }
+
+    /// Initializes a `Task[T]` handle (creating its internal mutex when `__CXY_THREADS_ENABLED__` is defined); normally created by `@async`.
+    func `init`() {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_init(ptrof _mtx, mtx_plain!)
+        }
+    }
+
+    #if (defined __CXY_THREADS_ENABLED__) {
+        func `deinit`() {
+            tinyThread.mtx_destroy(ptrof _mtx)
+        }
+    }
+
+    @inline
+    - func lock() {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_lock(ptrof _mtx)
+        }
+    }
+
+    @inline
+    - func unlock() {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_unlock(ptrof _mtx)
+        }
+    }
+
+    /// Parks the task coroutine until `wake()`, `cancel()`, or `ms` milliseconds elapse (`ms == 0` waits indefinitely).
+    /// Returns `true` if woken or timed out normally, `false` if cancelled; consumes a stored permit if `wake()` was already called.
+    /// Must be called from this task's coroutine.
+    func park(ms: i64 = 0): bool {
+        lock()
+        if (_cancelled) {
+            unlock()
+            return false
+        }
+        if (_permit) {
+            _permit = false
+            unlock()
+            return true
+        }
+        _parked = true
+        unlock()
+
+        // the timer claims `_parked` like wake and cancel do
+        var loop = __get_scheduler().eventLoop
+        var timer = ae.Status.AE_ERR
+        if (ms > 0) {
+            timer = ae.aeCreateTimeEvent(
+                loop, ms, _parkTimeout, this !: ^void, null)
+        }
+        suspendInterruptible()
+        if (ms > 0)
+            ae.aeDeleteTimeEvent(loop, timer)
+
+        lock()
+        _parked = false
+        var stop = _cancelled
+        unlock()
+        return !stop
+    }
+
+    /// Wakes this task if parked, or stores a wake permit for its next `park()` call; no-op if already finished.
+    /// When `yieldNow` is `true` and the task runs on the same scheduler, yields immediately so the woken task runs promptly (only set `yieldNow` from a coroutine).
+    func wake(yieldNow: bool = false) {
+        var sameScheduler = false
+        lock()
+        if (_done) {
+            unlock()
+            return
+        }
+        if (!_parked || _cr == null) {
+            _permit = true
+        } else {
+            // resumed under the lock, `_finish` can't recycle `_cr` meanwhile
+            _parked = false
+            sameScheduler = __cxy_coro_scheduler != null &&
+                (_cr.scheduler !: ^void) == (__cxy_coro_scheduler !: ^void)
+            resumeCoroutine(_cr, 0)
+        }
+        unlock()
+
+        if (yieldNow && sameScheduler)
+            module.yld()
+    }
+
+    /// Yields to the scheduler and returns `false` if this task has been cancelled, or `true` to keep running.
+    /// Must be called from a coroutine.
+    func yld(): bool {
+        if (this.cancelled())
+            return false
+        module.yld()
+        return !this.cancelled()
+    }
+
+    /// Cooperatively requests cancellation: sets the cancelled flag and wakes/interrupts the task if parked or in a cancel-safe wait.
+    /// Does not forcefully kill the coroutine; the task checks `cancelled()`, `yld()`, or `wasCancelled()`.
+    func cancel() {
+        lock()
+        _cancelled = true
+        if (_cr != null) {
+            if (_parked) {
+                _parked = false
+                resumeCoroutine(_cr, <i32>ae.Status.AE_CANCELLED)
+            } else {
+                cancelCoroutine(_cr)
+            }
+        }
+        unlock()
+    }
+
+    // Park timeout, runs in the event loop of the task's thread
+    @static
+    func _parkTimeout(loop: ^ae.aeEventLoop, id: i64, arg: ^void): ae.Status {
+        var t = &(arg !: This)
+        t.lock()
+        if (t._parked && t._cr != null) {
+            t._parked = false
+            resumeCoroutine(t._cr, <i32>id)
+        }
+        t.unlock()
+        return ae.Status.AE_NO_MORE
+    }
+
+    /// Returns `true` if the task coroutine has finished executing (non-const because it acquires the internal lock).
+    func done(): bool {
+        lock()
+        var res = _done
+        unlock()
+        return res
+    }
+
+    /// Returns `true` if `cancel()` has been called on this task (non-const because it acquires the internal lock).
+    func cancelled(): bool {
+        lock()
+        var res = _cancelled
+        unlock()
+        return res
+    }
+
+    - func wait() {
+        lock()
+        if (_done) {
+            unlock()
+            return
+        }
+        _joiners.push(running())
+        unlock()
+        suspend()
+    }
+
+    #if (#T != #void) {
+        /// Waits for the background task to finish and moves out its result `T`; rethrows any exception raised by the task.
+        /// Must be called from a coroutine; note: moves `_value` out on the first call, so do not call `join()` twice on a non-void task.
+        func join(): !T {
+            this.wait()
+            if (this._error != null)
+                raise this._error
+            return &&*this._value
+        }
+
+        // Records the value, the spawn macro calls _finish() afterwards
+        func _set(value: T) {
+            this._value = &&value
+        }
+    } else {
+        /// Waits for the background task to finish and rethrows any exception it raised.
+        /// Must be called from a coroutine; safe to call multiple times on `Task[void]`.
+        func join(): !void {
+            this.wait()
+            if (this._error != null)
+                raise this._error
+        }
+    }
+
+    /// Records an exception `ex` to be rethrown by `join()` (first exception wins); does not stop the task immediately.
+    func throw(ex: Exception) {
+        if (_error == null)
+            _error = &&ex
+    }
+
+    // Called on the spawning side right after prologue()
+    func _attach(cr: ^Coroutine) {
+        _cr = cr
+        cr.task = (this !: ^void)
+        _self = @copy this
+    }
+
+    // Runs once on the child stack, after the task function and its wrapper
+    // returned and before epilogue() returns the stack to the pool
+    func _finish(): void {
+        lock()
+        _done = true
+        if (_cr != null) {
+            _cr.task = null
+            _cr = null
+        }
+        var joiners = List[Coroutine]{}
+        while !_joiners.empty() {
+            joiners.push(_joiners.pop())
+        }
+        unlock()
+
+        while !joiners.empty() {
+            resumeCoroutine(joiners.pop(), 0)
+        }
+        // may destroy the task, nothing may touch `this` afterwards
+        _self = null
+    }
+}
+
+@[inline, __override_builtin("__currentTask")]
+pub func __currentTask[T](): &Task[T] => &(__get_scheduler().running.task !: Task[T])
+
+/*
+ * Runs on the child stack once the task body is done. The spawning function may
+ * have returned by now (a task can outlive it), so nothing after the body in
+ * the spawn macro may use its locals or compiler temporaries: the stack frame
+ * is gone and stores to it corrupt whatever lives there now. This is a plain
+ * call with no arguments for that reason.
+ */
+pub func __task_done[T](): void {
+    __currentTask[T]()._finish()
+    __get_scheduler().epilogue()
+}
+
+/*
+ * Runs `BODY` on a new coroutine and returns its `Task[R]`. `BODY` records the
+ * outcome on the running task (`_set`, `throw`), `_finish()` runs after it.
+ * `__task` is created before setjmp: a value assigned between setjmp and the
+ * second return may be a stale register copy. The child reaches its task
+ * through the coroutine header, never through locals of the parent.
+ */
+macro __task_spawn(R, BODY, NAME) =({
+    var __task = module.Task[R!]()
+    var __sched = module.__get_scheduler()
+    if (__cxy_coro_setjmp!(ptrof __sched.running.ctx) == 0) {
+        var cr = __sched.prologue(NAME!, file!, line!)
+        __task._attach(cr)
+        __cxy_coro_setsp!(cr !: ^void)
+        BODY!
+        module.__task_done[R!]()
+    }
+    &&__task
+})
+
+/*
+ * `@async f(args)`: the parser passes a clone of the callee (`_CALLEE`), the call
+ * to the synthesized wrapper `_task_f(args)` and the optional name. `R` is the
+ * unwrapped return type of `f`.
+ */
+macro __async_task(_CALLEE, CALL, NAME) =({
+    #const Callee = typeof!(_CALLEE!)
+    require!(!!Callee.attributes.[:task], "@async requires a function marked @task")
+    #if (Callee.returnType.isResultType) {
+        module.__task_spawn!(Callee.returnType.targetType, CALL!, NAME!)
+    } else {
+        module.__task_spawn!(Callee.returnType, CALL!, NAME!)
+    }
+})
+
+/// Single-threaded bounded message queue for passing values of type `T` between coroutines on the same scheduler.
+/// Non-copyable (`@nocopy`) and single-producer / single-consumer only; use `SharedChannel[T]` across OS threads.
+@nocopy
+pub struct Channel[T] {
+    _buffer: CircularBuffer[T]
+    _in: ^Coroutine = null
+    _out: ^Coroutine = null
+
+    /// Constructs a single-threaded bounded `Channel[T]` backed by a `CircularBuffer[T]` of `capacity` elements (default `1`).
+    func `init`(capacity: i32 = 1) {
+        _buffer = CircularBuffer[T](capacity)
+    }
+
+    /// Sends `x` into the channel (taking ownership), suspending up to `dd` milliseconds if full (`dd == 0` waits indefinitely).
+    /// Must be called from a coroutine; silently drops `x` without returning a status if `dd` expires or the coroutine is cancelled.
+    func send(x: T, dd: i64 = 0) {
+        if _buffer.full() {
+            // Buffer is full, wait for receive to consume
+            _in = running()
+            if timeout(dd) {
+                _in = null
+                return
+            }
+            _in = null
+            // cancelled while waiting: the buffer is still full
+            if wasCancelled() {
+                return
+            }
+        }
+
+        _buffer.push(&&x) catch discard  // We will get here if there is room
+        if _out != null {
+            // There is a receive waiting for data, resume it some it
+            // consume the data
+            resume(_out, 0)
+        }
+    }
+
+    /// Receives and returns (by move) the next value from the channel, suspending up to `dd` milliseconds if empty (`dd == 0` waits indefinitely).
+    /// Returns `null` on timeout or cancellation; must be called from a coroutine.
+    func receive(dd: i64 = 0): T? {
+        if _buffer.empty() {
+            // Buffer is empty, wait for sender to send
+            _out = running()
+            if timeout(dd) {
+                _out = null
+                // we timed out waiting for message to receive
+                return null
+            }
+            _out = null
+            if wasCancelled() {
+                return null
+            }
+        }
+
+        if _in != null {
+            // there is a sender waiting to send, resuming them
+            // makes the buffer fill up
+            resume(_in, 0)
+        }
+
+        return _buffer.pop() catch {
+            // We should never get here
+            return null
+        }
+    }
+}
+
+/// Coroutine barrier that waits for a group of spawned coroutines on the same scheduler to complete.
+/// Call `add()` before spawning each coroutine, `done()` when each finishes, and `wait()` to suspend until the count reaches `0`.
+/// Single-scheduler only; use `WaitGroup` for cross-thread synchronization.
+@nocopy
+pub struct CoWaitGroup {
+    _name: string
+    _count = Atomic[i32]()
+    _waiters = List[Coroutine]{}
+
+    /// Constructs a single-scheduler `CoWaitGroup` with pending counter initialized to `0` and optional debug `name`.
+    func `init`(name: string = "unamed") {
+        _name = name
+        _count.store(0)
+    }
+
+    /// Increments the pending work counter by `1`.
+    func add() {
+        _count.fetchAdd(1)
+    }
+
+    /// Decrements the pending work counter by `1` and resumes all coroutines suspended in `wait()` when it reaches `0`.
+    func done() {
+        var remaining = _count.fetchSub(1)
+        if (remaining == 1) {
+            while !_waiters.empty() {
+                var waiter = _waiters.pop()
+                resume(waiter, 0)
+            }
+        } else if (remaining < 0) {
+            _count.store(0)
+        }
+    }
+
+    /// Suspends the current coroutine until the counter reaches `0` (returns immediately if already `0`).
+    /// Must be called from a coroutine on the same scheduler as `done()`.
+    func wait() {
+        if (_count.load() != 0) {
+            _waiters.push(running())
+            suspend()
+        }
+    }
+}
+
+
+#if (defined __CXY_THREADS_ENABLED__) {
+    /// Coroutine-aware mutual exclusion lock that suspends waiting coroutines instead of blocking the OS thread.
+    /// Safe across coroutines on multiple OS threads; non-copyable (`@nocopy`), non-reentrant, requires `-D__CXY_THREADS_ENABLED__`.
+    @nocopy
+    pub class Mutex {
+        _osMutex = tinyThread.mtx_t{}      // Protects waiters list
+        _locked = Atomic[bool]()                 // Lock state
+        _holder: ^Coroutine = null             // Current lock holder
+        _waiters = List[Coroutine]{}       // FIFO queue of waiting coroutines
+
+        /// Constructs an unlocked coroutine-aware `Mutex` and initializes its internal OS mutex.
+        func `init`() {
+            tinyThread.mtx_init(ptrof _osMutex, mtx_plain!)
+            _locked.store(false)
+        }
+
+        /// Acquires the mutex, suspending the current coroutine in FIFO order if already locked; must be called from a coroutine.
+        func lock() {
+            if (_locked.compareAndSwap(false, true)) {
+                _holder = running()
+                return
+            }
+            tinyThread.mtx_lock(ptrof _osMutex)
+            _waiters.push(running())
+            tinyThread.mtx_unlock(ptrof _osMutex)
+            suspend()
+        }
+
+        /// Attempts to acquire the mutex without suspending; returns `true` if acquired or `false` if already held.
+        func tryLock() {
+            if (_locked.compareAndSwap(false, true)) {
+                _holder = running()
+                return true
+            }
+            return false
+        }
+
+        /// Releases the mutex, transferring ownership directly to the next waiting coroutine if any (waking its scheduler across threads if needed).
+        func unlock() {
+            // Must hold OS mutex to check/modify waiters list
+            tinyThread.mtx_lock(ptrof _osMutex)
+            var waiter = _waiters.pop()     // Protected by OS mutex
+
+            if (waiter == null) {
+                // No waiters, release lock completely
+                _locked.store(false)
+                _holder = null
+                tinyThread.mtx_unlock(ptrof _osMutex)
+                return
+            }
+            // Transfer lock to waiter
+            _holder = waiter
+            tinyThread.mtx_unlock(ptrof _osMutex)
+
+            // Wake the waiter (lock stays held by them)
+            var waiterScheduler = &(waiter.scheduler !: CoroutineScheduler)
+            if (__cxy_coro_scheduler != null && waiterScheduler.id == __cxy_coro_scheduler.id) {
+                // Same thread - direct resume
+                waiterScheduler.resume(waiter, 0)
+            } else {
+                // Different or foreign thread - use pending queue and wake event loop
+                waiterScheduler.resumeAndWake(waiter, 0)
+            }
+        }
+    }
+
+    // Helper function for cross-thread aware coroutine resumption
+    @inline
+    func resumeWaiter(waiter: ^Coroutine) {
+        var waiterScheduler = &(waiter.scheduler !: CoroutineScheduler)
+        if (__cxy_coro_scheduler != null && waiterScheduler.id == __cxy_coro_scheduler.id) {
+            // Same thread - direct resume
+            waiterScheduler.resume(waiter, 0)
+        } else {
+            // Different or foreign thread - use pending queue and wake event loop
+            waiterScheduler.resumeAndWake(waiter, 0)
+        }
+    }
+
+    /// Coroutine-aware condition variable paired with a `Mutex` for waiting on shared state changes across coroutines and threads.
+    /// Non-copyable (`@nocopy`); requires `-D__CXY_THREADS_ENABLED__`.
+    @nocopy
+    pub class ConditionVariable {
+        _waiters = List[Coroutine]{}
+        _osMutex = tinyThread.mtx_t{}
+
+        /// Constructs a `ConditionVariable` and initializes its internal OS mutex protecting the waiter queue.
+        func `init`() {
+            tinyThread.mtx_init(ptrof _osMutex, mtx_plain!)
+        }
+
+        /// Releases `mutex`, suspends the current coroutine until notified, and re-acquires `mutex` before returning.
+        /// Caller must hold `mutex` and run in a coroutine; re-check the predicate in a loop after returning.
+        func wait(mutex: &Mutex) {
+            // Add current coroutine to waiters
+            tinyThread.mtx_lock(ptrof _osMutex)
+            _waiters.push(running())
+            tinyThread.mtx_unlock(ptrof _osMutex)
+
+            // Unlock user mutex and suspend
+            mutex.unlock()
+            suspend()
+
+            // Reacquire mutex before returning
+            mutex.lock()
+        }
+
+        /// Releases `mutex`, suspends up to `ms` milliseconds for a notification, and re-acquires `mutex` before returning.
+        /// Returns `true` if notified, `false` if timed out; caller must hold `mutex` and run in a coroutine.
+        func waitTimeout(mutex: &Mutex, ms: i64): bool {
+            tinyThread.mtx_lock(ptrof _osMutex)
+            _waiters.push(running())
+            tinyThread.mtx_unlock(ptrof _osMutex)
+
+            mutex.unlock()
+            var timedOut = __get_scheduler().timeout(ms, false)
+
+            // Note: If timeout occurs, waiter remains in list but won't be resumed
+            // This is acceptable as notify() will wake a potentially timed-out waiter
+
+            mutex.lock()
+            return !timedOut
+        }
+
+        /// Wakes one coroutine waiting on this condition variable, if any (cross-thread safe).
+        func notify() {
+            tinyThread.mtx_lock(ptrof _osMutex)
+            var waiter = _waiters.pop()
+            tinyThread.mtx_unlock(ptrof _osMutex)
+
+            if (waiter != null) {
+                resumeWaiter(waiter)
+            }
+        }
+
+        /// Wakes all coroutines currently waiting on this condition variable (cross-thread safe).
+        func notifyAll() {
+            tinyThread.mtx_lock(ptrof _osMutex)
+            var toWake = List[Coroutine]{}
+            while {
+                var w = _waiters.pop()
+                if (w == null) break
+                toWake.push(w)
+            }
+            tinyThread.mtx_unlock(ptrof _osMutex)
+
+            // Resume all waiters (pop to clear link field)
+            while !toWake.empty() {
+                var waiter = toWake.pop()
+                resumeWaiter(waiter)
+            }
+        }
+
+        func `deinit`() {
+            tinyThread.mtx_destroy(ptrof _osMutex)
+        }
+    }
+
+    /// Coroutine-aware counting semaphore limiting concurrent access across coroutines and threads.
+    /// Non-copyable (`@nocopy`); requires `-D__CXY_THREADS_ENABLED__`.
+    @nocopy
+    pub class Semaphore {
+        _count = Atomic[i32]()
+        _waiters = List[Coroutine]{}
+        _osMutex = tinyThread.mtx_t{}
+
+        /// Constructs a `Semaphore` with `initial` available permits and initializes its internal OS mutex.
+        func `init`(initial: i32) {
+            _count.store(initial)
+            tinyThread.mtx_init(ptrof _osMutex, mtx_plain!)
+        }
+
+        /// Acquires one permit, suspending the current coroutine while the count is `<= 0`; must be called from a coroutine.
+        func acquire() {
+            while (_count.load() <= 0) {
+                tinyThread.mtx_lock(ptrof _osMutex)
+                _waiters.push(running())
+                tinyThread.mtx_unlock(ptrof _osMutex)
+                suspend()
+            }
+            _count.fetchSub(1)
+        }
+
+        /// Attempts to acquire one permit without suspending; returns `true` if acquired or `false` if unavailable or contended.
+        func tryAcquire(): bool {
+            var current = _count.load()
+            if (current <= 0) {
+                return false
+            }
+            if (_count.compareAndSwap(current, current - 1)) {
+                return true
+            }
+            return false
+        }
+
+        /// Releases one permit and wakes one waiting coroutine, if any (cross-thread safe).
+        func release() {
+            _count.fetchAdd(1)
+
+            tinyThread.mtx_lock(ptrof _osMutex)
+            var waiter = _waiters.pop()
+            tinyThread.mtx_unlock(ptrof _osMutex)
+
+            if (waiter != null) {
+                resumeWaiter(waiter)
+            }
+        }
+
+        func `deinit`() {
+            tinyThread.mtx_destroy(ptrof _osMutex)
+        }
+    }
+
+    /// Thread-safe, coroutine-aware barrier for waiting on a group of background tasks across multiple OS threads.
+    /// Non-copyable (`@nocopy`); requires `-D__CXY_THREADS_ENABLED__`.
+    @nocopy
+    pub class WaitGroup {
+        _count = Atomic[i32]()
+        _waiters = List[Coroutine]{}
+        _osMutex = tinyThread.mtx_t{}
+
+        /// Constructs a thread-safe `WaitGroup` with pending counter initialized to `0` and initializes its internal OS mutex.
+        func `init`() {
+            _count.store(0)
+            tinyThread.mtx_init(ptrof _osMutex, mtx_plain!)
+        }
+
+        /// Adds `n` to the pending task counter; call before launching the tasks.
+        func add(n: i32) {
+            _count.fetchAdd(n)
+        }
+
+        /// Decrements the pending task counter by `1` and wakes all coroutines suspended in `wait()` when it reaches `0`.
+        func done() {
+            var remaining = _count.fetchSub(1)
+
+            if (remaining == 1) {
+                // Last one finished, wake all waiters
+                tinyThread.mtx_lock(ptrof _osMutex)
+                var toWake = List[Coroutine]{}
+                while {
+                    var w = _waiters.pop()
+                    if (w == null) break
+                    toWake.push(w)
+                }
+                tinyThread.mtx_unlock(ptrof _osMutex)
+
+                while !toWake.empty() {
+                    var waiter = toWake.pop()
+                    resumeWaiter(waiter)
+                }
+            }
+        }
+
+        /// Suspends the current coroutine until the counter reaches `0` (returns immediately if already `0`); must be called from a coroutine.
+        func wait() {
+            if (_count.load() == 0) {
+                return
+            }
+
+            tinyThread.mtx_lock(ptrof _osMutex)
+            if (_count.load() == 0) {
+                tinyThread.mtx_unlock(ptrof _osMutex)
+                return
+            }
+            _waiters.push(running())
+            tinyThread.mtx_unlock(ptrof _osMutex)
+            suspend()
+        }
+
+        func `deinit`() {
+            tinyThread.mtx_destroy(ptrof _osMutex)
+        }
+    }
+
+    /// Thread-safe bounded channel for passing values of type `T` between coroutines on different OS threads.
+    /// Non-copyable (`@nocopy`); single waiting sender and single waiting receiver at a time; requires `-D__CXY_THREADS_ENABLED__`.
+    @nocopy
+    pub struct SharedChannel[T] {
+        _buffer: CircularBuffer[T]
+        _in: ^Coroutine = null
+        _out: ^Coroutine = null
+        _mtx = tinyThread.mtx_t{}
+
+        /// Constructs a thread-safe bounded `SharedChannel[T]` with buffer `capacity` elements (default `1`) and initializes its internal OS mutex.
+        func `init`(capacity: i32 = 1) {
+            _buffer = CircularBuffer[T](capacity)
+            tinyThread.mtx_init(ptrof _mtx, mtx_plain!)
+        }
+
+        /// Sends `x` into the channel (taking ownership), suspending up to `dd` milliseconds if full (`dd == 0` waits indefinitely).
+        /// Returns `true` if sent, or `false` on timeout or cancellation; must be called from a coroutine.
+        func send(x: T, dd: i64 = 0): bool {
+            tinyThread.mtx_lock(ptrof _mtx)
+            if _buffer.full() {
+                _in = running()
+                tinyThread.mtx_unlock(ptrof _mtx)
+                if timeout(dd) {
+                    tinyThread.mtx_lock(ptrof _mtx)
+                    _in = null
+                    tinyThread.mtx_unlock(ptrof _mtx)
+                    return false
+                }
+                tinyThread.mtx_lock(ptrof _mtx)
+                _in = null
+                if wasCancelled() {
+                    tinyThread.mtx_unlock(ptrof _mtx)
+                    return false
+                }
+            }
+
+            _buffer.push(&&x) catch discard
+            var waiter = _out
+            _out = null
+            tinyThread.mtx_unlock(ptrof _mtx)
+
+            if waiter != null {
+                resumeWaiter(waiter)
+            }
+            return true
+        }
+
+        /// Receives and returns (by move) the next value from the channel, suspending up to `dd` milliseconds if empty (`dd == 0` waits indefinitely).
+        /// Returns `null` on timeout or cancellation; must be called from a coroutine.
+        func receive(dd: i64 = 0): T? {
+            tinyThread.mtx_lock(ptrof _mtx)
+            if _buffer.empty() {
+                _out = running()
+                tinyThread.mtx_unlock(ptrof _mtx)
+                if timeout(dd) {
+                    tinyThread.mtx_lock(ptrof _mtx)
+                    _out = null
+                    tinyThread.mtx_unlock(ptrof _mtx)
+                    return null
+                }
+                tinyThread.mtx_lock(ptrof _mtx)
+                _out = null
+                if wasCancelled() {
+                    tinyThread.mtx_unlock(ptrof _mtx)
+                    return null
+                }
+            }
+
+            var val = _buffer.pop() catch {
+                tinyThread.mtx_unlock(ptrof _mtx)
+                return null
+            }
+            var waiter = _in
+            _in = null
+            tinyThread.mtx_unlock(ptrof _mtx)
+
+            if waiter != null {
+                resumeWaiter(waiter)
+            }
+            return &&val
+        }
+    }
+}

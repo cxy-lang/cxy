@@ -48,8 +48,7 @@ detect_target() {
 }
 
 TARGET="${TARGET:-$(detect_target)}"
-STAGE0_ABS="$(cd "$STAGE0_DIR" && pwd)"
-export CXY_STDLIB_DIR="${CXY_STDLIB_DIR:-$STAGE0_ABS/src/cxy}"
+export CXY_STDLIB_DIR="${CXY_STDLIB_DIR:-$ROOT_DIR}"
 
 if [ -f /etc/alpine-release ] && [ -z "${CXY_OS:-}" ]; then
     export CXY_OS="__ALPINE__"
@@ -120,11 +119,11 @@ int main(int argc, char **argv) {
 EOF
     cc -O1 "$tmp_dir/gen.c" -o "$tmp_dir/gen"
     "$tmp_dir/gen" "$out_c" \
-        builtins "$STAGE0_ABS/src/cxy/runtime/builtins.cxy" \
-        prologue "$STAGE0_ABS/src/cxy/runtime/prologue.h" \
-        mm "$STAGE0_ABS/src/cxy/runtime/mm.h" \
-        mm_trace "$STAGE0_ABS/src/cxy/runtime/mm_trace.h" \
-        epilogue "$STAGE0_ABS/src/cxy/runtime/epilogue.h" \
+        builtins "src/runtime/builtins.cxy" \
+        prologue "src/runtime/prologue.h" \
+        mm "src/runtime/mm.h" \
+        mm_trace "src/runtime/mm_trace.h" \
+        epilogue "src/runtime/epilogue.h" \
         shared_rt_h "src/runtime/cxy_rt.h" \
         ai_guide "docs/ai-guide.yaml"
     rm -rf "$tmp_dir"
@@ -201,7 +200,7 @@ try_seed_bootstrap() {
     gzip -dc "$tmp_dir/seed.c.gz" > "$tmp_dir/seed.c"
     generate_bootstrap_embedded "$BUILD_DIR/embedded.c"
 
-    local cc_flags=(-std=gnu11 -O1 -w "-I${STAGE0_ABS}/src/cxy/stdlib/native")
+    local cc_flags=(-std=gnu11 -O1 -w "-I${ROOT_DIR}/stdlib/native")
     local ld_flags=(-lm -lpthread)
     if [ -n "${CXY_OS:-}" ]; then
         cc_flags+=("-D${CXY_OS}")
@@ -214,16 +213,16 @@ try_seed_bootstrap() {
         "$tmp_dir/seed.c" \
         "$BUILD_DIR/embedded.c" \
         src/plugin/dl_shim.c \
-        "$STAGE0_ABS/src/cxy/stdlib/native/evloop/ae.c" \
-        "$STAGE0_ABS/src/cxy/stdlib/native/nos.c" \
-        "$STAGE0_ABS/src/cxy/stdlib/native/sysinfo.c" \
+        stdlib/native/evloop/ae.c \
+        stdlib/native/nos.c \
+        stdlib/native/sysinfo.c \
         "${ld_flags[@]}" \
         -o "$BUILD_DIR/cxy-seed"
 
     echo "bootstrap: seed built ($BUILD_DIR/cxy-seed); building stage1..."
     "$BUILD_DIR/cxy-seed" package install
     "$BUILD_DIR/cxy-seed" build -O 0 tools/gen-runtime.cxy -o "$BUILD_DIR/gen-runtime"
-    "$BUILD_DIR/gen-runtime" "$STAGE0_ABS/src/cxy/runtime" "$BUILD_DIR/embedded.c" docs/ai-guide.yaml src/runtime/cxy_rt.h
+    "$BUILD_DIR/gen-runtime" src/runtime "$BUILD_DIR/embedded.c" docs/ai-guide.yaml src/runtime/cxy_rt.h
     build_rt_lib
     "$BUILD_DIR/cxy-seed" build -O 0 main.cxy -o "$BUILD_DIR/cxy"
     rm -f "$BUILD_DIR/cxy-seed"
@@ -244,13 +243,15 @@ ensure_stage0() {
         return 0
     fi
 
+    local stage0_abs
+    stage0_abs="$(cd "$STAGE0_DIR" && pwd)"
     local prefix="${STAGE0_CACHE_DIR:-$ROOT_DIR/.cxy/stage0}"
     local build_tmp
     build_tmp="$(mktemp -d "${TMPDIR:-/tmp}/cxy-stage0-build.XXXXXX")"
     CLEANUP_DIRS+=("$build_tmp")
 
-    echo "bootstrap: building Stage 0 from $STAGE0_ABS into $prefix..."
-    local cmake_args=(-S "$STAGE0_ABS" -B "$build_tmp" -DCMAKE_BUILD_TYPE=Release -DENABLE_UNIT_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$prefix")
+    echo "bootstrap: building Stage 0 from $stage0_abs into $prefix..."
+    local cmake_args=(-S "$stage0_abs" -B "$build_tmp" -DCMAKE_BUILD_TYPE=Release -DENABLE_UNIT_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$prefix")
 
     if [ "$(uname -s)" = "Darwin" ]; then
         if ! command -v llvm-config >/dev/null 2>&1; then

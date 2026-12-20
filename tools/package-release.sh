@@ -17,15 +17,13 @@ VERSION="${1:?usage: package-release.sh <version> <target> [dist-dir] [stage1-bi
 TARGET="${2:?usage: package-release.sh <version> <target> [dist-dir] [stage1-bin]}"
 DIST_DIR="${3:-dist}"
 STAGE1="${4:-.cxy/build/cxy}"
-STAGE0_DIR="${STAGE0_DIR:-../cxy}"
 
 if [ ! -x "$STAGE1" ]; then
     echo "package-release: compiler not found: $STAGE1" >&2
     exit 1
 fi
 
-STAGE0_ABS="$(cd "$STAGE0_DIR" && pwd)"
-STDLIB_ROOT="${CXY_STDLIB_DIR:-$STAGE0_ABS/src/cxy}"
+STDLIB_ROOT="${CXY_STDLIB_DIR:-$ROOT_DIR}"
 if [ ! -d "$STDLIB_ROOT/stdlib" ]; then
     echo "package-release: stdlib directory not found under $STDLIB_ROOT" >&2
     exit 1
@@ -118,7 +116,7 @@ fi
 "$EXT_ROOT/bin/cxy-lsp" --help >/dev/null
 
 # Smoke-test compiling the generated .c.gz seed with plain cc
-CC_FLAGS=(-std=gnu11 -O0 -w "-I${STAGE0_ABS}/src/cxy/stdlib/native")
+CC_FLAGS=(-std=gnu11 -O0 -w "-I${STDLIB_ROOT}/stdlib/native")
 LD_FLAGS=(-lm -lpthread)
 [ -n "${CXY_OS:-}" ] && CC_FLAGS+=("-D${CXY_OS}")
 [ "$UNAME_S" = "Linux" ] && LD_FLAGS+=(-ldl)
@@ -128,9 +126,9 @@ cc "${CC_FLAGS[@]}" \
     "$SMOKE_DIR/seed.c" \
     .cxy/build/embedded.c \
     src/plugin/dl_shim.c \
-    "$STAGE0_ABS/src/cxy/stdlib/native/evloop/ae.c" \
-    "$STAGE0_ABS/src/cxy/stdlib/native/nos.c" \
-    "$STAGE0_ABS/src/cxy/stdlib/native/sysinfo.c" \
+    "$STDLIB_ROOT/stdlib/native/evloop/ae.c" \
+    "$STDLIB_ROOT/stdlib/native/nos.c" \
+    "$STDLIB_ROOT/stdlib/native/sysinfo.c" \
     "${LD_FLAGS[@]}" \
     -o "$SMOKE_DIR/cxy-seed-smoke"
 "$SMOKE_DIR/cxy-seed-smoke" --help >/dev/null

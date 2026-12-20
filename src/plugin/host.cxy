@@ -7,14 +7,14 @@ module plugin_host
 import "stdlib.h" as cstdlib
 import "unistd.h" as unistd
 import { Vector } from "stdlib/vector.cxy"
-import { HashMap } from "stdlib/hash.cxy"
+import { HashMap, HashSet } from "stdlib/hash.cxy"
 import { getenv } from "stdlib/os.cxy"
 import { Arena } from "@cxy-core/src/base/arena.cxy"
 import { TextRange, textRange } from "@cxy-core/src/base/text.cxy"
 import { Diagnostics, Severity } from "@cxy-core/src/base/diagnostics.cxy"
 import { Name, Interner } from "@cxy-core/src/base/interner.cxy"
 import { SyntaxKind, isKeyword } from "@cxy-core/src/syntax/kinds.cxy"
-import { Element, SyntaxTree } from "@cxy-core/src/syntax/tree.cxy"
+import { Element, SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     parse,
     parseExpressionText,
@@ -23,9 +23,19 @@ import {
 } from "@cxy-core/src/syntax/grammar.cxy"
 import {
     CXY_PLUGIN_API_VERSION,
+    CXY_PLUGIN_API_VERSION_MIN,
     CXY_PLUGIN_SYNTAX_HASH,
     CXY_PLUGIN_PHASE_PARSE,
     CXY_PLUGIN_PHASE_SEMA,
+    CXY_PLUGIN_PHASE_LOWER,
+    CXY_PLUGIN_PHASE_CODEGEN,
+    CXY_PLUGIN_SEMA_MEMBER,
+    CXY_PLUGIN_SEMA_DECL,
+    CXY_PLUGIN_SEMA_STMT,
+    CXY_PLUGIN_SEMA_EXPR,
+    CXY_PLUGIN_LOWER_KEEP,
+    CXY_PLUGIN_LOWER_SKIP,
+    CXY_PLUGIN_LOWER_ISOLATE,
     CXY_PLUGIN_EMIT_EXPR,
     CXY_PLUGIN_EMIT_STMT,
     CXY_PLUGIN_EMIT_MEMBERS,
@@ -49,10 +59,20 @@ import {
     CxyPluginParamInfo,
     CxyPluginFieldInfo,
     CxyPluginAttrInfo,
+    CxyPluginLayoutInfo,
+    CxyPluginIrTypeInfo,
+    CxyPluginIrFieldInfo,
+    CxyPluginIrVarInfo,
+    CxyPluginIrFuncInfo,
+    CxyPluginIrBlockInfo,
+    CxyPluginIrStmtInfo,
+    CxyPluginIrExprInfo,
     CxyPluginHost,
     CxyPluginActionCtx,
     pluginSlice
 } from "@cxy-core"
+import { IrModule, IR_FUNC_ATTR_PLUGIN_ONLY } from "../ir/ir.cxy"
+import { IrTypeTag, NO_IR_TYPE } from "../ir/types.cxy"
 import { joinPath } from "../engine/vfs.cxy"
 import { fileExists } from "../package/glob.cxy"
 
@@ -68,6 +88,15 @@ extern func cxy_dl_error(): ^const char;
 extern func cxy_dl_call_version(fn: ^void): u32;
 extern func cxy_dl_call_init(fn: ^void, host: ^const void): bool;
 extern func cxy_dl_call_action(fn: ^void, ctx: ^const void, userData: ^void): bool;
+extern func cxy_exe_dir(buf: ^char, cap: u64): i32;
+
+// Returns the realpath directory containing the currently running executable (follows symlinks).
+pub func currentExeDir(): String {
+    var buf: [char, 4096] = [0]
+    var n = cxy_exe_dir(buf !: ^char, 4096)
+    if n <= 0 { return String("") }
+    return String(strview(buf !: string, <u64>n))
+}
 
 // ====================================================================== Type Reflection Data
 
@@ -110,6 +139,10 @@ pub struct ReflectedType {
     nameId: Name = 0
     name: String = String("")
     kind: u32 = 0
+    layoutSize: u64 = 0
+    layoutAlign: u64 = 0
+    isPod: bool = false
+    isCopyable: bool = true
     fields: Vector[ReflectedField] = Vector[ReflectedField]()
     methods: Vector[ReflectedMethod] = Vector[ReflectedMethod]()
     attrs: Vector[ReflectedAttr] = Vector[ReflectedAttr]()
@@ -173,6 +206,7 @@ pub class PluginExpansionResult {
 pub struct RegisteredPluginAction {
     name: String = String("")
     phase: u32 = CXY_PLUGIN_PHASE_PARSE
+    semaKind: u32 = CXY_PLUGIN_SEMA_MEMBER
     @pure fn: func(ctx: ^const CxyPluginActionCtx, userData: ^void) -> bool = null
     userData: ^void = null
 }
@@ -181,12 +215,16 @@ pub class LoadedPlugin {
     spec: String = String("")
     resolvedPath: String = String("")
     handle: ^void = null
+    apiVersion: u32 = CXY_PLUGIN_API_VERSION
     actions: Vector[RegisteredPluginAction] = Vector[RegisteredPluginAction]()
+    lowerHooks: Vector[RegisteredPluginAction] = Vector[RegisteredPluginAction]()
+    codegenHooks: Vector[RegisteredPluginAction] = Vector[RegisteredPluginAction]()
 
-    func `init`(spec: String, resolvedPath: String, handle: ^void) {
+    func `init`(spec: String, resolvedPath: String, handle: ^void, apiVersion: u32 = CXY_PLUGIN_API_VERSION) {
         this.spec = &&spec
         this.resolvedPath = &&resolvedPath
         this.handle = handle
+        this.apiVersion = apiVersion
     }
 
     func findAction(name: strview): ^const RegisteredPluginAction {
@@ -194,6 +232,30 @@ pub class LoadedPlugin {
         while <u64>i < actions.size() {
             if actions.[i].name.view() == name {
                 return ptrof actions.[i]
+            }
+            i += 1
+        }
+        return null
+    }
+
+    func findSemaAction(name: strview, semaKind: u32): ^const RegisteredPluginAction {
+        var i = 0.i32
+        while <u64>i < actions.size() {
+            if actions.[i].phase == CXY_PLUGIN_PHASE_SEMA &&
+               actions.[i].semaKind == semaKind &&
+               actions.[i].name.view() == name {
+                return ptrof actions.[i]
+            }
+            i += 1
+        }
+        return null
+    }
+
+    func findLowerHook(tagName: strview): ^const RegisteredPluginAction {
+        var i = 0.i32
+        while <u64>i < lowerHooks.size() {
+            if lowerHooks.[i].name.view() == tagName || lowerHooks.[i].name.view() == "*".s {
+                return ptrof lowerHooks.[i]
             }
             i += 1
         }
@@ -209,6 +271,14 @@ struct HostSharedState {
     arena: Arena = null
 }
 
+pub type LocalTypeLookupFn = func(
+    userData: ^void,
+    namePtr: ^const char,
+    nameLen: u64,
+    outTypeHandle: ^u64,
+    outIsConst: ^bool
+) -> bool
+
 struct ActiveCallState {
     defaultRange: TextRange = textRange(0, 0)
     hasEmission: bool = false
@@ -220,6 +290,13 @@ struct ActiveCallState {
     types: ReflectedTypeTable = null
     names: Interner = null
     scratch: Arena = null
+    // v3 Sema / Lower / Codegen per-call hooks
+    @pure localLookupFn: LocalTypeLookupFn = null
+    localLookupData: ^void = null
+    lowerDirective: u32 = CXY_PLUGIN_LOWER_KEEP
+    irMod: IrModule = null
+    outStream: OutputStream = null
+    emittedBlobNames: HashSet[Name] = null
 }
 
 @pure
@@ -313,14 +390,14 @@ func hostEmitTree(
     }
     var st = callData !: ^ActiveCallState
     var textView = pluginSlice(textPtr, textLen)
-    var textOwned = String(textView)
+    var textOwned = textView.empty() ? String() : String(textView)
     var elems = Vector[Element]()
     var i = 0.u32
     while i < elemCount {
         var e = elemsPtr.[<i32>i]
         // If plugin didn't pre-intern an Ident/keyword, intern on copy
         if e.name == 0 && (*st).names != null && (e.kind == SyntaxKind.Ident || isKeyword(e.kind)) {
-            if <u64>e.end <= textView.size() && e.start <= e.end {
+            if <u64>e.end <= textView.size() && e.start < e.end {
                 e.name = (*st).names.intern(textView.substr(<u64>e.start, <i64>(e.end - e.start)))
             }
         }
@@ -331,8 +408,7 @@ func hostEmitTree(
     (*st).hasEmission = true;
     (*st).hasDirectTree = true;
     (*st).emitKind = emitKind;
-    (*st).emittedCode = String(textOwned.view());
-    (*st).directTree = SyntaxTree(&&textOwned, &&elems, diags)
+    (*st).directTree = SyntaxTree(&&textOwned, &&elems, diags, (*st).names)
     return true
 }
 
@@ -563,6 +639,400 @@ func hostTypeAttr(
     return true
 }
 
+// ---- ABI v3 Host Callbacks
+
+@pure
+func hostRegisterSemaHook(
+    hostData: ^void,
+    namePtr: ^const char,
+    nameLen: u64,
+    semaKind: u32,
+    fn: func(ctx: ^const CxyPluginActionCtx, userData: ^void) -> bool,
+    userData: ^void
+): bool {
+    if hostData == null || namePtr == null || nameLen == 0 || fn == null { return false }
+    var st = hostData !: ^HostSharedState
+    if (*st).target == null { return false }
+    var nm = String(pluginSlice(namePtr, nameLen));
+    (*st).target.actions.push(RegisteredPluginAction{
+        name: &&nm,
+        phase: CXY_PLUGIN_PHASE_SEMA,
+        semaKind: semaKind,
+        fn: fn,
+        userData: userData
+    })
+    return true
+}
+
+@pure
+func hostRegisterLowerHook(
+    hostData: ^void,
+    tagPtr: ^const char,
+    tagLen: u64,
+    fn: func(ctx: ^const CxyPluginActionCtx, userData: ^void) -> bool,
+    userData: ^void
+): bool {
+    if hostData == null || tagPtr == null || tagLen == 0 || fn == null { return false }
+    var st = hostData !: ^HostSharedState
+    if (*st).target == null { return false }
+    var nm = String(pluginSlice(tagPtr, tagLen));
+    (*st).target.lowerHooks.push(RegisteredPluginAction{
+        name: &&nm,
+        phase: CXY_PLUGIN_PHASE_LOWER,
+        fn: fn,
+        userData: userData
+    })
+    return true
+}
+
+@pure
+func hostRegisterCodegenHook(
+    hostData: ^void,
+    fn: func(ctx: ^const CxyPluginActionCtx, userData: ^void) -> bool,
+    userData: ^void
+): bool {
+    if hostData == null || fn == null { return false }
+    var st = hostData !: ^HostSharedState
+    if (*st).target == null { return false }
+    (*st).target.codegenHooks.push(RegisteredPluginAction{
+        name: String("codegen"),
+        phase: CXY_PLUGIN_PHASE_CODEGEN,
+        fn: fn,
+        userData: userData
+    })
+    return true
+}
+
+func hostTypeLayout(callData: ^void, typeHandle: u64, out: ^CxyPluginLayoutInfo): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).types == null { return false }
+    var t = (*st).types.getType(typeHandle)
+    if t == null { return false }
+    (*out) = CxyPluginLayoutInfo{
+        size: (*t).layoutSize,
+        align: (*t).layoutAlign,
+        isPod: (*t).isPod,
+        isCopyable: (*t).isCopyable
+    }
+    return true
+}
+
+func hostLookupLocalType(
+    callData: ^void,
+    namePtr: ^const char,
+    nameLen: u64,
+    outTypeHandle: ^u64,
+    outIsConst: ^bool
+): bool {
+    if callData == null || namePtr == null || nameLen == 0 { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).localLookupFn == null { return false }
+    return (*st).localLookupFn((*st).localLookupData, namePtr, nameLen, outTypeHandle, outIsConst)
+}
+
+func hostSetLowerDirective(callData: ^void, directive: u32): void {
+    if callData == null { return }
+    var st = callData !: ^ActiveCallState;
+    (*st).lowerDirective = directive
+}
+
+func hostIrFuncCount(callData: ^void): u32 {
+    if callData == null { return 0 }
+    var st = callData !: ^ActiveCallState
+    if (*st).irMod == null { return 0 }
+    return <u32>(*st).irMod.funcs.size()
+}
+
+func hostIrFuncInfo(callData: ^void, funcIdx: u32, out: ^CxyPluginIrFuncInfo): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    var mod = (*st).irMod
+    if mod == null || <u64>funcIdx >= mod.funcs.size() { return false }
+    var fn = mod.funcs.[<i32>funcIdx]
+    var nm = fn.name != 0 ? mod.names.lookup(fn.name) : "".s
+    var tp = fn.pluginTagSpec != 0 ? mod.names.lookup(fn.pluginTagSpec) : "".s
+    var tk = fn.pluginTagKind != 0 ? mod.names.lookup(fn.pluginTagKind) : "".s
+    var ta = fn.pluginTagArgs != 0 ? mod.names.lookup(fn.pluginTagArgs) : "".s;
+    (*out) = CxyPluginIrFuncInfo{
+        funcId: fn.id,
+        nameId: fn.name,
+        retTypeId: fn.retType,
+        paramCount: fn.paramCount,
+        varCount: <u32>fn.vars.size(),
+        blockCount: <u32>fn.blocks.size(),
+        exprCount: <u32>fn.exprs.size(),
+        attrs: fn.attrs,
+        isPluginOnly: (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0,
+        namePtr: nm.data() !: ^const char,
+        nameLen: nm.size(),
+        tagPluginPtr: tp.data() !: ^const char,
+        tagPluginLen: tp.size(),
+        tagKindPtr: tk.data() !: ^const char,
+        tagKindLen: tk.size(),
+        tagArgsPtr: ta.data() !: ^const char,
+        tagArgsLen: ta.size()
+    }
+    return true
+}
+
+func hostIrFuncVar(callData: ^void, funcIdx: u32, varIdx: u32, out: ^CxyPluginIrVarInfo): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    var mod = (*st).irMod
+    if mod == null || <u64>funcIdx >= mod.funcs.size() { return false }
+    var fn = mod.funcs.[<i32>funcIdx]
+    if <u64>varIdx >= fn.vars.size() { return false }
+    var v = &fn.vars.[<i32>varIdx]
+    var nm = v.name != 0 ? mod.names.lookup(v.name) : "".s;
+    (*out) = CxyPluginIrVarInfo{
+        varId: v.id,
+        nameId: v.name,
+        typeId: v.typeId,
+        isParam: v.isParam,
+        isTemp: v.isTemp,
+        isRefParam: v.isRefParam,
+        namePtr: nm.data() !: ^const char,
+        nameLen: nm.size()
+    }
+    return true
+}
+
+func hostIrFuncBlock(callData: ^void, funcIdx: u32, blockIdx: u32, out: ^CxyPluginIrBlockInfo): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    var mod = (*st).irMod
+    if mod == null || <u64>funcIdx >= mod.funcs.size() { return false }
+    var fn = mod.funcs.[<i32>funcIdx]
+    if <u64>blockIdx >= fn.blocks.size() { return false }
+    var bb = &fn.blocks.[<i32>blockIdx];
+    (*out) = CxyPluginIrBlockInfo{
+        blockId: bb.id,
+        stmtCount: <u32>bb.stmts.size()
+    }
+    return true
+}
+
+func hostIrBlockStmt(callData: ^void, funcIdx: u32, blockIdx: u32, stmtIdx: u32, out: ^CxyPluginIrStmtInfo): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    var mod = (*st).irMod
+    if mod == null || <u64>funcIdx >= mod.funcs.size() { return false }
+    var fn = mod.funcs.[<i32>funcIdx]
+    if <u64>blockIdx >= fn.blocks.size() { return false }
+    var bb = &fn.blocks.[<i32>blockIdx]
+    if <u64>stmtIdx >= bb.stmts.size() { return false }
+    var s = &bb.stmts.[<i32>stmtIdx]
+    var lf = s.locFile != 0 ? mod.names.lookup(s.locFile) : "".s;
+    (*out) = CxyPluginIrStmtInfo{
+        tag: <u8>s.tag,
+        varId: s.varId,
+        lhs: s.lhs,
+        rhs: s.rhs,
+        target: s.target,
+        falseTarget: s.falseTarget,
+        cond: s.cond,
+        retVal: s.retVal,
+        locLine: s.locLine,
+        locFilePtr: lf.data() !: ^const char,
+        locFileLen: lf.size()
+    }
+    return true
+}
+
+func hostIrFuncExpr(callData: ^void, funcIdx: u32, exprId: u32, out: ^CxyPluginIrExprInfo): bool {
+    if callData == null || out == null { return false }
+    var st = callData !: ^ActiveCallState
+    var mod = (*st).irMod
+    if mod == null || <u64>funcIdx >= mod.funcs.size() { return false }
+    var fn = mod.funcs.[<i32>funcIdx]
+    if <u64>exprId >= fn.exprs.size() { return false }
+    var e = &fn.exprs.[<i32>exprId]
+    var mn = e.memberName != 0 ? mod.names.lookup(e.memberName) : "".s
+    var lf = e.locFile != 0 ? mod.names.lookup(e.locFile) : "".s;
+    (*out) = CxyPluginIrExprInfo{
+        tag: <u8>e.tag,
+        uop: <u8>e.uop,
+        bop: <u8>e.bop,
+        boolVal: e.boolVal,
+        typeId: e.typeId,
+        intVal: e.intVal,
+        uintVal: e.uintVal,
+        floatVal: e.floatVal,
+        varId: e.varId,
+        funcId: e.funcId,
+        lhs: e.lhs,
+        rhs: e.rhs,
+        memberIdx: e.memberIdx,
+        elemTypeId: e.elemType,
+        argCount: e.argsLen,
+        memberNameId: e.memberName,
+        locLine: e.locLine,
+        locCol: e.locCol,
+        strPtr: e.strVal.data() !: ^const char,
+        strLen: e.strVal.size(),
+        memberNamePtr: mn.data() !: ^const char,
+        memberNameLen: mn.size(),
+        locFilePtr: lf.data() !: ^const char,
+        locFileLen: lf.size()
+    }
+    return true
+}
+
+func hostIrExprArg(callData: ^void, funcIdx: u32, exprId: u32, argIdx: u32, outArgExprId: ^u32): bool {
+    if callData == null || outArgExprId == null { return false }
+    var st = callData !: ^ActiveCallState
+    var mod = (*st).irMod
+    if mod == null || <u64>funcIdx >= mod.funcs.size() { return false }
+    var fn = mod.funcs.[<i32>funcIdx]
+    if <u64>exprId >= fn.exprs.size() { return false }
+    var e = &fn.exprs.[<i32>exprId]
+    if e.args == null || argIdx >= e.argsLen { return false }
+    (*outArgExprId) = e.args.[argIdx]
+    return true
+}
+
+func hostIrTypeInfo(callData: ^void, typeId: u32, out: ^CxyPluginIrTypeInfo): bool {
+    if callData == null || out == null || typeId == NO_IR_TYPE { return false }
+    var st = callData !: ^ActiveCallState
+    var mod = (*st).irMod
+    if mod == null || mod.types == null || <u64>typeId >= mod.types.size() { return false }
+    var td = mod.types.get(typeId)
+    var nm = td.name != 0 ? mod.names.lookup(td.name) : "".s
+    var sz = mod.types.sizeOf(typeId)
+    var al = mod.types.alignOf(typeId);
+    (*out) = CxyPluginIrTypeInfo{
+        typeId: typeId,
+        tag: <u8>td.tag,
+        isConst: false,
+        size: sz,
+        align: al,
+        nameId: td.name,
+        fieldCount: <u32>td.fields.size(),
+        elemTypeId: td.inner,
+        arrayLen: td.arrayLen,
+        namePtr: nm.data() !: ^const char,
+        nameLen: nm.size()
+    }
+    return true
+}
+
+func hostIrTypeField(callData: ^void, typeId: u32, fieldIdx: u32, out: ^CxyPluginIrFieldInfo): bool {
+    if callData == null || out == null || typeId == NO_IR_TYPE { return false }
+    var st = callData !: ^ActiveCallState
+    var mod = (*st).irMod
+    if mod == null || mod.types == null || <u64>typeId >= mod.types.size() { return false }
+    var td = mod.types.get(typeId)
+    if <u64>fieldIdx >= td.fields.size() { return false }
+    var f = &td.fields.[<i32>fieldIdx]
+    var nm = f.name != 0 ? mod.names.lookup(f.name) : "".s
+    var off = mod.types.offsetOfField(typeId, fieldIdx);
+    (*out) = CxyPluginIrFieldInfo{
+        nameId: f.name,
+        typeId: f.typeId,
+        offset: off,
+        namePtr: nm.data() !: ^const char,
+        nameLen: nm.size()
+    }
+    return true
+}
+
+func hostEmitBlob(callData: ^void, symPtr: ^const char, symLen: u64, dataPtr: ^const u8, dataLen: u64): bool {
+    if callData == null || symPtr == null || symLen == 0 { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).irMod == null { return false }
+    (*st).irMod.setPluginBlob(pluginSlice(symPtr, symLen), dataPtr, dataLen)
+    return true
+}
+
+func hostEmitTextGlobal(callData: ^void, symPtr: ^const char, symLen: u64, textPtr: ^const char, textLen: u64): bool {
+    if callData == null || symPtr == null || symLen == 0 { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).irMod == null { return false }
+    (*st).irMod.setPluginTextGlobal(pluginSlice(symPtr, symLen), pluginSlice(textPtr, textLen))
+    return true
+}
+
+func hostAddNativeSource(callData: ^void, pathPtr: ^const char, pathLen: u64): bool {
+    if callData == null || pathPtr == null || pathLen == 0 { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).irMod == null { return false }
+    (*st).irMod.addNativeSource(pluginSlice(pathPtr, pathLen))
+    return true
+}
+
+func hostAddLinkLib(callData: ^void, libPtr: ^const char, libLen: u64): bool {
+    if callData == null || libPtr == null || libLen == 0 { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).irMod == null { return false }
+    (*st).irMod.addLinkLib(pluginSlice(libPtr, libLen))
+    return true
+}
+
+func hostAddCDefine(callData: ^void, defPtr: ^const char, defLen: u64): bool {
+    if callData == null || defPtr == null || defLen == 0 { return false }
+    var st = callData !: ^ActiveCallState
+    if (*st).irMod == null { return false }
+    (*st).irMod.addCDefine(pluginSlice(defPtr, defLen))
+    return true
+}
+
+func hostWriteOutput(callData: ^void, dataPtr: ^const char, dataLen: u64): void {
+    if callData == null || dataPtr == null || dataLen == 0 { return }
+    var st = callData !: ^ActiveCallState
+    if (*st).outStream == null { return }
+    (*st).outStream.append(dataPtr !: ^const void, dataLen)
+}
+
+func hostWriteOutputEscaped(callData: ^void, dataPtr: ^const char, dataLen: u64): void {
+    if callData == null || dataPtr == null || dataLen == 0 { return }
+    var st = callData !: ^ActiveCallState
+    if (*st).outStream == null { return }
+    var os = (*st).outStream
+    var s = pluginSlice(dataPtr, dataLen)
+    var n = s.size()
+    var runStart = 0.u64
+    var i = 0.u64
+    while i < n {
+        var c = s.[i]
+        var isTrigraph = c == '?' && i > 0 && s.[i - 1] == '?'
+        if c == '\\' || c == '"' || c == '\n' || c == '\r' || c == '\t' || c == '\0' || isTrigraph {
+            if i > runStart {
+                os.append(ptroff!(dataPtr + runStart) !: ^const void, i - runStart)
+            }
+            switch (c) {
+                case '\\' => os << "\\\\"
+                case '"'  => os << "\\\""
+                case '?'  => os << "\\?"
+                case '\n' => os << "\\n"
+                case '\r' => os << "\\r"
+                case '\t' => os << "\\t"
+                case '\0' => {
+                    if i + 1 < n && s.[i + 1] >= '0' && s.[i + 1] <= '7' {
+                        os << "\\000"
+                    } else {
+                        os << "\\0"
+                    }
+                }
+                ... => {}
+            }
+            runStart = i + 1
+        }
+        i += 1
+    }
+    if runStart < n {
+        os.append(ptroff!(dataPtr + runStart) !: ^const void, n - runStart)
+    }
+}
+
+func hostMarkBlobEmitted(callData: ^void, symPtr: ^const char, symLen: u64): void {
+    if callData == null || symPtr == null || symLen == 0 { return }
+    var st = callData !: ^ActiveCallState
+    if (*st).emittedBlobNames == null || (*st).names == null { return }
+    var nm = (*st).names.intern(pluginSlice(symPtr, symLen));
+    (*st).emittedBlobNames.insert(nm)
+}
+
 func makeHostVtable(hostData: ^void): CxyPluginHost => CxyPluginHost{
     apiVersion: CXY_PLUGIN_API_VERSION,
     syntaxHash: CXY_PLUGIN_SYNTAX_HASH,
@@ -581,7 +1051,30 @@ func makeHostVtable(hostData: ^void): CxyPluginHost => CxyPluginHost{
     typeMethodAttr: hostTypeMethodAttr,
     typeField: hostTypeField,
     typeFieldAttr: hostTypeFieldAttr,
-    typeAttr: hostTypeAttr
+    typeAttr: hostTypeAttr,
+    registerSemaHook: hostRegisterSemaHook,
+    registerLowerHook: hostRegisterLowerHook,
+    registerCodegenHook: hostRegisterCodegenHook,
+    typeLayout: hostTypeLayout,
+    lookupLocalType: hostLookupLocalType,
+    setLowerDirective: hostSetLowerDirective,
+    irFuncCount: hostIrFuncCount,
+    irFuncInfo: hostIrFuncInfo,
+    irFuncVar: hostIrFuncVar,
+    irFuncBlock: hostIrFuncBlock,
+    irBlockStmt: hostIrBlockStmt,
+    irFuncExpr: hostIrFuncExpr,
+    irExprArg: hostIrExprArg,
+    irTypeInfo: hostIrTypeInfo,
+    irTypeField: hostIrTypeField,
+    emitBlob: hostEmitBlob,
+    emitTextGlobal: hostEmitTextGlobal,
+    addNativeSource: hostAddNativeSource,
+    addLinkLib: hostAddLinkLib,
+    addCDefine: hostAddCDefine,
+    writeOutput: hostWriteOutput,
+    writeOutputEscaped: hostWriteOutputEscaped,
+    markBlobEmitted: hostMarkBlobEmitted
 }
 
 // ====================================================================== PluginManager
@@ -605,6 +1098,7 @@ pub class PluginManager {
     - _aliases = HashMap[String, String]();
     - _loadedByPath = HashMap[String, LoadedPlugin]();
     - _loadedBySpec = HashMap[String, LoadedPlugin]();
+    - _loadedOrder = Vector[LoadedPlugin]();
     - _expansions = HashMap[String, PluginExpansionResult]();
 
     func `init`(names: Interner = null) {
@@ -687,6 +1181,11 @@ pub class PluginManager {
         if !stdlibDirOpt.empty() {
             var parentPlugins = joinPath(stdlibDirOpt, "../plugins".s)
             addSearchDir(parentPlugins.view())
+        }
+        var exeDir = currentExeDir()
+        if !exeDir.empty() {
+            var exePlugins = joinPath(exeDir.view(), "../lib/cxy/plugins".s)
+            addSearchDir(exePlugins.view())
         }
         var cxyRoot = getenv("CXY_ROOT") catch "".s
         if !cxyRoot.empty() {
@@ -774,10 +1273,10 @@ pub class PluginManager {
             return null
         }
         var ver = cxy_dl_call_version(verSym)
-        if ver != CXY_PLUGIN_API_VERSION {
+        if ver < CXY_PLUGIN_API_VERSION_MIN || ver > CXY_PLUGIN_API_VERSION {
             cxy_dl_close(handle)
             errOut.clear()
-            errOut << "plugin '" << spec << "' ABI version mismatch: plugin reports v" << ver << ", compiler expects v" << CXY_PLUGIN_API_VERSION
+            errOut << "plugin '" << spec << "' ABI version mismatch: plugin reports v" << ver << ", compiler supports v" << CXY_PLUGIN_API_VERSION_MIN << "..v" << CXY_PLUGIN_API_VERSION
             return null
         }
 
@@ -800,7 +1299,7 @@ pub class PluginManager {
             return null
         }
 
-        var loaded = LoadedPlugin(String(spec), String(resolved.view()), handle)
+        var loaded = LoadedPlugin(String(spec), String(resolved.view()), handle, ver)
         var sharedState = HostSharedState{target: loaded, names: _names, arena: _arena}
         var host = makeHostVtable(ptrof sharedState !: ^void)
         var okInit = cxy_dl_call_init(initSym, ptrof host !: ^const void)
@@ -813,7 +1312,136 @@ pub class PluginManager {
 
         _loadedByPath.insert(String(resolved.view()), loaded)
         _loadedBySpec.insert(String(spec), loaded)
+        _loadedOrder.push(loaded)
         return loaded
+    }
+
+    func findLoaded(spec: strview): LoadedPlugin {
+        var cached = _loadedBySpec.get(String(spec))
+        if cached { return @copy *cached }
+        return null
+    }
+
+    func hasCodegenHooks(): bool {
+        for (const p, _: _loadedOrder) {
+            if !p.codegenHooks.empty() { return true }
+        }
+        return false
+    }
+
+    func hasLowerHooks(): bool {
+        for (const p, _: _loadedOrder) {
+            if !p.lowerHooks.empty() { return true }
+        }
+        return false
+    }
+
+    func hasSemaHooks(semaKind: u32): bool {
+        for (const p, _: _loadedOrder) {
+            for (const a, _: p.actions) {
+                if a.phase == CXY_PLUGIN_PHASE_SEMA && a.semaKind == semaKind {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // Invoke a lowering-control hook for `@__plugin_tag` / `@__skip_lower`.
+    // Returns (directive, diagnostics).
+    func invokeLowerHook(
+        pluginSpec: strview,
+        tagKind: strview,
+        tagArgs: strview,
+        defName: strview,
+        diagsOut: &Vector[PluginDiagEntry]
+    ): u32 {
+        var loaded = findLoaded(pluginSpec)
+        if loaded == null { return CXY_PLUGIN_LOWER_KEEP }
+        var hook = loaded.findLowerHook(tagKind)
+        if hook == null { return CXY_PLUGIN_LOWER_KEEP }
+
+        var rawArgs = Vector[CxyPluginArg]()
+        rawArgs.push(CxyPluginArg{
+            kind: CXY_PLUGIN_ARG_STRING,
+            rawPtr: defName.data() !: ^const char, rawLen: defName.size(),
+            strPtr: defName.data() !: ^const char, strLen: defName.size()
+        })
+        rawArgs.push(CxyPluginArg{
+            kind: CXY_PLUGIN_ARG_STRING,
+            rawPtr: tagKind.data() !: ^const char, rawLen: tagKind.size(),
+            strPtr: tagKind.data() !: ^const char, strLen: tagKind.size()
+        })
+        rawArgs.push(CxyPluginArg{
+            kind: CXY_PLUGIN_ARG_STRING,
+            rawPtr: tagArgs.data() !: ^const char, rawLen: tagArgs.size(),
+            strPtr: tagArgs.data() !: ^const char, strLen: tagArgs.size()
+        })
+
+        var scratchArena = Arena(4096)
+        var sharedState = HostSharedState{target: null, names: _names, arena: _arena}
+        var callState = ActiveCallState{
+            names: _names,
+            scratch: scratchArena,
+            lowerDirective: CXY_PLUGIN_LOWER_KEEP
+        }
+        var host = makeHostVtable(ptrof sharedState !: ^void)
+        var actionCtx = CxyPluginActionCtx{
+            host: ptrof host !: ^const void,
+            callData: ptrof callState !: ^void,
+            args: rawArgs.data() !: ^const CxyPluginArg,
+            argCount: <u32>rawArgs.size(),
+            phase: CXY_PLUGIN_PHASE_LOWER
+        }
+        @unused var _ = (*hook).fn(ptrof actionCtx, (*hook).userData)
+        for (const d, _: callState.diags) {
+            diagsOut.push(PluginDiagEntry{ severity: d.severity, span: d.span, message: String(d.message.view()) })
+        }
+        return callState.lowerDirective
+    }
+
+    // Invoke all registered CXY_PLUGIN_PHASE_CODEGEN hooks streaming directly into `CEmitter`'s output handle.
+    // Returns false if any plugin reported an error diagnostic or returned false.
+    func runCodegenHooks(
+        mod: IrModule,
+        outStream: &OutputStream,
+        emittedBlobNames: &HashSet[Name],
+        diagsOut: &Vector[PluginDiagEntry]
+    ): bool {
+        if !hasCodegenHooks() { return true }
+        var allOk = true
+        var osHandle: OutputStream = @copy outStream
+        var blobsHandle: HashSet[Name] = @copy emittedBlobNames
+        for (const p, _: _loadedOrder) {
+            if p.codegenHooks.empty() { continue }
+            var hi = 0.i32
+            while <u64>hi < p.codegenHooks.size() {
+                var hook = ptrof p.codegenHooks.[hi]
+                var scratchArena = Arena(65536)
+                var sharedState = HostSharedState{target: null, names: mod.names, arena: _arena}
+                var callState = ActiveCallState{
+                    names: mod.names,
+                    scratch: scratchArena,
+                    irMod: mod,
+                    outStream: osHandle,
+                    emittedBlobNames: blobsHandle
+                }
+                var host = makeHostVtable(ptrof sharedState !: ^void)
+                var actionCtx = CxyPluginActionCtx{
+                    host: ptrof host !: ^const void,
+                    callData: ptrof callState !: ^void,
+                    phase: CXY_PLUGIN_PHASE_CODEGEN
+                }
+                var okCall = (*hook).fn(ptrof actionCtx, (*hook).userData)
+                for (const d, _: callState.diags) {
+                    if d.severity == CXY_PLUGIN_DIAG_ERROR { allOk = false }
+                    diagsOut.push(PluginDiagEntry{ severity: d.severity, span: d.span, message: String(d.message.view()) })
+                }
+                if !okCall { allOk = false }
+                hi += 1
+            }
+        }
+        return allOk
     }
 
     @private
@@ -849,7 +1477,9 @@ pub class PluginManager {
         args: &const Vector[PluginArgSpec],
         names: Interner,
         types: ReflectedTypeTable = null,
-        extraCacheKey: strview = "".s
+        extraCacheKey: strview = "".s,
+        srcTree: SyntaxTree = null,
+        srcNodeIdx: u32 = NO_ELEMENT
     ): PluginExpansionResult {
         var cacheKey = buildCacheKey(loaded, actionName, expectedPhase, callSiteFile, args, extraCacheKey)
         var hit = _expansions.get(cacheKey)
@@ -912,6 +1542,7 @@ pub class PluginManager {
             scratch: scratchArena
         }
         var host = makeHostVtable(ptrof sharedState !: ^void)
+        var srcTxt = srcTree != null ? srcTree.text() : "".s
         var actionCtx = CxyPluginActionCtx{
             host: ptrof host !: ^const void,
             callData: ptrof callState !: ^void,
@@ -925,7 +1556,12 @@ pub class PluginManager {
             },
             args: rawArgs.empty() ? (null !: ^const CxyPluginArg) : (rawArgs.data() !: ^const CxyPluginArg),
             argCount: <u32>rawArgs.size(),
-            phase: expectedPhase
+            phase: expectedPhase,
+            srcTextPtr: srcTxt.data() !: ^const char,
+            srcTextLen: srcTxt.size(),
+            srcElems: srcTree != null ? srcTree.elemsPtr() : (null !: ^const Element),
+            srcElemCount: srcTree != null ? srcTree.size() : 0.u32,
+            srcNodeIdx: srcNodeIdx
         }
 
         var okCall = (*act).fn(ptrof actionCtx, (*act).userData)
@@ -967,6 +1603,107 @@ pub class PluginManager {
         }
         return res
     }
+
+    // Invoke a v3 SEMA hook (`SEMA_DECL`, `SEMA_STMT`, `SEMA_EXPR`) with optional lexical local lookup.
+    @pure
+    func invokeSemaHook(
+        loaded: LoadedPlugin,
+        actionName: strview,
+        semaKind: u32,
+        callSiteFile: strview,
+        callSiteLine: u32,
+        callSiteCol: u32,
+        callSiteRange: TextRange,
+        args: &const Vector[PluginArgSpec],
+        names: Interner,
+        types: ReflectedTypeTable = null,
+        localLookupFn: LocalTypeLookupFn = null,
+        localLookupData: ^void = null,
+        srcTree: SyntaxTree = null,
+        srcNodeIdx: u32 = NO_ELEMENT
+    ): PluginExpansionResult {
+        var res = PluginExpansionResult()
+        var act = loaded.findSemaAction(actionName, semaKind)
+        if act == null {
+            return res
+        }
+
+        var rawArgs = Vector[CxyPluginArg]()
+        for (const a, _: args) {
+            var rv = a.rawText.view()
+            var sv = a.strVal.view()
+            var fv = a.filePath.view()
+            rawArgs.push(CxyPluginArg{
+                kind: a.kind,
+                rawPtr: rv.data() !: ^const char,
+                rawLen: rv.size(),
+                strPtr: sv.data() !: ^const char,
+                strLen: sv.size(),
+                intVal: a.intVal,
+                floatVal: a.floatVal,
+                boolVal: a.boolVal,
+                typeHandle: a.typeHandle,
+                span: CxyPluginSpan{
+                    filePath: fv.data() !: ^const char,
+                    filePathLen: fv.size(),
+                    line: a.line,
+                    col: a.col,
+                    offset: a.offset,
+                    len: a.len
+                }
+            })
+        }
+
+        var effNames = names != null ? names : _names
+        var scratchArena = Arena(16384)
+        var sharedState = HostSharedState{target: null, names: effNames, arena: _arena}
+        var callState = ActiveCallState{
+            defaultRange: callSiteRange,
+            types: types,
+            names: effNames,
+            scratch: scratchArena,
+            localLookupFn: localLookupFn,
+            localLookupData: localLookupData
+        }
+        var host = makeHostVtable(ptrof sharedState !: ^void)
+        var srcTxt = srcTree != null ? srcTree.text() : "".s
+        var actionCtx = CxyPluginActionCtx{
+            host: ptrof host !: ^const void,
+            callData: ptrof callState !: ^void,
+            callSite: CxyPluginSpan{
+                filePath: callSiteFile.data() !: ^const char,
+                filePathLen: callSiteFile.size(),
+                line: callSiteLine,
+                col: callSiteCol,
+                offset: callSiteRange.start,
+                len: callSiteRange.end - callSiteRange.start
+            },
+            args: rawArgs.empty() ? (null !: ^const CxyPluginArg) : (rawArgs.data() !: ^const CxyPluginArg),
+            argCount: <u32>rawArgs.size(),
+            phase: CXY_PLUGIN_PHASE_SEMA,
+            srcTextPtr: srcTxt.data() !: ^const char,
+            srcTextLen: srcTxt.size(),
+            srcElems: srcTree != null ? srcTree.elemsPtr() : (null !: ^const Element),
+            srcElemCount: srcTree != null ? srcTree.size() : 0.u32,
+            srcNodeIdx: srcNodeIdx
+        }
+
+        var okCall = (*act).fn(ptrof actionCtx, (*act).userData)
+        res.ok = okCall
+        res.hasEmission = callState.hasEmission
+        res.emitKind = callState.emitKind
+        res.emittedCode = &&callState.emittedCode
+        res.diags = &&callState.diags
+
+        if okCall && res.hasEmission {
+            if callState.hasDirectTree && callState.directTree != null {
+                res.tree = callState.directTree
+            } else {
+                res.tree = parseEmittedCode(res.emitKind, res.emittedCode.view(), effNames)
+            }
+        }
+        return res
+    }
 }
 
 // ====================================================================== tests
@@ -998,13 +1735,13 @@ test "PluginManager resolves, loads, invokes, and memoizes a real compiled Cxy p
             "test.cxy".s, 1, 1, textRange(0, 20), &args, names
         )
         ok!(r1.ok && r1.hasEmission && r1.tree != null)
-        ok!(r1.tree.text().startswith("Regex.fromCompiled(\"^hi$\", 1.u32".s))
+        ok!(r1.tree.renderText().view().startswith("Regex.fromCompiled(\"^hi$\", 1.u32".s))
         // Second identical invocation returns the memoized SyntaxTree
         var r2 = pm.invokeAction(
             rx, "compile".s, CXY_PLUGIN_PHASE_PARSE,
             "test.cxy".s, 1, 1, textRange(0, 20), &args, names
         )
-        ok!(r2.ok && r2.tree != null && r2.tree.text() == r1.tree.text())
+        ok!(r2.ok && r2.tree != null && r2.tree.renderText() == r1.tree.renderText())
 
         // Aliasing remaps a logical plugin spec to an alternate plugin name or path
         pm.addAliasSpec("my_rx=regex, cxyml = cxyml2".s)

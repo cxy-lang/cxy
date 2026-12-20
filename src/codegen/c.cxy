@@ -21,12 +21,14 @@ import {
     BlockLabel, blockLabelStr, formatIrVar, IrVar, IrFunction, IrGlobalVar, IrModule, binaryOpStr,
     IR_FUNC_ATTR_INLINE, IR_FUNC_ATTR_NOINLINE, IR_FUNC_ATTR_USED, IR_FUNC_ATTR_UNUSED,
     IR_FUNC_ATTR_NAKED, IR_FUNC_ATTR_NORETURN, IR_FUNC_ATTR_RETURNS_TWICE,
-    IR_FUNC_ATTR_MODULE_INIT, IR_FUNC_ATTR_MODULE_FINI, IR_FUNC_ATTR_THREAD_FINI, IR_FUNC_ATTR_CALLSITE
+    IR_FUNC_ATTR_MODULE_INIT, IR_FUNC_ATTR_MODULE_FINI, IR_FUNC_ATTR_THREAD_FINI, IR_FUNC_ATTR_CALLSITE,
+    IR_FUNC_ATTR_PLUGIN_ONLY
 } from "../ir/ir.cxy"
 import {
     embeddedPrologueSource, embeddedMmSource, embeddedMmTraceSource,
     embeddedEpilogueSource, embeddedSharedRtHeaderSource
 } from "../runtime/embedded.cxy"
+import { PluginManager, PluginDiagEntry } from "../plugin/host.cxy"
 
 func makePrologueExterns(): HashSet[strview] {
     var s = HashSet[strview]()
@@ -300,6 +302,17 @@ pub class CEmitter {
     _curStmtLine: u32 = 0;
     _curFnDirectVoidMain: bool = false;
     _discardedCallExpr: IrExprId = NO_IR_ID;
+    _plugins: PluginManager = null;
+    _cgDiags: ^Vector[PluginDiagEntry] = null;
+    _cgOk: bool = true;
+
+    func setPluginCodegen(plugins: PluginManager, diagsOut: ^Vector[PluginDiagEntry]): void {
+        _plugins = plugins
+        _cgDiags = diagsOut
+        _cgOk = true
+    }
+
+    @inline const func pluginCodegenOk(): bool => _cgOk
 
     func `init`(
         mod: IrModule,
@@ -390,7 +403,7 @@ pub class CEmitter {
             visitType(_mod.testCasesSliceType)
         }
         for (const fn, _: _mod.funcs) {
-            if !fn.isReachable { continue }
+            if !fn.isReachable || (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 { continue }
             visitType(fn.retType)
             for (const v, _: fn.vars) { visitType(v.typeId) }
             for (const e, _: fn.exprs) {
@@ -1118,9 +1131,49 @@ pub class CEmitter {
 
     @private
     func emitGlobalAndFuncDecls(os: &OutputStream): void {
+        // Run streaming ABI v3 plugin CODEGEN hooks directly into our C output handle first
+        var pluginBlobNames = HashSet[Name]()
+        if _plugins != null && _plugins.hasCodegenHooks() {
+            var tmpDiags = Vector[PluginDiagEntry]()
+            var okCg = _plugins.runCodegenHooks(_mod, os, &pluginBlobNames, &tmpDiags)
+            if !okCg { _cgOk = false }
+            if _cgDiags != null {
+                for (const d, _: tmpDiags) {
+                    (*_cgDiags).push(PluginDiagEntry{
+                        severity: d.severity,
+                        span: d.span,
+                        message: String(d.message.view())
+                    })
+                }
+            }
+        }
+        // Also emit any buffered plugin codegen blobs / text globals (e.g. from emitBlob / emitTextGlobal)
+        for (const pb, _: _mod.pluginBlobs) {
+            var pNm = _names.intern(pb.symbol.view())
+            pluginBlobNames.insert(pNm)
+            if pb.isText {
+                os << "static const char *const " << pb.symbol.view() << " = "
+                emitEscapedStr(os, pb.text.view())
+                os << ";\n"
+            } else {
+                os << "static const uint8_t " << pb.symbol.view() << "_bytes[] = {"
+                var bi = 0.u64
+                while bi < pb.bytes.size() {
+                    if bi > 0 { os << "," }
+                    if (bi % 16) == 0 { os << "\n    " }
+                    os << <u32>pb.bytes.[<i32>bi]
+                    bi += 1
+                }
+                if pb.bytes.empty() { os << "0" }
+                os << "\n};\n"
+                os << "static const uint64_t " << pb.symbol.view() << "_len = " << pb.bytes.size() << "ULL;\n"
+                os << "static const char *const " << pb.symbol.view() << " = (const char *)" << pb.symbol.view() << "_bytes;\n"
+            }
+        }
+
         var emittedExternFns = HashSet[Name]()
         for (const fn, _: _mod.funcs) {
-            if !fn.isReachable { continue }
+            if !fn.isReachable || (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 { continue }
             if isDirectMain(&fn) { continue }
             if fn.isExtern {
                 if fn.isHint || PROLOGUE_EXTERNS.contains(_names.lookup(fn.name)) { continue }
@@ -1133,7 +1186,7 @@ pub class CEmitter {
         }
 
         for (const g, _: _mod.globals) {
-            if !g.isReachable || g.isExtern || !g.isConst || g.initExpr == NO_IR_ID { continue }
+            if !g.isReachable || g.isExtern || !g.isConst || g.initExpr == NO_IR_ID || pluginBlobNames.contains(g.name) { continue }
             var gLink0 = g.linkage != 0 ? _names.lookup(g.linkage) : "".s
             var isExtG0 = gLink0 == "External".s || gLink0 == "Weak".s
             os << (isExtG0 ? "extern const " : "static const ")
@@ -1142,7 +1195,7 @@ pub class CEmitter {
         }
         var emittedExternGlobals = HashSet[Name]()
         for (const g, _: _mod.globals) {
-            if !g.isReachable { continue }
+            if !g.isReachable || pluginBlobNames.contains(g.name) { continue }
             var gLink = g.linkage != 0 ? _names.lookup(g.linkage) : "".s
             var isExtG = gLink == "External".s || gLink == "Weak".s
             if g.isExtern {
@@ -1646,7 +1699,7 @@ pub class CEmitter {
         os << "const __CxySymEntry __cxy_symtab[] = {\n"
         var cnt = 0.u32
         for (const fn, _: _mod.funcs) {
-            if !fn.isReachable || fn.isExtern || isInternalCode(&fn) { continue }
+            if !fn.isReachable || fn.isExtern || isInternalCode(&fn) || (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 { continue }
             var cNm = cFuncName(&fn)
             var dNm = fn.displayName != 0 ? _names.lookup(fn.displayName) : cNm
             var fPath = fn.srcFile != 0 ? _names.lookup(fn.srcFile) : "".s
@@ -1704,18 +1757,18 @@ pub class CEmitter {
         var finiName = symName(Sym.CxyFiniGlobals)
         var threadFiniName = symName(Sym.CxyFiniThreadGlobals)
         for (const fn, _: _mod.funcs) {
-            if !fn.isReachable || fn.isExtern { continue }
+            if !fn.isReachable || fn.isExtern || (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 { continue }
             if fn.name == initName || fn.name == finiName || fn.name == threadFiniName {
                 emitFunction(os, &fn)
             }
         }
         for (const fn, _: _mod.funcs) {
-            if !fn.isReachable || fn.isExtern || !isInternalCode(&fn) { continue }
+            if !fn.isReachable || fn.isExtern || (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 || !isInternalCode(&fn) { continue }
             if fn.name == initName || fn.name == finiName || fn.name == threadFiniName { continue }
             emitFunction(os, &fn)
         }
         for (const fn, _: _mod.funcs) {
-            if !fn.isReachable || fn.isExtern || isInternalCode(&fn) { continue }
+            if !fn.isReachable || fn.isExtern || (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 || isInternalCode(&fn) { continue }
             if fn.name == initName || fn.name == finiName || fn.name == threadFiniName { continue }
             emitFunction(os, &fn)
         }
@@ -2311,6 +2364,20 @@ pub class CEmitter {
             }
             case IrExprTag.Call => {
                 var wrapRef = !_withoutMm && _types.isBorrowedClass(e.typeId) && id != _discardedCallExpr
+                if e.lhs != NO_IR_ID && <u64>e.lhs < exprs.size() && exprs.[<i32>e.lhs].tag == IrExprTag.FuncRef {
+                    var cfid = exprs.[<i32>e.lhs].funcId
+                    if cfid != NO_IR_ID && <u64>cfid < _mod.funcs.size() &&
+                       (_mod.funcs.[<i32>cfid].attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 {
+                        if e.typeId == _types.tVoid {
+                            os << "((void)0)"
+                        } else {
+                            os << "(("
+                            emitCType(os, e.typeId)
+                            os << "){0})"
+                        }
+                        return
+                    }
+                }
                 if wrapRef { os << "__mm_ref(" }
                 var bufNm = (_memoryTrace && !_withoutMm) ? bufferAllocName(exprs, e) : 0.u32
                 if bufNm != 0 {
@@ -2563,7 +2630,11 @@ pub func compileCFileToBinary(
         var cCmd = Vector[String]()
         cCmd.push(String(cc))
         cCmd.push(String("-c"))
-        cCmd.push(String("-std=gnu11"))
+        if src.endswith(".m".s) {
+            cCmd.push(String("-fobjc-arc"))
+        } else {
+            cCmd.push(String("-std=gnu11"))
+        }
         cCmd.push(String(optArg))
         if cOpts.debug { cCmd.push(String("-g")) }
         if cOpts.shared {
@@ -2659,10 +2730,21 @@ pub func compileCFileToBinary(
         }
     }
     for (const lib, _: linkLibs) {
-        owned.push(f"-l{lib}")
+        if lib.startswith("framework:".s) {
+            owned.push(String("-framework"))
+            owned.push(String(lib.substr(10)))
+        } else {
+            owned.push(f"-l{lib}")
+        }
     }
     for (const lib, _: cOpts.cLibs) {
-        owned.push(f"-l{lib.view()}")
+        var lv = lib.view()
+        if lv.startswith("framework:".s) {
+            owned.push(String("-framework"))
+            owned.push(String(lv.substr(10)))
+        } else {
+            owned.push(f"-l{lv}")
+        }
     }
     var argv = Vector[string]()
     for (const s, _: owned) { argv.push(s.str()) }

@@ -1,0 +1,2313 @@
+/// Cross-platform (Linux and macOS) host, process, disk, network, and cgroup metrics (`snapshot`, `host`, `memory`, `CpuSampler`, `NetSampler`, `DiskSampler`, `SysInfoError`).
+/// Example:
+///   import { snapshot, CpuSampler, diskUsage } from "stdlib/sysinfo.cxy"
+///   var sampler = CpuSampler.create()
+///   sleepAsync(200)
+///   var snap = snapshot(&sampler)
+///   var root = diskUsage("/")
+///   println(snap.host.hostname, snap.effective.cpuPercent, root.usedPercent())
+module sysinfo
+
+import { readAll } from "./os.cxy"
+import { exists } from "./path.cxy"
+import { Vector } from "./vector.cxy"
+import test { parse, toJSON } from "./json.cxy"
+
+import "unistd.h" as unistd
+import "native/sysinfo.h" as nsi
+@__cc "native/sysinfo.c"
+
+/// Bitmask for 64-bit CPU tick counters; macOS uses 32-bit counters (`0xFFFFFFFF`).
+macro FULL_MASK 18446744073709551615`u64
+
+/// Threshold above which cgroup v1 memory limits are treated as unlimited (0).
+macro UNLIMITED_FLOOR 4611686018427387904`u64
+
+/// Error raised when reading or parsing system information fails, or on unsupported platforms.
+pub exception SysInfoError(msg: String) => msg == null ? "" : msg.str()
+
+/// Host memory and swap statistics in bytes.
+@json
+pub struct MemInfo {
+    total: u64 = 0
+    available: u64 = 0
+    swapTotal: u64 = 0
+    swapFree: u64 = 0
+
+    /// Returns used memory in bytes (`total - available`).
+    const func used() => total - available
+}
+
+/// Cumulative CPU tick counters since boot.
+/// `mask` holds the counter bit-width (`0xFFFFFFFF` on macOS, `FULL_MASK!` on Linux) so wraparound can be handled.
+@json
+pub struct CpuTimes {
+    user: u64 = 0
+    nice: u64 = 0
+    system: u64 = 0
+    idle: u64 = 0
+    iowait: u64 = 0
+    irq: u64 = 0
+    softirq: u64 = 0
+    steal: u64 = 0
+    mask: u64 = FULL_MASK!
+
+    /// Returns the sum of all tick fields (guest time is already included in `user` and `nice`).
+    const func total() => user + nice + system + idle + iowait + irq + softirq + steal
+    /// Returns combined idle ticks (`idle + iowait`).
+    const func idleTotal() => idle + iowait
+}
+
+/// Host 1-, 5-, and 15-minute load averages.
+@json
+pub struct LoadAvg {
+    one: f64 = 0.0
+    five: f64 = 0.0
+    fifteen: f64 = 0.0
+}
+
+/// Static host identity, online CPU count, and uptime in seconds.
+@json
+pub struct HostInfo {
+    hostname: String = null
+    os: String = null
+    kernel: String = null
+    arch: String = null
+    cpus: u32 = 0
+    /// Seconds elapsed since host boot.
+    uptimeSec: u64 = 0
+}
+
+/// Memory footprint of the current process in bytes.
+/// `peakRss` is the highest resident set size observed for this process.
+@json
+pub struct SelfMemory {
+    rss: u64 = 0
+    virtualSize: u64 = 0
+    peakRss: u64 = 0
+}
+
+/// Cumulative CPU time consumed by the current process in microseconds.
+@json
+pub struct SelfCpu {
+    userUs: u64 = 0
+    systemUs: u64 = 0
+
+    /// Returns combined user and system CPU time in microseconds.
+    const func total() => userUs + systemUs
+}
+
+/// Limits and usage of the Linux cgroup containing this process.
+/// `version` is `0` when not in a cgroup (always `0` on macOS); a limit of `0` means unlimited.
+/// Memory fields are in bytes; CPU quota, period, and cumulative usage are in microseconds.
+@json
+pub struct CgroupInfo {
+    version: u32 = 0
+    memoryLimit: u64 = 0
+    memoryUsage: u64 = 0
+    /// Reclaimable inactive file cache in bytes.
+    memoryCache: u64 = 0
+    cpuQuotaUs: u64 = 0
+    cpuPeriodUs: u64 = 0
+    cpuUsageUs: u64 = 0
+
+    /// Returns non-reclaimable cgroup memory in bytes (`memoryUsage - memoryCache`, clamped to 0), matching `docker stats`.
+    const func workingSet(): u64 {
+        if (memoryCache >= memoryUsage) {
+            return 0
+        }
+        return memoryUsage - memoryCache
+    }
+
+    /// Returns the CPU quota as fractional CPUs (`cpuQuotaUs / cpuPeriodUs`), or `0.0` if unlimited.
+    const func cpuLimit(): f64 {
+        if (cpuQuotaUs == 0 || cpuPeriodUs == 0) {
+            return 0.0
+        }
+        return <f64>cpuQuotaUs / <f64>cpuPeriodUs
+    }
+}
+
+/// Parsed cgroup CPU bandwidth quota and period in microseconds.
+/// `quotaUs` is `0` when unlimited; `periodUs` defaults to `100000` (100 ms).
+@json
+pub struct CpuQuota {
+    quotaUs: u64 = 0
+    periodUs: u64 = 0
+}
+
+/// Effective memory and CPU resources available to this process after applying cgroup limits.
+@json
+pub struct EffectiveInfo {
+    memory = MemInfo{}
+    cpus: f64 = 0.0
+    /// Busy percentage (0–100) of `cpus` since the previous sample on the same sampler.
+    cpuPercent: f64 = 0.0
+}
+
+/// Filesystem capacity in bytes and inodes.
+/// `available` is space usable by non-root users; `free` also includes blocks reserved for root.
+@json
+pub struct DiskUsage {
+    total: u64 = 0
+    free: u64 = 0
+    available: u64 = 0
+    inodes: u64 = 0
+    inodesFree: u64 = 0
+
+    /// Returns used space in bytes (`total - free`).
+    const func used() => total - free
+
+    /// Returns used percentage (0–100) matching `df`: `used / (used + available) * 100`, or `0.0` if empty.
+    const func usedPercent(): f64 {
+        var taken = total - free
+        var denominator = taken + available
+        if (denominator == 0) {
+            return 0.0
+        }
+        return <f64>taken * 100.0 / <f64>denominator
+    }
+}
+
+/// Cumulative traffic counters since boot for a single network interface.
+@json
+pub struct NetStats {
+    name: String = null
+    rxBytes: u64 = 0
+    rxPackets: u64 = 0
+    rxErrors: u64 = 0
+    rxDrops: u64 = 0
+    txBytes: u64 = 0
+    txPackets: u64 = 0
+    txErrors: u64 = 0
+    txDrops: u64 = 0
+}
+
+/// Cumulative I/O counters since boot for a single block device (Linux only).
+/// Partitions are listed alongside whole disks (e.g. `sda1` and `sda`), so sum whole disks only to avoid double-counting.
+@json
+pub struct DiskIo {
+    name: String = null
+    readOps: u64 = 0
+    readBytes: u64 = 0
+    /// Total milliseconds spent reading.
+    readMs: u64 = 0
+    writeOps: u64 = 0
+    writeBytes: u64 = 0
+    /// Total milliseconds spent writing.
+    writeMs: u64 = 0
+    /// I/O operations currently in progress.
+    inFlight: u64 = 0
+    /// Total milliseconds spent doing I/O.
+    ioMs: u64 = 0
+}
+
+/// Per-second I/O throughput and utilization for a block device between two readings.
+/// `busyPercent` (0–100) is the percentage of elapsed time with I/O in flight.
+@json
+pub struct DiskRate {
+    name: String = null
+    readBytesPerSec: f64 = 0.0
+    writeBytesPerSec: f64 = 0.0
+    readOpsPerSec: f64 = 0.0
+    writeOpsPerSec: f64 = 0.0
+    busyPercent: f64 = 0.0
+}
+
+/// Per-second receive and transmit rates for a network interface between two readings.
+@json
+pub struct NetRate {
+    name: String = null
+    rxBytesPerSec: f64 = 0.0
+    txBytesPerSec: f64 = 0.0
+    rxPacketsPerSec: f64 = 0.0
+    txPacketsPerSec: f64 = 0.0
+}
+
+/// Mounted filesystem entry; pass `mountPoint` to `diskUsage()` for capacity details.
+@json
+pub struct Mount {
+    device: String = null
+    mountPoint: String = null
+    fsType: String = null
+    readOnly: bool = false
+}
+
+/// Combined memory, CPU time, open file descriptor count, and thread count for this process.
+@json
+pub struct ProcessInfo {
+    memory = SelfMemory{}
+    cpu = SelfCpu{}
+    fds: u64 = 0
+    threads: u64 = 0
+}
+
+/// Point-in-time snapshot combining host, memory, load, process, cgroup, effective limits, and CPU usage.
+@json
+pub struct Snapshot {
+    host = HostInfo{}
+    memory = MemInfo{}
+    load = LoadAvg{}
+    process = ProcessInfo{}
+    cgroup = CgroupInfo{}
+    effective = EffectiveInfo{}
+    /// Host-wide busy CPU percentage (0–100) over the sampling interval.
+    cpuPercent: f64 = 0.0
+}
+
+func isBlank(c: char) => c == ' '`char || c == '\t'`char
+
+func skipBlanks(text: strview, start: u64): u64 {
+    var i = start
+    while i < text.size() && isBlank(text.[i]) {
+        i++
+    }
+    return i
+}
+
+func tokenEnd(text: strview, start: u64): u64 {
+    var i = start
+    while i < text.size() && !isBlank(text.[i]) && text.[i] != '\n'`char {
+        i++
+    }
+    return i
+}
+
+func lineEnd(text: strview, start: u64): u64 {
+    var i = start
+    while i < text.size() && text.[i] != '\n'`char {
+        i++
+    }
+    return i
+}
+
+func parseNumber(token: strview): !u64 {
+    var n = token.toInteger[u64](10) catch {
+        raise SysInfoError("not a number")
+    }
+    return n
+}
+
+// The slot of a /proc/meminfo key we keep, or -1
+func meminfoSlot(key: strview): i32 {
+    if key == "MemTotal" { return 0 }
+    if key == "MemFree" { return 1 }
+    if key == "MemAvailable" { return 2 }
+    if key == "Buffers" { return 3 }
+    if key == "Cached" { return 4 }
+    if key == "SwapTotal" { return 5 }
+    if key == "SwapFree" { return 6 }
+    return -1
+}
+
+// "  2048 kB" or "0", in bytes
+func meminfoBytes(value: strview): !u64 {
+    var v = value.trim()
+    var n = parseNumber(v.substr(0, <i64>tokenEnd(v, 0)))
+    return v.endswith("kB") ? n * 1024 : n
+}
+
+/// Parses Linux `/proc/meminfo` text into byte-denominated `MemInfo`.
+/// Falls back to `MemFree + Buffers + Cached` when `MemAvailable` is absent; raises `SysInfoError` if `MemTotal` is missing or a value is non-numeric.
+pub func parseMeminfo(text: strview): !MemInfo {
+    var v: [u64, 7] = []
+    var seen = 0`u32
+    var pos = 0`u64
+    while pos < text.size() {
+        var end = lineEnd(text, pos)
+        var line = text.substr(pos, <i64>(end - pos))
+        pos = end + 1
+
+        var colon = line.indexOf(':')
+        if !colon {
+            continue
+        }
+        var slot = meminfoSlot(line.substr(0, <i64>*colon))
+        if slot < 0 {
+            continue
+        }
+        v.[<u64>slot] = meminfoBytes(line.substr(*colon + 1))
+        seen |= <u32>1 << <u32>slot
+    }
+
+    if ((seen & 1) == 0) {
+        raise SysInfoError("MemTotal is missing")
+    }
+    // old kernels have no MemAvailable
+    var available = v.[1] + v.[3] + v.[4]
+    if ((seen & 4) != 0) {
+        available = v.[2]
+    }
+    return MemInfo{total: v.[0], available: available, swapTotal: v.[5], swapFree: v.[6]}
+}
+
+// The columns after "cpu ": user nice system idle [iowait irq softirq steal ...]
+func parseCpuColumns(line: strview): !CpuTimes {
+    var cols: [u64, 8] = []
+    var i = 0`u64
+    var col = 0`u64
+    while col < 8 {
+        i = skipBlanks(line, i)
+        if i >= line.size() {
+            break
+        }
+        var e = tokenEnd(line, i)
+        cols.[col] = parseNumber(line.substr(i, <i64>(e - i)))
+        i = e
+        col++
+    }
+    if col < 4 {
+        raise SysInfoError("the cpu line has less than 4 columns")
+    }
+    return CpuTimes{
+        user: cols.[0], nice: cols.[1], system: cols.[2], idle: cols.[3],
+        iowait: cols.[4], irq: cols.[5], softirq: cols.[6], steal: cols.[7]
+    }
+}
+
+/// Parses the aggregate `cpu ` line from Linux `/proc/stat` text.
+/// Ignores per-core `cpuN` lines; raises `SysInfoError` if no `cpu ` line exists or it has fewer than 4 numeric columns.
+pub func parseCpuStat(text: strview): !CpuTimes {
+    var pos = 0`u64
+    while pos < text.size() {
+        var end = lineEnd(text, pos)
+        var line = text.substr(pos, <i64>(end - pos))
+        pos = end + 1
+        if line.startswith("cpu ") {
+            return parseCpuColumns(line.substr(4))
+        }
+    }
+    raise SysInfoError("no cpu line in /proc/stat")
+}
+
+/// Parses whole uptime seconds from Linux `/proc/uptime` text.
+/// Truncates at the decimal point and ignores idle time; raises `SysInfoError` if no leading integer is found.
+pub func parseUptime(text: strview): !u64 {
+    var start = skipBlanks(text, 0)
+    var e = start
+    while e < text.size() && text.[e] >= '0'`char && text.[e] <= '9'`char {
+        e++
+    }
+    return parseNumber(text.substr(start, <i64>(e - start)))
+}
+
+/// Parses Linux `/proc/self/statm` text into `SelfMemory` (`rss` and `virtualSize` in bytes, `peakRss` is 0).
+/// Multiplies the first two page counts by `pageSize`; raises `SysInfoError` if fewer than 2 columns exist or parsing fails.
+pub func parseStatm(text: strview, pageSize: u64): !SelfMemory {
+    var cols: [u64, 2] = []
+    var i = 0`u64
+    var col = 0`u64
+    while col < 2 {
+        i = skipBlanks(text, i)
+        if i >= text.size() {
+            break
+        }
+        var e = tokenEnd(text, i)
+        cols.[col] = parseNumber(text.substr(i, <i64>(e - i)))
+        i = e
+        col++
+    }
+    if col < 2 {
+        raise SysInfoError("statm has less than 2 columns")
+    }
+    return SelfMemory{rss: cols.[1] * pageSize, virtualSize: cols.[0] * pageSize}
+}
+
+/// Returns `true` if the current host OS is supported by this module (Linux or macOS).
+pub func supported(): bool => nsi.cxy_sysinfo_platform() != 0
+
+/// Formats the standard unsupported-platform error message for `sysname`.
+pub func unsupportedMessage(sysname: strview): String {
+    return f"sysinfo does not support {sysname} yet, only Linux and macOS"
+}
+
+func requireSupported(): !void {
+    if (supported()) {
+        return
+    }
+    var sys: [char, 128] = []
+    var release: [char, 128] = []
+    var machine: [char, 128] = []
+    var node: [char, 128] = []
+    var name = String("this system")
+    if (nsi.cxy_sysinfo_uname(sys, release, machine, node, 128) == 0) {
+        name = String(sys !: string)
+    }
+    raise SysInfoError(unsupportedMessage(name.s()))
+}
+
+/// Parses per-core `cpuN` lines from Linux `/proc/stat` text, excluding the aggregate `cpu ` line.
+/// Raises `SysInfoError` if no `cpuN` lines exist or any line has fewer than 4 numeric columns.
+pub func parseCpuCores(text: strview): !Vector[CpuTimes] {
+    var cores = Vector[CpuTimes]()
+    var pos = 0`u64
+    while pos < text.size() {
+        var end = lineEnd(text, pos)
+        var line = text.substr(pos, <i64>(end - pos))
+        pos = end + 1
+        if (line.size() > 3 && line.startswith("cpu") && line.[3] >= '0'`char && line.[3] <= '9'`char) {
+            var columns = line.substr(3)
+            var space = skipBlanks(columns, tokenEnd(columns, 0))
+            var times = parseCpuColumns(columns.substr(space))
+            cores.push(times)
+        }
+    }
+    if (cores.size() == 0) {
+        raise SysInfoError("no cpuN line in /proc/stat")
+    }
+    return &&cores
+}
+
+/// Computes busy CPU percentage (0–100) for each core between two `cpuCores()` readings.
+/// Raises `SysInfoError` if the core counts differ or a 64-bit counter went backwards.
+pub func cpuPercents(a: &Vector[CpuTimes], b: &Vector[CpuTimes]): !Vector[f64] {
+    if (a.size() != b.size()) {
+        raise SysInfoError("the number of cpus changed")
+    }
+    var out = Vector[f64]()
+    for (const i: 0..<i32>a.size()) {
+        var p = cpuPercent(@copy a.[i], @copy b.[i])
+        out.push(p)
+    }
+    return &&out
+}
+
+/// Parses Linux `/proc/net/dev` text into per-interface `NetStats`.
+/// Skips the first two header lines; raises `SysInfoError` if an interface line lacks a colon or has fewer than 16 numeric counters.
+pub func parseNetDev(text: strview): !Vector[NetStats] {
+    var nets = Vector[NetStats]()
+    var pos = 0`u64
+    var lineNo = 0`u64
+    while pos < text.size() {
+        var end = lineEnd(text, pos)
+        var line = text.substr(pos, <i64>(end - pos))
+        pos = end + 1
+        lineNo++
+        if (lineNo <= 2 || line.trim().empty()) {
+            continue
+        }
+        var colon = line.indexOf(':')
+        if (!colon) {
+            raise SysInfoError("an interface line without a colon")
+        }
+        var name = line.substr(0, <i64>*colon).trim()
+        var rest = line.substr(*colon + 1)
+        var cols: [u64, 16] = []
+        var i = 0`u64
+        var col = 0`u64
+        while col < 16 {
+            i = skipBlanks(rest, i)
+            if (i >= rest.size()) {
+                break
+            }
+            var e = tokenEnd(rest, i)
+            cols.[col] = parseNumber(rest.substr(i, <i64>(e - i)))
+            i = e
+            col++
+        }
+        if (col < 16) {
+            raise SysInfoError("an interface line has less than 16 counters")
+        }
+        nets.push(NetStats{
+            name: String(name.data(), name.size()),
+            rxBytes: cols.[0], rxPackets: cols.[1], rxErrors: cols.[2], rxDrops: cols.[3],
+            txBytes: cols.[8], txPackets: cols.[9], txErrors: cols.[10], txDrops: cols.[11]
+        })
+    }
+    return &&nets
+}
+
+/// Parses Linux `/proc/diskstats` text into per-device `DiskIo` counters (converting 512-byte sectors to bytes).
+/// Silently skips lines with fewer than 11 counter columns; raises `SysInfoError` on non-numeric counter values.
+pub func parseDiskStats(text: strview): !Vector[DiskIo] {
+    var disks = Vector[DiskIo]()
+    var pos = 0`u64
+    while pos < text.size() {
+        var end = lineEnd(text, pos)
+        var line = text.substr(pos, <i64>(end - pos))
+        pos = end + 1
+
+        // major, minor, name
+        var i = skipBlanks(line, 0)
+        i = skipBlanks(line, tokenEnd(line, i))
+        i = skipBlanks(line, tokenEnd(line, i))
+        var nameStart = i
+        var nameEnd = tokenEnd(line, i)
+        i = nameEnd
+        if (nameEnd == nameStart) {
+            continue
+        }
+
+        var cols: [u64, 11] = []
+        var col = 0`u64
+        while col < 11 {
+            i = skipBlanks(line, i)
+            if (i >= line.size()) {
+                break
+            }
+            var e = tokenEnd(line, i)
+            cols.[col] = parseNumber(line.substr(i, <i64>(e - i)))
+            i = e
+            col++
+        }
+        if (col < 11) {
+            continue
+        }
+        disks.push(DiskIo{
+            name: String(line.data() + nameStart, nameEnd - nameStart),
+            readOps: cols.[0], readBytes: cols.[2] * 512, readMs: cols.[3],
+            writeOps: cols.[4], writeBytes: cols.[6] * 512, writeMs: cols.[7],
+            inFlight: cols.[8], ioMs: cols.[9]
+        })
+    }
+    return &&disks
+}
+
+func perSecond(before: u64, after: u64, elapsedUs: u64): f64 {
+    if (after < before || elapsedUs == 0) {
+        return 0.0
+    }
+    return <f64>(after - before) * 1000000.0 / <f64>elapsedUs
+}
+
+// Share of the elapsed time spent on I/O, at most 100: a device with several queues can add
+// up more time than the clock shows
+func busyShare(beforeMs: u64, afterMs: u64, elapsedUs: u64): f64 {
+    if (afterMs < beforeMs || elapsedUs == 0) {
+        return 0.0
+    }
+    var p = <f64>(afterMs - beforeMs) * 100000.0 / <f64>elapsedUs
+    if (p > 100.0) {
+        return 100.0
+    }
+    return p
+}
+
+/// Computes per-second disk throughput and `busyPercent` for devices present in both `a` and `b` over `elapsedUs` microseconds.
+/// Devices missing from either reading are omitted; counters that decreased or `elapsedUs == 0` yield `0.0`. Does not raise.
+pub func diskRates(a: &Vector[DiskIo], b: &Vector[DiskIo], elapsedUs: u64): !Vector[DiskRate] {
+    var out = Vector[DiskRate]()
+    for (const j: 0..<i32>b.size()) {
+        for (const i: 0..<i32>a.size()) {
+            if (a.[i].name == b.[j].name) {
+                out.push(DiskRate{
+                    name: String(b.[j].name.data(), b.[j].name.size()),
+                    readBytesPerSec: perSecond(a.[i].readBytes, b.[j].readBytes, elapsedUs),
+                    writeBytesPerSec: perSecond(a.[i].writeBytes, b.[j].writeBytes, elapsedUs),
+                    readOpsPerSec: perSecond(a.[i].readOps, b.[j].readOps, elapsedUs),
+                    writeOpsPerSec: perSecond(a.[i].writeOps, b.[j].writeOps, elapsedUs),
+                    busyPercent: busyShare(a.[i].ioMs, b.[j].ioMs, elapsedUs)
+                })
+                break
+            }
+        }
+    }
+    return &&out
+}
+
+/// Computes per-second network traffic rates for interfaces present in both `a` and `b` over `elapsedUs` microseconds.
+/// Interfaces missing from either reading are omitted; counters that decreased or `elapsedUs == 0` yield `0.0`. Does not raise.
+pub func netRates(a: &Vector[NetStats], b: &Vector[NetStats], elapsedUs: u64): !Vector[NetRate] {
+    var out = Vector[NetRate]()
+    for (const j: 0..<i32>b.size()) {
+        for (const i: 0..<i32>a.size()) {
+            if (a.[i].name == b.[j].name) {
+                out.push(NetRate{
+                    name: String(b.[j].name.data(), b.[j].name.size()),
+                    rxBytesPerSec: perSecond(a.[i].rxBytes, b.[j].rxBytes, elapsedUs),
+                    txBytesPerSec: perSecond(a.[i].txBytes, b.[j].txBytes, elapsedUs),
+                    rxPacketsPerSec: perSecond(a.[i].rxPackets, b.[j].rxPackets, elapsedUs),
+                    txPacketsPerSec: perSecond(a.[i].txPackets, b.[j].txPackets, elapsedUs)
+                })
+                break
+            }
+        }
+    }
+    return &&out
+}
+
+func isOctal(c: char) => c >= '0'`char && c <= '7'`char
+
+// /proc/self/mounts writes a space, a tab or a backslash in a name as \040, \011, \134
+func unescapeMount(s: strview): String {
+    var out = String()
+    var i = 0`u64
+    while i < s.size() {
+        var c = s.[i]
+        if (c == '\\'`char && i + 3 < s.size() && isOctal(s.[i + 1]) && isOctal(s.[i + 2]) &&
+            isOctal(s.[i + 3])) {
+            var code = (<u32>s.[i + 1] - 48) * 64 + (<u32>s.[i + 2] - 48) * 8 + (<u32>s.[i + 3] - 48)
+            out.appendChar(<char>code)
+            i += 4
+        }
+        else {
+            out.appendChar(c)
+            i++
+        }
+    }
+    return &&out
+}
+
+func hasOption(options: strview, name: strview): bool {
+    var start = 0`u64
+    while start <= options.size() {
+        var e = start
+        while e < options.size() && options.[e] != ','`char {
+            e++
+        }
+        if (options.substr(start, <i64>(e - start)) == name) {
+            return true
+        }
+        start = e + 1
+    }
+    return false
+}
+
+/// Parses Linux `/proc/self/mounts` text into `Mount` entries, unescaping octal sequences (`\040`, `\011`, `\134`).
+/// Sets `readOnly` when `ro` is in the mount options; raises `SysInfoError` if a non-blank line has fewer than 4 fields.
+pub func parseMounts(text: strview): !Vector[Mount] {
+    var out = Vector[Mount]()
+    var pos = 0`u64
+    while pos < text.size() {
+        var end = lineEnd(text, pos)
+        var line = text.substr(pos, <i64>(end - pos))
+        pos = end + 1
+        if (line.trim().empty()) {
+            continue
+        }
+
+        var start: [u64, 4] = []
+        var finish: [u64, 4] = []
+        var i = 0`u64
+        var field = 0`u64
+        while field < 4 {
+            i = skipBlanks(line, i)
+            if (i >= line.size()) {
+                break
+            }
+            start.[field] = i
+            i = tokenEnd(line, i)
+            finish.[field] = i
+            field++
+        }
+        if (field < 4) {
+            raise SysInfoError("a mount line has less than 4 fields")
+        }
+        var options = line.substr(start.[3], <i64>(finish.[3] - start.[3]))
+        out.push(Mount{
+            device: unescapeMount(line.substr(start.[0], <i64>(finish.[0] - start.[0]))),
+            mountPoint: unescapeMount(line.substr(start.[1], <i64>(finish.[1] - start.[1]))),
+            fsType: String(line.data() + start.[2], finish.[2] - start.[2]),
+            readOnly: hasOption(options, "ro")
+        })
+    }
+    return &&out
+}
+
+/// Returns `true` if `fsType` is a virtual/kernel pseudo-filesystem (such as `proc`, `sysfs`, `cgroup2`, `devfs`).
+pub func isPseudoFs(fsType: strview): bool {
+    if (fsType == "proc" || fsType == "sysfs" || fsType == "cgroup" || fsType == "cgroup2" ||
+        fsType == "devpts" || fsType == "devtmpfs" || fsType == "mqueue" || fsType == "debugfs" ||
+        fsType == "tracefs") {
+        return true
+    }
+    return fsType == "securityfs" || fsType == "pstore" || fsType == "bpf" ||
+           fsType == "configfs" || fsType == "fusectl" || fsType == "autofs" ||
+           fsType == "binfmt_misc" || fsType == "hugetlbfs" || fsType == "rpc_pipefs" ||
+           fsType == "nsfs" || fsType == "devfs"
+}
+
+/// Returns filesystem capacity and inode counts for the filesystem containing `path`.
+/// Raises `SysInfoError` if `statvfs` fails.
+pub func diskUsage(path: string): !DiskUsage {
+    var v: [u64, 5] = []
+    if (nsi.cxy_sysinfo_disk(path !: ^const char, v) != 0) {
+        raise SysInfoError("cannot read the file system of the path")
+    }
+    return DiskUsage{
+        total: v.[0], free: v.[1], available: v.[2], inodes: v.[3], inodesFree: v.[4]
+    }
+}
+
+/// Parses a cgroup limit file value, returning `0` for `"max"`, `"-1"`, or values at or above `UNLIMITED_FLOOR!`.
+/// Raises `SysInfoError` if the trimmed text is not a valid unsigned integer or unlimited sentinel.
+pub func parseCgroupLimit(text: strview): !u64 {
+    var t = text.trim()
+    if (t == "max" || t == "-1") {
+        return 0
+    }
+    var n = parseNumber(t)
+    if (n >= UNLIMITED_FLOOR!) {
+        return 0
+    }
+    return n
+}
+
+/// Parses Linux cgroup v2 `cpu.max` text (`"<quota|max> <period>"`) into `CpuQuota`.
+/// Defaults `periodUs` to `100000` if omitted; raises `SysInfoError` on invalid numbers.
+pub func parseCpuMax(text: strview): !CpuQuota {
+    var first = skipBlanks(text, 0)
+    var firstEnd = tokenEnd(text, first)
+    var quota = parseCgroupLimit(text.substr(first, <i64>(firstEnd - first)))
+    var second = skipBlanks(text, firstEnd)
+    var period = 100000`u64
+    if (second < text.size()) {
+        period = parseNumber(text.substr(second, <i64>(tokenEnd(text, second) - second)))
+    }
+    return CpuQuota{quotaUs: quota, periodUs: period}
+}
+
+/// Extracts `usage_usec` (in microseconds) from Linux cgroup v2 `cpu.stat` text.
+/// Raises `SysInfoError` if `usage_usec` is missing or non-numeric.
+pub func parseCpuStatUsage(text: strview): !u64 {
+    var pos = 0`u64
+    while pos < text.size() {
+        var end = lineEnd(text, pos)
+        var line = text.substr(pos, <i64>(end - pos))
+        pos = end + 1
+        if (line.startswith("usage_usec ")) {
+            return parseNumber(line.substr(11).trim())
+        }
+    }
+    raise SysInfoError("no usage_usec in cpu.stat")
+}
+
+/// Returns the cgroup v2 hierarchy path from the `0::` line of `/proc/self/cgroup`, or an empty view if absent.
+/// The returned `strview` borrows directly from `text`.
+pub func parseCgroupV2Path(text: strview): strview {
+    var pos = 0`u64
+    while pos < text.size() {
+        var end = lineEnd(text, pos)
+        var line = text.substr(pos, <i64>(end - pos))
+        pos = end + 1
+        if (line.startswith("0::")) {
+            return line.substr(3)
+        }
+    }
+    return text.substr(0, 0)
+}
+
+/// Extracts the numeric value for an exact `<key> <number>` line in a cgroup stat file.
+/// Raises `SysInfoError` if `key` is not found or its value is non-numeric.
+pub func parseStatField(text: strview, key: strview): !u64 {
+    var pos = 0`u64
+    while pos < text.size() {
+        var end = lineEnd(text, pos)
+        var line = text.substr(pos, <i64>(end - pos))
+        pos = end + 1
+        var space = line.indexOf(' ')
+        if (!space) {
+            continue
+        }
+        if (line.substr(0, <i64>*space) == key) {
+            return parseNumber(line.substr(*space + 1).trim())
+        }
+    }
+    raise SysInfoError("the key is not in the stat file")
+}
+
+/// Computes cgroup CPU utilization (0–100, clamped) between readings `a` and `b` over `elapsedUs` microseconds against `cpus`.
+/// Returns `0.0` if `elapsedUs == 0` or `cpus <= 0.0`; raises `SysInfoError` if either `version == 0` or `cpuUsageUs` went backwards.
+pub func cgroupCpuPercent(a: CgroupInfo, b: CgroupInfo, elapsedUs: u64, cpus: f64): !f64 {
+    if (a.version == 0 || b.version == 0) {
+        raise SysInfoError("there is no cgroup to read")
+    }
+    if (b.cpuUsageUs < a.cpuUsageUs) {
+        raise SysInfoError("the cgroup cpu counter went backwards")
+    }
+    if (elapsedUs == 0 || cpus <= 0.0) {
+        return 0.0
+    }
+    var p = <f64>(b.cpuUsageUs - a.cpuUsageUs) * 100.0 / (<f64>elapsedUs * cpus)
+    if (p > 100.0) {
+        return 100.0
+    }
+    return p
+}
+
+/// Returns `host` memory capped by `cg.memoryLimit` when the cgroup limit is non-zero and smaller than `host.total`.
+/// When capped, `available` is recomputed as `memoryLimit - cg.workingSet()` (clamped to 0).
+pub func effectiveMemory(host: MemInfo, cg: CgroupInfo): MemInfo {
+    var m = host
+    if (cg.memoryLimit != 0 && cg.memoryLimit < host.total) {
+        m.total = cg.memoryLimit
+        m.available = 0
+        var held = cg.workingSet()
+        if (cg.memoryLimit > held) {
+            m.available = cg.memoryLimit - held
+        }
+    }
+    return m
+}
+
+/// Returns `hostCpus` capped by `cg.cpuLimit()` when a smaller positive cgroup CPU quota is set.
+pub func effectiveCpus(hostCpus: u32, cg: CgroupInfo): f64 {
+    var n = <f64>hostCpus
+    var limit = cg.cpuLimit()
+    if (limit > 0.0 && limit < n) {
+        return limit
+    }
+    return n
+}
+
+func tickDelta(a: u64, b: u64, mask: u64): !u64 {
+    if (mask == FULL_MASK!) {
+        if b < a {
+            raise SysInfoError("a cpu counter went backwards")
+        }
+        return b - a
+    }
+    return (b - a) & mask
+}
+
+/// Computes aggregate busy CPU percentage (0–100) between two `CpuTimes` readings.
+/// Returns `0.0` when no ticks elapsed; uses `b.mask` for wraparound and raises `SysInfoError` if a 64-bit counter decreased.
+pub func cpuPercent(a: CpuTimes, b: CpuTimes): !f64 {
+    var m = b.mask
+    var idle = tickDelta(a.idle, b.idle, m)
+    var iowait = tickDelta(a.iowait, b.iowait, m)
+    var user = tickDelta(a.user, b.user, m)
+    var nice = tickDelta(a.nice, b.nice, m)
+    var system = tickDelta(a.system, b.system, m)
+    var irq = tickDelta(a.irq, b.irq, m)
+    var softirq = tickDelta(a.softirq, b.softirq, m)
+    var steal = tickDelta(a.steal, b.steal, m)
+
+    var idleTicks = idle + iowait
+    var total = idleTicks + user + nice + system + irq + softirq + steal
+    if total == 0 {
+        return 0.0
+    }
+    return <f64>(total - idleTicks) * 100.0 / <f64>total
+}
+
+#if (defined MACOS) {
+    /// Reads current host memory and swap statistics in bytes.
+    /// Raises `SysInfoError` on OS query failure or unsupported platforms.
+    pub func memory(): !MemInfo {
+        var total = 0`u64
+        var available = 0`u64
+        var swapTotal = 0`u64
+        var swapFree = 0`u64
+        if nsi.cxy_sysinfo_memory(ptrof total, ptrof available, ptrof swapTotal, ptrof swapFree) != 0 {
+            raise SysInfoError("cannot read the memory of this host")
+        }
+        return MemInfo{total: total, available: available, swapTotal: swapTotal, swapFree: swapFree}
+    }
+
+    /// Reads cumulative aggregate CPU tick counters since boot.
+    /// On macOS counters are 32-bit (`mask == 0xFFFFFFFF`) and `iowait`/`irq`/`softirq`/`steal` are 0; raises `SysInfoError` on failure.
+    pub func cpuTimes(): !CpuTimes {
+        var ticks: [u64, 4] = []
+        if nsi.cxy_sysinfo_cpu_ticks(ticks) != 0 {
+            raise SysInfoError("cannot read the cpu ticks of this host")
+        }
+        return CpuTimes{
+            user: ticks.[0], nice: ticks.[1], system: ticks.[2], idle: ticks.[3],
+            mask: 0xFFFFFFFF`u64
+        }
+    }
+
+    func uptimeSeconds(): !u64 {
+        var seconds = 0`u64
+        if (nsi.cxy_sysinfo_uptime(ptrof seconds) != 0) {
+            raise SysInfoError("cannot read the uptime of this host")
+        }
+        return seconds
+    }
+
+    /// Reads cumulative CPU tick counters for each logical core since boot.
+    /// On macOS returns up to 256 cores with 32-bit counters; raises `SysInfoError` on failure.
+    pub func cpuCores(): !Vector[CpuTimes] {
+        var ticks: [u64, 1024] = []
+        var n = nsi.cxy_sysinfo_cpu_cores(ticks, 256)
+        if (n <= 0) {
+            raise SysInfoError("cannot read the cpu ticks of the cores")
+        }
+        var cores = Vector[CpuTimes]()
+        for (const i: 0..<u64>n) {
+            cores.push(CpuTimes{
+                user: ticks.[i * 4], nice: ticks.[i * 4 + 1], system: ticks.[i * 4 + 2],
+                idle: ticks.[i * 4 + 3], mask: 0xFFFFFFFF`u64
+            })
+        }
+        return &&cores
+    }
+
+    /// Reads cumulative block device I/O counters since boot (Linux only).
+    /// Always raises `SysInfoError` on macOS and other unsupported platforms.
+    pub func diskIo(): !Vector[DiskIo] {
+        raise SysInfoError("disk I/O counters are not supported on macOS yet")
+    }
+
+    /// Lists all currently mounted filesystems, including pseudo-filesystems (filter with `isPseudoFs()`).
+    /// Raises `SysInfoError` on OS query failure or unsupported platforms.
+    pub func mounts(): !Vector[Mount] {
+        var n = nsi.cxy_sysinfo_mount_count()
+        if (n < 0) {
+            raise SysInfoError("cannot list the mounted file systems")
+        }
+        var out = Vector[Mount]()
+        var device: [char, 1024] = []
+        var point: [char, 1024] = []
+        var fsType: [char, 1024] = []
+        for (const i: 0..n) {
+            var readOnly = 0`i32
+            if (nsi.cxy_sysinfo_mount_at(i, device, point, fsType, 1024, ptrof readOnly) != 0) {
+                continue
+            }
+            out.push(Mount{
+                device: String(device !: string), mountPoint: String(point !: string),
+                fsType: String(fsType !: string), readOnly: readOnly != 0
+            })
+        }
+        return &&out
+    }
+
+    /// Reads cumulative traffic counters since boot for network interfaces.
+    /// On macOS returns up to 64 interfaces (names truncated to 31 chars); raises `SysInfoError` on failure.
+    pub func networkStats(): !Vector[NetStats] {
+        var names: [char, 2048] = []
+        var values: [u64, 512] = []
+        var n = nsi.cxy_sysinfo_net(names, values, 64)
+        if (n < 0) {
+            raise SysInfoError("cannot list the network interfaces")
+        }
+        var nets = Vector[NetStats]()
+        for (const i: 0..<u64>n) {
+            var v = i * 8
+            nets.push(NetStats{
+                name: String(ptrof names.[i * 32] !: string),
+                rxBytes: values.[v], rxPackets: values.[v + 1], rxErrors: values.[v + 2],
+                rxDrops: values.[v + 3], txBytes: values.[v + 4], txPackets: values.[v + 5],
+                txErrors: values.[v + 6], txDrops: values.[v + 7]
+            })
+        }
+        return &&nets
+    }
+
+    func residentMemory(): !SelfMemory {
+        var rss = 0`u64
+        var virt = 0`u64
+        if nsi.cxy_sysinfo_self_memory(ptrof rss, ptrof virt) != 0 {
+            raise SysInfoError("cannot read the memory of this process")
+        }
+        return SelfMemory{rss: rss, virtualSize: virt}
+    }
+}
+else {
+    /// Reads current host memory and swap statistics in bytes from `/proc/meminfo`.
+    /// Raises `SysInfoError` or OS read error on failure or unsupported platforms.
+    pub func memory(): !MemInfo {
+        requireSupported()
+        var text = readAll("/proc/meminfo")
+        return parseMeminfo(text.s())
+    }
+
+    /// Reads cumulative aggregate CPU tick counters since boot from `/proc/stat`.
+    /// Raises `SysInfoError` or OS read error on failure or unsupported platforms.
+    pub func cpuTimes(): !CpuTimes {
+        requireSupported()
+        var text = readAll("/proc/stat")
+        return parseCpuStat(text.s())
+    }
+
+    func uptimeSeconds(): !u64 {
+        requireSupported()
+        var text = readAll("/proc/uptime")
+        return parseUptime(text.s())
+    }
+
+    /// Reads cumulative CPU tick counters for each logical core since boot from `/proc/stat`.
+    /// Raises `SysInfoError` or OS read error on failure or unsupported platforms.
+    pub func cpuCores(): !Vector[CpuTimes] {
+        requireSupported()
+        var text = readAll("/proc/stat")
+        return parseCpuCores(text.s())
+    }
+
+    /// Reads cumulative traffic counters since boot for network interfaces from `/proc/net/dev`.
+    /// Raises `SysInfoError` or OS read error on failure or unsupported platforms.
+    pub func networkStats(): !Vector[NetStats] {
+        requireSupported()
+        var text = readAll("/proc/net/dev")
+        return parseNetDev(text.s())
+    }
+
+    /// Reads cumulative block device I/O counters since boot from `/proc/diskstats` (Linux only).
+    /// Raises `SysInfoError` or OS read error on failure or unsupported platforms.
+    pub func diskIo(): !Vector[DiskIo] {
+        requireSupported()
+        var text = readAll("/proc/diskstats")
+        return parseDiskStats(text.s())
+    }
+
+    /// Lists all currently mounted filesystems from `/proc/self/mounts`, including pseudo-filesystems (filter with `isPseudoFs()`).
+    /// Raises `SysInfoError` or OS read error on failure or unsupported platforms.
+    pub func mounts(): !Vector[Mount] {
+        requireSupported()
+        var text = readAll("/proc/self/mounts")
+        return parseMounts(text.s())
+    }
+
+    func residentMemory(): !SelfMemory {
+        requireSupported()
+        var text = readAll("/proc/self/statm")
+        return parseStatm(text.s(), <u64>nsi.cxy_sysinfo_page_size())
+    }
+}
+
+/// Reads resident, virtual, and peak resident memory of the current process in bytes.
+/// Clamps `peakRss` up to `rss` if the kernel high-water mark lags; raises `SysInfoError` on failure.
+pub func selfMemory(): !SelfMemory {
+    var m = residentMemory()
+    var peak = 0`u64
+    if nsi.cxy_sysinfo_peak_rss(ptrof peak) != 0 {
+        raise SysInfoError("cannot read the peak memory of this process")
+    }
+    // Linux updates the high water mark late: it can be a few pages below what is resident now
+    if (peak < m.rss) {
+        peak = m.rss
+    }
+    m.peakRss = peak
+    return m
+}
+
+/// Reads cumulative user and system CPU time of the current process in microseconds.
+/// Raises `SysInfoError` if `getrusage` fails.
+pub func selfCpu(): !SelfCpu {
+    var user = 0`u64
+    var system = 0`u64
+    if nsi.cxy_sysinfo_self_cpu(ptrof user, ptrof system) != 0 {
+        raise SysInfoError("cannot read the cpu time of this process")
+    }
+    return SelfCpu{userUs: user, systemUs: system}
+}
+
+/// Counts currently open file descriptors of this process (excluding the directory descriptor used to inspect them).
+/// Raises `SysInfoError` on failure or unsupported platforms.
+pub func openFds(): !u64 {
+    requireSupported()
+    var n = 0`u64
+    if nsi.cxy_sysinfo_open_fds(ptrof n) != 0 {
+        raise SysInfoError("cannot list the descriptors of this process")
+    }
+    return n
+}
+
+/// Counts active OS threads in the current process.
+/// Raises `SysInfoError` on failure or unsupported platforms.
+pub func threadCount(): !u64 {
+    requireSupported()
+    var n = 0`u64
+    if nsi.cxy_sysinfo_threads(ptrof n) != 0 {
+        raise SysInfoError("cannot count the threads of this process")
+    }
+    return n
+}
+
+// A cgroup file as a number, 0 where the file is not there
+func numberAt(path: String): !u64 {
+    if (!exists(path)) {
+        return 0
+    }
+    var text = readAll(path)
+    return parseCgroupLimit(text.s())
+}
+
+// A key of a cgroup stat file, 0 where the file or the key is not there
+func statAt(path: String, key: strview): u64 {
+    if (!exists(path)) {
+        return 0
+    }
+    var text = readAll(path) catch { yield String() }
+    var v = parseStatField(text.s(), key) catch { yield 0`u64 }
+    return v
+}
+
+func monotonicUs(): !u64 {
+    var us = 0`u64
+    if (nsi.cxy_sysinfo_monotonic_us(ptrof us) != 0) {
+        raise SysInfoError("cannot read the clock")
+    }
+    return us
+}
+
+// Our own directory when /proc/self/cgroup names one with limits, else the root
+func cgroupV2Dir(): String {
+    var text = readAll("/proc/self/cgroup") catch { yield String() }
+    var path = parseCgroupV2Path(text.s())
+    if (path.size() > 1) {
+        var dir = f"/sys/fs/cgroup{path}"
+        if (exists(f"{dir}/cpu.max") || exists(f"{dir}/memory.current")) {
+            return dir
+        }
+    }
+    return "/sys/fs/cgroup".S
+}
+
+func readCgroupV2(): !CgroupInfo {
+    var dir = cgroupV2Dir()
+    var info = CgroupInfo{version: 2}
+    info.memoryLimit = numberAt(f"{dir}/memory.max")
+    info.memoryUsage = numberAt(f"{dir}/memory.current")
+    info.memoryCache = statAt(f"{dir}/memory.stat", "inactive_file")
+    var cpuMax = f"{dir}/cpu.max"
+    if (exists(cpuMax)) {
+        var text = readAll(cpuMax)
+        var q = parseCpuMax(text.s())
+        info.cpuQuotaUs = q.quotaUs
+        info.cpuPeriodUs = q.periodUs
+    }
+    var stat = f"{dir}/cpu.stat"
+    if (exists(stat)) {
+        var text = readAll(stat)
+        info.cpuUsageUs = parseCpuStatUsage(text.s())
+    }
+    return info
+}
+
+// v1 mounts one directory per controller, a container sees its own as the root
+func readCgroupV1(): !CgroupInfo {
+    var info = CgroupInfo{version: 1}
+    info.memoryLimit = numberAt("/sys/fs/cgroup/memory/memory.limit_in_bytes".S)
+    info.memoryUsage = numberAt("/sys/fs/cgroup/memory/memory.usage_in_bytes".S)
+    info.memoryCache = statAt("/sys/fs/cgroup/memory/memory.stat".S, "total_inactive_file")
+    info.cpuQuotaUs = numberAt("/sys/fs/cgroup/cpu/cpu.cfs_quota_us".S)
+    info.cpuPeriodUs = numberAt("/sys/fs/cgroup/cpu/cpu.cfs_period_us".S)
+    // cpuacct counts nanoseconds
+    info.cpuUsageUs = numberAt("/sys/fs/cgroup/cpuacct/cpuacct.usage".S) / 1000
+    return info
+}
+
+/// Reads Linux cgroup v2 or v1 limits and usage for this process.
+/// Returns a zeroed `CgroupInfo` with `version == 0` when no cgroup hierarchy is present (including on macOS); raises `SysInfoError` (or OS read error) if cgroup files cannot be read or parsed.
+pub func cgroup(): !CgroupInfo {
+    if (exists("/sys/fs/cgroup/cgroup.controllers")) {
+        return readCgroupV2()
+    }
+    if (exists("/sys/fs/cgroup/memory/memory.limit_in_bytes") ||
+        exists("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")) {
+        return readCgroupV1()
+    }
+    return CgroupInfo{}
+}
+
+/// Collects memory, CPU time, open file descriptor count, and thread count for this process.
+/// Raises `SysInfoError` if any underlying probe fails.
+pub func selfInfo(): !ProcessInfo {
+    return ProcessInfo{
+        memory: selfMemory(), cpu: selfCpu(), fds: openFds(), threads: threadCount()
+    }
+}
+
+/// Reads the host 1-, 5-, and 15-minute load averages via `getloadavg`.
+/// Raises `SysInfoError` if unavailable.
+pub func loadAverage(): !LoadAvg {
+    var l: [f64, 3] = []
+    if nsi.cxy_sysinfo_loadavg(l) != 0 {
+        raise SysInfoError("cannot read the load average of this host")
+    }
+    return LoadAvg{one: l.[0], five: l.[1], fifteen: l.[2]}
+}
+
+/// Reads host identity (`uname`), online CPU count, and uptime in seconds.
+/// Raises `SysInfoError` on OS query failure or unsupported platforms.
+pub func host(): !HostInfo {
+    var sys: [char, 128] = []
+    var release: [char, 128] = []
+    var machine: [char, 128] = []
+    var node: [char, 128] = []
+    if nsi.cxy_sysinfo_uname(sys, release, machine, node, 128) != 0 {
+        raise SysInfoError("cannot read the name of this host")
+    }
+    var uptime = uptimeSeconds()
+    return HostInfo{
+        hostname: String(node !: string), os: String(sys !: string),
+        kernel: String(release !: string), arch: String(machine !: string),
+        cpus: <u32>nsi.cxy_sysinfo_cpus(), uptimeSec: uptime
+    }
+}
+
+/// Stateful sampler measuring host, per-core, and cgroup CPU utilization across successive calls.
+/// `usage()`, `coreUsage()`, and `cgroupUsage()` each advance their own baseline independently from `create()`.
+pub class CpuSampler {
+    - last: CpuTimes
+    - lastCores: Vector[CpuTimes]
+    - lastCgroup: CgroupInfo
+    - lastUs: u64
+
+    /// Constructs a `CpuSampler` from initial aggregate/per-core/cgroup baselines and monotonic timestamp `nowUs` (microseconds), moving `cores` (`&&`).
+    func `init`(first: CpuTimes, cores: Vector[CpuTimes], cg: CgroupInfo, nowUs: u64) {
+        last = first
+        lastCores = &&cores
+        lastCgroup = cg
+        lastUs = nowUs
+    }
+
+    /// Captures initial host, per-core, and cgroup CPU baselines and monotonic timestamp.
+    /// Raises `SysInfoError` if any initial reading fails.
+    @static
+    func create(): !CpuSampler {
+        var sampler = CpuSampler(cpuTimes(), cpuCores(), cgroup(), monotonicUs())
+        return &&sampler
+    }
+
+    /// Returns busy percentage (0–100) for each core since `create()` or the previous `coreUsage()` call.
+    /// Updates the stored core baseline; raises `SysInfoError` if the core count changed or a reading fails.
+    func coreUsage(): !Vector[f64] {
+        var now = cpuCores()
+        if (lastCores.size() != now.size()) {
+            lastCores = &&now
+            raise SysInfoError("the number of cpus changed")
+        }
+        var p = cpuPercents(&lastCores, &now)
+        lastCores = &&now
+        return &&p
+    }
+
+    /// Returns cgroup CPU busy percentage (0–100) against effective CPUs since `create()` or the previous `cgroupUsage()` call.
+    /// Pass the latest `cgroup()` reading as `now`; raises `SysInfoError` if not in a cgroup or counter went backwards.
+    func cgroupUsage(now: CgroupInfo): !f64 {
+        var nowUs = monotonicUs()
+        var before = lastCgroup
+        var elapsed = nowUs - lastUs
+        lastCgroup = now
+        lastUs = nowUs
+        var cpus = effectiveCpus(<u32>nsi.cxy_sysinfo_cpus(), now)
+        return cgroupCpuPercent(before, now, elapsed, cpus)
+    }
+
+    /// Returns aggregate host CPU busy percentage (0–100) since `create()` or the previous `usage()` call.
+    /// Updates the aggregate baseline; raises `SysInfoError` if reading ticks fails.
+    func usage(): !f64 {
+        var now = cpuTimes()
+        var before = last
+        last = now
+        return cpuPercent(before, now)
+    }
+}
+
+/// Stateful sampler measuring per-second network interface rates between successive `rates()` calls.
+/// First call to `rates()` measures from `create()`.
+pub class NetSampler {
+    - last: Vector[NetStats]
+    - lastUs: u64
+
+    /// Constructs a `NetSampler` from initial interface counters `first` (moved via `&&`) and monotonic timestamp `nowUs` (microseconds).
+    func `init`(first: Vector[NetStats], nowUs: u64) {
+        last = &&first
+        lastUs = nowUs
+    }
+
+    /// Captures initial network interface counters and monotonic timestamp.
+    /// Raises `SysInfoError` if reading network stats or clock fails.
+    @static
+    func create(): !NetSampler {
+        var sampler = NetSampler(networkStats(), monotonicUs())
+        return &&sampler
+    }
+
+    /// Returns per-second traffic rates for each interface since `create()` or the previous `rates()` call.
+    /// Updates the stored baseline; raises `SysInfoError` if reading counters fails.
+    func rates(): !Vector[NetRate] {
+        var now = networkStats()
+        var nowUs = monotonicUs()
+        var elapsed = nowUs - lastUs
+        var r = netRates(&last, &now, elapsed)
+        last = &&now
+        lastUs = nowUs
+        return &&r
+    }
+}
+
+/// Stateful sampler measuring per-second block device I/O rates between successive `rates()` calls (Linux only).
+/// First call to `rates()` measures from `create()`.
+pub class DiskSampler {
+    - last: Vector[DiskIo]
+    - lastUs: u64
+
+    /// Constructs a `DiskSampler` from initial block-device counters `first` (moved via `&&`) and monotonic timestamp `nowUs` (microseconds).
+    func `init`(first: Vector[DiskIo], nowUs: u64) {
+        last = &&first
+        lastUs = nowUs
+    }
+
+    /// Captures initial block device I/O counters and monotonic timestamp (Linux only).
+    /// Raises `SysInfoError` on macOS or if reading `/proc/diskstats` fails.
+    @static
+    func create(): !DiskSampler {
+        var sampler = DiskSampler(diskIo(), monotonicUs())
+        return &&sampler
+    }
+
+    /// Returns per-second I/O rates and `busyPercent` since `create()` or the previous `rates()` call.
+    /// Updates the stored baseline; raises `SysInfoError` on macOS or read failure.
+    func rates(): !Vector[DiskRate] {
+        var now = diskIo()
+        var nowUs = monotonicUs()
+        var elapsed = nowUs - lastUs
+        var r = diskRates(&last, &now, elapsed)
+        last = &&now
+        lastUs = nowUs
+        return &&r
+    }
+}
+
+/// Measures aggregate host CPU busy percentage (0–100) by sampling over `sampleMs` milliseconds.
+/// Yields the current coroutine via `sleepAsync(sampleMs)`; raises `SysInfoError` on probe failure.
+pub func cpuUsage(sampleMs: i64 = 200): !f64 {
+    var sampler = CpuSampler.create()
+    sleepAsync(sampleMs)
+    return sampler.usage()
+}
+
+/// Captures a full `Snapshot` using an existing `CpuSampler` without sleeping.
+/// Advances `sampler`'s aggregate (and cgroup, if active) baseline; falls back to host CPU percent if cgroup usage fails; raises `SysInfoError` if any underlying probe fails.
+pub func snapshot(sampler: &CpuSampler): !Snapshot {
+    var percent = sampler.usage()
+    var h = host()
+    var mem = memory()
+    var cg = cgroup()
+    // inside a cgroup the host percentage is the whole host, not what this process may use
+    var effPercent = percent
+    if (cg.version != 0) {
+        effPercent = sampler.cgroupUsage(cg) catch { yield percent }
+    }
+    var eff = EffectiveInfo{
+        memory: effectiveMemory(mem, cg), cpus: effectiveCpus(h.cpus, cg), cpuPercent: effPercent
+    }
+    return Snapshot{
+        host: h, memory: mem, load: loadAverage(), process: selfInfo(),
+        cgroup: cg, effective: eff, cpuPercent: percent
+    }
+}
+
+/// Captures a full `Snapshot` by creating a temporary `CpuSampler` and yielding for 200 ms via `sleepAsync`.
+/// Raises `SysInfoError` if any underlying system probe fails.
+pub func snapshot(): !Snapshot {
+    var sampler = CpuSampler.create()
+    sleepAsync(200)
+    return snapshot(&sampler)
+}
+
+/// Test fixture: sample Linux `/proc/meminfo` text containing `MemAvailable`.
+macro MEMINFO "MemTotal:       16384256 kB\nMemFree:         1024000 kB\nMemAvailable:    8192000 kB\nBuffers:          102400 kB\nCached:          2048000 kB\nSwapCached:            0 kB\nSwapTotal:       2097148 kB\nSwapFree:        1048574 kB\nHugePages_Total:       0\nHugePages_Free:        0\n"
+/// Test fixture: sample legacy Linux `/proc/meminfo` text without `MemAvailable`.
+macro MEMINFO_OLD "MemTotal:        1000 kB\nMemFree:          100 kB\nBuffers:           50 kB\nCached:           150 kB\n"
+/// Test fixture: sample Linux `/proc/stat` text with aggregate `cpu ` and per-core `cpu0`/`cpu1` lines.
+macro PROC_STAT "cpu  4705 356 584 3699 23 23 5 7 11 13\ncpu0 2000 100 300 1800 10 10 2 3 5 6\ncpu1 2705 256 284 1899 13 13 3 4 6 7\nintr 123456\nctxt 654321\nbtime 1700000000\n"
+
+test "parseMeminfo: total, available and swap are bytes" {
+    var m = parseMeminfo(MEMINFO!) catch {
+        ok!(false, "parseMeminfo raised")
+        return
+    }
+    ok!(m.total == 16384256`u64 * 1024)
+    ok!(m.available == 8192000`u64 * 1024)
+    ok!(m.swapTotal == 2097148`u64 * 1024)
+    ok!(m.swapFree == 1048574`u64 * 1024)
+    ok!(m.used() == m.total - m.available)
+}
+
+test "parseMeminfo: without MemAvailable it is free, buffers and cached" {
+    var m = parseMeminfo(MEMINFO_OLD!) catch {
+        ok!(false, "parseMeminfo raised")
+        return
+    }
+    ok!(m.total == 1000`u64 * 1024)
+    ok!(m.available == (100`u64 + 50 + 150) * 1024)
+    ok!(m.swapTotal == 0 && m.swapFree == 0)
+}
+
+test "parseMeminfo: a file without MemTotal or with a bad number is refused" {
+    var raised = false;
+    parseMeminfo("MemFree: 1 kB\n") catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseMeminfo("MemTotal: lots kB\n") catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseMeminfo("") catch { raised = true }
+    ok!(raised)
+}
+
+test "parseCpuStat: the first line, the guest columns are not added again" {
+    var t = parseCpuStat(PROC_STAT!) catch {
+        ok!(false, "parseCpuStat raised")
+        return
+    }
+    ok!(t.user == 4705 && t.nice == 356 && t.system == 584 && t.idle == 3699)
+    ok!(t.iowait == 23 && t.irq == 23 && t.softirq == 5 && t.steal == 7)
+    // user + nice + system + idle + iowait + irq + softirq + steal
+    ok!(t.total() == 9402)
+    // iowait is idle time
+    ok!(t.idleTotal() == 3722)
+}
+
+test "parseCpuStat: an old kernel has only the first four columns" {
+    var t = parseCpuStat("cpu  100 0 50 850\ncpu0 100 0 50 850\n") catch {
+        ok!(false, "parseCpuStat raised")
+        return
+    }
+    ok!(t.user == 100 && t.system == 50 && t.idle == 850)
+    ok!(t.iowait == 0 && t.irq == 0 && t.softirq == 0 && t.steal == 0)
+    ok!(t.total() == 1000)
+}
+
+test "parseCpuStat: text without the cpu line or with a bad number is refused" {
+    var raised = false;
+    parseCpuStat("cpu0 1 2 3 4\nintr 5\n") catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseCpuStat("cpu  1 two 3 4\n") catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseCpuStat("") catch { raised = true }
+    ok!(raised)
+}
+
+test "parseUptime: whole seconds of the first number" {
+    var s = parseUptime("350735.47 234388.90\n") catch {
+        ok!(false, "parseUptime raised")
+        return
+    }
+    ok!(s == 350735)
+
+    var raised = false;
+    parseUptime("soon\n") catch { raised = true }
+    ok!(raised)
+}
+
+test "cpuPercent: the busy share of the ticks between two readings" {
+    var a = CpuTimes{user: 100, idle: 900}
+    var b = CpuTimes{user: 150, idle: 950}
+    var p = cpuPercent(a, b) catch {
+        ok!(false, "cpuPercent raised")
+        return
+    }
+    ok!(p == 50.0)
+
+    var busy = cpuPercent(a, CpuTimes{user: 200, idle: 900}) catch { yield -1.0 }
+    ok!(busy == 100.0)
+    var idle = cpuPercent(a, CpuTimes{user: 100, idle: 1000}) catch { yield -1.0 }
+    ok!(idle == 0.0)
+}
+
+test "cpuPercent: iowait is idle, steal and softirq are busy" {
+    var a = CpuTimes{user: 0, idle: 0, iowait: 0}
+    var b = CpuTimes{user: 10, idle: 10, iowait: 20, softirq: 10, steal: 10}
+    // 60 ticks, 30 idle (idle + iowait)
+    var p = cpuPercent(a, b) catch { yield -1.0 }
+    ok!(p == 50.0)
+}
+
+test "cpuPercent: no ticks between the readings is 0" {
+    var a = CpuTimes{user: 100, idle: 900}
+    var p = cpuPercent(a, a) catch { yield -1.0 }
+    ok!(p == 0.0)
+}
+
+test "cpuPercent: a 64 bit counter that goes backwards is refused" {
+    var a = CpuTimes{user: 100, idle: 900}
+    var raised = false;
+    cpuPercent(a, CpuTimes{user: 100, idle: 800}) catch { raised = true }
+    ok!(raised)
+}
+
+test "cpuPercent: a 32 bit counter that wrapped goes on" {
+    // macOS counts in 32 bits: 16 ticks of user time after the wrap, no idle time
+    var a = CpuTimes{user: 4294967280`u64, idle: 100, mask: 0xFFFFFFFF`u64}
+    var b = CpuTimes{user: 16, idle: 100, mask: 0xFFFFFFFF`u64}
+    var p = cpuPercent(a, b) catch { yield -1.0 }
+    ok!(p == 100.0)
+}
+
+test "sysinfo: the memory of this machine" {
+    var m = memory() catch {
+        ok!(false, "memory raised")
+        return
+    }
+    ok!(m.total > 0)
+    ok!(m.available > 0)
+    ok!(m.available <= m.total)
+    ok!(m.swapFree <= m.swapTotal)
+}
+
+test "sysinfo: the cpu ticks only go forward" {
+    var a = cpuTimes() catch {
+        ok!(false, "cpuTimes raised")
+        return
+    }
+    var b = cpuTimes() catch {
+        ok!(false, "cpuTimes raised")
+        return
+    }
+    ok!(a.total() > 0)
+    ok!(b.total() >= a.total())
+}
+
+test "CpuSampler: usage is a percentage since the last call" {
+    var sampler = CpuSampler.create() catch {
+        ok!(false, "create raised")
+        return
+    }
+    // some work for the sample to see
+    var x = 0`u64;
+    for (const i: 0..3000000) {
+        x += <u64>i
+    }
+    ok!(x > 0)
+    var p = sampler.usage() catch {
+        ok!(false, "usage raised")
+        return
+    }
+    ok!(p >= 0.0 && p <= 100.0)
+}
+
+test "cpuUsage: a sample of its own" {
+    var p = cpuUsage(50) catch {
+        ok!(false, "cpuUsage raised")
+        return
+    }
+    ok!(p >= 0.0 && p <= 100.0)
+}
+
+test "sysinfo: load average, uptime and the host" {
+    var load = loadAverage() catch {
+        ok!(false, "loadAverage raised")
+        return
+    }
+    ok!(load.one >= 0.0 && load.five >= 0.0 && load.fifteen >= 0.0)
+
+    var h = host() catch {
+        ok!(false, "host raised")
+        return
+    }
+    ok!(h.hostname.size() > 0)
+    ok!(h.os.size() > 0)
+    ok!(h.arch.size() > 0)
+    ok!(h.cpus > 0)
+    ok!(h.uptimeSec > 0)
+}
+
+test "parseStatm: virtual and resident pages in bytes" {
+    var m = parseStatm("12345 678 90 1 0 2 0\n", 4096) catch {
+        ok!(false, "parseStatm raised")
+        return
+    }
+    ok!(m.virtualSize == 12345`u64 * 4096)
+    ok!(m.rss == 678`u64 * 4096)
+    ok!(m.peakRss == 0)
+}
+
+test "parseStatm: too few columns or a bad number is refused" {
+    var raised = false;
+    parseStatm("12345\n", 4096) catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseStatm("12345 many\n", 4096) catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseStatm("", 4096) catch { raised = true }
+    ok!(raised)
+}
+
+test "selfMemory: this process, and it grows when memory is touched" {
+    var before = selfMemory() catch {
+        ok!(false, "selfMemory raised")
+        return
+    }
+    ok!(before.rss > 0)
+    ok!(before.virtualSize >= before.rss)
+    ok!(before.peakRss > 0)
+
+    const size = 64`u64 * 1024 * 1024;
+    var block = malloc(size) !: ^char;
+    memset(block !: ^void, 1, size)
+    var after = selfMemory() catch {
+        ok!(false, "selfMemory raised")
+        return
+    }
+    free(block !: ^void)
+    ok!(after.rss >= before.rss + size / 2)
+    ok!(after.peakRss >= after.rss)
+}
+
+test "selfCpu: the time of this process only goes forward" {
+    var before = selfCpu() catch {
+        ok!(false, "selfCpu raised")
+        return
+    }
+    var x = 0`u64;
+    for (const i: 0..20000000) {
+        x += <u64>i
+    }
+    ok!(x > 0)
+    var after = selfCpu() catch {
+        ok!(false, "selfCpu raised")
+        return
+    }
+    ok!(after.total() > 0)
+    ok!(after.total() > before.total())
+}
+
+test "openFds: counts a descriptor that is opened and closed" {
+    var before = openFds() catch {
+        ok!(false, "openFds raised")
+        return
+    }
+    ok!(before >= 3)
+    var fd = unistd.dup(0)
+    ok!(fd >= 0)
+    var during = openFds() catch { yield 0`u64 }
+    unistd.close(fd)
+    var after = openFds() catch { yield 0`u64 }
+    ok!(during == before + 1)
+    ok!(after == before)
+}
+
+test "threadCount: at least this one" {
+    var n = threadCount() catch {
+        ok!(false, "threadCount raised")
+        return
+    }
+    ok!(n >= 1)
+}
+
+/// Test fixture: sample Linux `/proc/net/dev` text for `lo` and `eth0`.
+macro NET_DEV "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo:    1000      10    0    0    0     0          0         0     1000      10    0    0    0     0       0          0\n  eth0: 5000000    4000    2    3    0     0          0         0  2500000    3000    4    5    0     0       0          0\n"
+
+/// Test fixture: sample Linux `/proc/diskstats` text for `sda`, `sda1`, `sda2`, and `loop0`.
+macro DISKSTATS "   8       0 sda 1000 10 20000 500 2000 20 40000 900 1 1300 1400 5 0 100 7 0 0\n   8       1 sda1 900 10 18000 400 1900 20 38000 800 0 1200 1300\n   8       2 sda2 1 2 3 4 5 6 7\n   7       0 loop0 0 0 0 0 0 0 0 0 0 0 0\n"
+
+/// Test fixture: sample Linux `/proc/self/mounts` text including an octal-escaped mount point.
+macro MOUNTS "overlay / overlay rw,relatime,lowerdir=/a:/b 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n/dev/sda1 /mnt/with\\040space ext4 ro,relatime 0 0\ntmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n"
+
+test "parseDiskStats: operations, bytes from 512 byte sectors, times" {
+    var disks = parseDiskStats(DISKSTATS!) catch {
+        ok!(false, "parseDiskStats raised")
+        return
+    }
+    // the 7 column line of an old kernel partition is skipped
+    ok!(disks.size() == 3)
+    ok!(disks.[0].name == "sda")
+    ok!(disks.[0].readOps == 1000 && disks.[0].readBytes == 20000`u64 * 512 && disks.[0].readMs == 500)
+    ok!(disks.[0].writeOps == 2000 && disks.[0].writeBytes == 40000`u64 * 512 && disks.[0].writeMs == 900)
+    ok!(disks.[0].inFlight == 1 && disks.[0].ioMs == 1300)
+    ok!(disks.[1].name == "sda1" && disks.[1].readOps == 900)
+    ok!(disks.[2].name == "loop0" && disks.[2].readOps == 0)
+}
+
+test "parseDiskStats: a bad number is refused" {
+    var raised = false;
+    parseDiskStats("8 0 sda 1000 10 many 500 2000 20 40000 900 1 1300 1400\n") catch { raised = true }
+    ok!(raised)
+}
+
+test "diskIo: counters where they exist, an error on macOS" {
+    var disks = diskIo() catch {
+        #if (defined MACOS) {
+            ok!(true)
+        }
+        else {
+            ok!(false, "diskIo raised")
+        }
+        return
+    }
+    #if (defined MACOS) {
+        ok!(false, "diskIo should not work on macOS")
+    }
+    else {
+        ok!(disks.size() >= 0)
+    }
+}
+
+test "diskRates: bytes and operations per second and how busy the device was" {
+    var a = Vector[DiskIo]()
+    a.push(DiskIo{name: "sda".S, readOps: 100, readBytes: 1000000, writeOps: 50, writeBytes: 500000, ioMs: 100})
+    a.push(DiskIo{name: "sdb".S, readOps: 10, readBytes: 9000, ioMs: 50})
+    a.push(DiskIo{name: "gone".S})
+    var b = Vector[DiskIo]()
+    b.push(DiskIo{name: "sda".S, readOps: 300, readBytes: 5000000, writeOps: 150, writeBytes: 900000, ioMs: 1100})
+    b.push(DiskIo{name: "sdb".S, readOps: 4, readBytes: 100, ioMs: 20})
+    b.push(DiskIo{name: "new".S})
+    // 2 seconds
+    var r = diskRates(&a, &b, 2000000) catch {
+        ok!(false, "diskRates raised")
+        return
+    }
+    ok!(r.size() == 2)
+    ok!(r.[0].name == "sda")
+    ok!(r.[0].readOpsPerSec == 100.0 && r.[0].writeOpsPerSec == 50.0)
+    ok!(r.[0].readBytesPerSec == 2000000.0 && r.[0].writeBytesPerSec == 200000.0)
+    // 1000 ms of I/O in 2000 ms
+    ok!(r.[0].busyPercent == 50.0)
+    // counters that went back are a reset: no rate
+    ok!(r.[1].name == "sdb")
+    ok!(r.[1].readOpsPerSec == 0.0 && r.[1].readBytesPerSec == 0.0 && r.[1].busyPercent == 0.0)
+}
+
+test "diskRates: busy is at most 100 and no time is no rate" {
+    var a = Vector[DiskIo]()
+    a.push(DiskIo{name: "sda".S, readOps: 1, ioMs: 0})
+    var b = Vector[DiskIo]()
+    // a device with several queues can add up more I/O time than the clock time
+    b.push(DiskIo{name: "sda".S, readOps: 5, ioMs: 5000})
+    var r = diskRates(&a, &b, 2000000) catch {
+        ok!(false, "diskRates raised")
+        return
+    }
+    ok!(r.[0].busyPercent == 100.0)
+
+    var none = diskRates(&a, &b, 0) catch {
+        ok!(false, "diskRates raised")
+        return
+    }
+    ok!(none.size() == 1 && none.[0].readOpsPerSec == 0.0 && none.[0].busyPercent == 0.0)
+}
+
+test "DiskSampler: the rates since the last call, an error on macOS" {
+    var sampler = DiskSampler.create() catch {
+        #if (defined MACOS) {
+            ok!(true)
+        }
+        else {
+            ok!(false, "create raised")
+        }
+        return
+    }
+    #if (defined MACOS) {
+        ok!(false, "DiskSampler should not work on macOS")
+    }
+    else {
+        sleepAsync(20)
+        var r = sampler.rates() catch {
+            ok!(false, "rates raised")
+            return
+        }
+        for (const i: 0..<i32>r.size()) {
+            ok!(r.[i].readBytesPerSec >= 0.0 && r.[i].writeBytesPerSec >= 0.0)
+            ok!(r.[i].busyPercent >= 0.0 && r.[i].busyPercent <= 100.0)
+        }
+    }
+}
+
+test "netRates: bytes and packets per second, by interface name" {
+    var a = Vector[NetStats]()
+    a.push(NetStats{name: "lo".S, rxBytes: 1000, txBytes: 500, rxPackets: 10, txPackets: 5})
+    a.push(NetStats{name: "eth0".S, rxBytes: 8000, txBytes: 100})
+    a.push(NetStats{name: "gone0".S, rxBytes: 1})
+    var b = Vector[NetStats]()
+    b.push(NetStats{name: "lo".S, rxBytes: 3000, txBytes: 1500, rxPackets: 30, txPackets: 25})
+    b.push(NetStats{name: "eth0".S, rxBytes: 5, txBytes: 300})
+    b.push(NetStats{name: "new0".S, rxBytes: 9})
+    // 2 seconds
+    var r = netRates(&a, &b, 2000000) catch {
+        ok!(false, "netRates raised")
+        return
+    }
+    // only the interfaces in both readings
+    ok!(r.size() == 2)
+    ok!(r.[0].name == "lo")
+    ok!(r.[0].rxBytesPerSec == 1000.0 && r.[0].txBytesPerSec == 500.0)
+    ok!(r.[0].rxPacketsPerSec == 10.0 && r.[0].txPacketsPerSec == 10.0)
+    // a counter that went back is a reset: no rate for it, the others go on
+    ok!(r.[1].name == "eth0")
+    ok!(r.[1].rxBytesPerSec == 0.0 && r.[1].txBytesPerSec == 100.0)
+}
+
+test "netRates: no time between the readings is no rate" {
+    var a = Vector[NetStats]()
+    a.push(NetStats{name: "lo".S, rxBytes: 1000})
+    var b = Vector[NetStats]()
+    b.push(NetStats{name: "lo".S, rxBytes: 3000})
+    var r = netRates(&a, &b, 0) catch {
+        ok!(false, "netRates raised")
+        return
+    }
+    ok!(r.size() == 1 && r.[0].rxBytesPerSec == 0.0)
+}
+
+test "NetSampler: the rates since the last call" {
+    var sampler = NetSampler.create() catch {
+        ok!(false, "create raised")
+        return
+    }
+    sleepAsync(20)
+    var r = sampler.rates() catch {
+        ok!(false, "rates raised")
+        return
+    }
+    ok!(r.size() > 0)
+    for (const i: 0..<i32>r.size()) {
+        ok!(r.[i].rxBytesPerSec >= 0.0 && r.[i].txBytesPerSec >= 0.0)
+    }
+}
+
+test "parseMounts: device, mount point, type, read only; escapes are decoded" {
+    var ms = parseMounts(MOUNTS!) catch {
+        ok!(false, "parseMounts raised")
+        return
+    }
+    ok!(ms.size() == 4)
+    ok!(ms.[0].device == "overlay" && ms.[0].mountPoint == "/" && ms.[0].fsType == "overlay")
+    ok!(!ms.[0].readOnly)
+    ok!(ms.[2].device == "/dev/sda1" && ms.[2].fsType == "ext4")
+    ok!(ms.[2].mountPoint == "/mnt/with space")
+    ok!(ms.[2].readOnly)
+    ok!(!ms.[3].readOnly)
+}
+
+test "parseMounts: a line with less than 4 fields is refused" {
+    var raised = false;
+    parseMounts("overlay / overlay\n") catch { raised = true }
+    ok!(raised)
+}
+
+test "isPseudoFs: kernel interfaces are, file systems with data are not" {
+    ok!(isPseudoFs("proc") && isPseudoFs("sysfs") && isPseudoFs("cgroup2") && isPseudoFs("devpts"))
+    ok!(isPseudoFs("devfs"))
+    ok!(!isPseudoFs("ext4") && !isPseudoFs("overlay") && !isPseudoFs("tmpfs") && !isPseudoFs("apfs"))
+}
+
+test "mounts: the root is mounted" {
+    var ms = mounts() catch {
+        ok!(false, "mounts raised")
+        return
+    }
+    ok!(ms.size() > 0)
+    var root = false;
+    for (const i: 0..<i32>ms.size()) {
+        if (ms.[i].mountPoint == "/") {
+            root = true
+        }
+    }
+    ok!(root)
+}
+
+test "json: MemInfo is written and read back" {
+    var m = MemInfo{total: 16000, available: 8000, swapTotal: 100, swapFree: 50}
+    var os = String()
+    toJSON(&os, &m)
+    ok!(os == "{\"total\": 16000, \"available\": 8000, \"swapTotal\": 100, \"swapFree\": 50}")
+    var back = parse[MemInfo](os.s()) catch {
+        ok!(false, "parse raised")
+        return
+    }
+    ok!(back.total == 16000 && back.available == 8000 && back.swapTotal == 100 && back.swapFree == 50)
+}
+
+test "json: CpuTimes keeps its counter width" {
+    var t = CpuTimes{user: 5, idle: 9, mask: 0xFFFFFFFF`u64}
+    var os = String()
+    toJSON(&os, &t)
+    var back = parse[CpuTimes](os.s()) catch {
+        ok!(false, "parse raised")
+        return
+    }
+    ok!(back.user == 5 && back.idle == 9 && back.mask == 0xFFFFFFFF`u64)
+}
+
+test "json: a struct with a string is written and read back" {
+    var n = NetStats{name: "eth0".S, rxBytes: 5000000, txBytes: 7}
+    var os = String()
+    toJSON(&os, &n)
+    var back = parse[NetStats](os.s()) catch {
+        ok!(false, "parse raised")
+        return
+    }
+    ok!(back.name == "eth0" && back.rxBytes == 5000000 && back.txBytes == 7)
+}
+
+test "json: a vector of structs is written and read back" {
+    var nets = parseNetDev(NET_DEV!) catch {
+        ok!(false, "parseNetDev raised")
+        return
+    }
+    var os = String()
+    toJSON(&os, &nets)
+    var back = parse[Vector[NetStats]](os.s()) catch {
+        ok!(false, "parse raised")
+        return
+    }
+    ok!(back.size() == 2)
+    ok!(back.[1].name == "eth0" && back.[1].rxBytes == 5000000 && back.[1].txPackets == 3000)
+}
+
+test "json: a snapshot is written and read back" {
+    var s = snapshot() catch {
+        ok!(false, "snapshot raised")
+        return
+    }
+    var os = String()
+    toJSON(&os, &s)
+    ok!(os.size() > 0)
+    var back = parse[Snapshot](os.s()) catch {
+        ok!(false, "parse raised")
+        return
+    }
+    ok!(back.memory.total == s.memory.total)
+    ok!(back.host.cpus == s.host.cpus)
+    ok!(back.cgroup.version == s.cgroup.version)
+    ok!(back.process.threads == s.process.threads)
+}
+
+test "unsupportedMessage: names the system and what is supported" {
+    var m = unsupportedMessage("FreeBSD")
+    ok!(m == "sysinfo does not support FreeBSD yet, only Linux and macOS")
+}
+
+test "supported: Linux and macOS are" {
+    ok!(supported())
+}
+
+test "parseCpuCores: one reading per cpuN line, not the aggregate" {
+    var cores = parseCpuCores(PROC_STAT!) catch {
+        ok!(false, "parseCpuCores raised")
+        return
+    }
+    ok!(cores.size() == 2)
+    ok!(cores.[0].user == 2000 && cores.[0].idle == 1800 && cores.[0].steal == 3)
+    ok!(cores.[1].user == 2705 && cores.[1].idle == 1899)
+
+    var raised = false;
+    parseCpuCores("cpu  1 2 3 4\nintr 5\n") catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseCpuCores("") catch { raised = true }
+    ok!(raised)
+}
+
+test "cpuPercents: the busy share of every core" {
+    var a = Vector[CpuTimes]()
+    a.push(CpuTimes{user: 0, idle: 100})
+    a.push(CpuTimes{user: 0, idle: 100})
+    var b = Vector[CpuTimes]()
+    b.push(CpuTimes{user: 50, idle: 150})
+    b.push(CpuTimes{user: 0, idle: 200})
+    var p = cpuPercents(&a, &b) catch {
+        ok!(false, "cpuPercents raised")
+        return
+    }
+    ok!(p.size() == 2)
+    ok!(p.[0] == 50.0 && p.[1] == 0.0)
+
+    var fewer = Vector[CpuTimes]()
+    fewer.push(CpuTimes{user: 50, idle: 150})
+    var raised = false;
+    cpuPercents(&a, &fewer) catch { raised = true }
+    ok!(raised)
+}
+
+test "cpuCores: one reading for each cpu of this machine" {
+    var cores = cpuCores() catch {
+        ok!(false, "cpuCores raised")
+        return
+    }
+    var h = host() catch {
+        ok!(false, "host raised")
+        return
+    }
+    ok!(cores.size() > 0)
+    ok!(cores.size() == <u64>h.cpus)
+}
+
+test "CpuSampler: the usage of every core" {
+    var sampler = CpuSampler.create() catch {
+        ok!(false, "create raised")
+        return
+    }
+    var x = 0`u64;
+    for (const i: 0..3000000) {
+        x += <u64>i
+    }
+    ok!(x > 0)
+    var p = sampler.coreUsage() catch {
+        ok!(false, "coreUsage raised")
+        return
+    }
+    ok!(p.size() > 0)
+    for (const i: 0..<i32>p.size()) {
+        ok!(p.[i] >= 0.0 && p.[i] <= 100.0)
+    }
+}
+
+test "DiskUsage: used and the share df shows" {
+    var d = DiskUsage{total: 1000, free: 400, available: 300}
+    ok!(d.used() == 600)
+    // df counts what a user can still take: 600 / (600 + 300)
+    var p = d.usedPercent()
+    ok!(p > 66.6 && p < 66.7)
+    ok!(DiskUsage{}.usedPercent() == 0.0)
+}
+
+test "diskUsage: the root of this machine" {
+    var d = diskUsage("/") catch {
+        ok!(false, "diskUsage raised")
+        return
+    }
+    ok!(d.total > 0)
+    ok!(d.free <= d.total)
+    ok!(d.available <= d.free)
+    ok!(d.inodes > 0)
+    ok!(d.usedPercent() >= 0.0 && d.usedPercent() <= 100.0)
+}
+
+test "diskUsage: a path that is not there is refused" {
+    var raised = false;
+    diskUsage("/no/such/place/for/sysinfo") catch { raised = true }
+    ok!(raised)
+}
+
+test "parseNetDev: one entry per interface, the counters of both directions" {
+    var nets = parseNetDev(NET_DEV!) catch {
+        ok!(false, "parseNetDev raised")
+        return
+    }
+    ok!(nets.size() == 2)
+    ok!(nets.[0].name == "lo")
+    ok!(nets.[0].rxBytes == 1000 && nets.[0].txBytes == 1000)
+    ok!(nets.[1].name == "eth0")
+    ok!(nets.[1].rxBytes == 5000000 && nets.[1].rxPackets == 4000)
+    ok!(nets.[1].rxErrors == 2 && nets.[1].rxDrops == 3)
+    ok!(nets.[1].txBytes == 2500000 && nets.[1].txPackets == 3000)
+    ok!(nets.[1].txErrors == 4 && nets.[1].txDrops == 5)
+}
+
+test "parseNetDev: a line without a counter is refused" {
+    var raised = false;
+    parseNetDev("h\nh\n  eth0: 1 2 3\n") catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseNetDev("h\nh\n  eth0: 1 two 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n") catch { raised = true }
+    ok!(raised)
+}
+
+test "networkStats: the interfaces of this machine" {
+    var nets = networkStats() catch {
+        ok!(false, "networkStats raised")
+        return
+    }
+    ok!(nets.size() > 0)
+    ok!(nets.[0].name.size() > 0)
+}
+
+test "parseCgroupLimit: max, -1 and the v1 unlimited value are no limit" {
+    var a = parseCgroupLimit("max\n") catch { yield 1`u64 }
+    var b = parseCgroupLimit("-1\n") catch { yield 1`u64 }
+    var c = parseCgroupLimit("9223372036854771712\n") catch { yield 1`u64 }
+    var d = parseCgroupLimit("536870912\n") catch { yield 1`u64 }
+    ok!(a == 0 && b == 0 && c == 0)
+    ok!(d == 536870912)
+}
+
+test "parseCgroupLimit: text that is not a number is refused" {
+    var raised = false;
+    parseCgroupLimit("lots\n") catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseCgroupLimit("") catch { raised = true }
+    ok!(raised)
+}
+
+test "parseCpuMax: quota and period, max is no quota" {
+    var q = parseCpuMax("150000 100000\n") catch {
+        ok!(false, "parseCpuMax raised")
+        return
+    }
+    ok!(q.quotaUs == 150000 && q.periodUs == 100000)
+
+    var m = parseCpuMax("max 100000\n") catch {
+        ok!(false, "parseCpuMax raised")
+        return
+    }
+    ok!(m.quotaUs == 0 && m.periodUs == 100000)
+
+    var raised = false;
+    parseCpuMax("fast 100000\n") catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseCpuMax("") catch { raised = true }
+    ok!(raised)
+}
+
+test "parseCpuStatUsage: usage_usec of cpu.stat" {
+    var u = parseCpuStatUsage("usage_usec 12345\nuser_usec 10000\nsystem_usec 2345\n") catch {
+        ok!(false, "parseCpuStatUsage raised")
+        return
+    }
+    ok!(u == 12345)
+
+    var raised = false;
+    parseCpuStatUsage("user_usec 1\n") catch { raised = true }
+    ok!(raised)
+}
+
+test "parseCgroupV2Path: the unified line of /proc/self/cgroup" {
+    ok!(parseCgroupV2Path("0::/user.slice/app.service\n") == "/user.slice/app.service")
+    ok!(parseCgroupV2Path("0::/\n") == "/")
+    ok!(parseCgroupV2Path("12:memory:/docker/abc\n11:cpu:/docker/abc\n0::/x\n") == "/x")
+    ok!(parseCgroupV2Path("12:memory:/docker/abc\n").empty())
+    ok!(parseCgroupV2Path("").empty())
+}
+
+test "effectiveMemory: the cgroup limit caps the host, usage is what is taken" {
+    var host = MemInfo{total: 16000, available: 8000, swapTotal: 100, swapFree: 50}
+
+    var limited = effectiveMemory(host, CgroupInfo{version: 2, memoryLimit: 1000, memoryUsage: 400})
+    ok!(limited.total == 1000)
+    ok!(limited.available == 600)
+    ok!(limited.swapTotal == 100 && limited.swapFree == 50)
+
+    var over = effectiveMemory(host, CgroupInfo{version: 2, memoryLimit: 1000, memoryUsage: 1500})
+    ok!(over.available == 0)
+
+    var free = effectiveMemory(host, CgroupInfo{version: 2})
+    ok!(free.total == 16000 && free.available == 8000)
+
+    var above = effectiveMemory(host, CgroupInfo{version: 2, memoryLimit: 99999, memoryUsage: 10})
+    ok!(above.total == 16000 && above.available == 8000)
+
+    var none = effectiveMemory(host, CgroupInfo{})
+    ok!(none.total == 16000 && none.available == 8000)
+}
+
+test "effectiveCpus: the quota over the period, capped by the host" {
+    ok!(effectiveCpus(4, CgroupInfo{version: 2, cpuQuotaUs: 150000, cpuPeriodUs: 100000}) == 1.5)
+    ok!(effectiveCpus(4, CgroupInfo{version: 2, cpuPeriodUs: 100000}) == 4.0)
+    ok!(effectiveCpus(4, CgroupInfo{version: 2, cpuQuotaUs: 900000, cpuPeriodUs: 100000}) == 4.0)
+    ok!(effectiveCpus(4, CgroupInfo{}) == 4.0)
+}
+
+test "parseStatField: a whole key, not the end of another one" {
+    var text = "anon 100\nactive_file 5\ninactive_file 4096\ntotal_inactive_file 7\n"
+    var a = parseStatField(text, "inactive_file") catch { yield 1`u64 }
+    var b = parseStatField(text, "total_inactive_file") catch { yield 1`u64 }
+    ok!(a == 4096)
+    ok!(b == 7)
+
+    var raised = false;
+    parseStatField(text, "file") catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    parseStatField("inactive_file lots\n", "inactive_file") catch { raised = true }
+    ok!(raised)
+}
+
+test "workingSet: the usage without the page cache that can be given back" {
+    ok!(CgroupInfo{version: 2, memoryUsage: 1000, memoryCache: 300}.workingSet() == 700)
+    ok!(CgroupInfo{version: 2, memoryUsage: 1000}.workingSet() == 1000)
+    ok!(CgroupInfo{version: 2, memoryUsage: 100, memoryCache: 300}.workingSet() == 0)
+}
+
+test "effectiveMemory: the page cache is available" {
+    var host = MemInfo{total: 16000, available: 8000}
+    var m = effectiveMemory(host, CgroupInfo{version: 2, memoryLimit: 1000, memoryUsage: 400, memoryCache: 100})
+    ok!(m.total == 1000)
+    ok!(m.available == 700)
+}
+
+test "cgroupCpuPercent: the usage over the time and the CPUs it may use" {
+    var a = CgroupInfo{version: 2, cpuUsageUs: 1000000}
+    var b = CgroupInfo{version: 2, cpuUsageUs: 1500000}
+    var p = cgroupCpuPercent(a, b, 1000000, 2.0) catch { yield -1.0 }
+    ok!(p == 25.0)
+
+    var full = cgroupCpuPercent(a, b, 100000, 1.0) catch { yield -1.0 }
+    ok!(full == 100.0)
+
+    var none = cgroupCpuPercent(a, b, 0, 1.0) catch { yield -1.0 }
+    ok!(none == 0.0)
+}
+
+test "cgroupCpuPercent: a counter that goes backwards or no cgroup is refused" {
+    var a = CgroupInfo{version: 2, cpuUsageUs: 1000}
+    var raised = false;
+    cgroupCpuPercent(a, CgroupInfo{version: 2, cpuUsageUs: 500}, 1000, 1.0) catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    cgroupCpuPercent(CgroupInfo{}, a, 1000, 1.0) catch { raised = true }
+    ok!(raised)
+
+    raised = false
+    cgroupCpuPercent(a, CgroupInfo{}, 1000, 1.0) catch { raised = true }
+    ok!(raised)
+}
+
+test "CpuSampler: cgroup usage where there is a cgroup" {
+    var sampler = CpuSampler.create() catch {
+        ok!(false, "create raised")
+        return
+    }
+    var x = 0`u64;
+    for (const i: 0..3000000) {
+        x += <u64>i
+    }
+    ok!(x > 0)
+    var cg = cgroup() catch {
+        ok!(false, "cgroup raised")
+        return
+    }
+    if (cg.version != 0) {
+        var p = sampler.cgroupUsage(cg) catch {
+            ok!(false, "cgroupUsage raised")
+            return
+        }
+        ok!(p >= 0.0 && p <= 100.0)
+    }
+}
+
+test "cgroup: this process, version 0 where there is none" {
+    var c = cgroup() catch {
+        ok!(false, "cgroup raised")
+        return
+    }
+    ok!(c.version <= 2)
+    ok!(c.cpuLimit() >= 0.0)
+    if (c.version != 0 && c.memoryUsage > 0) {
+        ok!(c.memoryLimit == 0 || c.memoryLimit >= c.memoryUsage)
+    }
+}
+
+test "sysinfo: a snapshot has all of it" {
+    var s = snapshot() catch {
+        ok!(false, "snapshot raised")
+        return
+    }
+    ok!(s.memory.total > 0)
+    ok!(s.cpuPercent >= 0.0 && s.cpuPercent <= 100.0)
+    ok!(s.host.cpus > 0)
+    ok!(s.process.memory.rss > 0)
+    ok!(s.process.cpu.total() > 0)
+    ok!(s.process.fds >= 3)
+    ok!(s.process.threads >= 1)
+    ok!(s.cgroup.version <= 2)
+    ok!(s.effective.memory.total > 0)
+    ok!(s.effective.memory.total <= s.memory.total)
+    ok!(s.effective.cpus > 0.0)
+    ok!(s.effective.cpuPercent >= 0.0 && s.effective.cpuPercent <= 100.0)
+}
+
+test "selfInfo: the process values together" {
+    var p = selfInfo() catch {
+        ok!(false, "selfInfo raised")
+        return
+    }
+    ok!(p.memory.rss > 0)
+    ok!(p.fds >= 3)
+    ok!(p.threads >= 1)
+}
+

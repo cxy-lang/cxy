@@ -1,0 +1,620 @@
+/// Static HTTP file server with MIME mapping, in-memory/`mmap`/`SendFile` caching, ETag/Last-Modified validation, and byte-range support (`FileServer`, `Config`).
+/// Example:
+///   import { Server } from "stdlib/http.cxy"
+///   import { FileServer, Config } from "stdlib/fserver.cxy"
+///   var srv = Server()
+///   var fs = FileServer(&srv, Config{ root: "./public".S, route: "/static".S })
+///   fs.alias("/", "/index.html")
+module fserver
+
+import { time_t, Time } from "./time.cxy"
+import { Vector } from "./vector.cxy"
+import { HashMap } from "./hash.cxy"
+import "./log.cxy"
+import { Stat, stat, fstat, FileDescriptor } from "stdlib/os.cxy"
+import { Path } from "stdlib/path.cxy"
+import { Request, Response, Server, Method, Status, SendFile } from "./http.cxy"
+
+import "stdlib.h" as stdlib
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+import "sys/mman.h" as vmem
+import "limits.h" as limits // for PATH_MAX! macro
+
+#if (!defined CXY_FILE_SERVER_ROUTE) {
+    /// Default HTTP route prefix registered by `FileServer` (`"/www"`).
+    macro CXY_FILE_SERVER_ROUTE "/www"
+}
+
+/// Configuration for `FileServer` static asset serving and caching.
+/// Thresholds (`compressMin`, `mappedMin`) are in bytes; `cacheExpires` is in seconds (default 86400).
+@json
+pub struct Config {
+    /// Minimum size in bytes for compression (currently unused).
+    @json(optional:true)
+    compressMin = 2048`u64;
+    /// When `true`, serves files via `SendFile` using cached file descriptors instead of loading into memory.
+    @json(optional:true)
+    enableSendFile = false;
+    /// Default cache max-age in seconds (per-MIME `cacheExpires` must be set via `updateMime` to emit `max-age`).
+    @json(optional:true)
+    cacheExpires = 86400`i64;
+    /// Minimum file size in bytes at which `readFile()` uses `mmap` instead of `malloc` + `read`.
+    @json(optional:true)
+    mappedMin = 2048`u64;
+    /// Filesystem root directory resolved via `realpath` at construction time.
+    @json(optional:true)
+    root = String("./www/");
+    /// HTTP route prefix mounted on the server endpoint (defaults to `CXY_FILE_SERVER_ROUTE!`).
+    @json(optional:true)
+    route = String(CXY_FILE_SERVER_ROUTE!);
+    /// Globally enables or disables HTTP `Range` requests across MIME types.
+    @json(optional:true)
+    allowRange = true;
+}
+
+struct CachedFile {
+    fd: i32 = -1;
+    data: ^void = null;
+    path: String = null;
+    len = 0`u64;
+    size = 0`u64;
+    lastMod: time_t = 0;
+    lastAccess: time_t = 0;
+    useFd = false;
+    isMapped = false;
+    valid = false;
+    flags = 0`u8;
+
+    func `init`() {}
+
+    const func `str`(_: &OutputStream) {}
+
+    func clear() {
+        if (data != null) {
+            if (isMapped) {
+                vmem.munmap(data, size)
+            }
+            else {
+                free(data)
+            }
+            data = null
+        }
+        unistd.close(fd)
+        isMapped = false
+        useFd = false
+        fd = -1
+        lastMod = 0
+        lastAccess = 0
+    }
+
+    func `deinit`() {
+        if (valid) {
+            clear()
+            valid = false
+        }
+    }
+}
+
+type CachedFiles = HashMap[String, CachedFile, HashCase, EqualsCase]
+
+struct MimeConfig {
+    allowCompress = false;
+    allowCaching = true;
+    allowRange = true;
+    cacheExpires = -1`i64;
+}
+
+struct MimeType {
+    mime: String
+    config = MimeConfig{};
+    func `init`(mime: String) {
+        this.mime = &&mime
+    }
+
+    const func `str`(_: &OutputStream) {}
+}
+
+type MimeTypes = HashMap[String, MimeType, HashCase, EqualsCase]
+
+/// Static HTTP file server supporting MIME mapping, in-memory/`mmap`/`SendFile` caching, conditional headers, and byte ranges.
+/// Registers `GET`, `HEAD`, and `OPTIONS` handlers on `ep` under `config.route` in `init`; pre-registers common web MIME types.
+pub class FileServer {
+    @static
+    LOG_TAG = "FILE_SERVER";
+    - mimeTypes = MimeTypes();
+    - cachedFiles = CachedFiles();
+    - redirects = HashMap[String, String, HashCase, EqualsCase]();
+    - wwwDir: Path
+    - config: Config
+
+    /// Initializes default MIME types and the resolved root directory from `config`, then registers `GET`, `HEAD`, and `OPTIONS` static-file routes on `ep` under `config.route`.
+    func `init`[Endpoint](ep: &Endpoint, config: Config = Config{}) {
+        this.config = config
+        initialize()
+
+        ep(config.route.str(), (req: &const Request, resp: &Response) => {
+            var uri = req.uri()
+            var path = @copy uri
+            if (path.empty()) {
+                var rootAliasOpt = this.redirects.["/"];
+                if (!rootAliasOpt) {
+                    // `/` does not redirect to anything
+                    resp.end(Status.NotFound)
+                    return
+                }
+                var rootAlias = *rootAliasOpt;
+                path = @copy rootAlias
+            }
+
+            var idx = path.rIndexOf('.'`char)
+            if (!idx) {
+                var aliasedPath = this.redirects.[path]
+                if (!aliasedPath) {
+                    resp.end(Status.NotFound)
+                    return
+                }
+                var tmp = *aliasedPath;
+                path = @copy tmp
+                idx =  path.rIndexOf('.'`char)
+            }
+            var pathOpt = this.fileExists(&path);
+            if (!pathOpt) {
+                resp.end(Status.NotFound)
+                return
+            }
+
+            var ext = String(path.substr(*idx))
+            if (req.method() == .Get) {
+                resp.end(this.get(req, resp, &&*pathOpt, &&ext))
+            }
+            else if (req.method() == .Head) {
+                resp.end(this.head(req, resp, &&*pathOpt, &&ext))
+            }
+            else {
+                resp.end(Status.NoContent)
+            }
+        })([Method.Get, Method.Head, Method.Options])
+          .setAttrs({isStatic: true})
+    }
+
+    /// Registers MIME type `mm` for file extension `ext` (case-insensitive, e.g. `".html"`) if absent, then applies `config` fields.
+    /// `config` is a struct/record with optional `MimeConfig` fields (`allowCompress`, `allowCaching`, `allowRange`, `cacheExpires`).
+    func mime[T](ext: String, mm: string, config: T) {
+        if (!mimeTypes.[ext]) {
+            mimeTypes.[ext] = MimeType(&&mm)
+        }
+        updateMime(&&ext, &&config)
+    }
+
+    /// Updates `MimeConfig` options for an already-registered extension `ext` (clamping `allowRange` to `config.allowRange`).
+    /// Asserts (aborts) if `ext` has not been registered via `mime()`.
+    func updateMime[T](ext: String, config: T) : void {
+        var mm = mimeTypes.[&&ext];
+        assert!(!!mm);
+        var mConfig = *mm;
+        update[MimeConfig, T](&(*mm).config, config)
+        // Disable ranges is globally disabled
+        if (mConfig.config.allowRange && !this.config.allowRange)
+            mConfig.config.allowRange = false
+    }
+
+    - func initialize() : void {
+        // add text mime types
+        DBG!( "Server config: " << config )
+        mime(".html", "text/html", { allowCaching: false })
+        mime(".css", "text/css", {})
+        mime(".csv", "text/csv", {})
+        mime(".txt", "text/plain", {})
+        mime(".sgml","text/sgml", {})
+        mime(".tsv", "text/tab-separated-values", {})
+
+        // add compressed mime types
+        mime(".bz", "application/x-bzip", { allowCompress: false })
+        mime(".bz2", "application/x-bzip2", { allowCompress: false })
+        mime(".gz", "application/x-gzip", { allowCompress: false })
+        mime(".tgz", "application/x-tar", { allowCompress: false })
+        mime(".tar", "application/x-tar", { allowCompress: false })
+        mime(".zip", "application/zip, application/x-compressed-zip", { allowCompress: false })
+        mime(".7z", "application/zip, application/x-compressed-zip", { allowCompress: false })
+
+        // add image mime types
+        mime(".jpg", "image/jpeg", {})
+        mime(".png", "image/png", {})
+        mime(".svg", "image/svg+xml", {})
+        mime(".gif", "image/gif", {})
+        mime(".bmp", "image/bmp", {})
+        mime(".tiff","image/tiff", {})
+        mime(".ico", "image/x-icon", {})
+
+        // add video mime types
+        mime(".avi",  "video/avi", {})
+        mime(".mpeg", "video/mpeg", {})
+        mime(".mpg",  "video/mpeg", {})
+        mime(".mp4",  "video/mp4", {})
+        mime(".qt",   "video/quicktime", {})
+
+        // add audio mime types
+        mime(".au",  "audio/basic", {})
+        mime(".midi","audio/x-midi", {})
+        mime(".mp3", "audio/mpeg", {})
+        mime(".ogg", "audio/vorbis, application/ogg", {})
+        mime(".ra",   "audio/x-pn-realaudio, audio/vnd.rn-realaudio", {})
+        mime(".ram",  "audio/x-pn-realaudio, audio/vnd.rn-realaudio", {})
+        mime(".wav", "audio/wav, audio/x-wav", {})
+
+        // Other common mime types
+        mime(".json",  "application/json", {})
+        mime(".map",   "application/json", {})
+        mime(".js",    "application/javascript", {})
+        mime(".ttf",   "font/ttf", {})
+        mime(".xhtml", "application/xhtml+xml", {})
+        mime(".xml",   "application/xml", {})
+
+        setupWwwDir()
+    }
+
+    - func setupWwwDir() : void {
+        var absolute: [char, PATH_MAX!] = [];
+        if (config.root.empty()) {
+            unistd.getcwd(absolute !: ^char, PATH_MAX!)
+        }
+        else {
+            stdlib.realpath(config.root.str() !: ^const char, absolute)
+        }
+        wwwDir = Path(absolute !: string)
+    }
+
+    /// Maps a virtual request path `src` (such as `"/"`) to target file path `dst` (which must include a `.` extension).
+    /// Asserts (aborts) if `dst` has no `.` extension or if `src` is already registered.
+    func alias(src: String, dst: String) : void {
+        if (!dst.rIndexOf('.'`char)) {
+            ERR!( "redirecting '" << src << "' to unsupported file format: '" << dst << "'" )
+            assert!(false)
+        }
+
+        if (!(redirects.[src] = &&dst)) {
+            ERR!( "redirect '" << src << "' already added" )
+            assert!(false)
+        }
+    }
+
+    - func requestPrologue(
+        req: &const Request, resp: &Response, path: String, ext: String
+    ) : Status | (&MimeType, &CachedFile) {
+        var mime = mimeTypes.[ext]
+        if (!mime) {
+            TRC!("extension type " << ext << " not supported")
+            return Status.NotFound
+        }
+
+        var mm = *mime
+        var sf = loadFile(path)
+        if (!sf) {
+            TRC!("requested static resource (" << path << ") does not exist");
+            return Status.NotFound
+        }
+
+        var cf = *sf
+        resp.header("X-Content-Type-Options", "nosniff")
+        if (mm.config.allowCaching) {
+            // if file supports cache headers employ cache headers
+            const cc = req.header("If-Modified-Since")
+            if cc {
+                const ifMod = Time(cc&.str());
+                if (ifMod.timestamp() >= cf.lastMod) {
+                    // file was not modified
+                    return Status.NotModified
+                }
+            }
+
+            // ETag validation: If-None-Match takes priority over If-Modified-Since
+            const inm = req.header("If-None-Match")
+            if inm {
+                var etag = String();
+                etag << '"' << cf.lastMod << '-' << cf.len << '"'
+                if inm&.s() == etag.s() {
+                    return Status.NotModified
+                }
+            }
+
+            cacheControl(req, resp, &cf, mm);
+        }
+        else {
+            resp.header("Cache-Control", "no-store")
+        }
+
+        if (mm.config.allowRange) {
+            // let clients know that the server accepts ranges for current mime type
+            resp.header("Accept-Ranges", "bytes");
+        }
+        else {
+            // let clients know that the server doesn't accepts ranges for current mime type
+            resp.header("Accept-Ranges", "none");
+        }
+
+        return (mm, cf)
+    }
+
+    - func get(req: &const Request, resp: &Response, path: String, ext: String): Status {
+        match (requestPrologue(req, resp, path, ext)) {
+            case Status as s => return s
+            case (&MimeType, &CachedFile) as s {
+                // set the content type
+                resp.header("Content-Type", s.0.mime)
+                // prepare the Response
+                return prepareResponse(req, resp, s.1, s.0)
+            }
+            else => return Status.InternalError
+        }
+    }
+
+    /// Handles an HTTP `HEAD` request by running validation, caching, and header checks without attaching a response body.
+    /// Returns `Status.Ok`, `Status.NotModified`, or `Status.NotFound`.
+    func head(req: &const Request, resp: &Response, path: String, ext: String) {
+        match (requestPrologue(req, resp, path, ext)) {
+            case Status as s => return s
+            else => return Status.Ok
+        }
+    }
+
+    /// Attaches either a partial byte-range chunk or the full file payload (`SendFile` or memory view) to `resp`.
+    /// Returns `Status.Ok`, `Status.PartialContent`, `Status.RequestRangeInvalid`, or `Status.NotAcceptable` (for multi-range requests).
+    func prepareResponse(req: &const Request, resp: &Response, cf: &CachedFile, mm: &const MimeType): Status {
+        const rng = req.header("Range");
+        if (!!rng && mm.config.allowRange) {
+            // prepare range based Request
+            return buildRangeResponse(resp, *rng, cf);
+        }
+        else {
+            if (cf.useFd)
+                resp.chunk(SendFile(FileDescriptor(cf.fd), cf.len))
+            else
+                resp.chunk(strview(cf.data !: string, cf.len))
+            return Status.Ok
+        }
+    }
+
+    - func buildRangeResponse(
+        resp: &Response,
+        rng: &const String,
+        cf: &CachedFile
+    ) : Status {
+        var s = rng.s();
+        var eq = s.indexOf('='`char);
+        if (!eq) {
+            TRC!("Range header does not contain '=' character: " << rng)
+            return Status.RequestRangeInvalid
+        }
+        if (s.substr(0, <i64> *eq) != "bytes".s) {
+            TRC!("Range header does not start with 'bytes': " << rng)
+            return Status.RequestRangeInvalid
+        }
+
+        var ranges = Vector[(i64, i64)]();
+        s = s.substr(<i64> *eq + 1);
+        while {
+            s = s.trimLeft()
+            var start = s.toi[i64]();
+            var end: i64;
+            var tmp = s.indexOf('-');
+            if (tmp) {
+                s = s.substr(*tmp + 1).trimLeft()
+                end = s.toi[i64]()
+            }
+            else {
+                end = <i64>cf.len
+            }
+
+            TRC!("partial content: " << start << "-" << end << "/" << cf.len)
+            // build partial content chunk
+            if (start > end || start >= cf.len || end > cf.len) {
+                TRC!("requested range is out of bounds, " << start << "-" << end << "/" << cf.len)
+                return Status.RequestRangeInvalid
+            }
+            ranges.push((start, end-start))
+
+            tmp = s.indexOf(','`char)
+            if (tmp) {
+                s = s.substr(<i64> *tmp + 1);
+            }
+            else {
+                break
+            }
+        }
+
+        // depending on the number of requested ranges, build Response
+        if (ranges.size() == 1) {
+            var rng = ranges.[0];
+            if (cf.useFd)
+                resp.chunk(SendFile(FileDescriptor(cf.fd), rng.0, rng.1))
+            else
+                resp.chunk(strview(cf.data !: string, cf.len).substr(rng.0, rng.1))
+            // add the range header
+            var header = String();
+            header << "bytes " << rng.0 << '-' << rng.1 << '/' << cf.len
+            resp.header("Content-Range", &&header)
+            return Status.PartialContent
+        }
+        else if (ranges.size() != 0) {
+            // multiple ranges specified, not supported for now
+            return Status.NotAcceptable
+        }
+        return Status.Ok
+    }
+
+    /// Writes `Last-Modified`, `ETag` (`"<mtime>-<len>"`), and (when `mm.config.cacheExpires > 0`) `Cache-Control` headers to `resp`.
+    func cacheControl(
+        _: &const Request,
+        resp: &Response, cf: &CachedFile,
+        mm: &const MimeType
+    ) : void {
+        // get http date format
+        var dt = String();
+        dt << Time(cf.lastMod)
+        resp.header("Last-Modified", &&dt)
+        // add ETag header: opaque token from lastMod + file size
+        var etag = String();
+        etag << '"' << cf.lastMod << '-' << cf.len << '"'
+        resp.header("ETag", &&etag)
+        // add cache control header
+        if (mm.config.cacheExpires > 0) {
+            var b = String();
+            b << "public, max-age=" << mm.config.cacheExpires
+            resp.header("Cache-Control", &&b);
+        }
+    }
+
+    /// Loads a file into `cachedFiles` (or refreshes it if its `mtime` changed) and returns a borrowed reference, or `null` on I/O failure.
+    /// Mutates the internal file cache; uses `SendFile` fd, `mmap`, or heap buffer according to `config`.
+    func loadFile(path: String) : &CachedFile? {
+        var it = cachedFiles.[path];
+        if (!it) {
+            var cf = CachedFile{};
+            var s = Stat{};
+
+            cf.fd = fcntl.open(path.str() !: ^const char, O_RDONLY!)
+            if (cf.fd < 0) {
+                WRN!("opening static resource(" << path << ") failed")
+                return null
+            }
+
+            if (fstat(cf.fd, ptrof s) != 0) {
+                DBG!("static resource cannot b stat'd: " << path)
+                return null
+            }
+            TRC!(
+                "lastModified: " << s.#{StatField!("m")}.tv_sec << ", " <<
+                "lassAccessed: " << s.#{StatField!("a")}.tv_sec
+            )
+            if (config.enableSendFile) {
+                TRC!( "enable send fd(" << cf.fd << ") for " << path)
+                cf.useFd = true
+            }
+            else if (!readFile(&cf, &s)) {
+                TRC!("loading file (" << path << ") failed")
+                unistd.close(cf.fd)
+                return null
+            }
+
+            cf.lastMod    = <time_t> s.#{StatField!("m")}.tv_sec
+            cf.lastAccess = <time_t> s.#{StatField!("a")}.tv_sec
+            cf.len        = s.st_size
+            cf.path       = path
+
+            // file successfully loaded, add file to cache
+            TRC!("file '" << cf.path << "' loaded and cached")
+            cachedFiles.[path] = &&cf
+            return cachedFiles.[&&path]
+        }
+        else {
+            var cf = *it;
+            var s = Stat{};
+            stat(cf.path.str(), ptrof s)
+
+            // reload file if it was recently modified
+            if(cf.lastMod != s.#{StatField!("m")}.tv_sec) {
+                cf.clear();
+
+                cf.fd = fcntl.open(cf.path.data(), O_RDONLY!)
+                if (cf.fd < 0) {
+                    WRN!("opening static resource(" << cf.path << ") failed")
+                    cachedFiles.remove(path)
+                    return null
+                }
+
+                if (config.enableSendFile) {
+                    TRC!( "enable send fd(" << cf.fd << ") for " << cf.path)
+                    cf.useFd = true
+                }
+                else if (!readFile(cf, s)) {
+                    TRC!("loading file " << cf.path << " failed")
+                    unistd.close(cf.fd)
+                    cachedFiles.remove(path)
+                    return null
+                }
+
+                cf.lastMod    = <time_t> s.#{StatField!("m")}.tv_sec
+                cf.lastAccess = <time_t> s.#{StatField!("a")}.tv_sec
+                cf.len        = s.st_size
+                TRC!("file '" << cf.path << "' cache refreshed")
+            }
+            return it
+        }
+    }
+
+    /// Populates `cf.data` from open descriptor `cf.fd` using `mmap` when `s.st_size >= config.mappedMin` or `malloc` + `read` otherwise.
+    /// Returns `false` if `cf.fd < 0` or `mmap`/`read` fails; mutates `cf` in place.
+    func readFile(cf: &CachedFile, s: &const Stat) : bool {
+        if (cf.fd < 0) {
+            TRC!("reloading a closed file not allowed")
+            return false
+        }
+
+        if (s.st_size >= config.mappedMin) {
+            var total = s.st_size;
+            total += SysConfPageSize - (total % SysConfPageSize)
+            cf.data = vmem.mmap(null, total, PROT_READ!, MAP_SHARED!, cf.fd, 0)
+            if (cf.data == ((-1`u64) !: ^void)) {
+                WRN!("mapping static resource (" << cf.fd << ") of size " << total << " failed: " << errno!);
+                return false;
+            }
+            cf.isMapped = true
+            cf.size = s.st_size
+        }
+        else {
+            // read file
+            var total = s.st_size + 8;
+            var nread = 0`u64;
+            var toread = s.st_size;
+            var b = malloc(total) !: ^char;
+             while (nread < toread) {
+                var cread = unistd.read(cf.fd, ptroff!(b + nread), toread - nread);
+                if (cread < 0) {
+                    WRN!("reading file " << cf.fd << " failed: " << errno!())
+                    free(b !: ^void)
+                    return false
+                }
+                nread += cread
+            }
+            cf.data = b
+            cf.isMapped = false
+            cf.size = nread
+        }
+
+        return true
+    }
+
+    /// Resolves `rel` under `wwwDir` with `realpath` and verifies it is a regular file within the root prefix.
+    /// Returns the resolved absolute path as an owned `String`, or `null` if missing, outside `wwwDir`, or not a regular file.
+    func fileExists(rel: &const String) : String? {
+        // we want to ensure that the file is within the base directory
+        var b = wwwDir / rel.s()
+        var absolute: [char, PATH_MAX!] = [];
+        var p = stdlib.realpath(b.str() !: ^const char, absolute);
+        if (p == null)
+            return null
+
+        if (strview(absolute !: string, wwwDir.size()) != wwwDir.s()) {
+            // path violation
+            DBG!("requested path has back references: " << rel)
+            return null
+        }
+
+        var s = Stat{};
+        if (stat(absolute !: string, ptrof s) != 0) {
+            // file does not exist
+            DBG!("requested path '" <<  (absolute !: string) << "' does not exist, errno: " << errno!)
+            return null
+        }
+
+        if (!S_ISREG!(s.st_mode)) {
+            // file does not exist
+            DBG!("requested path '" <<  (absolute !: string) << "' is not a regular file, mode: " << (s.st_mode & S_IFMT!))
+            return null
+        }
+
+        // dup over the generated path buffer
+        return String(absolute !: string)
+    }
+}

@@ -9,7 +9,7 @@ import { HashMap } from "stdlib/hash.cxy"
 import { TextRange } from "@cxy-core/src/base/text.cxy"
 import { Name, Sym, Interner, symName, asSym } from "@cxy-core/src/base/interner.cxy"
 import { parseIntLiteral128, i128MaxBits, i128MinBits, unquoteString } from "@cxy-core/src/base/strings.cxy"
-import { Diagnostics } from "@cxy-core/src/base/diagnostics.cxy"
+import { Diagnostics, Severity } from "@cxy-core/src/base/diagnostics.cxy"
 import { Hasher64 } from "@cxy-core/src/base/hash.cxy"
 import { SyntaxKind, mangleOpName, demangleOpName, compoundAssignOpNames } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
@@ -25,8 +25,10 @@ import {
     ArgList, ClosureExpr, CatchExpr, RangeExpr, CopyExpr, AttributedExpr,
     IteratorExpr, IteratorMethod,
     LaunchExpr, AsyncExpr, AsyncTaskExpr, ModulePathExpr,
-    SpreadExpr, NamedArg, SymbolExpr, ComptimeIf, ComptimeFor, ComptimeBlock, ComptimeWhile, MacroSdlStmt, PathType
+    SpreadExpr, NamedArg, SymbolExpr, ComptimeIf, ComptimeFor, ComptimeBlock, ComptimeWhile, MacroSdlStmt, PathType, AttributeList
 } from "@cxy-core/src/syntax/ast.cxy"
+import { CXY_PLUGIN_ARG_RAW } from "@cxy-core"
+import { PluginArgSpec, PluginExpansionResult } from "../plugin/host.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { DefId, NO_DEF, DefKind, DefTable, ItemTree, ItemSpans } from "./items.cxy"
 import { BindingKind, ScopeBinding, ModuleExports, ModuleScope } from "./scope.cxy"
@@ -45,6 +47,12 @@ import {
     EvaluatorTypeHooks, initHostDefines
 } from "./comptime.cxy"
 import { MacroExpander } from "./expand.cxy"
+
+pub struct SemaLocalBinding {
+    name: Name = 0
+    typeId: TypeId = NO_TYPE
+    isConst: bool = false
+}
 
 pub interface BodyEnv {
     func getTree(file: FileId): !SyntaxTree
@@ -68,6 +76,16 @@ pub interface BodyEnv {
     func defFile(defId: DefId): FileId
     func filePath(file: FileId): strview
     func getGenericArity(defId: DefId): (u16, u16, bool)?
+    func invokeSemaStmt(
+        file: FileId,
+        pluginSpec: strview,
+        actionName: strview,
+        span: TextRange,
+        args: &const Vector[PluginArgSpec],
+        locals: &const Vector[SemaLocalBinding],
+        srcTree: SyntaxTree,
+        srcNodeIdx: u32
+    ): PluginExpansionResult
 }
 
 pub struct InstantiationReq {
@@ -88,6 +106,8 @@ pub class BodyResult {
     streamSinkCalls = HashMap[u32, bool]();
     propertyReads = HashMap[u32, DefId]();
     propertyWrites = HashMap[u32, DefId]();
+    pluginStmtExpansions = HashMap[u32, SyntaxTree]();
+    pluginStmtBodies = HashMap[u32, BodyResult]();
     instantiations = Vector[InstantiationReq]();
     diags = Diagnostics();
     inferredRet: TypeId = NO_TYPE;
@@ -2914,6 +2934,103 @@ pub class BodyChecker[E] {
         }
     }
 
+    - func tryExpandSemaStmtFor(fs: ForStmt): bool {
+        var attrListIdx = NO_ELEMENT
+        var ch = _tree.firstChild(fs.rawIndex())
+        while ch != NO_ELEMENT {
+            if _tree.kind(ch) == SyntaxKind.AttributeList {
+                attrListIdx = ch
+                break
+            }
+            ch = _tree.nextSibling(ch)
+        }
+        if attrListIdx == NO_ELEMENT { return false }
+        var alOpt = AttributeList.cast(_tree, attrListIdx)
+        if !alOpt { return false }
+
+        for (const attr, _: (*alOpt).attributes()) {
+            var nmOpt = attr.name()
+            var actOpt = attr.action()
+            if !nmOpt || !actOpt { continue }
+            var aliasNm = _names.intern((*nmOpt).text().trim())
+            var specStr = "".s
+            for (const imp, _: _it.imports) {
+                if imp.isPlugin && imp.alias == aliasNm {
+                    specStr = _names.lookup(imp.spec)
+                    break
+                }
+            }
+            if specStr.empty() { continue }
+            var actName = (*actOpt).text().trim()
+
+            // Snapshot visible lexical locals for `lookupLocalType`
+            var locSnap = Vector[SemaLocalBinding]()
+            for (const frame, _: _locals) {
+                for (const lv, _: frame.vars) {
+                    locSnap.push(SemaLocalBinding{ name: lv.name, typeId: lv.typeId, isConst: lv.isConst })
+                }
+            }
+
+            var args = Vector[PluginArgSpec]()
+            args.push(PluginArgSpec{ kind: CXY_PLUGIN_ARG_RAW, rawText: String(fs.text()) })
+            if attr.args() {
+                for (const a, _: (*attr.args()).args()) {
+                    args.push(PluginArgSpec{ kind: CXY_PLUGIN_ARG_RAW, rawText: String(a.text().trim()) })
+                }
+            }
+
+            var exp = _env.invokeSemaStmt(_file, specStr, actName, fs.span(), &args, &locSnap, _tree, fs.rawIndex())
+            for (const d, _: exp.diags) {
+                if d.severity == 0 { _out.diags.error(d.span, String(d.message.view())) }
+                else { _out.diags.warning(d.span, String(d.message.view())) }
+            }
+            if !exp.ok || !exp.hasEmission || exp.tree == null || exp.tree.size() == 0 {
+                return !exp.diags.empty()
+            }
+
+            var expTree = exp.tree
+            var expRoot = 0.u32
+            if expTree.kind(0) == SyntaxKind.SourceFile {
+                var fc = expTree.firstChild(0)
+                if fc != NO_ELEMENT { expRoot = fc }
+            }
+            if !Stmt.canCast(expTree.kind(expRoot)) { return true }
+
+            var subBody = BodyResult(_out.defId, _file)
+            var savedTree = _tree
+            var savedOut = _out
+            _tree = expTree
+            _out = subBody
+            checkStmt(Stmt.of(expTree, expRoot))
+            _tree = savedTree
+            _out = savedOut
+
+            var di = 0.i32
+            while <u64>di < subBody.diags.size() {
+                var dg = &subBody.diags.[di]
+                if dg.severity == Severity.Error {
+                    _out.diags.error(fs.span(), String(dg.message.view()))
+                } else {
+                    _out.diags.warning(fs.span(), String(dg.message.view()))
+                }
+                di += 1
+            }
+            for (const req, _: subBody.instantiations) {
+                _out.instantiations.push(InstantiationReq{
+                    defId: req.defId,
+                    ownerTypeArgs: cloneTypeIds(&req.ownerTypeArgs),
+                    typeArgs: cloneTypeIds(&req.typeArgs),
+                    variadicTypes: cloneTypeIds(&req.variadicTypes),
+                    callSpan: fs.span()
+                })
+            }
+            _out.pluginStmtExpansions.insert(fs.rawIndex(), expTree)
+            _out.pluginStmtBodies.insert(fs.rawIndex(), subBody)
+            return true
+        }
+        return false
+    }
+
     - func checkStmt(st: Stmt): void {
         switch (st.kind()) {
             case SyntaxKind.BlockStmt => checkBlock(*st.to[BlockStmt]())
@@ -3125,6 +3242,7 @@ pub class BodyChecker[E] {
             }
             case SyntaxKind.ForStmt => {
                 var fs = *st.to[ForStmt]()
+                if tryExpandSemaStmtFor(fs) { return }
                 if fs.isComptime() {
                     var iterVal = fs.iter() ? _comptime.evalExpr(*fs.iter()) : ComptimeVal.makeError()
                     if iterVal.kind == ComptimeKind.Array || iterVal.kind == ComptimeKind.Tuple {
@@ -5462,6 +5580,9 @@ pub class BodyChecker[E] {
             if !segs.empty() && segs.[0].name() {
                 var mTok = *segs.[0].name()
                 var mNm = mTok.interned(_names)
+                if mTok.text() == "__cxy_plugin_blob".s {
+                    return _types.tString
+                }
                 switch (asSym(mNm)) {
                     case Sym.Sizeof, Sym.Alignof, Sym.Offsetof, Sym.Len,
                          Sym.Hash, Sym.Line, Sym.Column, Sym.Offset => {
@@ -6716,6 +6837,9 @@ pub class BodyChecker[E] {
             }
         }
 
+        if _types.get(lVal).kind == TypeKind.TypeVar || _types.get(rVal).kind == TypeKind.TypeVar {
+            return _types.get(lVal).kind == TypeKind.TypeVar ? lVal : rVal
+        }
         if !isNumericWithNarrowing(lVal) || !isNumericWithNarrowing(rVal) {
             reportTypeMismatch(b.span(), lVal, rVal, "binary operator requires numeric operands")
             return _types.tError

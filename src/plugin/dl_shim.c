@@ -15,6 +15,43 @@
 #define CXY_RT_LIB_NAME "libcxy-rt.so"
 #endif
 
+int cxy_exe_dir(char *buf, size_t cap) {
+    if (buf == NULL || cap == 0)
+        return 0;
+    char exeRaw[PATH_MAX];
+    char exeReal[PATH_MAX];
+    const char *exePath = NULL;
+#if defined(__APPLE__)
+    uint32_t exeSize = (uint32_t)sizeof(exeRaw);
+    if (_NSGetExecutablePath(exeRaw, &exeSize) == 0) {
+        exePath = realpath(exeRaw, exeReal) ? exeReal : exeRaw;
+    }
+#else
+    ssize_t n = readlink("/proc/self/exe", exeRaw, sizeof(exeRaw) - 1);
+    if (n > 0) {
+        exeRaw[n] = '\0';
+        exePath = realpath(exeRaw, exeReal) ? exeReal : exeRaw;
+    }
+#endif
+    if (exePath == NULL)
+        return 0;
+    const char *slash = strrchr(exePath, '/');
+    if (slash == NULL)
+        return 0;
+    size_t dirLen = (size_t)(slash - exePath);
+    if (dirLen == 0) {
+        if (cap < 2) return 0;
+        buf[0] = '/';
+        buf[1] = '\0';
+        return 1;
+    }
+    if (dirLen >= cap)
+        return 0;
+    memcpy(buf, exePath, dirLen);
+    buf[dirLen] = '\0';
+    return (int)dirLen;
+}
+
 static void *cxy_rt_fallback_handle = NULL;
 
 static void cxy_ensure_shared_rt(const char *pluginPath) {
@@ -46,36 +83,17 @@ static void cxy_ensure_shared_rt(const char *pluginPath) {
 
     /* 2. Next to the running `cxy` binary (`<exeDir>/libcxy-rt.*` and `<exeDir>/../lib/libcxy-rt.*`) */
     {
-        char exeRaw[PATH_MAX];
-        char exeReal[PATH_MAX];
-        const char *exePath = NULL;
-#if defined(__APPLE__)
-        uint32_t exeSize = (uint32_t)sizeof(exeRaw);
-        if (_NSGetExecutablePath(exeRaw, &exeSize) == 0) {
-            exePath = realpath(exeRaw, exeReal) ? exeReal : exeRaw;
-        }
-#else
-        ssize_t n = readlink("/proc/self/exe", exeRaw, sizeof(exeRaw) - 1);
-        if (n > 0) {
-            exeRaw[n] = '\0';
-            exePath = exeRaw;
-        }
-#endif
-        if (exePath != NULL) {
-            const char *slash = strrchr(exePath, '/');
-            if (slash != NULL) {
-                size_t dirLen = (size_t)(slash - exePath);
-                if (dirLen > 0 && dirLen + 64 < sizeof(buf)) {
-                    snprintf(buf, sizeof(buf), "%.*s/%s", (int)dirLen, exePath, CXY_RT_LIB_NAME);
-                    cxy_rt_fallback_handle = dlopen(buf, RTLD_NOW | RTLD_GLOBAL);
-                    if (cxy_rt_fallback_handle != NULL)
-                        return;
-                    snprintf(buf, sizeof(buf), "%.*s/../lib/%s", (int)dirLen, exePath, CXY_RT_LIB_NAME);
-                    cxy_rt_fallback_handle = dlopen(buf, RTLD_NOW | RTLD_GLOBAL);
-                    if (cxy_rt_fallback_handle != NULL)
-                        return;
-                }
-            }
+        char exeDir[PATH_MAX];
+        int dirLen = cxy_exe_dir(exeDir, sizeof(exeDir));
+        if (dirLen > 0 && (size_t)dirLen + 64 < sizeof(buf)) {
+            snprintf(buf, sizeof(buf), "%s/%s", exeDir, CXY_RT_LIB_NAME);
+            cxy_rt_fallback_handle = dlopen(buf, RTLD_NOW | RTLD_GLOBAL);
+            if (cxy_rt_fallback_handle != NULL)
+                return;
+            snprintf(buf, sizeof(buf), "%s/../lib/%s", exeDir, CXY_RT_LIB_NAME);
+            cxy_rt_fallback_handle = dlopen(buf, RTLD_NOW | RTLD_GLOBAL);
+            if (cxy_rt_fallback_handle != NULL)
+                return;
         }
     }
 

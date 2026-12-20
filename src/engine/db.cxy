@@ -26,12 +26,12 @@ import {
     BindingKind, ScopeBinding, ModuleExports, ModuleScope, resolveImportSpec,
     isCHeaderSpec
 } from "../sema/scope.cxy"
-import { TypeId, NO_TYPE, TypeKind, TypeTable, cloneTypeIds } from "../sema/types.cxy"
+import { TypeId, NO_TYPE, TypeKind, PrimKind, TypeTable, cloneTypeIds } from "../sema/types.cxy"
 import {
     ModuleSignatures, ConstValKind, FuncSig, TypeDefSig, GenericParamSig,
     TypeResolver, SignatureBuilder
 } from "../sema/signatures.cxy"
-import { InstantiationReq, BodyResult, BodyChecker } from "../sema/bodies.cxy"
+import { InstantiationReq, SemaLocalBinding, BodyResult, BodyChecker } from "../sema/bodies.cxy"
 import { TextRange, LineIndex } from "@cxy-core/src/base/text.cxy"
 import { Diagnostics } from "@cxy-core/src/base/diagnostics.cxy"
 import { CToolchainConfig } from "../cimport/config.cxy"
@@ -39,6 +39,10 @@ import { resolveCHeaderPath, CImportSession } from "../cimport/cimport.cxy"
 import { embeddedBuiltinsSource } from "../runtime/embedded.cxy"
 import {
     CXY_PLUGIN_PHASE_SEMA,
+    CXY_PLUGIN_SEMA_DECL,
+    CXY_PLUGIN_SEMA_STMT,
+    CXY_PLUGIN_ARG_RAW,
+    CXY_PLUGIN_ARG_IDENT,
     CXY_PLUGIN_ARG_TYPE,
     CXY_PLUGIN_TYPE_UNKNOWN,
     CXY_PLUGIN_TYPE_CLASS,
@@ -46,7 +50,8 @@ import {
     CXY_PLUGIN_TYPE_ENUM,
     CXY_PLUGIN_TYPE_INTERFACE,
     CXY_PLUGIN_TYPE_PRIMITIVE,
-    CXY_PLUGIN_TYPE_OTHER
+    CXY_PLUGIN_TYPE_OTHER,
+    pluginSlice
 } from "@cxy-core"
 import {
     PluginManager,
@@ -56,7 +61,8 @@ import {
     ReflectedParam,
     ReflectedField,
     ReflectedAttr,
-    PluginArgSpec
+    PluginArgSpec,
+    PluginExpansionResult
 } from "../plugin/host.cxy"
 import {
     expandParsePlugins,
@@ -464,20 +470,82 @@ pub class CompilerDb {
         return true
     }
 
-    - func reflectTypeForPlugin(ty: TypeId, tbl: ReflectedTypeTable): (u64, FileId) {
+    - func computeTypeLayoutForPlugin(ty: TypeId, depth: u32 = 0): (u64, u64, bool, bool) {
+        if ty == NO_TYPE || depth >= 16 { return (0.u64, 1.u64, false, false) }
         var stripped = types.stripRef(ty)
         var td = types.get(stripped)
         if td.kind == TypeKind.Primitive {
+            switch (td.prim) {
+                case PrimKind.Void => return (0.u64, 1.u64, true, true)
+                case PrimKind.Bool, PrimKind.Char, PrimKind.I8, PrimKind.U8 => return (1.u64, 1.u64, true, true)
+                case PrimKind.I16, PrimKind.U16 => return (2.u64, 2.u64, true, true)
+                case PrimKind.I32, PrimKind.U32, PrimKind.F32, PrimKind.Wchar => return (4.u64, 4.u64, true, true)
+                case PrimKind.I64, PrimKind.U64, PrimKind.F64 => return (8.u64, 8.u64, true, true)
+                case PrimKind.I128, PrimKind.U128 => return (16.u64, 16.u64, true, true)
+                case PrimKind.String => return (8.u64, 8.u64, false, true)
+                ... => return (4.u64, 4.u64, true, true)
+            }
+        }
+        if td.kind == TypeKind.Pointer { return (8.u64, 8.u64, false, true) }
+        if td.kind == TypeKind.Slice { return (16.u64, 8.u64, false, true) }
+        if td.kind == TypeKind.Array {
+            var el = computeTypeLayoutForPlugin(td.inner, depth + 1)
+            return (el.0 * <u64>td.count, el.1, el.2, el.3)
+        }
+        if td.kind == TypeKind.Nominal {
+            var infoOpt = defs.info(td.defId)
+            if !infoOpt { return (0.u64, 1.u64, false, false) }
+            var info = *infoOpt
+            if info.kind == DefKind.Class { return (8.u64, 8.u64, false, true) }
+            if info.kind == DefKind.Enum { return (4.u64, 4.u64, true, true) }
+            if info.kind != DefKind.Struct { return (0.u64, 1.u64, false, false) }
+            var tSigs = signatures(info.file) catch { return (0.u64, 1.u64, false, false) }
+            var tDefOpt = tSigs.getTypeDef(td.defId)
+            if !tDefOpt { return (0.u64, 1.u64, false, false) }
+            var tDef = *tDefOpt
+            var off = 0.u64
+            var maxAl = tDef.align > 0 ? <u64>tDef.align : 1.u64
+            var allPod = !tDef.isNoCopy
+            var allCopy = !tDef.isNoCopy
+            for (const f, _: tDef.fields) {
+                var fTy = types.substitute(f.typeId, td.defId, &td.elems)
+                var fl = computeTypeLayoutForPlugin(fTy, depth + 1)
+                if !fl.2 { allPod = false }
+                if !fl.3 { allCopy = false }
+                var fa = tDef.isPacked ? 1.u64 : fl.1
+                if fa > maxAl { maxAl = fa }
+                if fa > 1 { off = ((off + fa - 1) / fa) * fa }
+                off += fl.0
+            }
+            var sz = maxAl > 1 ? ((off + maxAl - 1) / maxAl) * maxAl : off
+            return (sz, maxAl, allPod, allCopy)
+        }
+        return (0.u64, 1.u64, false, false)
+    }
+
+    func reflectTypeForPlugin(ty: TypeId, tbl: ReflectedTypeTable): (u64, FileId) {
+        var stripped = types.stripRef(ty)
+        var td = types.get(stripped)
+        var lay = computeTypeLayoutForPlugin(stripped)
+        if td.kind == TypeKind.Primitive {
             var rt = ReflectedType{
                 name: types.format(stripped, names, defs),
-                kind: CXY_PLUGIN_TYPE_PRIMITIVE
+                kind: CXY_PLUGIN_TYPE_PRIMITIVE,
+                layoutSize: lay.0,
+                layoutAlign: lay.1,
+                isPod: lay.2,
+                isCopyable: lay.3
             }
             return (tbl.addType(&&rt), NO_FILE)
         }
         if td.kind != TypeKind.Nominal {
             var rt = ReflectedType{
                 name: types.format(stripped, names, defs),
-                kind: CXY_PLUGIN_TYPE_OTHER
+                kind: CXY_PLUGIN_TYPE_OTHER,
+                layoutSize: lay.0,
+                layoutAlign: lay.1,
+                isPod: lay.2,
+                isCopyable: lay.3
             }
             return (tbl.addType(&&rt), NO_FILE)
         }
@@ -494,7 +562,11 @@ pub class CompilerDb {
         var rt = ReflectedType{
             nameId: info.name,
             name: String(names.lookup(info.name)),
-            kind: tKind
+            kind: tKind,
+            layoutSize: lay.0,
+            layoutAlign: lay.1,
+            isPod: lay.2,
+            isCopyable: lay.3
         }
 
         var tTree = parse(targetFile) catch { return (tbl.addType(&&rt), targetFile) }
@@ -782,6 +854,110 @@ pub class CompilerDb {
         dst.append(src)
     }
 
+    // Run `CXY_PLUGIN_SEMA_DECL` validation hooks for a tagged struct/class or function (or generic instance).
+    - func runSemaDeclHookForType(file: FileId, td: &const TypeDefSig, sp: TextRange, out: &Diagnostics): void {
+        if td.pluginTagSpec == 0 || td.pluginTagKind == 0 { return }
+        var specStr = names.lookup(td.pluginTagSpec)
+        var kindStr = names.lookup(td.pluginTagKind)
+        var loaded = plugins.findLoaded(specStr)
+        if loaded == null {
+            var err = String()
+            loaded = plugins.load(specStr, &err)
+            if loaded == null { return }
+        }
+        if loaded.findSemaAction(kindStr, CXY_PLUGIN_SEMA_DECL) == null { return }
+        var refTbl = ReflectedTypeTable()
+        var args = Vector[PluginArgSpec]()
+        var nmStr = names.lookup(td.name)
+        var tagArgsStr = td.pluginTagArgs != 0 ? names.lookup(td.pluginTagArgs) : "".s
+        args.push(PluginArgSpec{ kind: CXY_PLUGIN_ARG_IDENT, rawText: String(nmStr) })
+        args.push(PluginArgSpec{ kind: CXY_PLUGIN_ARG_RAW, rawText: String(tagArgsStr) })
+        var rPair = reflectTypeForPlugin(td.selfType, refTbl)
+        args.push(PluginArgSpec{ kind: CXY_PLUGIN_ARG_TYPE, rawText: types.format(td.selfType, names, defs), typeHandle: rPair.0 })
+        var filePath = vfs.pathOf(file)
+        var tree = parse(file) catch { return }
+        var lc = LineIndex(tree.text()).lineCol(sp.start)
+        var exp = plugins.invokeSemaHook(loaded, kindStr, CXY_PLUGIN_SEMA_DECL, filePath, lc.line, lc.col, sp, &args, names, refTbl)
+        for (const d, _: exp.diags) {
+            if d.severity == 0 { out.error(d.span, String(d.message.view())) }
+            else { out.warning(d.span, String(d.message.view())) }
+        }
+    }
+
+    - func runSemaDeclHookForFunc(
+        file: FileId,
+        fs: &const FuncSig,
+        typeArgs: &const Vector[TypeId],
+        sp: TextRange,
+        out: &Diagnostics
+    ): void {
+        if fs.pluginTagSpec == 0 || fs.pluginTagKind == 0 { return }
+        var specStr = names.lookup(fs.pluginTagSpec)
+        var kindStr = names.lookup(fs.pluginTagKind)
+        var loaded = plugins.findLoaded(specStr)
+        if loaded == null {
+            var err = String()
+            loaded = plugins.load(specStr, &err)
+            if loaded == null { return }
+        }
+        if loaded.findSemaAction(kindStr, CXY_PLUGIN_SEMA_DECL) == null { return }
+        var refTbl = ReflectedTypeTable()
+        var args = Vector[PluginArgSpec]()
+        var nmStr = names.lookup(fs.name)
+        var tagArgsStr = fs.pluginTagArgs != 0 ? names.lookup(fs.pluginTagArgs) : "".s
+        args.push(PluginArgSpec{ kind: CXY_PLUGIN_ARG_IDENT, rawText: String(nmStr) })
+        args.push(PluginArgSpec{ kind: CXY_PLUGIN_ARG_RAW, rawText: String(tagArgsStr) })
+        var retTy = typeArgs.empty() ? fs.retType : types.substitute(fs.retType, fs.defId, typeArgs)
+        var rRet = reflectTypeForPlugin(retTy, refTbl)
+        args.push(PluginArgSpec{ kind: CXY_PLUGIN_ARG_TYPE, rawText: types.format(retTy, names, defs), typeHandle: rRet.0 })
+        for (const p, _: fs.params) {
+            var pTy = typeArgs.empty() ? p.typeId : types.substitute(p.typeId, fs.defId, typeArgs)
+            var rP = reflectTypeForPlugin(pTy, refTbl)
+            args.push(PluginArgSpec{ kind: CXY_PLUGIN_ARG_TYPE, rawText: types.format(pTy, names, defs), typeHandle: rP.0 })
+        }
+        var filePath = vfs.pathOf(file)
+        var tree = parse(file) catch { return }
+        var lc = LineIndex(tree.text()).lineCol(sp.start)
+        var exp = plugins.invokeSemaHook(loaded, kindStr, CXY_PLUGIN_SEMA_DECL, filePath, lc.line, lc.col, sp, &args, names, refTbl)
+        for (const d, _: exp.diags) {
+            if d.severity == 0 { out.error(d.span, String(d.message.view())) }
+            else { out.warning(d.span, String(d.message.view())) }
+        }
+    }
+
+    // Invoke a `CXY_PLUGIN_SEMA_STMT` hook inside BodyChecker with lexical local variable type lookup.
+    func invokeSemaStmtPlugin(
+        file: FileId,
+        pluginSpec: strview,
+        actionName: strview,
+        span: TextRange,
+        args: &const Vector[PluginArgSpec],
+        locals: &const Vector[SemaLocalBinding],
+        srcTree: SyntaxTree = null,
+        srcNodeIdx: u32 = NO_ELEMENT
+    ): PluginExpansionResult {
+        var loaded = plugins.findLoaded(pluginSpec)
+        if loaded == null {
+            var err = String()
+            loaded = plugins.load(pluginSpec, &err)
+            if loaded == null { return PluginExpansionResult() }
+        }
+        if loaded.findSemaAction(actionName, CXY_PLUGIN_SEMA_STMT) == null {
+            return PluginExpansionResult()
+        }
+        var refTbl = ReflectedTypeTable()
+        var lctx = SemaLocalLookupCtx{ db: @copy this, tbl: refTbl, locals: locals.data(), localsLen: locals.size() }
+        var filePath = vfs.pathOf(file)
+        var tree = srcTree != null ? srcTree : (parse(file) catch { return PluginExpansionResult() })
+        var lc = LineIndex(tree.text()).lineCol(span.start)
+        return plugins.invokeSemaHook(
+            loaded, actionName, CXY_PLUGIN_SEMA_STMT,
+            filePath, lc.line, lc.col, span, args, names, refTbl,
+            semaLocalLookupTrampoline, ptrof lctx !: ^void,
+            tree, srcNodeIdx
+        )
+    }
+
     func checkFile(file: FileId): !Diagnostics {
         var out = Diagnostics()
         var tree = parse(file)
@@ -789,11 +965,17 @@ pub class CompilerDb {
         var sigs = signatures(file)
         appendDiags(&out, &sigs.diags)
         var it = items(file)
+        var sp = itemSpans(file)
+        var runDeclHooks = plugins.hasSemaHooks(CXY_PLUGIN_SEMA_DECL)
         var worklist = Vector[(InstantiationReq, TextRange)]()
         var seenInst = HashMap[BodyInstKey, bool]()
         for (const entry, _: it.items) {
             if entry.kind == DefKind.Struct || entry.kind == DefKind.Class {
                 var tdOpt = sigs.getTypeDef(entry.defId)
+                if tdOpt && runDeclHooks && (*tdOpt).pluginTagSpec != 0 && (*tdOpt).genericParams.empty() {
+                    var dsp = sp.getDef(entry.defId)
+                    runSemaDeclHookForType(file, &(*tdOpt), dsp ? (*dsp).fullSpan : TextRange{}, &out)
+                }
                 if tdOpt && ((*tdOpt).isIterator || (*tdOpt).baseType != NO_TYPE ||
                              !(*tdOpt).interfaces.empty() ||
                              ((*tdOpt).hasComptimeBlock && (*tdOpt).genericParams.empty())) {
@@ -804,6 +986,14 @@ pub class CompilerDb {
                 var br = body(entry.defId)
                 appendDiags(&out, &br.diags)
             } else if entry.kind == DefKind.Func || (_testMode && entry.kind == DefKind.Test) {
+                if entry.kind == DefKind.Func && runDeclHooks {
+                    var fsOpt = sigs.getFunc(entry.defId)
+                    if fsOpt && (*fsOpt).pluginTagSpec != 0 && (*fsOpt).genericParams.empty() {
+                        var dsp = sp.getDef(entry.defId)
+                        var emptyArgs = Vector[TypeId]()
+                        runSemaDeclHookForFunc(file, &(*fsOpt), &emptyArgs, dsp ? (*dsp).fullSpan : TextRange{}, &out)
+                    }
+                }
                 var br = body(entry.defId)
                 appendDiags(&out, &br.diags)
                 for (const req, _: br.instantiations) {
@@ -836,6 +1026,16 @@ pub class CompilerDb {
             var rootSpan = worklist.[<i32>wi].1
             wi += 1
             var instBr = bodyInstance(req.defId, &req.ownerTypeArgs, &req.typeArgs, &req.variadicTypes)
+            if runDeclHooks {
+                var iInfo = defs.info(req.defId)
+                if iInfo && (*iInfo).kind == DefKind.Func {
+                    var iSigs = signatures((*iInfo).file) catch ModuleSignatures((*iInfo).file)
+                    var iFsOpt = iSigs.getFunc(req.defId)
+                    if iFsOpt && (*iFsOpt).pluginTagSpec != 0 {
+                        runSemaDeclHookForFunc((*iInfo).file, &(*iFsOpt), &req.typeArgs, rootSpan, &out)
+                    }
+                }
+            }
             if !instBr.diags.empty() {
                 var prevN = out.size()
                 appendDiags(&out, &instBr.diags)
@@ -1562,6 +1762,39 @@ func computeSignatures(db: &CompilerDb, file: u32): !ModuleSignatures {
     return builder.build()
 }
 
+struct SemaLocalLookupCtx {
+    db: CompilerDb = null
+    tbl: ReflectedTypeTable = null
+    locals: ^const SemaLocalBinding = null
+    localsLen: u64 = 0
+}
+
+@pure
+func semaLocalLookupTrampoline(
+    userData: ^void,
+    namePtr: ^const char,
+    nameLen: u64,
+    outTypeHandle: ^u64,
+    outIsConst: ^bool
+): bool {
+    if userData == null || namePtr == null || nameLen == 0 { return false }
+    var lc = userData !: ^SemaLocalLookupCtx
+    if (*lc).db == null || (*lc).locals == null { return false }
+    var nm = (*lc).db.names.intern(pluginSlice(namePtr, nameLen))
+    var i = (*lc).localsLen
+    while i > 0 {
+        i -= 1
+        var entry = (*lc).locals.[<i32>i]
+        if entry.name == nm {
+            var rPair = (*lc).db.reflectTypeForPlugin(entry.typeId, (*lc).tbl)
+            if outTypeHandle != null { (*outTypeHandle) = rPair.0 }
+            if outIsConst != null { (*outIsConst) = entry.isConst }
+            return rPair.0 != 0
+        }
+    }
+    return false
+}
+
 pub class DbBodyEnv {
     - _db: CompilerDb;
 
@@ -1624,6 +1857,17 @@ pub class DbBodyEnv {
         var res = _db.body(defId) catch { return _db.types.tAuto }
         return res.inferredRet != NO_TYPE ? res.inferredRet : _db.types.tAuto
     }
+    func invokeSemaStmt(
+        file: FileId,
+        pluginSpec: strview,
+        actionName: strview,
+        span: TextRange,
+        args: &const Vector[PluginArgSpec],
+        locals: &const Vector[SemaLocalBinding],
+        srcTree: SyntaxTree,
+        srcNodeIdx: u32
+    ): PluginExpansionResult =>
+        _db.invokeSemaStmtPlugin(file, pluginSpec, actionName, span, args, locals, srcTree, srcNodeIdx)
     func getInstantiatedRet(
         defId: DefId,
         ownerTypeArgs: &const Vector[TypeId],

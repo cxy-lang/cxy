@@ -1,0 +1,286 @@
+/// Non-blocking TCP sockets, listeners, and coroutine-friendly client connections (`TcpSocket`, `TcpListener`, `tcpConnect`, `TcpError`).
+/// Example:
+///   import { TcpListener, TcpSocket, tcpConnect } from "stdlib/tcp.cxy"
+///   import { Address } from "stdlib/net.cxy"
+///   var listener = TcpListener(Address("127.0.0.1", 0))
+///   listener.listen()
+///   var addr = Address("127.0.0.1", listener.address().port())
+///   var sock = TcpSocket(tcpConnect(addr, 5000), &&addr)
+module tcp
+
+import { Address, Socket, StreamSocket, configureSocket } from "./net.cxy"
+import { State, Coroutine, running, cancelCoroutine } from "./coro.cxy"
+import { Vector } from "./vector.cxy"
+
+##if (defined __CXY_THREADS_ENABLED__) {
+    import "native/thread/tinythread.h" as tinyThread
+}
+
+import "sys/socket.h" as socket
+import "unistd.h" as unistd
+import "errno.h" as errno
+
+#if (!defined MACOS) {
+    #if (!defined __ALPINE__) {
+        /// Linux/glibc `SOCK_STREAM` socket type constant mapped from `socket.__socket_type.SOCK_STREAM`.
+        macro SOCK_STREAM socket.__socket_type.SOCK_STREAM
+    }
+}
+
+/// Non-blocking TCP stream socket inheriting `StreamSocket` I/O (`receive`, `send`, `sendBuffer`, `sendFile`, `close`).
+/// Construct from a connected `fd` (e.g. from `tcpConnect`) and peer `Address`, or default-construct an unconnected socket (`fd = -1`).
+pub class TcpSocket: StreamSocket {
+    /// Constructs a `TcpSocket` taking ownership of open file descriptor `fd` and moving peer `addr` (`&&`).
+    func `init`(fd: i32, addr: Address) {
+        super(fd, &&addr)
+    }
+
+    /// Constructs an unconnected `TcpSocket` with `fd = -1` and an empty `Address`.
+    func `init`() {
+        super(-1`i32, Address())
+    }
+}
+
+/// Non-blocking TCP server socket that binds, listens, and accepts `TcpSocket` connections; closes automatically on `deinit`.
+/// Evaluates truthy (`!!`) when open and bound (`fd != -1`).
+pub class TcpListener {
+    - bind: Address
+    - fd: i32
+    - _waiters = Vector[^Coroutine]()
+    #if (defined __CXY_THREADS_ENABLED__) {
+        - _waitMtx = tinyThread.mtx_t{}
+    }
+
+    /// Constructs an unbound `TcpListener` for `addr` (`fd = -1`); call `listen()` to bind and start accepting.
+    func `init`(addr: Address) {
+        bind = addr
+        fd = -1
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_init(ptrof _waitMtx, mtx_plain!)
+        }
+    }
+
+    /// Returns `true` if the listener instance is non-null and holds an open socket descriptor (`fd != -1`).
+    func `!!`() => (this !: ^void) != null && fd != -1
+
+    /// Returns a borrowed reference to the listener's bound `Address` (valid while `this` is alive); after `listen()` on port `0`, holds the OS-assigned ephemeral port.
+    const func address() => &bind
+
+    /// Creates, configures non-blocking, binds, and listens on the configured address with `backlog`; updates `address()` when binding port `0`.
+    /// Returns `false` on failure (closing the socket, with `errno!` set).
+    func listen(backlog: i32 = 127) {
+        fd = socket.socket(bind.family(), <i32>SOCK_STREAM!, 0)
+        if (fd == -1) {
+            return false
+        }
+        configureSocket(fd)
+
+        var rc = socket.bind(fd, bind.nativeAddr(), <u32>bind.len());
+        if (rc == -1) {
+            close()
+            return false
+        }
+
+        rc = socket.listen(fd, backlog)
+        if (rc != 0) {
+            close()
+            return false
+        }
+
+        if (bind.port() == 0) {
+            var len = <u32> sizeof!(bind);
+            rc = socket.getsockname(fd, bind.nativeAddr(), ptrof len)
+            if (rc == -1) {
+                close()
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Accepts an incoming TCP connection inside a coroutine, waiting up to `timeout` milliseconds (`0` = wait indefinitely).
+    /// Returns a configured non-blocking `TcpSocket`, or `null` on timeout (`errno! = ETIMEDOUT!`), closed listener, or socket error.
+    func accept(timeout: u64 = 0): TcpSocket? {
+        var addr = Address();
+        while (this) {
+            /* Try to get new connection (non-blocking). */
+            var len = <u32> sizeof!(addr);
+            var accepted = socket.accept(fd, addr.nativeAddr(), ptrof len);
+            if (accepted >= 0) {
+                configureSocket(accepted)
+                return TcpSocket(accepted, addr)
+            }
+
+            if (errno! != EAGAIN! && errno! != EWOULDBLOCK!)
+                return null
+            /* Wait till new connection is available. */
+            var self = running()
+            var waitFd = -1`i32
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_lock(ptrof _waitMtx)
+            }
+            waitFd = fd
+            if (waitFd != -1 && self != null) {
+                _waiters.push(self)
+            }
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_unlock(ptrof _waitMtx)
+            }
+            if (waitFd == -1) {
+                return null
+            }
+
+            var rc = fdWaitRead(waitFd, timeout);
+
+            if (self != null) {
+                #if (defined __CXY_THREADS_ENABLED__) {
+                    tinyThread.mtx_lock(ptrof _waitMtx)
+                }
+                var wi = 0`i32
+                while (<u64>wi < _waiters.size()) {
+                    if ((_waiters.[wi] !: ^void) == (self !: ^void)) {
+                        var last = _waiters.pop()
+                        if (<u64>wi < _waiters.size()) {
+                            _waiters.[wi] = last
+                        }
+                        break
+                    }
+                    wi += 1
+                }
+                #if (defined __CXY_THREADS_ENABLED__) {
+                    tinyThread.mtx_unlock(ptrof _waitMtx)
+                }
+            }
+
+            if (rc != State.AE_READABLE) {
+                errno! = ETIMEDOUT!;
+                return null
+            }
+        }
+        return null
+    }
+
+    /// Shuts down both directions and closes the listening socket (alias for `shutdown()`).
+    @inline
+    func close() : void { shutdown() }
+
+    /// Shuts down (`how` = `SHUT_RD!`, `SHUT_WR!`, or `SHUT_RDWR!`), closes the listening socket, and wakes any coroutine blocked in `accept()`; no-op if already closed.
+    func shutdown(how: i32 = <i32>SHUT_RDWR!): void {
+        var toWake = Vector[^Coroutine]()
+        var closeFd = -1`i32
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_lock(ptrof _waitMtx)
+        }
+        closeFd = fd
+        fd = -1
+        while (!_waiters.empty()) {
+            toWake.push(_waiters.pop())
+        }
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_unlock(ptrof _waitMtx)
+        }
+        if (closeFd != -1) {
+            socket.shutdown(closeFd, how)
+            unistd.close(closeFd)
+        }
+        while (!toWake.empty()) {
+            cancelCoroutine(toWake.pop())
+        }
+    }
+
+    func `deinit`() {
+        close();
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_destroy(ptrof _waitMtx)
+        }
+    }
+}
+
+/// Exception raised when a TCP socket connect, listen, accept, or I/O operation fails.
+pub exception TcpError(msg: String) => msg == null? "": msg.str()
+
+/// Opens a TCP socket, connects to `addr`, configures it non-blocking, and returns the raw file descriptor (owned by caller; pass to `TcpSocket` or close with `unistd.close`).
+/// Waits up to `timeout` milliseconds (`0` = wait indefinitely) if `EINPROGRESS` occurs (note: `configureSocket` currently runs after `connect`, so `connect` blocks synchronously); raises `TcpError` on failure or timeout.
+pub func tcpConnect(addr: Address, timeout: u64 = 0): !i32 {
+    /* Open a socket. */
+    var fd = socket.socket(addr.family(), <i32>SOCK_STREAM!, 0);
+    if (fd == -1)
+        raise TcpError(f"socket.socket({addr}) failed: {strerr()}")
+
+    /* Connect to the remote endpoint. */
+    var rc = socket.connect(fd, addr.nativeAddr(), <i32>addr.len());
+    if (rc != 0) {
+        assert!(rc == -1)
+        if (errno! != EINPROGRESS!)
+            raise TcpError(f"socket.connect({addr}) failed: {strerr()}")
+
+        rc = fdWaitWrite(fd, timeout)
+        if (rc != State.AE_WRITABLE) {
+            errno! = ETIMEDOUT!
+            raise TcpError(f"Waiting for socket({addr}) to be writable failed")
+        }
+
+        var err: i32 = 0;
+        var errSize = <u32>sizeof!(err);
+        rc = socket.getsockopt(fd, SOL_SOCKET!, SO_ERROR!, (ptrof err) !: ^void, ptrof errSize)
+        if (rc != 0) {
+            err = errno!
+            unistd.close(fd)
+            errno! = err
+            raise TcpError(f"socket.getsockopt({addr}) failed: {strerr()}")
+        }
+
+        if (err != 0) {
+            unistd.close(fd)
+            errno! = err
+            raise TcpError(f"socket({addr}) error: {strerr()}")
+        }
+    }
+
+    errno! = 0
+    configureSocket(fd)
+    return fd
+}
+
+class EchoServer {
+    listener: TcpListener
+
+    func `init`(addr: Address) {
+        listener = TcpListener(addr)
+    }
+
+    // Answers one connection with what it received
+    @task
+    func serve(): void {
+        var conn = listener.accept(5000);
+        if (!conn)
+            return
+        var buf: [char, 32] = [];
+        var n = (*conn).receive(buf, 32, 5000);
+        if (n)
+            (*conn).sendBuffer(buf, *n, 5000)
+    }
+}
+
+test "TcpSocket: bytes sent come back from an echo server" {
+    var server = EchoServer(Address("127.0.0.1", 0))
+    ok!(server.listener.listen())
+    var port = server.listener.address().port()
+    var task = @async server.serve()
+
+    var addr = Address("127.0.0.1", port)
+    var fd = tcpConnect(addr, 5000) catch {
+        ok!(false, "connect failed")
+        return
+    }
+    var sock = TcpSocket(fd, addr)
+    ok!(!!(sock.sendBuffer("hello" !: ^const void, 5, 5000)))
+    var buf: [char, 8] = [];
+    var n = sock.receive(buf, 5, 5000);
+    ok!(!!n && *n == 5)
+    ok!(buf.[0] == 'h' && buf.[4] == 'o')
+    task.join() catch {
+        ok!(false, "server task raised")
+    }
+}
