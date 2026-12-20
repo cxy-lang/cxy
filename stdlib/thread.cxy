@@ -1,18 +1,29 @@
-/// Native OS thread handle and thread-launch error backing Cxy's thread primitive (`Thread`, `ThreadError`).
+/// Native OS thread primitives (`Thread`, `ThreadError`, `cpuCount`, `ThreadPool`, `defaultThreadPool`).
+///
+/// Requires `-D__CXY_THREADS_ENABLED__`. Every worker thread is created via `launch` so it owns
+/// a thread-local `CoroutineScheduler`, and `ThreadPool` synchronizes exclusively via coroutine-aware
+/// `Mutex`, `ConditionVariable`, and `WaitGroup` from `stdlib/coro.cxy` — never blocking an event loop.
+///
 /// Example:
-///   import { Thread, ThreadError } from "stdlib/thread.cxy"
-///   var main = Thread.current()
-///   println("running on thread", main.id())
-///   var same = main == Thread.current()
+///   import { ThreadPool } from "stdlib/thread.cxy"
+///   var pool = ThreadPool.create(4)
+///   pool.submit(() => { println("work on worker thread") })
+///   pool.waitIdle()
 module thread
 
-import "native/thread/tinythread.h" as tinyThread
+##if (defined __CXY_THREADS_ENABLED__) {
+    import "native/thread/tinythread.h" as tinyThread
+    import { Atomic, MemoryOrder } from "./atomic.cxy"
+    import { Mutex, ConditionVariable, WaitGroup } from "./coro.cxy"
+    import { Vector } from "./vector.cxy"
+    __cc "native/thread/tinythread.c"
+    __cc "native/thread/thread.c"
+}
 
-@__cc "native/thread/tinythread.c"
-@__cc "native/thread/thread.c"
+#if (defined __CXY_THREADS_ENABLED__) {
 
 /// Exception raised when spawning a native OS thread fails.
-pub exception ThreadError(msg: String) => msg == null? "" : msg.str()
+pub exception ThreadError(msg: String) => msg == null ? "" : msg.str()
 
 #if (defined MACOS || defined __ALPINE__) {
 /// Platform-specific null/default native thread handle sentinel (`null` on macOS/Alpine, `0u64` on other Unix).
@@ -22,6 +33,10 @@ else #if (defined UNIX) {
 /// Platform-specific null/default native thread handle sentinel (`null` on macOS/Alpine, `0u64` on other Unix).
 macro DEFAULT_TID 0`u64
 }
+
+/// Returns the number of online logical CPU cores (minimum `1`).
+@inline
+pub func cpuCount(): u64 => SysConfNumProcs > 0 ? <u64>SysConfNumProcs : 1.u64
 
 struct Handle {
     - hdl: tinyThread.thrd_t = DEFAULT_TID!;
@@ -39,7 +54,7 @@ struct Handle {
     const func `==`(other: &const This) => hdl == other.hdl
 }
 
-/// Handle to a native OS thread (backs the built-in thread spawning primitive).
+/// Handle to a native OS thread (backs Cxy's `launch` primitive).
 /// Call `join()` before dropping a joinable thread; `Thread` has no destructor to auto-join or detach.
 @[__override_builtin("__Thread")]
 pub struct Thread {
@@ -52,9 +67,9 @@ pub struct Thread {
         _joinable = joinable
     }
 
-    /// Blocks the calling OS thread until this thread terminates; no-op if already joined or not joinable.
+    /// Blocks until this thread terminates; no-op if already joined or not joinable.
     func join() {
-        if (_joinable) {
+        if _joinable {
             tinyThread.thrd_join(_handle.hdl, null)
             _joinable = false
         }
@@ -80,7 +95,7 @@ extern func __cxy_thread_launch(hdl: ^tinyThread.thrd_t, cl: ^void, size: u64): 
 func thread_launch(@escaping fn: func() -> i32): !Thread {
     var hdl: tinyThread.thrd_t
     var status = __cxy_thread_launch(ptrof hdl, ptrof fn, sizeof!(fn))
-    if (!status) {
+    if !status {
         // not started: `fn` is still ours and is dropped on the way out
         raise ThreadError("Failed to launch thread")
     }
@@ -88,4 +103,301 @@ func thread_launch(@escaping fn: func() -> i32): !Thread {
     // clear ours so it is not released again when this function returns
     zero!(@forced ptrof fn)
     return Thread(hdl, true)
+}
+
+// ====================================================================== ThreadPool
+
+pub type PoolTaskFn = func() -> void
+pub type RangeChunkFn = func(lo: u64, hi: u64) -> void
+
+enum WorkerAction {
+    Shutdown,
+    Range(bool),
+    Task(PoolTaskFn)
+}
+
+@thread var gInPoolWorker = false
+
+/// General-purpose, coroutine-aware persistent OS worker thread pool.
+///
+/// Every worker is started with `launch` (giving it a full `CoroutineScheduler`), and all
+/// internal synchronization uses coroutine-aware `Mutex`, `ConditionVariable`, and `WaitGroup`.
+/// Supports:
+/// - **Task queue:** `submit(fn)`, `waitIdle()`, `offload(fn)`, and `offload[R](fn)` for arbitrary CPU/blocking closures.
+/// - **Fork-join range dispatch:** `dispatchRange(...)` (backing `stdlib/parallel.cxy` and `@parallel for`)
+///   with lock-free atomic chunk claiming and zero per-chunk allocation.
+@nocopy
+pub class ThreadPool {
+    - _rangeMtx = Mutex();
+    - _mtx = Mutex();
+    - _workCnd = ConditionVariable();
+    - _doneCnd = ConditionVariable();
+    - _idleCnd = ConditionVariable();
+    - _workers = Vector[Thread]();
+    - _shutdown = false;
+
+    // General FIFO task queue
+    - _queue = Vector[PoolTaskFn]();
+    - _queueHead = 0.u64;
+    - _pendingTasks = 0.u64;
+
+    // Fork-join range dispatch state (valid strictly during barrier in `dispatchRange`)
+    - _rangeGen = 0.u64;
+    - _rangeNext = Atomic[u64](0);
+    - _rangeEnd = 0.u64;
+    - _rangeChunk = 1.u64;
+    - _rangeWorkers = 0.u64;
+    - _rangeRemaining = 0.u64;
+    - _rangeFn: ^RangeChunkFn = null;
+
+    - func `init`() {}
+
+    /// Creates and starts a `ThreadPool` with `numWorkers` background worker threads (`0` = `cpuCount()`).
+    /// Raises `ThreadError` if spawning any worker fails (automatically shutting down already-started workers).
+    @static
+    func create(numWorkers: u64 = 0): !This {
+        var count = numWorkers > 0 ? numWorkers : cpuCount()
+        var pool = ThreadPool()
+        defer! pool.shutdown()
+
+        for const i: 0..count {
+            var wid = <u64>i
+            var t = launch |self: &pool, wid| {
+                self.workerLoop(wid)
+            }
+            pool._workers.push(&&t)
+        }
+        return &&pool
+    }
+
+    /// Returns the number of persistent background worker threads in this pool.
+    @inline
+    const func workerCount(): u64 => _workers.size()
+
+    /// Submits a task closure to run asynchronously on a worker thread.
+    func submit(@escaping task: PoolTaskFn): void {
+        if _workers.empty() {
+            task()
+            return
+        }
+        _mtx.lock()
+        defer _mtx.unlock()
+        _queue.push(&&task)
+        _pendingTasks += 1
+        _workCnd.notify()
+    }
+
+    /// Suspends the calling coroutine/thread until all tasks submitted via `submit()` have completed.
+    func waitIdle(): void {
+        _mtx.lock()
+        defer _mtx.unlock()
+        while _pendingTasks > 0 {
+            _idleCnd.wait(&_mtx)
+        }
+    }
+
+    /// Runs `fn` on a worker thread and suspends the caller until `fn` completes,
+    /// returning its value (`void` or `R`) while keeping the caller's coroutine event loop responsive.
+    func offload[R = void](@escaping fn: func() -> R): R {
+        #if #R == #void {
+            if _workers.empty() || gInPoolWorker {
+                fn()
+                return
+            }
+            var wg = WaitGroup()
+            wg.add(1)
+            submit(|&&fn, &wg|() => {
+                defer wg.done()
+                fn()
+            })
+            wg.wait()
+        } else {
+            if _workers.empty() || gInPoolWorker {
+                return fn()
+            }
+            var wg = WaitGroup()
+            wg.add(1)
+            var result: R? = null
+            submit(|&&fn, &result, &wg|() => {
+                defer wg.done()
+                result = fn()
+            })
+            wg.wait()
+            return &&*result
+        }
+    }
+
+    - func drainRangeChunks(): void {
+        var end = _rangeEnd
+        var chunk = _rangeChunk
+        var fnPtr = _rangeFn
+        while true {
+            var lo = _rangeNext.fetchAdd(chunk, MemoryOrder.Relaxed)
+            if lo >= end { break }
+            var hi = lo + chunk
+            if hi > end { hi = end }
+            (*fnPtr)(lo, hi)
+        }
+    }
+
+    /// Dispatches a fork-join range job over `[start, end)` across pool workers.
+    ///
+    /// Suspends the caller via coroutine-aware `Mutex`/`ConditionVariable` while workers claim
+    /// chunks lock-free. Nested calls inside a pool worker run inline (deadlock-free).
+    func dispatchRange(
+        start: u64,
+        end: u64,
+        body: RangeChunkFn,
+        chunkSize: u64 = 0,
+        maxWorkers: u64 = 0
+    ): void {
+        if start >= end { return }
+
+        var total = end - start
+        var nWorkers = _workers.size()
+        var want = (maxWorkers > 0 && maxWorkers < nWorkers) ? maxWorkers : nWorkers
+        var chunk = chunkSize
+        if chunk == 0 {
+            var targetChunks = (want > 0 ? want : 1.u64) * 4
+            chunk = total / targetChunks
+            if chunk == 0 { chunk = 1 }
+        }
+        var numChunks = (total + chunk - 1) / chunk
+
+        if gInPoolWorker || nWorkers == 0 || want <= 1 || numChunks <= 1 {
+            var prev = gInPoolWorker
+            gInPoolWorker = true
+            defer { gInPoolWorker = prev }
+            body(start, end)
+            return
+        }
+
+        var useWorkers = want < numChunks ? want : numChunks
+
+        _rangeMtx.lock()
+        defer _rangeMtx.unlock()
+        _mtx.lock()
+        defer _mtx.unlock()
+
+        _rangeNext.store(start, MemoryOrder.Relaxed)
+        _rangeEnd = end
+        _rangeChunk = chunk
+        _rangeFn = ptrof body
+        defer { _rangeFn = null }
+        _rangeWorkers = useWorkers
+        _rangeRemaining = useWorkers
+        _rangeGen += 1
+        _workCnd.notifyAll()
+        while _rangeRemaining > 0 {
+            _doneCnd.wait(&_mtx)
+        }
+    }
+
+    - func nextWork(workerId: u64, seenGen: &u64): WorkerAction {
+        _mtx.lock()
+        defer _mtx.unlock()
+
+        while !_shutdown && _rangeGen == seenGen && _queueHead >= _queue.size() {
+            _workCnd.wait(&_mtx)
+        }
+        if _shutdown && _queueHead >= _queue.size() && _rangeGen == seenGen {
+            return WorkerAction.Shutdown
+        }
+        if _rangeGen != seenGen {
+            seenGen = _rangeGen
+            return WorkerAction.Range(workerId < _rangeWorkers)
+        }
+        var task = _queue.move(<i32>_queueHead)
+        _queueHead += 1
+        if _queueHead >= _queue.size() {
+            _queue.clear()
+            _queueHead = 0
+        }
+        return WorkerAction.Task(&&task)
+    }
+
+    - func workerLoop(workerId: u64): void {
+        var seenGen = 0.u64
+        while true {
+            match nextWork(workerId, &seenGen) {
+                .Shutdown => { return }
+                .Range(active) => {
+                    if active {
+                        {
+                            gInPoolWorker = true
+                            defer { gInPoolWorker = false }
+                            drainRangeChunks()
+                        }
+                        _mtx.lock()
+                        defer _mtx.unlock()
+                        _rangeRemaining -= 1
+                        if _rangeRemaining == 0 {
+                            _doneCnd.notifyAll()
+                        }
+                    }
+                }
+                .Task(task) => {
+                    {
+                        gInPoolWorker = true
+                        defer { gInPoolWorker = false }
+                        task()
+                    }
+                    _mtx.lock()
+                    defer _mtx.unlock()
+                    _pendingTasks -= 1
+                    if _pendingTasks == 0 {
+                        _idleCnd.notifyAll()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gracefully drains queued tasks, stops, and joins all worker threads.
+    func shutdown(): void {
+        if _workers.empty() { return }
+        {
+            _mtx.lock()
+            defer _mtx.unlock()
+            _shutdown = true
+            _workCnd.notifyAll()
+        }
+        for const i: 0.._workers.size() {
+            _workers.[<i32>i].join()
+        }
+        _workers.clear()
+        _queue.clear()
+        _queueHead = 0
+    }
+
+    func `deinit`() {
+        shutdown()
+    }
+}
+
+var gDefaultPoolState = Atomic[i32](0) // 0 = uninit, 1 = initializing, 2 = ready
+var gDefaultPool: ThreadPool = null
+
+/// Returns the process-wide lazy persistent `ThreadPool` (initialized once on first use).
+/// Raises `ThreadError` if creating the worker threads fails.
+pub func defaultThreadPool(): !&ThreadPool {
+    if gDefaultPoolState.load(MemoryOrder.Acquire) == 2 {
+        return &gDefaultPool
+    }
+    if gDefaultPoolState.compareAndSwap(0, 1, MemoryOrder.AcqRel) {
+        defer! gDefaultPoolState.store(0, MemoryOrder.Release)
+        var pool = ThreadPool.create(0)
+        gDefaultPool = &&pool
+        gDefaultPoolState.store(2, MemoryOrder.Release)
+    } else {
+        while gDefaultPoolState.load(MemoryOrder.Acquire) == 1 {}
+        if gDefaultPoolState.load(MemoryOrder.Acquire) != 2 {
+            raise ThreadError("Default thread pool initialization failed")
+        }
+    }
+    return &gDefaultPool
+}
+
+} else {
+    #const _ = error!("stdlib/thread.cxy requires -D__CXY_THREADS_ENABLED__")
 }

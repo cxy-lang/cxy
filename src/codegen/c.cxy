@@ -22,7 +22,7 @@ import {
     IR_FUNC_ATTR_INLINE, IR_FUNC_ATTR_NOINLINE, IR_FUNC_ATTR_USED, IR_FUNC_ATTR_UNUSED,
     IR_FUNC_ATTR_NAKED, IR_FUNC_ATTR_NORETURN, IR_FUNC_ATTR_RETURNS_TWICE,
     IR_FUNC_ATTR_MODULE_INIT, IR_FUNC_ATTR_MODULE_FINI, IR_FUNC_ATTR_THREAD_FINI, IR_FUNC_ATTR_CALLSITE,
-    IR_FUNC_ATTR_PLUGIN_ONLY
+    IR_FUNC_ATTR_PLUGIN_ONLY, IR_FUNC_ATTR_FASTMATH
 } from "../ir/ir.cxy"
 import {
     embeddedPrologueSource, embeddedMmSource, embeddedMmTraceSource,
@@ -233,6 +233,7 @@ pub class BufferedFileWriter : OutputStream {
 
 pub struct CCompileOptions {
     optFlag: String = String("-O2")
+    targetCpu: String = String("")
     debug: bool = false
     noPie: bool = false
     shared: bool = false
@@ -500,7 +501,7 @@ pub class CEmitter {
             os << "#undef inline\n"
             os << "typedef int8_t i8; typedef int16_t i16; typedef int32_t i32; typedef int64_t i64; typedef int128_t i128;\n"
             os << "typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64; typedef uint128_t u128;\n"
-            os << "typedef float f32; typedef double f64;\n"
+            os << "typedef _Float16 f16; typedef __bf16 bf16; typedef float f32; typedef double f64;\n"
         }
     }
 
@@ -519,7 +520,55 @@ pub class CEmitter {
     }
 
     @private
+    func emitSimdTypeName(out: &OutputStream, tid: IrTypeId): void {
+        var d = _types.get(tid)
+        var ed = _types.get(d.inner)
+        out << "cxy_v_"
+        switch (ed.tag) {
+            case IrTypeTag.I8 => out << "i8"
+            case IrTypeTag.I16 => out << "i16"
+            case IrTypeTag.I32 => out << "i32"
+            case IrTypeTag.I64 => out << "i64"
+            case IrTypeTag.U8 => out << "u8"
+            case IrTypeTag.U16 => out << "u16"
+            case IrTypeTag.U32 => out << "u32"
+            case IrTypeTag.U64 => out << "u64"
+            case IrTypeTag.F16 => out << "f16"
+            case IrTypeTag.BF16 => out << "bf16"
+            case IrTypeTag.F32 => out << "f32"
+            case IrTypeTag.F64 => out << "f64"
+            ... => out << "i32"
+        }
+        out << "x" << d.arrayLen
+    }
+
+    @private
     func emitTypes(os: &OutputStream): void {
+        // 1a-simd. Emit SIMD headers & vector typedefs only when the module uses SIMD types
+        var hasSimd = false
+        var tiSimd = 0.u64
+        while tiSimd < _types.size() {
+            if _types.get(<IrTypeId>tiSimd).tag == IrTypeTag.Simd {
+                hasSimd = true
+                break
+            }
+            tiSimd += 1
+        }
+        if hasSimd {
+            var ti2 = 0.u64
+            while ti2 < _types.size() {
+                var sd = _types.get(<IrTypeId>ti2)
+                if sd.tag == IrTypeTag.Simd {
+                    os << "typedef "
+                    emitCType(os, sd.inner)
+                    os << " "
+                    emitSimdTypeName(os, <IrTypeId>ti2)
+                    os << " __attribute__((ext_vector_type(" << sd.arrayLen << ")));\n"
+                }
+                ti2 += 1
+            }
+        }
+
         // 1a. Forward declarations for all reachable aggregates & enums (both Cxy and
         // C-imported) so function pointer typedefs never introduce prototype-scoped tags.
         var emittedEnums = HashSet[Name]()
@@ -917,6 +966,8 @@ pub class CEmitter {
             case IrTypeTag.U32 => out << (_debug ? "u32" : "uint32_t")
             case IrTypeTag.U64 => out << (_debug ? "u64" : "uint64_t")
             case IrTypeTag.U128 => out << (_debug ? "u128" : "uint128_t")
+            case IrTypeTag.F16 => out << (_debug ? "f16" : "_Float16")
+            case IrTypeTag.BF16 => out << (_debug ? "bf16" : "__bf16")
             case IrTypeTag.F32 => out << (_debug ? "f32" : "float")
             case IrTypeTag.F64 => out << (_debug ? "f64" : "double")
             case IrTypeTag.Pointer => {
@@ -944,6 +995,7 @@ pub class CEmitter {
                     out << " *"
                 }
             }
+            case IrTypeTag.Simd => emitSimdTypeName(out, tid)
             case IrTypeTag.Struct => {
                 if _debug && d.category == IrTypeCategory.Struct {
                     var stAl = _debugTypeAliases.[tid]
@@ -1114,6 +1166,9 @@ pub class CEmitter {
                 var p = &fn.vars.[<i32>pi]
                 if !fn.isExtern && p.isUnused { os << "__attribute__((unused)) " }
                 emitCType(os, p.typeId, fn.isExtern)
+                if !fn.isExtern && p.isNoAlias && _types.get(p.typeId).tag == IrTypeTag.Pointer {
+                    os << " __restrict__"
+                }
                 if !fn.isExtern {
                     os << " "
                     emitIrVarName(os, p)
@@ -1786,7 +1841,17 @@ pub class CEmitter {
         _curFnDirectVoidMain = directMain && _types.get(fn.retType).tag == IrTypeTag.Void
         var internalCode = isInternalCode(fn)
         prepareLocalNames(fn)
+        var isFastMath = (fn.attrs & IR_FUNC_ATTR_FASTMATH) != 0
         os << "\n"
+        if isFastMath {
+            os << "#if defined(__clang__)\n"
+            os << "#pragma clang fp contract(fast)\n"
+            os << "#pragma float_control(precise, off, push)\n"
+            os << "#elif defined(__GNUC__)\n"
+            os << "#pragma GCC push_options\n"
+            os << "#pragma GCC optimize(\"fast-math\")\n"
+            os << "#endif\n"
+        }
         if !internalCode {
             emitLineDirective(os, fn.srcFile, fn.srcLine)
         }
@@ -1825,7 +1890,7 @@ pub class CEmitter {
                 emitVarDecl(os, v)
                 var vd = _types.get(v.typeId)
                 if vd.tag == IrTypeTag.Struct || vd.tag == IrTypeTag.UntaggedUnion ||
-                   vd.tag == IrTypeTag.Array || _types.isClassHandle(v.typeId) {
+                   vd.tag == IrTypeTag.Array || vd.tag == IrTypeTag.Simd || _types.isClassHandle(v.typeId) {
                     os << " = {0}"
                 } else if vd.tag == IrTypeTag.Pointer {
                     os << " = nullptr"
@@ -1851,6 +1916,14 @@ pub class CEmitter {
         }
 
         os << "}\n"
+        if isFastMath {
+            os << "#if defined(__clang__)\n"
+            os << "#pragma float_control(pop)\n"
+            os << "#pragma clang fp contract(on)\n"
+            os << "#elif defined(__GNUC__)\n"
+            os << "#pragma GCC pop_options\n"
+            os << "#endif\n"
+        }
         if !_withoutMm {
             if (fn.attrs & IR_FUNC_ATTR_MODULE_FINI) != 0 {
                 var fnNm = cFuncName(fn)
@@ -2221,7 +2294,16 @@ pub class CEmitter {
             case IrExprTag.UInt128Const => {
                 os << "UINT128(" << <u64>e.intVal << "ULL, " << e.uintVal << "ULL)"
             }
-            case IrExprTag.FloatConst => os << e.floatVal
+            case IrExprTag.FloatConst => {
+                var fd = _types.get(e.typeId)
+                if fd.tag == IrTypeTag.F16 {
+                    os << "((_Float16)" << e.floatVal << ")"
+                } else if fd.tag == IrTypeTag.BF16 {
+                    os << "((__bf16)" << e.floatVal << ")"
+                } else {
+                    os << e.floatVal
+                }
+            }
             case IrExprTag.StringConst => emitEscapedStr(os, e.strVal)
             case IrExprTag.ArrayConst => {
                 os << "{"
@@ -2235,6 +2317,12 @@ pub class CEmitter {
             }
             case IrExprTag.StructConst => {
                 var sd = _types.get(e.typeId)
+                if sd.tag == IrTypeTag.Simd {
+                    os << "(("
+                    emitCType(os, e.typeId)
+                    os << ")0)"
+                    return
+                }
                 os << "(("
                 emitCType(os, e.typeId)
                 os << "){"
@@ -2328,6 +2416,17 @@ pub class CEmitter {
             }
             case IrExprTag.Cast => {
                 var dstD = _types.get(e.typeId)
+                if dstD.tag == IrTypeTag.Simd && e.lhs != NO_IR_ID {
+                    var srcD = _types.get(exprs.[<i32>e.lhs].typeId)
+                    if srcD.tag == IrTypeTag.Simd {
+                        os << "__builtin_convertvector(("
+                        emitExpr(os, exprs, vars, e.lhs)
+                        os << "), "
+                        emitCType(os, e.typeId)
+                        os << ")"
+                        return
+                    }
+                }
                 if dstD.tag == IrTypeTag.Bool && e.lhs != NO_IR_ID {
                     var srcD = _types.get(exprs.[<i32>e.lhs].typeId)
                     if srcD.category == IrTypeCategory.Optional {
@@ -2511,7 +2610,205 @@ pub class CEmitter {
             case IrExprTag.Move => {
                 emitExpr(os, exprs, vars, e.lhs)
             }
+            case IrExprTag.SimdOp => {
+                emitSimdOp(os, exprs, vars, e)
+            }
         }
+    }
+
+    @private
+    func emitSimdOp(os: &OutputStream, exprs: &const Vector[IrExpr], vars: &const Vector[IrVar], e: &const IrExpr): void {
+        var op = _names.lookup(e.memberName)
+        if op == "splat".s && e.argsLen >= 1 {
+            os << "(("
+            emitCType(os, e.typeId)
+            os << ")("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << "))"
+            return
+        }
+        if op == "init".s {
+            os << "(("
+            emitCType(os, e.typeId)
+            os << "){"
+            var i = 0.u32
+            while i < e.argsLen {
+                if i > 0 { os << ", " }
+                emitExpr(os, exprs, vars, e.args.[i])
+                i += 1
+            }
+            os << "})"
+            return
+        }
+        if op == "load".s && e.argsLen >= 1 {
+            os << "(*(const "
+            emitCType(os, e.typeId)
+            os << " *)("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << "))"
+            return
+        }
+        if op == "load_u".s && e.argsLen >= 1 {
+            os << "({ "
+            emitCType(os, e.typeId)
+            os << " __sv; memcpy(&__sv, (const void *)("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << "), sizeof(__sv)); __sv; })"
+            return
+        }
+        if op == "store".s && e.argsLen >= 2 {
+            var vIr = exprs.[<i32>e.args.[1]].typeId
+            os << "(*("
+            emitCType(os, vIr)
+            os << " *)("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << ") = ("
+            emitExpr(os, exprs, vars, e.args.[1])
+            os << "))"
+            return
+        }
+        if op == "store_u".s && e.argsLen >= 2 {
+            var vIr = exprs.[<i32>e.args.[1]].typeId
+            os << "({ "
+            emitCType(os, vIr)
+            os << " __sv = ("
+            emitExpr(os, exprs, vars, e.args.[1])
+            os << "); memcpy((void *)("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << "), &__sv, sizeof(__sv)); (void)0; })"
+            return
+        }
+        if op == "prefetch".s && e.argsLen >= 1 {
+            os << "__builtin_prefetch((const void *)("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << "), 0, 3)"
+            return
+        }
+        if op == "select".s && e.argsLen >= 3 {
+            os << "(("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << ") ? ("
+            emitExpr(os, exprs, vars, e.args.[1])
+            os << ") : ("
+            emitExpr(os, exprs, vars, e.args.[2])
+            os << "))"
+            return
+        }
+        if (op == "min".s || op == "max".s) && e.argsLen >= 2 {
+            var bName = op == "min".s ? "__builtin_elementwise_min".s : "__builtin_elementwise_max".s
+            os << "({ "
+            emitCType(os, e.typeId)
+            os << " __sa = ("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << "), __sb = ("
+            emitExpr(os, exprs, vars, e.args.[1])
+            os << ");\n#if defined(__clang__) && __has_builtin(" << bName << ")\n"
+            os << bName << "(__sa, __sb);\n#else\n(__sa " << (op == "min".s ? "<" : ">") << " __sb) ? __sa : __sb;\n#endif\n})"
+            return
+        }
+        if op == "abs".s && e.argsLen >= 1 {
+            var vd = _types.get(e.typeId)
+            if _types.isUnsignedInt(vd.inner) {
+                emitExpr(os, exprs, vars, e.args.[0])
+                return
+            }
+            os << "({ "
+            emitCType(os, e.typeId)
+            os << " __sa = ("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << ");\n#if defined(__clang__) && __has_builtin(__builtin_elementwise_abs)\n"
+            os << "__builtin_elementwise_abs(__sa);\n#else\n(__sa < ("
+            emitCType(os, e.typeId)
+            os << ")0) ? (-__sa) : __sa;\n#endif\n})"
+            return
+        }
+        if op == "fma".s && e.argsLen >= 3 {
+            var vd = _types.get(e.typeId)
+            os << "({ "
+            emitCType(os, e.typeId)
+            os << " __sa = ("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << "), __sb = ("
+            emitExpr(os, exprs, vars, e.args.[1])
+            os << "), __sc = ("
+            emitExpr(os, exprs, vars, e.args.[2])
+            os << "); "
+            if _types.isFloat(vd.inner) {
+                os << "\n#if defined(__clang__) && __has_builtin(__builtin_elementwise_fma)\n"
+                os << "__builtin_elementwise_fma(__sa, __sb, __sc);\n#else\n__sa * __sb + __sc;\n#endif\n"
+            } else {
+                os << "__sa * __sb + __sc; "
+            }
+            os << "})"
+            return
+        }
+        if op == "sqrt".s && e.argsLen >= 1 {
+            var vd = _types.get(e.typeId)
+            var ed = _types.get(vd.inner)
+            os << "({ "
+            emitCType(os, e.typeId)
+            os << " __sa = ("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << "), __sr = ("
+            emitCType(os, e.typeId)
+            os << ")0;\n#if defined(__clang__) && __has_builtin(__builtin_elementwise_sqrt)\n"
+            os << "__sr = __builtin_elementwise_sqrt(__sa);\n#else\n"
+            if ed.tag == IrTypeTag.F64 {
+                os << "for (int __si = 0; __si < " << vd.arrayLen << "; __si++) __sr[__si] = __builtin_sqrt(__sa[__si]);\n"
+            } else {
+                os << "for (int __si = 0; __si < " << vd.arrayLen << "; __si++) __sr[__si] = ("
+                emitCType(os, vd.inner)
+                os << ")__builtin_sqrtf((float)__sa[__si]);\n"
+            }
+            os << "#endif\n__sr; })"
+            return
+        }
+        if (op == "reduce_add".s || op == "reduce_max".s || op == "reduce_min".s) && e.argsLen >= 1 {
+            var vIr = exprs.[<i32>e.args.[0]].typeId
+            var vd = _types.get(vIr)
+            os << "({ "
+            emitCType(os, vIr)
+            os << " __sv = ("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << "); "
+            emitCType(os, vd.inner)
+            os << " __sr = __sv[0]; "
+            if op == "reduce_add".s {
+                if _types.isInt(vd.inner) {
+                    os << "\n#if defined(__clang__) && __has_builtin(__builtin_reduce_add)\n"
+                    os << "__sr = __builtin_reduce_add(__sv);\n#else\n"
+                    os << "for (int __si = 1; __si < " << vd.arrayLen << "; __si++) __sr += __sv[__si];\n#endif\n"
+                } else {
+                    os << "for (int __si = 1; __si < " << vd.arrayLen << "; __si++) __sr += __sv[__si]; "
+                }
+            } else {
+                var rBuilt = op == "reduce_max".s ? "__builtin_reduce_max".s : "__builtin_reduce_min".s
+                os << "\n#if defined(__clang__) && __has_builtin(" << rBuilt << ")\n"
+                os << "__sr = " << rBuilt << "(__sv);\n#else\n"
+                os << "for (int __si = 1; __si < " << vd.arrayLen << "; __si++) if (__sv[__si] "
+                   << (op == "reduce_max".s ? ">" : "<") << " __sr) __sr = __sv[__si];\n#endif\n"
+            }
+            os << "__sr; })"
+            return
+        }
+        if op == "dot_i8".s && e.argsLen >= 3 {
+            os << "({ cxy_v_i8x16 __sa = ("
+            emitExpr(os, exprs, vars, e.args.[0])
+            os << "), __sb = ("
+            emitExpr(os, exprs, vars, e.args.[1])
+            os << "); cxy_v_i32x4 __sc = ("
+            emitExpr(os, exprs, vars, e.args.[2])
+            os << ");\n#if defined(__ARM_FEATURE_DOTPROD)\n"
+            os << "__asm__(\"sdot %0.4s, %1.16b, %2.16b\" : \"+w\"(__sc) : \"w\"(__sa), \"w\"(__sb));\n"
+            os << "#else\n"
+            os << "for (int __g = 0; __g < 4; __g++) {\n"
+            os << "    int32_t __s = 0;\n"
+            os << "    for (int __k = 0; __k < 4; __k++) __s += (int32_t)__sa[__g * 4 + __k] * (int32_t)__sb[__g * 4 + __k];\n"
+            os << "    __sc[__g] += __s;\n"
+            os << "}\n#endif\n__sc; })"
+            return
+        }
+        os << "(0)"
     }
 
     @private
@@ -2636,6 +2933,13 @@ pub func compileCFileToBinary(
             cCmd.push(String("-std=gnu11"))
         }
         cCmd.push(String(optArg))
+        if !cOpts.targetCpu.empty() {
+            #if (defined __aarch64__) {
+                cCmd.push(f"-mcpu={cOpts.targetCpu.view()}")
+            } else {
+                cCmd.push(f"-march={cOpts.targetCpu.view()}")
+            }
+        }
         if cOpts.debug { cCmd.push(String("-g")) }
         if cOpts.shared {
             cCmd.push(String("-fPIC"))
@@ -2675,6 +2979,13 @@ pub func compileCFileToBinary(
     owned.push(String(cc))
     owned.push(String("-std=gnu11"))
     owned.push(String(optArg))
+    if !cOpts.targetCpu.empty() {
+        #if (defined __aarch64__) {
+            owned.push(f"-mcpu={cOpts.targetCpu.view()}")
+        } else {
+            owned.push(f"-march={cOpts.targetCpu.view()}")
+        }
+    }
     if cOpts.debug { owned.push(String("-g")) }
     if cOpts.shared {
         owned.push(String("-shared"))

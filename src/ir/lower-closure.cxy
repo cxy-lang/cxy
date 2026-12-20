@@ -11,12 +11,12 @@ import { SyntaxKind } from "@cxy-core/src/syntax/kinds.cxy"
 import { NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
     ClosureExpr, LaunchExpr, CaptureList, ParamList, Expr, BlockStmt, PathExpr,
-    MemberExpr, StructExpr, VarDecl, ForBinding
+    MemberExpr, StructExpr, VarDecl, ForBinding, PrefixExpr, ForStmt, AttributeList, Attribute
 } from "@cxy-core/src/syntax/ast.cxy"
-import { TypeId, TypeKind, TypeData } from "../sema/types.cxy"
+import { TypeId, NO_TYPE, TypeKind, TypeData } from "../sema/types.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory, IrField } from "./types.cxy"
-import { IrExprId, IrVarId, IrBlockId, IrFuncId, NO_IR_ID, IrExprTag, IrStmtTag, IrExpr, IrStmt, BlockLabel, IrFunction } from "./ir.cxy"
-import { ScopeFrame, ClosureCaptureInfo, CapturedItem, LowerCtx } from "./lower-ctx.cxy"
+import { IrExprId, IrVarId, IrBlockId, IrFuncId, NO_IR_ID, IrBinaryOp, IrExprTag, IrStmtTag, IrExpr, IrStmt, BlockLabel, IrFunction } from "./ir.cxy"
+import { ScopeFrame, LoopFrame, ClosureCaptureInfo, CapturedItem, LowerCtx } from "./lower-ctx.cxy"
 
 // Walk a closure body AST to find implicitly captured outer locals while
 // tracking inner shadowed names (params, `var`/`const`, `for` bindings, nested closures).
@@ -162,7 +162,26 @@ func collectCaptures(
         for (const cp, _: (*capturesOpt).captures()) {
             if cp.name() {
                 var cTok = *cp.name()
-                var cNm = ctx.db.names.intern(cTok.text())
+                var cNm = cTok.kind() == SyntaxKind.KwThis
+                    ? symName(Sym.KwThis)
+                    : ctx.db.names.intern(cTok.text())
+                if cp.value() {
+                    if !seenCaps.[cNm] {
+                        var vExpr = *cp.value()
+                        var vTy = ctx.substType(ctx.resolveExprCxyType(vExpr.rawIndex(), NO_TYPE))
+                        seenCaps.insert(cNm, true)
+                        shadowed.insert(cNm, true)
+                        capItems.push(CapturedItem{
+                            nm: cNm,
+                            outerVid: NO_IR_ID,
+                            outerTy: vTy,
+                            isRef: cp.isRef(),
+                            isMove: cp.isMove(),
+                            initExpr: vExpr
+                        })
+                    }
+                    continue
+                }
                 var loc = ctx.lookupLocal(cNm)
                 if loc && !seenCaps.[cNm] {
                     seenCaps.insert(cNm, true)
@@ -213,7 +232,11 @@ func buildClosureEnv(
     var ci = 0.u32
     for (const item, _: capItems) {
         var baseIr = ctx.lowerTypeHook(item.outerTy)
-        var fIr = item.isRef ? ctx.mod.types.pointer(baseIr) : baseIr
+        var alreadyRef = ctx.db.types.get(item.outerTy).kind == TypeKind.Reference
+        var isBorrowedClass = item.isRef && ctx.mod.types.isClassHandle(baseIr)
+        var fIr = isBorrowedClass
+            ? ctx.mod.types.pointer(ctx.mod.types.get(baseIr).inner, IrTypeCategory.Reference)
+            : ((item.isRef && !alreadyRef) ? ctx.mod.types.pointer(baseIr) : baseIr)
         envFields.push(IrField{name: item.nm, typeId: fIr, index: ci})
         ci += 1
     }
@@ -230,10 +253,24 @@ func buildClosureEnv(
     ctx.b.assignVar(heapEnvVar, allocExpr)
     for (const item, _: capItems) {
         var baseIr = ctx.lowerTypeHook(item.outerTy)
-        var fIr = item.isRef ? ctx.mod.types.pointer(baseIr) : baseIr
+        var alreadyRef = ctx.db.types.get(item.outerTy).kind == TypeKind.Reference
+        var isBorrowedClass = item.isRef && ctx.mod.types.isClassHandle(baseIr)
+        var fIr = isBorrowedClass
+            ? ctx.mod.types.pointer(ctx.mod.types.get(baseIr).inner, IrTypeCategory.Reference)
+            : ((item.isRef && !alreadyRef) ? ctx.mod.types.pointer(baseIr) : baseIr)
         var lhs = ctx.b.member(ctx.b.varRef(heapEnvVar, envPtrIr), item.nm, fIr)
         var outerRef = NO_IR_ID
-        if item.outerVid != NO_IR_ID {
+        var initAlreadyMoved = false
+        if item.initExpr {
+            var ie = *item.initExpr
+            if ie.kind() == SyntaxKind.PrefixExpr {
+                var px = *ie.to[PrefixExpr]()
+                if px.op() && (*px.op()).kind() == SyntaxKind.LAnd {
+                    initAlreadyMoved = true
+                }
+            }
+            outerRef = ctx.lowerExprHook(ie, false)
+        } else if item.outerVid != NO_IR_ID {
             outerRef = ctx.b.varRef(item.outerVid, baseIr)
         } else if var outerCap = ctx.closureCaptures.[item.nm] {
             var cap = *outerCap
@@ -243,10 +280,16 @@ func buildClosureEnv(
             }
         }
         var rhs = outerRef
-        if item.isRef {
+        if isBorrowedClass {
+            rhs = ctx.b.cast(outerRef, fIr)
+        } else if item.isRef && !alreadyRef {
             rhs = ctx.b.addrOf(outerRef, fIr)
         } else if item.isMove {
             rhs = ctx.b.move(outerRef, fIr)
+        } else if initAlreadyMoved {
+            rhs = outerRef
+        } else if alreadyRef {
+            rhs = ctx.b.exprType(outerRef) != fIr ? ctx.b.cast(outerRef, fIr) : outerRef
         } else {
             rhs = ctx.wrapForExpectedHook(outerRef, item.outerTy, item.outerTy, false)
         }
@@ -344,14 +387,20 @@ func emitClosureFunction(
         ctx.b.assignVar(typedEnvVar, castEnv)
         for (const item, _: capItems) {
             var baseIr = ctx.lowerTypeHook(item.outerTy)
-            var fIr = item.isRef ? ctx.mod.types.pointer(baseIr) : baseIr
+            var alreadyRef = ctx.db.types.get(item.outerTy).kind == TypeKind.Reference
+            var isBorrowedClass = item.isRef && ctx.mod.types.isClassHandle(baseIr)
+            var fIr = isBorrowedClass
+                ? ctx.mod.types.pointer(ctx.mod.types.get(baseIr).inner, IrTypeCategory.Reference)
+                : ((item.isRef && !alreadyRef) ? ctx.mod.types.pointer(baseIr) : baseIr)
+            var capCxyTy = isBorrowedClass ? ctx.db.types.reference(item.outerTy) : item.outerTy
+            var capNeedsDeref = item.isRef && !isBorrowedClass && !alreadyRef
             ctx.closureCaptures.insert(item.nm, ClosureCaptureInfo{
                 envPtrVar: typedEnvVar,
                 envPtrType: envPtrIr,
                 fieldName: item.nm,
                 fieldIrType: fIr,
-                cxyType: item.outerTy,
-                isRef: item.isRef
+                cxyType: capCxyTy,
+                isRef: capNeedsDeref
             })
         }
     }
@@ -366,7 +415,7 @@ func emitClosureFunction(
     if bodyOpt {
         var bExpr = *bodyOpt
         if bExpr.kind() == SyntaxKind.BlockStmt {
-            ctx.lowerBlockStmtHook(*bExpr.to[BlockStmt](), false)
+            ctx.lowerBlockStmtHook(*bExpr.to[BlockStmt](), true)
         } else {
             var v = ctx.lowerExprHook(bExpr, false)
             if v != NO_IR_ID {
@@ -574,4 +623,294 @@ pub func lowerLaunchClosure(ctx: &LowerCtx, le: LaunchExpr, clIr: IrTypeId): IrE
         &dummyTd, false, ctx.db.types.tI32, ctx.mod.types.tI32, true, env.1, &capItems
     )
     return buildClosureStruct(ctx, clIr, env.1, env.2, clFnId)
+}
+
+pub func findParallelForAttr(attrsOpt: AttributeList?): Attribute? {
+    if !attrsOpt { return null }
+    for (const a, _: (*attrsOpt).attributes()) {
+        if a.name() && (*a.name()).sym() == Sym.Parallel {
+            return a
+        }
+    }
+    return null
+}
+
+pub func lowerParallelRangeFor(
+    ctx: &LowerCtx,
+    fs: ForStmt,
+    startVal: IrExprId,
+    endVal: IrExprId,
+    inclusive: bool = false
+): void {
+    var pfBind = ctx.curScope.get(symName(Sym.BuiltinParallelFor))
+    if !pfBind { return }
+    var pfIr = ctx.enqueueFuncHook((*pfBind).defId, Vector[TypeId](), "".s)
+    if pfIr == NO_IR_ID { return }
+
+    var startU64 = ctx.b.exprType(startVal) == ctx.mod.types.tU64
+        ? startVal
+        : ctx.b.cast(startVal, ctx.mod.types.tU64)
+    var endU64 = ctx.b.exprType(endVal) == ctx.mod.types.tU64
+        ? endVal
+        : ctx.b.cast(endVal, ctx.mod.types.tU64)
+    if inclusive {
+        endU64 = ctx.b.fn.emitExpr(IrExpr{
+            tag: IrExprTag.Binary,
+            typeId: ctx.mod.types.tU64,
+            bop: IrBinaryOp.Add,
+            lhs: endU64,
+            rhs: ctx.b.u64Const(1)
+        })
+    }
+
+    var chunkU64 = ctx.b.u64Const(0)
+    var threadsU64 = ctx.b.u64Const(0)
+    var parAttrOpt = findParallelForAttr(fs.attrs())
+    if parAttrOpt && (*parAttrOpt).args() {
+        var pi = 0.u64
+        for (const arg, _: (*(*parAttrOpt).args()).args()) {
+            if arg.value() {
+                var v = ctx.lowerExprHook(*arg.value(), false)
+                if v != NO_IR_ID {
+                    var vU64 = ctx.b.exprType(v) == ctx.mod.types.tU64 ? v : ctx.b.cast(v, ctx.mod.types.tU64)
+                    if arg.name() {
+                        var nm = (*arg.name()).text()
+                        if nm == "chunk".s { chunkU64 = vU64 }
+                        else if nm == "threads".s { threadsU64 = vU64 }
+                    } else if pi == 0 {
+                        chunkU64 = vU64
+                    } else if pi == 1 {
+                        threadsU64 = vU64
+                    }
+                }
+            }
+            pi += 1
+        }
+    }
+
+    // Collect by-reference captures of outer variables referenced in loop cond/body
+    var shadowed = HashMap[Name, bool]()
+    var loopVarNm = "_i".s
+    if fs.binding() {
+        var bNames = (*fs.binding()).names()
+        if !bNames.empty() { loopVarNm = bNames.[0].text() }
+        for (const tok, _: bNames) {
+            shadowed.insert(ctx.db.names.intern(tok.text()), true)
+        }
+    }
+    var seenCaps = HashMap[Name, bool]()
+    var capItems = Vector[CapturedItem]()
+    if fs.cond() {
+        scanClosureBodyPaths(ctx, (*fs.cond()).rawIndex(), &shadowed, &seenCaps, &capItems, true, false)
+    }
+    if fs.body() {
+        scanClosureBodyPaths(ctx, (*fs.body()).rawIndex(), &shadowed, &seenCaps, &capItems, true, false)
+    }
+
+    var n = ctx.closureCounter
+    ctx.closureCounter += 1
+    var fnName = f"__cxy_par_{n}"
+    var envName = f"__cxy_par_env_{n}"
+
+    ctx.b.fn.nextScopeId += 1
+    var callSid = ctx.b.fn.nextScopeId
+    ctx.pushScope(callSid)
+    ctx.b.scopeEnter(callSid)
+
+    var env = buildClosureEnv(ctx, envName.view(), &capItems)
+
+    // Synthesize chunk function `func __cxy_par_N(__env: ^void, __lo: u64, __hi: u64): void`
+    var parFnId = ctx.mod.addFunction(ctx.db.names.intern(fnName.view()), ctx.mod.types.tVoid)
+    var savedFn = ctx.b.fn
+    var savedBB = ctx.b.bb
+    var savedScopeId = ctx.b.scopeId
+    var savedRetVar = ctx.curRetVar
+    var savedRetCxyTy = ctx.curRetCxyType
+    var savedRetThrows = ctx.curRetIsThrows
+    var savedSuppressThrows = ctx.suppressThrowsUnwrap
+    var savedTryResVar = ctx.tryCatchResVar
+    var savedTryResIr = ctx.tryCatchResIr
+    var savedTryErrBB = ctx.tryCatchErrBB
+    var savedTryScopeDepth = ctx.tryCatchScopeDepth
+    var savedScopes = &&ctx.scopes
+    var savedLoops = &&ctx.loops
+    var savedCaps = &&ctx.closureCaptures
+
+    ctx.scopes = Vector[ScopeFrame]()
+    ctx.loops = Vector[LoopFrame]()
+    ctx.b.scopeId = 0
+    ctx.closureCaptures = HashMap[Name, ClosureCaptureInfo]()
+    ctx.suppressThrowsUnwrap = false
+    ctx.tryCatchResVar = NO_IR_ID
+    ctx.tryCatchResIr = NO_IR_TYPE
+    ctx.tryCatchErrBB = NO_IR_ID
+    ctx.tryCatchScopeDepth = 0
+    ctx.curRetVar = NO_IR_ID
+    ctx.curRetCxyType = ctx.db.types.tVoid
+    ctx.curRetIsThrows = false
+
+    var parFn = ctx.mod.getFunction(parFnId)
+    if savedFn != null {
+        parFn.srcFile = savedFn.srcFile
+        parFn.srcLine = savedFn.srcLine
+        parFn.curLocFile = savedFn.curLocFile
+        parFn.curLocLine = savedFn.curLocLine
+        parFn.curLocCol = savedFn.curLocCol
+        var parentDisp = savedFn.displayName != 0
+            ? ctx.db.names.lookup(savedFn.displayName)
+            : ctx.db.names.lookup(savedFn.name)
+        var parDisp = f"<parallel@{parentDisp}>"
+        parFn.displayName = ctx.db.names.intern(parDisp.view())
+    }
+    ctx.b.fn = parFn
+    var entryBB = ctx.b.addBlock(BlockLabel.Entry)
+    var exitBB = ctx.b.addBlock(BlockLabel.Exit)
+    parFn.entryBlock = entryBB
+    parFn.exitBlock = exitBB
+    ctx.b.bb = entryBB
+    ctx.pushScope(0)
+    ctx.b.scopeEnter(0)
+
+    var rawEnvParam = parFn.addParam(symName(Sym.EnvParam), ctx.mod.types.tVoidPtr)
+    var loParam = parFn.addParam(ctx.db.names.intern("__lo".s), ctx.mod.types.tU64)
+    var hiParam = parFn.addParam(ctx.db.names.intern("__hi".s), ctx.mod.types.tU64)
+
+    if !capItems.empty() {
+        var typedEnvVar = ctx.b.declLocal(symName(Sym.EnvTyped), env.1)
+        var castEnv = ctx.b.cast(ctx.b.varRef(rawEnvParam, ctx.mod.types.tVoidPtr), env.1)
+        ctx.b.assignVar(typedEnvVar, castEnv)
+        for (const item, _: capItems) {
+            var baseIr = ctx.lowerTypeHook(item.outerTy)
+            var alreadyRef = ctx.db.types.get(item.outerTy).kind == TypeKind.Reference
+            var isBorrowedClass = item.isRef && ctx.mod.types.isClassHandle(baseIr)
+            var fIr = isBorrowedClass
+                ? ctx.mod.types.pointer(ctx.mod.types.get(baseIr).inner, IrTypeCategory.Reference)
+                : ((item.isRef && !alreadyRef) ? ctx.mod.types.pointer(baseIr) : baseIr)
+            var capCxyTy = isBorrowedClass ? ctx.db.types.reference(item.outerTy) : item.outerTy
+            var capNeedsDeref = item.isRef && !isBorrowedClass && !alreadyRef
+            ctx.closureCaptures.insert(item.nm, ClosureCaptureInfo{
+                envPtrVar: typedEnvVar,
+                envPtrType: env.1,
+                fieldName: item.nm,
+                fieldIrType: fIr,
+                cxyType: capCxyTy,
+                isRef: capNeedsDeref
+            })
+        }
+    }
+
+    // Inner tight loop: for (const i: <i64>__lo .. <i64>__hi)
+    parFn.nextScopeId += 1
+    var loopSid = parFn.nextScopeId
+    ctx.pushScope(loopSid)
+    ctx.b.scopeEnter(loopSid)
+
+    var loopNm = ctx.db.names.intern(loopVarNm)
+    var iv = parFn.addLocal(loopNm, ctx.mod.types.tI64, loopSid, true)
+    ctx.bindLocal(loopNm, iv, ctx.db.types.tI64)
+    parFn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: iv, scopeId: loopSid})
+    ctx.b.assignVar(iv, ctx.b.cast(ctx.b.varRef(loParam, ctx.mod.types.tU64), ctx.mod.types.tI64))
+
+    var endV = parFn.freshTemp(ctx.mod.types.tI64, loopSid)
+    parFn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: endV, scopeId: loopSid})
+    ctx.b.assignVar(endV, ctx.b.cast(ctx.b.varRef(hiParam, ctx.mod.types.tU64), ctx.mod.types.tI64))
+
+    var condBB = parFn.addBlock(BlockLabel.ForCond)
+    var bodyBB = parFn.addBlock(BlockLabel.ForBody)
+    var stepBB = parFn.addBlock(BlockLabel.ForStep)
+    var endBB = parFn.addBlock(BlockLabel.ForEnd)
+
+    parFn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: condBB})
+    ctx.b.bb = condBB
+    var cmp = parFn.emitExpr(IrExpr{
+        tag: IrExprTag.Binary,
+        typeId: ctx.mod.types.tBool,
+        bop: IrBinaryOp.Lt,
+        lhs: ctx.b.varRef(iv, ctx.mod.types.tI64),
+        rhs: ctx.b.varRef(endV, ctx.mod.types.tI64)
+    })
+    parFn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: cmp, target: bodyBB, falseTarget: endBB})
+
+    var nrLabel = fs.label() ? ctx.db.names.intern((*fs.label()).text()) : 0.u32
+    ctx.loops.push(LoopFrame{breakBlock: endBB, continueBlock: stepBB, scopeDepth: ctx.scopes.size(), label: nrLabel})
+    ctx.b.bb = bodyBB
+    if fs.cond() {
+        var guardVal = ctx.lowerExprHook(*fs.cond(), false)
+        var execBB = parFn.addBlock(BlockLabel.IfThen)
+        parFn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: guardVal, target: execBB, falseTarget: stepBB})
+        ctx.b.bb = execBB
+    }
+    if fs.body() {
+        ctx.lowerStmtHook(*fs.body())
+    }
+    if !parFn.blockHasTerminator(ctx.b.bb) {
+        parFn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: stepBB})
+    }
+    ctx.loops.pop()
+
+    ctx.b.bb = stepBB
+    var inc = parFn.emitExpr(IrExpr{
+        tag: IrExprTag.Binary,
+        typeId: ctx.mod.types.tI64,
+        bop: IrBinaryOp.Add,
+        lhs: ctx.b.varRef(iv, ctx.mod.types.tI64),
+        rhs: ctx.b.i64Const(1)
+    })
+    ctx.b.assignVar(iv, inc)
+    parFn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.Branch, target: condBB})
+
+    ctx.b.bb = endBB
+    ctx.b.scopeExit(loopSid)
+    ctx.popScope()
+
+    ctx.b.branchIfOpen(exitBB)
+    ctx.b.bb = exitBB
+    ctx.b.scopeExit(0)
+    ctx.b.ret()
+
+    // Restore enclosing function lowering state
+    ctx.b.fn = savedFn
+    ctx.b.bb = savedBB
+    ctx.b.scopeId = savedScopeId
+    ctx.curRetVar = savedRetVar
+    ctx.curRetCxyType = savedRetCxyTy
+    ctx.curRetIsThrows = savedRetThrows
+    ctx.suppressThrowsUnwrap = savedSuppressThrows
+    ctx.tryCatchResVar = savedTryResVar
+    ctx.tryCatchResIr = savedTryResIr
+    ctx.tryCatchErrBB = savedTryErrBB
+    ctx.tryCatchScopeDepth = savedTryScopeDepth
+    ctx.scopes = &&savedScopes
+    ctx.loops = &&savedLoops
+    ctx.closureCaptures = &&savedCaps
+
+    // Build ChunkFn closure type `func(lo: u64, hi: u64) -> void` and bind to a local temp so ScopeExit drops env
+    var fnParams = Vector[TypeId]()
+    fnParams.push(ctx.db.types.tU64)
+    fnParams.push(ctx.db.types.tU64)
+    var chunkFnCxy = ctx.db.types.funcType(&&fnParams, ctx.db.types.tVoid, false, false)
+    var clIr = ctx.lowerTypeHook(chunkFnCxy)
+    var clExpr = buildClosureStruct(ctx, clIr, env.1, env.2, parFnId)
+    var clTmp = ctx.b.fn.freshTemp(clIr, callSid)
+    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: clTmp, scopeId: callSid})
+    ctx.b.assignVar(clTmp, clExpr)
+
+    var callArgs = Vector[IrExprId]()
+    callArgs.push(startU64)
+    callArgs.push(endU64)
+    callArgs.push(ctx.b.varRef(clTmp, clIr))
+    callArgs.push(chunkU64)
+    callArgs.push(threadsU64)
+    var argSlice = ctx.b.fn.allocArgs(&callArgs)
+    var callExpr = ctx.b.fn.emitExpr(IrExpr{
+        tag: IrExprTag.Call,
+        typeId: ctx.mod.types.tVoid,
+        lhs: ctx.b.funcRef(pfIr),
+        args: argSlice.0,
+        argsLen: argSlice.1
+    })
+    ctx.b.eval(callExpr)
+
+    ctx.b.scopeExit(callSid)
+    ctx.popScope()
 }

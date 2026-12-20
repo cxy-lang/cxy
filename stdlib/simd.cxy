@@ -1,0 +1,207 @@
+/// Portable CPU SIMD helpers and numeric kernels built on Cxy's native `Simd[T, N]` vector type.
+///
+/// Lowers via Clang/GCC `ext_vector_type` to Apple Silicon NEON (including `dotprod` / FP16),
+/// x86_64 AVX2 / AVX-512 / FMA, and ARM SVE with portable scalar fallbacks.
+///
+/// Example:
+///   import { fma, reduceAdd, dotF32 } from "stdlib/simd.cxy"
+///   var a = Simd[f32, 4](1.0.f32, 2.0.f32, 3.0.f32, 4.0.f32)
+///   var b = Simd[f32, 4].splat(2.0.f32)
+///   var c = fma(a, b, Simd[f32, 4].splat(1.0.f32))
+///   var total = reduceAdd(c)
+module simd
+
+/// Returns `true` when compiled for an ARM64 target with NEON SIMD instructions.
+@inline
+pub func hasNeon(): bool {
+    #if defined __ARM_NEON__ { return true }
+    else { return false }
+}
+
+/// Returns `true` when compiled for an ARM64 target with 8-bit integer dot-product instructions (`vdotq_s32`).
+@inline
+pub func hasDotProd(): bool {
+    #if defined __ARM_FEATURE_DOTPROD__ { return true }
+    else { return false }
+}
+
+/// Returns `true` when compiled for an ARM64 target with native FP16 vector arithmetic.
+@inline
+pub func hasFp16Vec(): bool {
+    #if defined __ARM_FEATURE_FP16_VECTOR_ARITHMETIC__ { return true }
+    else { return false }
+}
+
+/// Lane-wise fused multiply-add: `a * b + c` (uses hardware FMA on NEON / AVX2-FMA).
+@inline
+pub func fma[V](a: V, b: V, c: V): V => __simd_fma(a, b, c)
+
+/// Lane-wise minimum of `a` and `b`.
+@inline
+pub func min[V](a: V, b: V): V => __simd_min(a, b)
+
+/// Lane-wise maximum of `a` and `b`.
+@inline
+pub func max[V](a: V, b: V): V => __simd_max(a, b)
+
+/// Lane-wise absolute value of `v`.
+@inline
+pub func abs[V](v: V): V => __simd_abs(v)
+
+/// Lane-wise square root of `v`.
+@inline
+pub func sqrt[V](v: V): V => __simd_sqrt(v)
+
+/// Branchless lane-wise select: picks lanes from `a` where `mask` is non-zero, otherwise from `b`.
+@inline
+pub func select[M, V](mask: M, a: V, b: V): V => __simd_select(mask, a, b)
+
+/// Horizontal sum across all lanes of `v`.
+@inline
+pub func reduceAdd[T, N](v: Simd[T, N]): T => __simd_reduce_add(v)
+
+/// Horizontal maximum across all lanes of `v`.
+@inline
+pub func reduceMax[T, N](v: Simd[T, N]): T => __simd_reduce_max(v)
+
+/// Horizontal minimum across all lanes of `v`.
+@inline
+pub func reduceMin[T, N](v: Simd[T, N]): T => __simd_reduce_min(v)
+
+/// Quantized 8-bit dot product: accumulates 4 groups of 4 `i8 * i8` products into `acc: Simd[i32, 4]`.
+/// Uses ARM64 `vdotq_s32` when `__ARM_FEATURE_DOTPROD__` is enabled, or a portable fallback otherwise.
+@inline
+pub func dotI8(a: Simd[i8, 16], b: Simd[i8, 16], acc: Simd[i32, 4]): Simd[i32, 4] =>
+    __simd_dot_i8(a, b, acc)
+
+/// Hints the CPU to prefetch cache line containing `ptr` for reading.
+@inline
+pub func prefetch[T](ptr: ^const T): void {
+    __simd_prefetch(ptr)
+}
+
+/// Computes `sum(a[i] * b[i])` for `n` `f32` elements using 4-wide FMA vector accumulation.
+@fastmath
+pub func dotF32(@noalias a: ^const f32, @noalias b: ^const f32, n: u64): f32 {
+    var acc0 = Simd[f32, 4].zero()
+    var acc1 = Simd[f32, 4].zero()
+    var i = 0.u64
+    while i + 8 <= n {
+        var va0 = Simd[f32, 4].loadUnaligned(a + i)
+        var vb0 = Simd[f32, 4].loadUnaligned(b + i)
+        var va1 = Simd[f32, 4].loadUnaligned(a + i + 4)
+        var vb1 = Simd[f32, 4].loadUnaligned(b + i + 4)
+        acc0 = fma(va0, vb0, acc0)
+        acc1 = fma(va1, vb1, acc1)
+        i += 8
+    }
+    while i + 4 <= n {
+        var va = Simd[f32, 4].loadUnaligned(a + i)
+        var vb = Simd[f32, 4].loadUnaligned(b + i)
+        acc0 = fma(va, vb, acc0)
+        i += 4
+    }
+    var sum = reduceAdd(acc0 + acc1)
+    while i < n {
+        sum += a.[i] * b.[i]
+        i += 1
+    }
+    return sum
+}
+
+/// Computes `sum(f32(a[i]) * f32(b[i]))` for `n` `f16` elements with SIMD widening to `f32`.
+@fastmath
+pub func dotF16(@noalias a: ^const f16, @noalias b: ^const f16, n: u64): f32 {
+    var acc = Simd[f32, 4].zero()
+    var i = 0.u64
+    while i + 4 <= n {
+        var va = <Simd[f32, 4]>Simd[f16, 4].loadUnaligned(a + i)
+        var vb = <Simd[f32, 4]>Simd[f16, 4].loadUnaligned(b + i)
+        acc = fma(va, vb, acc)
+        i += 4
+    }
+    var sum = reduceAdd(acc)
+    while i < n {
+        sum += <f32>a.[i] * <f32>b.[i]
+        i += 1
+    }
+    return sum
+}
+
+/// Computes `sum(f32(a[i]) * f32(b[i]))` for `n` `bf16` elements with SIMD widening to `f32`.
+@fastmath
+pub func dotBF16(@noalias a: ^const bf16, @noalias b: ^const bf16, n: u64): f32 {
+    var acc = Simd[f32, 4].zero()
+    var i = 0.u64
+    while i + 4 <= n {
+        var va = <Simd[f32, 4]>Simd[bf16, 4].loadUnaligned(a + i)
+        var vb = <Simd[f32, 4]>Simd[bf16, 4].loadUnaligned(b + i)
+        acc = fma(va, vb, acc)
+        i += 4
+    }
+    var sum = reduceAdd(acc)
+    while i < n {
+        sum += <f32>a.[i] * <f32>b.[i]
+        i += 1
+    }
+    return sum
+}
+
+/// Computes `sum(i32(a[i]) * i32(b[i]))` for `n` `i8` elements using 16-wide quantized `dotI8`.
+pub func dotQ8(@noalias a: ^const i8, @noalias b: ^const i8, n: u64): i32 {
+    var acc = Simd[i32, 4].zero()
+    var i = 0.u64
+    while i + 16 <= n {
+        var va = Simd[i8, 16].loadUnaligned(a + i)
+        var vb = Simd[i8, 16].loadUnaligned(b + i)
+        acc = dotI8(va, vb, acc)
+        i += 16
+    }
+    var sum = reduceAdd(acc)
+    while i < n {
+        sum += <i32>a.[i] * <i32>b.[i]
+        i += 1
+    }
+    return sum
+}
+
+/// Computes the sum of `n` `f32` elements using 4-wide SIMD accumulation.
+@fastmath
+pub func sumF32(@noalias a: ^const f32, n: u64): f32 {
+    var acc = Simd[f32, 4].zero()
+    var i = 0.u64
+    while i + 4 <= n {
+        acc += Simd[f32, 4].loadUnaligned(a + i)
+        i += 4
+    }
+    var sum = reduceAdd(acc)
+    while i < n {
+        sum += a.[i]
+        i += 1
+    }
+    return sum
+}
+
+/// Computes the maximum of `n` `f32` elements (`n > 0`) using 4-wide SIMD reduction.
+@fastmath
+pub func maxF32(@noalias a: ^const f32, n: u64): f32 {
+    if n == 0 { return 0.0.f32 }
+    var i = 0.u64
+    var best = a.[0]
+    if n >= 4 {
+        var vmax = Simd[f32, 4].loadUnaligned(a)
+        i = 4
+        while i + 4 <= n {
+            vmax = max(vmax, Simd[f32, 4].loadUnaligned(a + i))
+            i += 4
+        }
+        best = reduceMax(vmax)
+    } else {
+        i = 1
+    }
+    while i < n {
+        if a.[i] > best { best = a.[i] }
+        i += 1
+    }
+    return best
+}

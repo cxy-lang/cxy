@@ -245,6 +245,8 @@ func applyFlagToken(tok: strview, opts: &DriverOptions): void {
         opts.pluginAliases.push(String(tok.substr(15)))
     } else if tok.startswith("--deps-dir=".s) {
         opts.depsDir = String(tok.substr(11))
+    } else if tok.startswith("--target-cpu=".s) {
+        opts.targetCpu = String(tok.substr(13))
     }
 }
 
@@ -255,7 +257,8 @@ func applyFlagList(flags: &const Vector[String], opts: &DriverOptions): void {
         if (f == "--c-lib".s || f == "--c-lib-dir".s || f == "--c-header-dir".s ||
             f == "--c-define".s || f == "--c-flag".s || f == "--cflags".s ||
             f == "--define".s || f == "-D".s || f == "-O".s ||
-            f == "--stdlib".s || f == "--plugins-dir".s || f == "--plugin-alias".s || f == "--deps-dir".s) &&
+            f == "--stdlib".s || f == "--plugins-dir".s || f == "--plugin-alias".s ||
+            f == "--deps-dir".s || f == "--target-cpu".s) &&
            <u64>(i + 1) < flags.size() {
             var next = flags.[i + 1].view()
             if f == "--c-lib".s { opts.cLibs.push(String(next)) }
@@ -269,6 +272,7 @@ func applyFlagList(flags: &const Vector[String], opts: &DriverOptions): void {
             else if f == "--plugins-dir".s { opts.pluginsDir = String(next) }
             else if f == "--plugin-alias".s { opts.pluginAliases.push(String(next)) }
             else if f == "--deps-dir".s { opts.depsDir = String(next) }
+            else if f == "--target-cpu".s { opts.targetCpu = String(next) }
             i += 2
             continue
         }
@@ -297,6 +301,7 @@ func cloneDriverOptions(src: &const DriverOptions): DriverOptions {
         memoryTrace: src.memoryTrace,
         testMode: src.testMode,
         optLevel: src.optLevel,
+        targetCpu: String(src.targetCpu.view()),
         dumpStats: src.dumpStats
     }
     for (const d, _: src.defines) { dst.defines.push(String(d.view())) }
@@ -330,6 +335,9 @@ func applyBuildConfigToOpts(
     }
     if !cfg.stdlib.empty() && opts.stdlibDir.empty() {
         opts.stdlibDir = String(cfg.stdlib.view())
+    }
+    if !cfg.targetCpu.empty() && opts.targetCpu.empty() {
+        opts.targetCpu = String(cfg.targetCpu.view())
     }
     applyFlagList(&cfg.flags, opts)
     applyFlagList(installFlags, opts)
@@ -1277,6 +1285,18 @@ struct LockedPackage {
     commit: String = String("")
 }
 
+struct InstalledDep {
+    name: String = String("")
+    dir: String = String("")
+}
+
+func pushUniqueFlag(flags: &Vector[String], flag: strview): void {
+    for (const existing, _: flags) {
+        if existing.view() == flag { return }
+    }
+    flags.push(String(flag))
+}
+
 func installOneDep(
     dep: &const PackageDependency,
     parentDir: strview,
@@ -1285,7 +1305,8 @@ func installOneDep(
     offline: bool,
     verbose: bool,
     visited: &HashMap[String, bool],
-    locked: &Vector[LockedPackage]
+    locked: &Vector[LockedPackage],
+    installedDeps: &Vector[InstalledDep]
 ): !void {
     if visited.contains(dep.name) { return }
     visited.[String(dep.name.view())] = true
@@ -1300,6 +1321,7 @@ func installOneDep(
         version: String(dep.version.view()),
         tag: String(dep.tag.view())
     }
+    var resolvedDir = String(dest.view())
 
     if !dep.path.empty() {
         var srcPath = resolveDirUnder(parentDir, dep.path.view())
@@ -1308,6 +1330,7 @@ func installOneDep(
             raise PackageError(f"local dependency '{dep.name}' path does not exist: '{absSrc}'")
         }
         lock.source = String(absSrc.view())
+        resolvedDir = String(absSrc.view())
         if !pathExists(dest.view()) {
             if unistd.symlink(absSrc.str() !: ^const char, dest.str() !: ^const char) != 0 {
                 raise PackageError(f"failed to symlink '{dep.name}' -> '{absSrc}'")
@@ -1352,6 +1375,7 @@ func installOneDep(
         if rev.rc == 0 {
             lock.commit = String(rev.out.view().trim())
         }
+        resolvedDir = pathAbsolute(String(dest.view())) catch String(dest.view())
     } else {
         raise PackageError(f"dependency '{dep.name}' has neither 'path' nor 'repository'")
     }
@@ -1359,13 +1383,19 @@ func installOneDep(
     locked.push(&&lock)
 
     // Recursively install transitive dependencies if Cxyfile.yaml exists
-    var depCxyfile = joinPath(dest.view(), "Cxyfile.yaml".s)
+    var depCxyfile = joinPath(resolvedDir.view(), "Cxyfile.yaml".s)
     if fileExists(depCxyfile.view()) {
-        var depMeta = loadCxyfileFromDir(dest.view())
+        var depMeta = loadCxyfileFromDir(resolvedDir.view())
         for (const sub, _: depMeta.dependencies) {
-            installOneDep(&sub, dest.view(), packagesDir, clean, offline, verbose, visited, locked)
+            installOneDep(&sub, resolvedDir.view(), packagesDir, clean, offline, verbose, visited, locked, installedDeps)
         }
     }
+
+    // Record in post-order so transitive dependencies run install scripts before dependents.
+    installedDeps.push(InstalledDep{
+        name: String(dep.name.view()),
+        dir: &&resolvedDir
+    })
 }
 
 func writeLockfile(lockPath: strview, locked: &const Vector[LockedPackage]): void {
@@ -1392,24 +1422,44 @@ func runInstallScriptsList(
     meta: &const PackageMetadata,
     packageDir: strview,
     builtins: &const Vector[EnvVar],
+    clean: bool,
     verbose: bool,
     collectedFlags: &Vector[String]
 ): !void {
     for (const isc, _: scripts) {
         if isc.isPlugin {
-            if isc.pluginEntry.view().endswith(".cxy".s) {
+            var entrySub = substituteTemplate(isc.pluginEntry.view(), &meta.scriptEnv, builtins)
+            if entrySub.view().endswith(".cxy".s) {
                 var buildDirVal = "".s
+                var projBuildVal = "".s
                 var pkgsDirVal = "".s
                 for (const ev, _: builtins) {
-                    if ev.name.view() == "BUILD_DIR".s { buildDirVal = ev.value.view() }
+                    if ev.name.view() == "PROJECT_BUILD_DIR".s { projBuildVal = ev.value.view() }
+                    else if ev.name.view() == "BUILD_DIR".s { buildDirVal = ev.value.view() }
                     else if ev.name.view() == "CXY_PACKAGES_DIR".s { pkgsDirVal = ev.value.view() }
                 }
-                var pluginsOutDir = buildDirVal.empty()
+                var targetBuildDir = !projBuildVal.empty() ? projBuildVal : buildDirVal
+                var pluginsOutDir = targetBuildDir.empty()
                     ? joinPath(packageDir, ".cxy/build/plugins".s)
-                    : joinPath(buildDirVal, "plugins".s)
+                    : joinPath(targetBuildDir, "plugins".s)
                 mkdirp(pluginsOutDir.view())
-                var entryPath = joinPath(packageDir, isc.pluginEntry.view())
                 var aiInstall = isAiMode()
+                if !clean {
+                    var cacheInputs = Vector[String]()
+                    cacheInputs.push(String(entrySub.view()))
+                    for (const inp, _: isc.pluginInputs) {
+                        cacheInputs.push(substituteTemplate(inp.view(), &meta.scriptEnv, builtins))
+                    }
+                    var cacheOutputs = Vector[String]()
+                    cacheOutputs.push(joinPath(pluginsOutDir.view(), isc.name.view()))
+                    if isScriptCached(packageDir, &cacheInputs, &cacheOutputs) {
+                        if verbose && !aiInstall {
+                            println("  Plugin '", isc.name, "' is up to date.")
+                        }
+                        continue
+                    }
+                }
+                var entryPath = joinPath(packageDir, entrySub.view())
                 var pOpts = DriverOptions{
                     stdlibDir: resolveStdlibDir("".s),
                     depsDir: pkgsDirVal.empty() ? String(".cxy/packages") : String(pkgsDirVal),
@@ -1419,8 +1469,19 @@ func runInstallScriptsList(
                     aiMode: aiInstall,
                     dumpStats: aiInstall ? DumpStatsMode.None : DumpStatsMode.Summary
                 }
-                if verbose && !aiInstall {
-                    println("  Building Cxy plugin '", isc.name, "' (", entryPath, ")...")
+                if !isc.pluginArgs.empty() {
+                    var resolvedArgs = Vector[String]()
+                    for (const a, _: isc.pluginArgs) {
+                        resolvedArgs.push(substituteTemplate(a.view(), &meta.scriptEnv, builtins))
+                    }
+                    applyFlagList(&resolvedArgs, &pOpts)
+                }
+                if !aiInstall {
+                    if verbose {
+                        println("  Building plugin '", isc.name, "' (", entryPath, ") -> ", pluginsOutDir, "...")
+                    } else {
+                        println("  Building plugin '", isc.name, "'...")
+                    }
                 }
                 var rc = buildCmd(
                     entryPath.view(),
@@ -1477,7 +1538,7 @@ func runInstallScriptsList(
             if i == v.size() || v.[i] == '\n' {
                 var line = v.substr(start, <i64>(i - start)).trim()
                 if !line.empty() && line.[0] == '-' {
-                    collectedFlags.push(String(line))
+                    pushUniqueFlag(collectedFlags, line)
                 }
                 start = i + 1
             }
@@ -1532,13 +1593,14 @@ func packageInstallCmd(
     if !ai { println("Installing dependencies for package '", meta.name, "'...") }
     var visited = HashMap[String, bool]()
     var locked = Vector[LockedPackage]()
+    var installedDeps = Vector[InstalledDep]()
 
     for (const dep, _: meta.dependencies) {
-        installOneDep(&dep, packageDir.view(), packagesDir.view(), clean, offline, verbose, &visited, &locked)
+        installOneDep(&dep, packageDir.view(), packagesDir.view(), clean, offline, verbose, &visited, &locked, &installedDeps)
     }
     if includeDev {
         for (const dep, _: meta.devDependencies) {
-            installOneDep(&dep, packageDir.view(), packagesDir.view(), clean, offline, verbose, &visited, &locked)
+            installOneDep(&dep, packageDir.view(), packagesDir.view(), clean, offline, verbose, &visited, &locked, &installedDeps)
         }
     }
 
@@ -1546,32 +1608,80 @@ func packageInstallCmd(
         writeLockfile(lockPath.view(), &locked)
     }
 
-    // Execute install / install-dev scripts if present
+    // Execute dependency install scripts (non-dev only), then root install / install-dev scripts.
+    var flags = Vector[String]()
+    var ranAnyInstall = false
+    var oldPath = pushSelfBinPath()
+    var origDir = getCwdString()
+
+    for (const idep, _: installedDeps) {
+        var depCxyfile = joinPath(idep.dir.view(), "Cxyfile.yaml".s)
+        if !fileExists(depCxyfile.view()) { continue }
+        var depMeta = loadCxyfileFromDir(idep.dir.view())
+        if depMeta.install.empty() { continue }
+
+        ranAnyInstall = true
+        if !ai { println("Running install scripts for '", idep.name, "'...") }
+        var depsBuildRoot = joinPath(buildDir.view(), "deps".s)
+        var depBuildDir = joinPath(depsBuildRoot.view(), idep.name.view())
+        var depBuiltins = buildBuiltinEnvVars(
+            &depMeta, idep.dir.view(), packageDir.view(),
+            packagesDir.view(), depBuildDir.view(), buildDir.view(), verbose
+        )
+        resolveScriptEnv(&depMeta.scriptEnv, &depBuiltins)
+        applyScriptEnv(&depMeta.scriptEnv, &depBuiltins)
+        unistd.chdir(idep.dir.str() !: ^const char)
+        runInstallScriptsList(&depMeta.install, &depMeta, idep.dir.view(), &depBuiltins, clean, verbose, &flags) catch as ex {
+            unistd.chdir(origDir.str() !: ^const char)
+            clearScriptEnv(&depMeta.scriptEnv, &depBuiltins)
+            popSelfBinPath(&oldPath)
+            raise ex
+        }
+        unistd.chdir(origDir.str() !: ^const char)
+        clearScriptEnv(&depMeta.scriptEnv, &depBuiltins)
+    }
+
     if !meta.install.empty() || (includeDev && !meta.installDev.empty()) {
+        ranAnyInstall = true
         var builtins = buildBuiltinEnvVars(
             &meta, packageDir.view(), packageDir.view(),
             packagesDir.view(), buildDir.view(), buildDir.view(), verbose
         )
         resolveScriptEnv(&meta.scriptEnv, &builtins)
-        var oldPath = pushSelfBinPath()
         applyScriptEnv(&meta.scriptEnv, &builtins)
-        var origDir = getCwdString()
         unistd.chdir(packageDir.str() !: ^const char)
 
-        var flags = Vector[String]()
-        runInstallScriptsList(&meta.install, &meta, packageDir.view(), &builtins, verbose, &flags)
+        runInstallScriptsList(&meta.install, &meta, packageDir.view(), &builtins, clean, verbose, &flags) catch as ex {
+            unistd.chdir(origDir.str() !: ^const char)
+            clearScriptEnv(&meta.scriptEnv, &builtins)
+            popSelfBinPath(&oldPath)
+            raise ex
+        }
         var installYaml = joinPath(buildDir.view(), ".install.yaml".s)
         writeInstallYaml(installYaml.view(), &flags)
         if includeDev {
-            runInstallScriptsList(&meta.installDev, &meta, packageDir.view(), &builtins, verbose, &flags)
+            runInstallScriptsList(&meta.installDev, &meta, packageDir.view(), &builtins, clean, verbose, &flags) catch as ex {
+                unistd.chdir(origDir.str() !: ^const char)
+                clearScriptEnv(&meta.scriptEnv, &builtins)
+                popSelfBinPath(&oldPath)
+                raise ex
+            }
             var installDevYaml = joinPath(buildDir.view(), ".install.dev.yaml".s)
             writeInstallYaml(installDevYaml.view(), &flags)
         }
 
         unistd.chdir(origDir.str() !: ^const char)
         clearScriptEnv(&meta.scriptEnv, &builtins)
-        popSelfBinPath(&oldPath)
+    } else if ranAnyInstall {
+        var installYaml = joinPath(buildDir.view(), ".install.yaml".s)
+        writeInstallYaml(installYaml.view(), &flags)
+        if includeDev {
+            var installDevYaml = joinPath(buildDir.view(), ".install.dev.yaml".s)
+            writeInstallYaml(installDevYaml.view(), &flags)
+        }
     }
+
+    popSelfBinPath(&oldPath)
 
     if !ai {
         if locked.empty() {

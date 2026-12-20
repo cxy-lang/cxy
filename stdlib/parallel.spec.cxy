@@ -1,0 +1,250 @@
+module parallel_spec
+
+import { Vector } from "stdlib/vector.cxy"
+import { Atomic, MemoryOrder } from "./atomic.cxy"
+import { cpuCount, parallelFor, parallelForChunked } from "./parallel.cxy"
+import { dotF32 } from "./simd.cxy"
+
+##if (defined __CXY_THREADS_ENABLED__) {
+    import { ThreadPool, defaultThreadPool } from "./thread.cxy"
+    import { Task } from "./coro.cxy"
+}
+
+macro withFlag(flag, body) {
+    flag! = true
+    body!
+}
+
+class SelfCaptureBox {
+    value = 0.i64
+
+    func `init`(v: i64) {
+        value = v
+    }
+
+    func makeBorrowedReader(): func() -> i64 {
+        return |&this|(): i64 => this.value
+    }
+}
+
+test "Language: capture aliases, |&this|, and trailing-block macros" {
+    var a = 10.i64
+    var b = 32.i64
+    var sumFn = |total: a + b|(): i64 => total
+    a = 999
+    ok!(sumFn() == 42)
+
+    var s = "hello".S
+    var moveFn = |msg: &&s|(): u64 => msg.size()
+    ok!(moveFn() == 5)
+
+    var box = SelfCaptureBox(77)
+    var reader = box.makeBorrowedReader()
+    box.value = 123
+    ok!(reader() == 123)
+
+    var ran = false
+    var acc = 0.i64
+    withFlag!(ran) {
+        acc = 42
+    }
+    ok!(ran)
+    ok!(acc == 42)
+}
+
+test "B4: cpuCount and parallelFor" {
+    var cores = cpuCount()
+    ok!(cores >= 1)
+
+    var n = 65536.u64
+    var out = Vector[u64]()
+    out.resize(n)
+    for _ in 0.u64..n { out.push(0.u64) }
+    var outPtr = out.data()
+
+    parallelFor(0.u64, n, (i: u64): void => {
+        outPtr.[i] = i * 3 + 7
+    })
+
+    for i in 0.u64..n {
+        ok!(out.[<i32>i] == i * 3 + 7)
+    }
+}
+
+test "B4: @parallel for loops (ranges, inclusive ..=, continue, chunk/threads options, and SIMD)" {
+    var n = 8192.u64
+    var out = Vector[i64]()
+    out.resize(n)
+    for _ in 0..n { out.push(0) }
+    var outPtr = out.data()
+
+    @parallel for i in 0..n {
+        if i % 2 == 1 { continue }
+        outPtr.[i] = i * 5 + 1
+    }
+
+    for i in 0..n {
+        if i % 2 == 1 {
+            ok!(out.[<i32>i] == 0)
+        } else {
+            ok!(out.[<i32>i] == i * 5 + 1)
+        }
+    }
+
+    // Inclusive range + runtime chunk/threads expressions
+    var chunkSz = 32.u64
+    var maxT = 2.u64
+    var incl = Vector[i64]()
+    for _ in 0..=100 { incl.push(0) }
+    var inclPtr = incl.data()
+    @parallel(chunk: chunkSz, threads: maxT) for i in 0..=100 {
+        inclPtr.[i] = i * i
+    }
+    ok!(incl.[0] == 0)
+    ok!(incl.[10] == 100)
+    ok!(incl.[100] == 10000)
+
+    // @parallel for + SIMD dotF32 matvec
+    var rows = 128.u64
+    var cols = 128.u64
+    var mat = Vector[f32]()
+    for _ in 0..(rows * cols) { mat.push(0.0.f32) }
+    var vec = Vector[f32]()
+    for _ in 0..cols { vec.push(1.0.f32) }
+    var y = Vector[f32]()
+    for _ in 0..rows { y.push(0.0.f32) }
+
+    for r in 0..rows {
+        for c in 0..cols {
+            mat.[<i32>(r * cols + c)] = <f32>(r + 1) * 0.25.f32
+        }
+    }
+    var matPtr = mat.data()
+    var vecPtr = vec.data()
+    var yPtr = y.data()
+    @parallel(chunk: 16) for r in 0..rows {
+        yPtr.[r] = dotF32(matPtr + <u64>r * cols, vecPtr, cols)
+    }
+    for r in 0..rows {
+        var expected = <f32>(r + 1) * 0.25.f32 * <f32>cols
+        var d = y.[<i32>r] - expected
+        if d < 0.0.f32 { d = -d }
+        ok!(d < 0.01.f32)
+    }
+}
+
+test "B4: parallelForChunked combined with SIMD dotF32 matvec" {
+    var rows = 256.u64
+    var cols = 128.u64
+    var mat = Vector[f32]()
+    mat.resize(rows * cols)
+    for _ in 0.u64..(rows * cols) { mat.push(0.0.f32) }
+    var vec = Vector[f32]()
+    vec.resize(cols)
+    for _ in 0.u64..cols { vec.push(0.0.f32) }
+    var out = Vector[f32]()
+    out.resize(rows)
+    for _ in 0.u64..rows { out.push(0.0.f32) }
+
+    for c in 0.u64..cols { vec.[<i32>c] = 1.0.f32 }
+    for r in 0.u64..rows {
+        for c in 0.u64..cols {
+            mat.[<i32>(r * cols + c)] = <f32>(r + 1) * 0.5.f32
+        }
+    }
+
+    var matPtr = mat.data()
+    var vecPtr = vec.data()
+    var outPtr = out.data()
+
+    parallelForChunked(0.u64, rows, (lo: u64, hi: u64): void => {
+        for r in lo..hi {
+            outPtr.[r] = dotF32(matPtr + <u64>r * cols, vecPtr, cols)
+        }
+    })
+
+    for r in 0.u64..rows {
+        var expected = <f32>(r + 1) * 0.5.f32 * <f32>cols
+        var d = out.[<i32>r] - expected
+        if d < 0.0.f32 { d = -d }
+        ok!(d < 0.01.f32)
+    }
+}
+
+test "B4: persistent pool reuse across repeated calls and deadlock-free nested @parallel for" {
+    var n = 2048.u64
+    var acc = Vector[u64]()
+    acc.resize(n)
+    for _ in 0.u64..n { acc.push(0.u64) }
+    var accPtr = acc.data()
+
+    for _ in 0..10 {
+        @parallel for i in 0..n {
+            accPtr.[i] += 1
+        }
+    }
+    for i in 0.u64..n {
+        ok!(acc.[<i32>i] == 10)
+    }
+
+    var grid = Vector[u64]()
+    grid.resize(64)
+    for _ in 0..64 { grid.push(0.u64) }
+    var gridPtr = grid.data()
+    @parallel for r in 0..8 {
+        @parallel for c in 0..8 {
+            gridPtr.[r * 8 + c] = <u64>(r * 10 + c)
+        }
+    }
+    ok!(grid.[0] == 0)
+    ok!(grid.[63] == 77)
+}
+
+#if (defined __CXY_THREADS_ENABLED__) {
+    test "B4: ThreadPool.create(), submit(), waitIdle(), and generic offload[R]()" {
+        var pool = ThreadPool.create(4) catch { ok!(false); return }
+        ok!(pool.workerCount() == 4)
+        var counter = Atomic[i64](0)
+        var cPtr = ptrof counter
+        for i in 1.i64..=100.i64 {
+            var val = i
+            pool.submit(() => {
+                cPtr.fetchAdd(val, MemoryOrder.Relaxed)
+            })
+        }
+        pool.waitIdle()
+        ok!(counter.load(MemoryOrder.Acquire) == 5050)
+
+        var computed = pool.offload[i64](() => 21.i64 * 2)
+        ok!(computed == 42)
+    }
+
+    @task
+    func coroOffloadTask(delta: i64): !i64 {
+        var pool = defaultThreadPool()
+        return pool.offload[i64](() => delta * 2)
+    }
+
+    @task
+    func coroParallelTask(buf: ^u64, n: u64, mult: u64): u64 {
+        @parallel for i in 0..n {
+            buf.[i] = <u64>i * mult
+        }
+        return buf.[n - 1]
+    }
+
+    test "B4: coroutine-friendly ThreadPool.offload[R] and concurrent @task @parallel for" {
+        var t1 = @async coroOffloadTask(21)
+        var t2 = @async coroOffloadTask(50)
+        ok!((t1.join() catch -1) == 42)
+        ok!((t2.join() catch -1) == 100)
+
+        var buf1 = Vector[u64]()
+        var buf2 = Vector[u64]()
+        for _ in 0..1024 { buf1.push(0.u64); buf2.push(0.u64) }
+        var p1 = @async coroParallelTask(buf1.data(), 1024, 3)
+        var p2 = @async coroParallelTask(buf2.data(), 1024, 5)
+        ok!(p1.join() == 1023 * 3)
+        ok!(p2.join() == 1023 * 5)
+    }
+}

@@ -37,7 +37,7 @@ import {
 import {
     ModuleSignatures, FuncSig, TypeDefSig, EnumSig, FieldSig, VarSig, ConstValKind,
     SIG_FUNC_ATTR_USED, SIG_FUNC_ATTR_MODULE_INIT, SIG_FUNC_ATTR_MODULE_FINI,
-    SIG_FUNC_ATTR_NORETURN, SIG_FUNC_ATTR_CALLSITE, SIG_FUNC_ATTR_EXPLICIT,
+    SIG_FUNC_ATTR_NORETURN, SIG_FUNC_ATTR_CALLSITE, SIG_FUNC_ATTR_EXPLICIT, SIG_FUNC_ATTR_FASTMATH,
     SIG_FUNC_ATTR_PROPERTY
 } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
@@ -54,7 +54,7 @@ import {
     IrUnaryOp, IrBinaryOp, IrExprTag, IrExpr, IrStmtTag, IrStmt,
     IrSwitchCase, IrVar, BlockLabel, IrFunction, IrGlobalVar, IrTestEntry, IrModule, tupleFieldName,
     IR_FUNC_ATTR_INLINE, IR_FUNC_ATTR_NOINLINE,
-    IR_FUNC_ATTR_MODULE_INIT, IR_FUNC_ATTR_MODULE_FINI, IR_FUNC_ATTR_THREAD_FINI, IR_FUNC_ATTR_CALLSITE,
+    IR_FUNC_ATTR_MODULE_INIT, IR_FUNC_ATTR_MODULE_FINI, IR_FUNC_ATTR_THREAD_FINI, IR_FUNC_ATTR_CALLSITE, IR_FUNC_ATTR_FASTMATH,
     IR_FUNC_ATTR_PLUGIN_ONLY
 } from "./ir.cxy"
 import { runMemoryMgmt } from "./mem.cxy"
@@ -556,6 +556,12 @@ pub class IrLowerer : LowerCtx {
                 s << inner.view() << "_" << d.count
                 return &&s
             }
+            case TypeKind.Simd => {
+                var s = String("simd_")
+                var inner = mangleTypeKey(d.inner, depth + 1)
+                s << inner.view() << "_" << d.count
+                return &&s
+            }
             case TypeKind.Tuple => {
                 var s = String("tup")
                 for (const el, _: d.elems) {
@@ -716,6 +722,8 @@ pub class IrLowerer : LowerCtx {
                     case PrimKind.U32 => res = mod.types.tU32
                     case PrimKind.U64 => res = mod.types.tU64
                     case PrimKind.U128 => res = mod.types.tU128
+                    case PrimKind.F16 => res = mod.types.tF16
+                    case PrimKind.BF16 => res = mod.types.tBF16
                     case PrimKind.F32 => res = mod.types.tF32
                     case PrimKind.F64, PrimKind.UntypedFloat => res = mod.types.tF64
                     case PrimKind.String => res = mod.types.tCString
@@ -739,6 +747,10 @@ pub class IrLowerer : LowerCtx {
                 if mod.types.isDestructible(el) && mod.types.get(res).dtorFunc == NO_IR_ID {
                     synthesizeArrayDtor(res, el, d.count)
                 }
+            }
+            case TypeKind.Simd => {
+                var el = lowerType(d.inner)
+                res = mod.types.simd(el, d.count)
             }
             case TypeKind.Slice => {
                 var key = mangleTypeKey(ty)
@@ -2913,9 +2925,12 @@ pub class IrLowerer : LowerCtx {
         var fn = mod.getFunction(irFuncId)
         fn.isExtern = isExtern
         fn.isHint = fs.isHint
-        fn.attrs = fs.funcAttrs & 0x07FF.u16
+        fn.attrs = <u16>(fs.funcAttrs & 0x07FF.u32)
         if (fs.funcAttrs & SIG_FUNC_ATTR_CALLSITE) != 0 {
             fn.attrs |= IR_FUNC_ATTR_CALLSITE
+        }
+        if (fs.funcAttrs & SIG_FUNC_ATTR_FASTMATH) != 0 {
+            fn.attrs |= IR_FUNC_ATTR_FASTMATH
         }
         if fs.isTask {
             fn.attrs |= IR_FUNC_ATTR_NOINLINE
@@ -3094,6 +3109,7 @@ pub class IrLowerer : LowerCtx {
             var isRef = db.types.get(pTy).kind == TypeKind.Reference
             var pVid = fn.addParam(p.name, pIr, isRef)
             if p.isUnused { fn.vars.[<i32>pVid].isUnused = true }
+            if p.isNoAlias { fn.vars.[<i32>pVid].isNoAlias = true }
             bindLocal(p.name, pVid, pTy)
             pIdx += 1
         }
@@ -3524,9 +3540,9 @@ pub class IrLowerer : LowerCtx {
             case IrTypeTag.Char, IrTypeTag.I8, IrTypeTag.I16, IrTypeTag.I32, IrTypeTag.I64, IrTypeTag.I128,
                  IrTypeTag.U8, IrTypeTag.U16, IrTypeTag.U32, IrTypeTag.U64, IrTypeTag.U128, IrTypeTag.Enum =>
                 return b.intConst(0, dstIr)
-            case IrTypeTag.F32, IrTypeTag.F64 => return b.floatConst(0.0, dstIr)
+            case IrTypeTag.F16, IrTypeTag.BF16, IrTypeTag.F32, IrTypeTag.F64 => return b.floatConst(0.0, dstIr)
             case IrTypeTag.Pointer, IrTypeTag.Func => return b.nullConst(dstIr)
-            case IrTypeTag.Struct, IrTypeTag.Array, IrTypeTag.UntaggedUnion =>
+            case IrTypeTag.Struct, IrTypeTag.Array, IrTypeTag.UntaggedUnion, IrTypeTag.Simd =>
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: dstIr})
             ... => return b.intConst(0, dstIr)
         }
@@ -4004,7 +4020,7 @@ pub class IrLowerer : LowerCtx {
                         var okArg = sameCxyType(p0Base, srcBase) ||
                             (sd.kind == TypeKind.Primitive && p0d.kind == TypeKind.Primitive &&
                              ((sd.prim == PrimKind.UntypedInt && isIntPrim(p0d.prim)) ||
-                              (sd.prim == PrimKind.UntypedFloat && (p0d.prim == PrimKind.F32 || p0d.prim == PrimKind.F64)) ||
+                              (sd.prim == PrimKind.UntypedFloat && isFloatPrim(p0d.prim)) ||
                               (isIntPrim(sd.prim) && isIntPrim(p0d.prim))))
                         if okArg {
                             matchedInit = md
@@ -5208,8 +5224,14 @@ pub class IrLowerer : LowerCtx {
                 curExpr = gRes.0
                 curTy = gRes.1
             } else {
-                curTy = resolveFieldTypeOn(curTy, fNm)
-                curExpr = b.member(curExpr, fNm, lowerType(curTy))
+                var curBaseD = db.types.get(db.types.stripRef(curTy))
+                if curBaseD.kind == TypeKind.Simd && sTok.text() == "len".s {
+                    curTy = db.types.tU64
+                    curExpr = b.uintConst(curBaseD.count, mod.types.tU64)
+                } else {
+                    curTy = resolveFieldTypeOn(curTy, fNm)
+                    curExpr = b.member(curExpr, fNm, lowerType(curTy))
+                }
             }
             i += 1
         }
@@ -7267,6 +7289,21 @@ pub class IrLowerer : LowerCtx {
             ... => {}
         }
         var resBinIr = irTy
+        if l != NO_IR_ID && r != NO_IR_ID {
+            var lIrT = b.exprType(l)
+            var rIrT = b.exprType(r)
+            var lIsSimd = lIrT != NO_IR_TYPE && mod.types.get(lIrT).tag == IrTypeTag.Simd
+            var rIsSimd = rIrT != NO_IR_TYPE && mod.types.get(rIrT).tag == IrTypeTag.Simd
+            if lIsSimd && !rIsSimd {
+                var elemIr = mod.types.get(lIrT).inner
+                if rIrT != elemIr { r = b.cast(r, elemIr) }
+                r = b.cast(r, lIrT)
+            } else if rIsSimd && !lIsSimd {
+                var elemIr = mod.types.get(rIrT).inner
+                if lIrT != elemIr { l = b.cast(l, elemIr) }
+                l = b.cast(l, rIrT)
+            }
+        }
         if resBinIr == mod.types.tVoid || resBinIr == NO_IR_TYPE {
             if opK == SyntaxKind.Equal || opK == SyntaxKind.NotEqual ||
                opK == SyntaxKind.Less || opK == SyntaxKind.LessEqual ||
@@ -8079,6 +8116,11 @@ pub class IrLowerer : LowerCtx {
                 rhs = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lowerType(rBaseTy), lhs: rhs})
             }
             var lTy = lowerType(lCxyTy)
+            if mod.types.get(lTy).tag == IrTypeTag.Simd && rhs != NO_IR_ID && mod.types.get(b.exprType(rhs)).tag != IrTypeTag.Simd {
+                var elemIr = mod.types.get(lTy).inner
+                if b.exprType(rhs) != elemIr { rhs = b.cast(rhs, elemIr) }
+                rhs = b.cast(rhs, lTy)
+            }
             rhs = b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: lTy, bop: assignOpToBinaryOp(opK), lhs: lhs, rhs: rhs})
         } else if !isRefFieldRebind {
             rhs = wrapForExpected(rhs, rCxyTy, lCxyTy, false)

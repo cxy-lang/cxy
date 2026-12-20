@@ -22,10 +22,10 @@ import {
     StructExpr, FieldInit, PrefixExpr, PostfixExpr, BinaryExpr, AssignExpr,
     TernaryExpr, CastExpr, MemberExpr, ImplicitMemberExpr, IndexExpr, CallExpr,
     MacroCallExpr, MacroDecl, DefinedExpr, TypeinfoExpr, SubstituteExpr, XformExpr,
-    ArgList, ClosureExpr, CatchExpr, RangeExpr, CopyExpr, AttributedExpr,
+    ArgList, ClosureExpr, CaptureList, CatchExpr, RangeExpr, CopyExpr, AttributedExpr,
     IteratorExpr, IteratorMethod,
     LaunchExpr, AsyncExpr, AsyncTaskExpr, ModulePathExpr,
-    SpreadExpr, NamedArg, SymbolExpr, ComptimeIf, ComptimeFor, ComptimeBlock, ComptimeWhile, MacroSdlStmt, PathType, AttributeList
+    SpreadExpr, NamedArg, SymbolExpr, ComptimeIf, ComptimeFor, ComptimeBlock, ComptimeWhile, MacroSdlStmt, PathType, AttributeList, Attribute
 } from "@cxy-core/src/syntax/ast.cxy"
 import { CXY_PLUGIN_ARG_RAW } from "@cxy-core"
 import { PluginArgSpec, PluginExpansionResult } from "../plugin/host.cxy"
@@ -1535,6 +1535,8 @@ pub class BodyChecker[E] {
             if isFloatPrim(dd.prim) && (isFloatPrim(sd.prim) || isIntPrim(sd.prim) ||
                                         sd.prim == PrimKind.Char || sd.prim == PrimKind.Wchar) {
                 if dd.prim == PrimKind.F32 && sd.prim == PrimKind.F64 { return false }
+                if dd.prim == PrimKind.F16 && (sd.prim == PrimKind.F32 || sd.prim == PrimKind.F64 || sd.prim == PrimKind.BF16) { return false }
+                if dd.prim == PrimKind.BF16 && (sd.prim == PrimKind.F32 || sd.prim == PrimKind.F64 || sd.prim == PrimKind.F16) { return false }
                 return true
             }
             if (dd.prim == PrimKind.Char || dd.prim == PrimKind.Wchar) &&
@@ -1625,6 +1627,13 @@ pub class BodyChecker[E] {
         if dd.kind == TypeKind.Slice && sd.kind == TypeKind.Array {
             if sd.inner == _types.tAuto && sd.count == 0 { return true }
             return dd.inner == sd.inner
+        }
+
+        // Generic Simd[T, N] assignability
+        if dd.kind == TypeKind.Simd && sd.kind == TypeKind.Simd {
+            var elemOk = dd.inner == sd.inner || _types.get(dd.inner).kind == TypeKind.TypeVar || _types.get(sd.inner).kind == TypeKind.TypeVar
+            var lenOk = dd.defId != NO_DEF || sd.defId != NO_DEF || dd.count == sd.count
+            return elemOk && lenOk
         }
 
         // Empty tuple `()` accepts `null` zero-initializer (e.g. `stdlib/http.cxy` empty `XformType` `deps = null`)
@@ -1819,6 +1828,15 @@ pub class BodyChecker[E] {
         var dstBase = _types.stripRef(dstTy)
         var sd = _types.get(srcBase)
         var dd = _types.get(dstBase)
+
+        if dd.kind == TypeKind.Simd {
+            if sd.kind == TypeKind.Simd && sd.count == dd.count {
+                return dstTy
+            }
+            if isAssignable(dd.inner, srcBase) || _types.isNumeric(srcBase) {
+                return dstTy
+            }
+        }
 
         // Allow explicit `as` cast between a `distinct` newtype and its underlying type
         var srcUnder = distinctUnderlying(srcBase)
@@ -2286,6 +2304,13 @@ pub class BodyChecker[E] {
         if pd.kind == TypeKind.Reference {
             var innerArg = ad.kind == TypeKind.Reference ? ad.inner : argTy
             unifyTypeVar(ownerDef, pd.inner, innerArg, inferred)
+            return
+        }
+        if pd.kind == TypeKind.Simd && ad.kind == TypeKind.Simd {
+            unifyTypeVar(ownerDef, pd.inner, ad.inner, inferred)
+            if pd.defId != NO_DEF && ad.count > 0 {
+                unifyTypeVar(ownerDef, pd.defId, _types.literalInt(<i64>ad.count), inferred)
+            }
             return
         }
         if pd.kind == ad.kind && (pd.kind == TypeKind.Pointer || pd.kind == TypeKind.Optional ||
@@ -3031,6 +3056,98 @@ pub class BodyChecker[E] {
         return false
     }
 
+    - func findParallelAttr(attrsOpt: AttributeList?): Attribute? {
+        if !attrsOpt { return null }
+        for (const a, _: (*attrsOpt).attributes()) {
+            if a.name() && (*a.name()).sym() == Sym.Parallel {
+                return a
+            }
+        }
+        return null
+    }
+
+    - func checkParallelLoopBody(nodeIdx: u32, loopDepth: u32): void {
+        if nodeIdx == NO_ELEMENT { return }
+        var k = _tree.kind(nodeIdx)
+        switch (k) {
+            case SyntaxKind.ClosureExpr, SyntaxKind.LaunchExpr, SyntaxKind.AsyncExpr => { return }
+            case SyntaxKind.ReturnStmt => {
+                if _speculativeDepth == 0 {
+                    _out.diags.error(_tree.span(nodeIdx), String("'return' is not allowed inside a '@parallel' loop"))
+                }
+                return
+            }
+            case SyntaxKind.RaiseStmt => {
+                if _speculativeDepth == 0 {
+                    _out.diags.error(_tree.span(nodeIdx), String("'raise' is not allowed inside a '@parallel' loop"))
+                }
+                return
+            }
+            case SyntaxKind.BreakStmt => {
+                if loopDepth == 0 && _speculativeDepth == 0 {
+                    _out.diags.error(_tree.span(nodeIdx), String("'break' cannot exit a '@parallel' loop"))
+                }
+                return
+            }
+            case SyntaxKind.ForStmt, SyntaxKind.WhileStmt, SyntaxKind.SwitchStmt => {
+                var c = _tree.firstChild(nodeIdx)
+                while c != NO_ELEMENT {
+                    checkParallelLoopBody(c, loopDepth + 1)
+                    c = _tree.nextSibling(c)
+                }
+                return
+            }
+            ... => {}
+        }
+        var c = _tree.firstChild(nodeIdx)
+        while c != NO_ELEMENT {
+            checkParallelLoopBody(c, loopDepth)
+            c = _tree.nextSibling(c)
+        }
+    }
+
+    - func checkParallelForAttr(fs: ForStmt, parAttr: Attribute): void {
+        var pfOpt = _scope.get(symName(Sym.BuiltinParallelFor))
+        if !pfOpt && _speculativeDepth == 0 {
+            _out.diags.error(parAttr.span(), String("'@parallel' requires '__parallel_for' to be defined (import 'stdlib/parallel.cxy')"))
+        }
+        if parAttr.args() {
+            var pi = 0.u64
+            for (const arg, _: (*parAttr.args()).args()) {
+                if arg.name() {
+                    var nm = (*arg.name()).text()
+                    if nm != "chunk".s && nm != "threads".s && _speculativeDepth == 0 {
+                        _out.diags.error(arg.span(), f"unknown '@parallel' option '{nm}'; expected 'chunk' or 'threads'")
+                    }
+                } else if pi >= 2 && _speculativeDepth == 0 {
+                    _out.diags.error(arg.span(), String("'@parallel' accepts at most 2 positional arguments (chunk, threads)"))
+                }
+                if arg.value() {
+                    checkExpr(*arg.value(), _types.tU64)
+                }
+                pi += 1
+            }
+        }
+        var isRangeIter = false
+        if fs.iter() {
+            var itE = *fs.iter()
+            if itE.kind() == SyntaxKind.RangeExpr {
+                isRangeIter = true
+            } else if itE.kind() == SyntaxKind.BinaryExpr {
+                var bin = *itE.to[BinaryExpr]()
+                if bin.op() && ((*bin.op()).kind() == SyntaxKind.DotDot || (*bin.op()).kind() == SyntaxKind.DotDotEqual) {
+                    isRangeIter = true
+                }
+            }
+        }
+        if !isRangeIter && _speculativeDepth == 0 {
+            _out.diags.error(parAttr.span(), String("'@parallel' requires a numeric range loop (e.g. '0..n' or 'start..=end')"))
+        }
+        if fs.body() {
+            checkParallelLoopBody((*fs.body()).rawIndex(), 0)
+        }
+    }
+
     - func checkStmt(st: Stmt): void {
         switch (st.kind()) {
             case SyntaxKind.BlockStmt => checkBlock(*st.to[BlockStmt]())
@@ -3243,6 +3360,10 @@ pub class BodyChecker[E] {
             case SyntaxKind.ForStmt => {
                 var fs = *st.to[ForStmt]()
                 if tryExpandSemaStmtFor(fs) { return }
+                var parAttrOpt = findParallelAttr(fs.attrs())
+                if parAttrOpt {
+                    checkParallelForAttr(fs, *parAttrOpt)
+                }
                 if fs.isComptime() {
                     var iterVal = fs.iter() ? _comptime.evalExpr(*fs.iter()) : ComptimeVal.makeError()
                     if iterVal.kind == ComptimeKind.Array || iterVal.kind == ComptimeKind.Tuple {
@@ -5575,6 +5696,9 @@ pub class BodyChecker[E] {
         if mc.args() {
             for (const a, _: (*mc.args()).args()) { args.push(a) }
         }
+        if mc.block() {
+            args.push(Expr.of((*mc.block()).rawTree(), (*mc.block()).rawIndex()))
+        }
         if callee.kind() == SyntaxKind.PathExpr {
             var segs = (*callee.to[PathExpr]()).segments()
             if !segs.empty() && segs.[0].name() {
@@ -6328,6 +6452,9 @@ pub class BodyChecker[E] {
            opTy != _types.tError && opTy != _types.tAuto && !isNumericWithNarrowing(opTy) {
             var opBase = _types.stripRef(resolveNarrowed(opTy))
             var od = _types.get(opBase)
+            if od.kind == TypeKind.Simd && (op == SyntaxKind.Minus || op == SyntaxKind.Plus || op == SyntaxKind.BNot) {
+                return opBase
+            }
             if od.kind == TypeKind.Nominal {
                 var rawOpTxt = "".s
                 switch (op) {
@@ -6433,6 +6560,15 @@ pub class BodyChecker[E] {
         }
         if isFloatPrim(ld.prim) || isFloatPrim(rd.prim) {
             if ld.prim == PrimKind.F64 || rd.prim == PrimKind.F64 { return _types.tF64 }
+            if ld.prim == PrimKind.F32 || rd.prim == PrimKind.F32 { return _types.tF32 }
+            if ld.prim == PrimKind.F16 && rd.prim == PrimKind.F16 { return _types.tF16 }
+            if ld.prim == PrimKind.BF16 && rd.prim == PrimKind.BF16 { return _types.tBF16 }
+            if (ld.prim == PrimKind.F16 && isIntPrim(rd.prim)) || (rd.prim == PrimKind.F16 && isIntPrim(ld.prim)) {
+                return _types.tF16
+            }
+            if (ld.prim == PrimKind.BF16 && isIntPrim(rd.prim)) || (rd.prim == PrimKind.BF16 && isIntPrim(ld.prim)) {
+                return _types.tBF16
+            }
             return _types.tF32
         }
         var lw = primBitWidth(ld.prim)
@@ -6767,6 +6903,17 @@ pub class BodyChecker[E] {
                 if isStringLike(lVal) && isStringLike(rVal) {
                     return _types.tBool
                 }
+                var rCmpD = _types.get(rVal)
+                if lCmpD.kind == TypeKind.Simd || rCmpD.kind == TypeKind.Simd {
+                    var simdTy = lCmpD.kind == TypeKind.Simd ? lVal : rVal
+                    var simdD = _types.get(simdTy)
+                    var otherTy = lCmpD.kind == TypeKind.Simd ? rVal : lVal
+                    if otherTy == simdTy || isAssignable(simdD.inner, otherTy) {
+                        return _types.simdMaskType(simdTy)
+                    }
+                    reportTypeMismatch(b.span(), lhsTy, rhsTy, "incompatible SIMD comparison operands")
+                    return _types.tError
+                }
                 var promoted = promoteBinaryType(lVal, rVal)
                 if promoted == NO_TYPE && !isAssignable(lVal, rVal) && !isAssignable(rVal, lVal) {
                     reportTypeMismatch(b.span(), lhsTy, rhsTy, "incompatible comparison operands")
@@ -6803,8 +6950,21 @@ pub class BodyChecker[E] {
             return lVal
         }
 
-        // Operator overload on Nominal type (match against rVal overloads!)
+        // SIMD vector arithmetic / bitwise (`Simd[T, N] op Simd[T, N]` or `Simd[T, N] op T`)
         var ld = _types.get(lVal)
+        var rdBin = _types.get(rVal)
+        if ld.kind == TypeKind.Simd || rdBin.kind == TypeKind.Simd {
+            var simdTy = ld.kind == TypeKind.Simd ? lVal : rVal
+            var simdD = _types.get(simdTy)
+            var otherTy = ld.kind == TypeKind.Simd ? rVal : lVal
+            if otherTy == simdTy || isAssignable(simdD.inner, otherTy) {
+                return simdTy
+            }
+            reportTypeMismatch(b.span(), lVal, rVal, "incompatible SIMD binary operand types")
+            return _types.tError
+        }
+
+        // Operator overload on Nominal type (match against rVal overloads!)
         if ld.kind == TypeKind.Nominal && opTok {
             var opNm = _names.intern((*opTok).text())
             var cands = findAllMembersInHierarchy(ld.defId, opNm)
@@ -7198,6 +7358,9 @@ pub class BodyChecker[E] {
                            opKind == SyntaxKind.ShrEqual
         if ld.kind == TypeKind.Pointer && (opKind == SyntaxKind.PlusEqual || opKind == SyntaxKind.MinusEqual) {
             if _types.isInteger(rBase) || isIntTV(rBase) { return true }
+        }
+        if ld.kind == TypeKind.Simd && (rBase == lBase || isAssignable(ld.inner, rBase)) {
+            return true
         }
         var ok = isBitOrShift
             ? (isNumericWithNarrowing(lBase) && !_types.isNumeric(lBase) ? true :
@@ -7880,13 +8043,36 @@ pub class BodyChecker[E] {
         return _types.nominal(taskDef, &&tArgs)
     }
 
+    - func checkCaptureAliases(capsOpt: CaptureList?): Vector[(Name, TypeId)] {
+        var aliases = Vector[(Name, TypeId)]()
+        if !capsOpt { return &&aliases }
+        for (const cp, _: (*capsOpt).captures()) {
+            if cp.value() {
+                var vTy = checkExpr(*cp.value(), NO_TYPE)
+                if cp.isRef() && _types.get(vTy).kind != TypeKind.Reference {
+                    vTy = _types.reference(vTy)
+                }
+                if cp.name() {
+                    var tok = *cp.name()
+                    var nm = tok.kind() == SyntaxKind.KwThis ? symName(Sym.KwThis) : _names.intern(tok.text())
+                    aliases.push((nm, vTy))
+                }
+            }
+        }
+        return &&aliases
+    }
+
     - func checkLaunchExpr(le: LaunchExpr): TypeId {
         var launchOpt = _scope.get(symName(Sym.BuiltinThreadLaunch))
         if !launchOpt {
             _out.diags.error(le.span(), String("'launch' requires '__Thread_launch' to be defined (import 'stdlib/thread.cxy')"))
             return _types.tError
         }
+        var capAliases = checkCaptureAliases(le.captures())
         pushLocals()
+        for (const ca, _: capAliases) {
+            addLocal(ca.0, ca.1, NO_DEF, false)
+        }
         if le.body() {
             var b = *le.body()
             var savedRet = _expectedRet
@@ -7941,7 +8127,11 @@ pub class BodyChecker[E] {
     }
 
     - func checkClosureExpr(cl: ClosureExpr, expected: TypeId): TypeId {
+        var capAliases = checkCaptureAliases(cl.captures())
         pushLocals()
+        for (const ca, _: capAliases) {
+            addLocal(ca.0, ca.1, NO_DEF, false)
+        }
         var expFunc = NO_TYPE
         if expected != NO_TYPE && expected != _types.tError && expected != _types.tAuto {
             var eb = _types.stripRef(expected)
@@ -8171,7 +8361,7 @@ pub class BodyChecker[E] {
             } else {
                 resTy = baseTy
             }
-        } else if bd.kind == TypeKind.Array || bd.kind == TypeKind.Slice || bd.kind == TypeKind.Pointer {
+        } else if bd.kind == TypeKind.Array || bd.kind == TypeKind.Slice || bd.kind == TypeKind.Pointer || bd.kind == TypeKind.Simd {
             resTy = bd.inner
         } else if bd.kind == TypeKind.Primitive && bd.prim == PrimKind.String {
             resTy = _types.tChar
@@ -9070,6 +9260,20 @@ pub class BodyChecker[E] {
             }
             _out.lastResolution = NO_DEF
             return (_types.tAuto, NO_DEF)
+        }
+        if d.kind == TypeKind.Simd {
+            var mTxt = _names.lookup(memberName)
+            if mTxt == "len".s { return (_types.tU64, NO_DEF) }
+            if mTxt == "lanes".s { return (_types.funcType(Vector[TypeId](), _types.tU64), NO_DEF) }
+            if mTxt == "reduceAdd".s || mTxt == "reduceMax".s || mTxt == "reduceMin".s {
+                return (_types.funcType(Vector[TypeId](), d.inner), NO_DEF)
+            }
+            if mTxt == "store".s || mTxt == "storeUnaligned".s {
+                var p = Vector[TypeId]()
+                p.push(_types.pointer(d.inner))
+                return (_types.funcType(&&p, _types.tVoid), NO_DEF)
+            }
+            return (_types.tError, NO_DEF)
         }
         if d.kind == TypeKind.AnonStruct {
             var ai = 0.u64
@@ -10758,8 +10962,161 @@ pub class BodyChecker[E] {
         return false
     }
 
+    - func resolveSimdTypeSeg(seg: PathSegment): TypeId {
+        if !seg.genericArgs() { return NO_TYPE }
+        var gArgs = (*seg.genericArgs()).args()
+        if gArgs.size() != 2 { return NO_TYPE }
+        var elemTy = _typeRes.resolveGenericArgNode(gArgs.[0])
+        var lanesTy = _typeRes.resolveGenericArgNode(gArgs.[1])
+        var lanesD = _types.get(lanesTy)
+        var lanes = 0.u64
+        if lanesD.kind == TypeKind.Literal && lanesD.prim == PrimKind.I64 {
+            var lv = <i64>lanesD.count
+            if lv > 0 { lanes = <u64>lv }
+        } else if Expr.canCast(gArgs.[1].kind()) {
+            var cv = _comptime.evalExpr(*Expr.castNode(&gArgs.[1]))
+            if cv.kind == ComptimeKind.Int && cv.intVal > 0 { lanes = <u64>cv.intVal }
+        }
+        if lanes < 2 || lanes > 64 || (lanes & (lanes - 1)) != 0 { return _types.tError }
+        return _types.simd(elemTy, lanes)
+    }
+
+    - func tryCheckSimdCall(ce: CallExpr): TypeId? {
+        if !ce.callee() { return null }
+        var callee = *ce.callee()
+        if callee.kind() != SyntaxKind.PathExpr { return null }
+        var segs = (*callee.to[PathExpr]()).segments()
+        if segs.empty() || !segs.[0].name() { return null }
+        var nm0 = (*segs.[0].name()).text()
+
+        // 1. `Simd[T, N](...)` or `Simd[T, N].splat/zero/load/loadUnaligned(...)`
+        if nm0 == "Simd".s && segs.[0].genericArgs() {
+            var simdTy = resolveSimdTypeSeg(segs.[0])
+            if simdTy == NO_TYPE || simdTy == _types.tError {
+                _out.diags.error(ce.span(), String("invalid Simd[T, N] type arguments"))
+                return _types.tError
+            }
+            var sd = _types.get(simdTy)
+            var args = Vector[Expr]()
+            if ce.args() {
+                for (const a, _: (*ce.args()).args()) { args.push(a) }
+            }
+            if segs.size() == 1 {
+                // `Simd[T, N](x)` (splat) or `Simd[T, N](x0, x1, ..., xN-1)`
+                if args.size() != 1 && args.size() != sd.count {
+                    _out.diags.error(ce.span(), f"Simd[{_types.format(sd.inner, _names, _defs)}, {sd.count}] constructor expects 1 or {sd.count} arguments, got {args.size()}")
+                    return _types.tError
+                }
+                if ce.args() {
+                    for (const a, _: (*ce.args()).args()) {
+                        var at = unwrapResultIfThrowing(checkExpr(a, sd.inner))
+                        if at != _types.tError && at != _types.tAuto && !isAssignable(sd.inner, at) {
+                            reportTypeMismatch(a.span(), sd.inner, at, "Simd lane initializer type mismatch")
+                        }
+                    }
+                }
+                return simdTy
+            }
+            if segs.size() == 2 && segs.[1].name() {
+                var meth = (*segs.[1].name()).text()
+                if meth == "zero".s {
+                    if !args.empty() {
+                        _out.diags.error(ce.span(), String("Simd.zero() takes no arguments"))
+                    }
+                    return simdTy
+                }
+                if meth == "splat".s {
+                    if args.size() != 1 {
+                        _out.diags.error(ce.span(), String("Simd.splat() expects 1 argument"))
+                        return _types.tError
+                    }
+                    var a0 = Expr.of(args.[0].rawTree(), args.[0].rawIndex())
+                    var at = unwrapResultIfThrowing(checkExpr(a0, sd.inner))
+                    if at != _types.tError && at != _types.tAuto && !isAssignable(sd.inner, at) {
+                        reportTypeMismatch(args.[0].span(), sd.inner, at, "Simd.splat argument type mismatch")
+                    }
+                    return simdTy
+                }
+                if meth == "load".s || meth == "loadUnaligned".s {
+                    if args.size() != 1 {
+                        _out.diags.error(ce.span(), f"Simd.{meth}() expects 1 pointer argument")
+                        return _types.tError
+                    }
+                    var a0 = Expr.of(args.[0].rawTree(), args.[0].rawIndex())
+                    checkExpr(a0, _types.pointer(sd.inner, true))
+                    return simdTy
+                }
+            }
+            return null
+        }
+
+        // 2. Compiler SIMD intrinsics: `__simd_*`
+        if segs.size() == 1 && nm0.startswith("__simd_".s) {
+            var args = Vector[Expr]()
+            var argTys = Vector[TypeId]()
+            if ce.args() {
+                for (const a, _: (*ce.args()).args()) {
+                    args.push(a)
+                    argTys.push(_types.stripRef(unwrapResultIfThrowing(checkExpr(a, NO_TYPE))))
+                }
+            }
+            if nm0 == "__simd_prefetch".s {
+                return _types.tVoid
+            }
+            if nm0 == "__simd_fma".s {
+                if argTys.size() != 3 {
+                    _out.diags.error(ce.span(), String("__simd_fma expects 3 arguments (a, b, c)"))
+                    return _types.tError
+                }
+                return argTys.[0]
+            }
+            if nm0 == "__simd_min".s || nm0 == "__simd_max".s {
+                if argTys.size() != 2 {
+                    _out.diags.error(ce.span(), f"{nm0} expects 2 arguments")
+                    return _types.tError
+                }
+                return argTys.[0]
+            }
+            if nm0 == "__simd_abs".s || nm0 == "__simd_sqrt".s {
+                if argTys.size() != 1 {
+                    _out.diags.error(ce.span(), f"{nm0} expects 1 argument")
+                    return _types.tError
+                }
+                return argTys.[0]
+            }
+            if nm0 == "__simd_select".s {
+                if argTys.size() != 3 {
+                    _out.diags.error(ce.span(), String("__simd_select expects 3 arguments (mask, a, b)"))
+                    return _types.tError
+                }
+                return argTys.[1]
+            }
+            if nm0 == "__simd_reduce_add".s || nm0 == "__simd_reduce_max".s || nm0 == "__simd_reduce_min".s {
+                if argTys.size() != 1 {
+                    _out.diags.error(ce.span(), f"{nm0} expects 1 Simd argument")
+                    return _types.tError
+                }
+                var vd = _types.get(argTys.[0])
+                if vd.kind == TypeKind.Simd { return vd.inner }
+                if vd.kind == TypeKind.TypeVar || argTys.[0] == _types.tAuto { return _types.tAuto }
+                _out.diags.error(ce.span(), f"{nm0} requires a Simd[T, N] argument")
+                return _types.tError
+            }
+            if nm0 == "__simd_dot_i8".s {
+                if argTys.size() != 3 {
+                    _out.diags.error(ce.span(), String("__simd_dot_i8 expects 3 arguments (a: Simd[i8, 16], b: Simd[i8, 16], acc: Simd[i32, 4])"))
+                    return _types.tError
+                }
+                return _types.simd(_types.tI32, 4)
+            }
+        }
+        return null
+    }
+
     - func checkCallExpr(ce: CallExpr, expected: TypeId, asStmt: bool = false): TypeId {
         if !ce.callee() { return _types.tError }
+        var simdRes = tryCheckSimdCall(ce)
+        if simdRes { return *simdRes }
         var callee = *ce.callee()
         _lastRecvType = NO_TYPE
         _lastMemberName = 0

@@ -22,7 +22,7 @@ import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
 import {
     ImportDecl, BinaryExpr, CallExpr, Expr, IfStmt, BlockStmt, ExprStmt,
-    AssignExpr, PrefixExpr, ParenExpr
+    AssignExpr, PrefixExpr, ParenExpr, VarDecl, PathExpr
 } from "@cxy-core/src/syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { Durability } from "../engine/query.cxy"
@@ -1164,6 +1164,187 @@ func checkPreferCoalesceAssign(
     }
 }
 
+// Checks whether `nodeIdx`'s subtree dereferences `*varName` or uses `varName&.` (and returns whether `varName` is reassigned).
+func scanOptionalIfBody(
+    tree: SyntaxTree,
+    startIdx: u32,
+    endIdx: u32,
+    varName: strview
+): (bool, bool) {
+    var hasDeref = false
+    var hasAssign = false
+    var i = startIdx
+    while i < endIdx {
+        var k = tree.kind(i)
+        if k == SyntaxKind.PrefixExpr {
+            var pxOpt = PrefixExpr.cast(tree, i)
+            if pxOpt && (*pxOpt).op() && (*(*pxOpt).op()).kind() == SyntaxKind.Mult && (*pxOpt).operand() {
+                var opIdx = unwrapSemParen(tree, (*(*pxOpt).operand()).rawIndex())
+                if tree.kind(opIdx) == SyntaxKind.PathExpr {
+                    var peOpt = PathExpr.cast(tree, opIdx)
+                    if peOpt {
+                        var segs = (*peOpt).segments()
+                        if segs.size() == 1 && segs.[0].name() && (*segs.[0].name()).text() == varName {
+                            hasDeref = true
+                        }
+                    }
+                }
+            }
+        } else if k == SyntaxKind.AssignExpr {
+            var axOpt = AssignExpr.cast(tree, i)
+            if axOpt && (*axOpt).lhs() {
+                var lIdx = unwrapSemParen(tree, (*(*axOpt).lhs()).rawIndex())
+                if tree.kind(lIdx) == SyntaxKind.PathExpr {
+                    var peOpt = PathExpr.cast(tree, lIdx)
+                    if peOpt {
+                        var segs = (*peOpt).segments()
+                        if segs.size() == 1 && segs.[0].name() && (*segs.[0].name()).text() == varName {
+                            hasAssign = true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return (hasDeref, hasAssign)
+}
+
+func subtreeMentionsIdent(tree: SyntaxTree, startIdx: u32, endIdx: u32, ident: strview): bool {
+    var i = startIdx
+    while i < endIdx {
+        if tree.kind(i) == SyntaxKind.Ident && tree.textOf(i) == ident {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// 4. prefer-if-let:
+//    `var opt = expr; if opt { ... *opt ... }` -> `if var opt = expr { ... }`
+//    `if opt { ... *opt ... }` -> `if var v = opt { ... }`
+func checkPreferIfLet(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    sem: &const SemanticFileCtx,
+    out: &Vector[LintDiagnostic]
+): void {
+    if !sem.available { return }
+    var src = tree.text()
+    var n = tree.size()
+    var reportedIf = HashMap[u32, bool]()
+
+    // Pass 1: adjacent `var x = expr; if x { ... *x ... }` in a block when `x` is unused after the `if`
+    var bi = 0.u32
+    while bi < n {
+        if tree.kind(bi) == SyntaxKind.BlockStmt {
+            var blkOpt = BlockStmt.cast(tree, bi)
+            if blkOpt {
+                var stmts = (*blkOpt).stmts()
+                var si = 0.u64
+                while si + 1 < stmts.size() {
+                    var s0 = stmts.[<i32>si].rawIndex()
+                    var s1 = stmts.[<i32>(si + 1)].rawIndex()
+                    if tree.kind(s0) == SyntaxKind.VarDecl && tree.kind(s1) == SyntaxKind.IfStmt {
+                        var vdOpt = VarDecl.cast(tree, s0)
+                        var ifOpt = IfStmt.cast(tree, s1)
+                        if vdOpt && ifOpt && (*vdOpt).names() && (*vdOpt).init() &&
+                           !(*ifOpt).isComptime() && (*ifOpt).cond() && (*ifOpt).thenBranch() {
+                            var idents = (*(*vdOpt).names()).idents()
+                            if idents.size() == 1 {
+                                var vName = idents.[0].text()
+                                var condNode = *(*ifOpt).cond()
+                                var condIdx = unwrapSemParen(tree, condNode.rawIndex())
+                                if tree.kind(condIdx) == SyntaxKind.PathExpr {
+                                    var peOpt = PathExpr.cast(tree, condIdx)
+                                    if peOpt && (*peOpt).segments().size() == 1 && (*peOpt).segments().[0].name() &&
+                                       (*(*peOpt).segments().[0].name()).text() == vName {
+                                        var ty = lookupCapturedType(sem, tree, condIdx)
+                                        if ty != NO_TYPE && ty != sem.db.types.tError &&
+                                           sem.db.types.get(sem.db.types.stripRef(ty)).kind == TypeKind.Optional {
+                                            var tbIdx = (*(*ifOpt).thenBranch()).rawIndex()
+                                            var scan = scanOptionalIfBody(tree, tbIdx, tree.element(tbIdx).subtreeEnd, vName)
+                                            var usedAfter = false
+                                            var sj = si + 2
+                                            while sj < stmts.size() {
+                                                var sk = stmts.[<i32>sj].rawIndex()
+                                                if subtreeMentionsIdent(tree, sk, tree.element(sk).subtreeEnd, vName) {
+                                                    usedAfter = true
+                                                    break
+                                                }
+                                                sj += 1
+                                            }
+                                            if !usedAfter && (*ifOpt).elseBranch() {
+                                                var ebIdx = (*(*ifOpt).elseBranch()).rawIndex()
+                                                if subtreeMentionsIdent(tree, ebIdx, tree.element(ebIdx).subtreeEnd, vName) {
+                                                    usedAfter = true
+                                                }
+                                            }
+                                            if scan.0 && !scan.1 && !usedAfter {
+                                                var initSp = trimmedNodeSpan(tree, (*(*vdOpt).init()).rawIndex())
+                                                var initTxt = src.substr(<u64>initSp.0, <i64>(initSp.1 - initSp.0))
+                                                var ifSp = trimmedNodeSpan(tree, s1)
+                                                reportedIf.insert(s1, true)
+                                                emitSemDiag(
+                                                    out, filePath, li, ifSp.0, ifSp.1,
+                                                    "prefer-if-let".s, sev,
+                                                    f"use `if var {vName} = {initTxt}` instead of checking optional `{vName}` and dereferencing `*{vName}`",
+                                                    false, 0, 0, String("")
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    si += 1
+                }
+            }
+        }
+        bi += 1
+    }
+
+    // Pass 2: standalone `if opt { ... *opt ... }` on an existing optional variable
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.IfStmt && !reportedIf.[i] {
+            var ifOpt = IfStmt.cast(tree, i)
+            if ifOpt && !(*ifOpt).isComptime() && (*ifOpt).cond() && (*ifOpt).thenBranch() {
+                var condNode = *(*ifOpt).cond()
+                if condNode.kind() != SyntaxKind.VarDecl {
+                    var condIdx = unwrapSemParen(tree, condNode.rawIndex())
+                    if tree.kind(condIdx) == SyntaxKind.PathExpr {
+                        var peOpt = PathExpr.cast(tree, condIdx)
+                        if peOpt && (*peOpt).segments().size() == 1 && (*peOpt).segments().[0].name() {
+                            var vName = (*(*peOpt).segments().[0].name()).text()
+                            var ty = lookupCapturedType(sem, tree, condIdx)
+                            if ty != NO_TYPE && ty != sem.db.types.tError &&
+                               sem.db.types.get(sem.db.types.stripRef(ty)).kind == TypeKind.Optional {
+                                var tbIdx = (*(*ifOpt).thenBranch()).rawIndex()
+                                var scan = scanOptionalIfBody(tree, tbIdx, tree.element(tbIdx).subtreeEnd, vName)
+                                if scan.0 && !scan.1 {
+                                    var ifSp = trimmedNodeSpan(tree, i)
+                                    emitSemDiag(
+                                        out, filePath, li, ifSp.0, ifSp.1,
+                                        "prefer-if-let".s, sev,
+                                        f"use `if var v = {vName}` instead of checking optional `{vName}` and dereferencing `*{vName}`",
+                                        false, 0, 0, String("")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
 func runBuiltinSemanticRules(
     tree: SyntaxTree,
     filePath: strview,
@@ -1180,6 +1361,9 @@ func runBuiltinSemanticRules(
     }
     if cfg.builtin.preferCoalesceAssign != LintSeverity.Off {
         checkPreferCoalesceAssign(tree, filePath, li, cfg.builtin.preferCoalesceAssign, sem, out)
+    }
+    if cfg.builtin.preferIfLet != LintSeverity.Off {
+        checkPreferIfLet(tree, filePath, li, cfg.builtin.preferIfLet, sem, out)
     }
 }
 
@@ -1272,7 +1456,8 @@ pub func runLint(
     applyFix: bool,
     forceTypeAware: bool,
     stdlibDir: strview,
-    packagesDir: strview
+    packagesDir: strview,
+    defines: &const Vector[String] = &Vector[String]()
 ): !LintRunSummary {
     var files = Vector[String]()
     collectScanFiles(inputs, &files)
@@ -1285,6 +1470,19 @@ pub func runLint(
         var absPkg = packagesDir.empty() ? String("") : (pathAbsolute(String(packagesDir)) catch String(packagesDir))
         if !absStd.empty() { db.setStdlibDir(absStd.view()) }
         if !absPkg.empty() { db.setPackagesDir(absPkg.view()) }
+        for (const d, _: defines) {
+            var dv = d.view()
+            var eqPos = -1.i64
+            var di = 0.u64
+            while di < dv.size() {
+                if dv.[di] == '=' { eqPos = <i64>di; break }
+                di += 1
+            }
+            var nm = eqPos >= 0 ? dv.substr(0, eqPos) : dv
+            if !nm.empty() {
+                db.defines.insert(db.names.intern(nm), true)
+            }
+        }
     }
 
     var summary = LintRunSummary{}

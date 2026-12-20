@@ -10,7 +10,7 @@ import { Name, Sym, symName } from "@cxy-core/src/base/interner.cxy"
 import { SyntaxKind, demangleOpName } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import {
-    SyntaxNode, Expr, TypeNode, BlockStmt, FuncDecl, EnumDecl, EnumOption, ExceptionDecl, ParamList, PathExpr, MemberExpr, ImplicitMemberExpr, CallExpr, CatchExpr,
+    SyntaxNode, Expr, TypeNode, BlockStmt, FuncDecl, EnumDecl, EnumOption, ExceptionDecl, ParamList, PathExpr, PathSegment, MemberExpr, ImplicitMemberExpr, CallExpr, CatchExpr,
     CaseClause, PrefixExpr, SpreadExpr, NamedArg, MacroCallExpr, ModulePathExpr, Literal, GenericArgList, PathType
 } from "@cxy-core/src/syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, ItemSpans } from "../sema/items.cxy"
@@ -2675,8 +2675,225 @@ func lowerComptimeCallVal(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrType
 
 // ---- Top-level call dispatcher
 
+func emitSimdOpExpr(ctx: &LowerCtx, opName: strview, resIrTy: IrTypeId, args: &const Vector[IrExprId]): IrExprId {
+    var alloc = ctx.b.fn.allocArgs(args)
+    return ctx.b.fn.emitExpr(IrExpr{
+        tag: IrExprTag.SimdOp,
+        typeId: resIrTy,
+        memberName: ctx.db.names.intern(opName),
+        args: alloc.0,
+        argsLen: alloc.1
+    })
+}
+
+func resolveSimdTypeFromCallSeg(ctx: &LowerCtx, seg: &const PathSegment, fallbackTy: TypeId): TypeId {
+    if ctx.isValidCxyType(fallbackTy) && ctx.db.types.get(ctx.db.types.stripRef(fallbackTy)).kind == TypeKind.Simd {
+        return ctx.db.types.stripRef(fallbackTy)
+    }
+    if !seg.genericArgs() { return NO_TYPE }
+    var gArgs = (*seg.genericArgs()).args()
+    if gArgs.size() != 2 { return NO_TYPE }
+    var elemTy = NO_TYPE
+    if TypeNode.canCast(gArgs.[0].kind()) {
+        elemTy = ctx.resolveAstTypeNodeCtHook(TypeNode.of(gArgs.[0].rawTree(), gArgs.[0].rawIndex()))
+    }
+    var lanes = 0.u64
+    var litOpt = decodeGenericArgLiteral(gArgs.[1], ctx.db.types, ctx.db.names)
+    if litOpt {
+        var ld = ctx.db.types.get(*litOpt)
+        if ld.kind == TypeKind.Literal && ld.prim == PrimKind.I64 && <i64>ld.count > 0 {
+            lanes = ld.count
+        }
+    } else if Expr.canCast(gArgs.[1].kind()) {
+        var cv = evalCtExpr(ctx, *Expr.castNode(&gArgs.[1]))
+        if cv.kind == ComptimeKind.Int && cv.intVal > 0 { lanes = <u64>cv.intVal }
+    }
+    if elemTy == NO_TYPE || lanes == 0 { return NO_TYPE }
+    return ctx.db.types.simd(elemTy, lanes)
+}
+
+func tryLowerSimdCall(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId): IrExprId? {
+    if !ce.callee() { return null }
+    var callee = *ce.callee()
+
+    // Case A: `v.method(...)` where `v` is `Simd[T, N]` (MemberExpr or multi-segment PathExpr)
+    var recvExprOpt: IrExprId? = null
+    var recvTy = NO_TYPE
+    var instMeth = "".s
+    if callee.kind() == SyntaxKind.MemberExpr {
+        var me = *callee.to[MemberExpr]()
+        if me.base() && me.member() {
+            var mSegs = (*me.member()).segments()
+            if mSegs.size() == 1 && mSegs.[0].name() {
+                var baseCxy = ctx.exprType((*me.base()).rawIndex())
+                var baseStrip = ctx.db.types.stripRef(baseCxy)
+                if ctx.isValidCxyType(baseStrip) && ctx.db.types.get(baseStrip).kind == TypeKind.Simd {
+                    var rv = ctx.lowerExprHook(*me.base(), true)
+                    if ctx.db.types.get(baseCxy).kind == TypeKind.Reference {
+                        rv = ctx.b.deref(rv, ctx.lowerTypeHook(baseStrip))
+                    }
+                    recvExprOpt = rv
+                    recvTy = baseStrip
+                    instMeth = (*mSegs.[0].name()).text()
+                }
+            }
+        }
+    } else if callee.kind() == SyntaxKind.PathExpr {
+        var segs = (*callee.to[PathExpr]()).segments()
+        if !segs.empty() && segs.[0].name() {
+            var nm0 = (*segs.[0].name()).text()
+
+            // Case B: `Simd[T, N](...)` or `Simd[T, N].splat/zero/load/loadUnaligned(...)`
+            if nm0 == "Simd".s && segs.[0].genericArgs() {
+                var simdTy = resolveSimdTypeFromCallSeg(ctx, &segs.[0], ty)
+                if simdTy == NO_TYPE { return null }
+                var sd = ctx.db.types.get(simdTy)
+                var simdIr = ctx.lowerTypeHook(simdTy)
+                var elemIr = ctx.lowerTypeHook(sd.inner)
+                var argVals = Vector[IrExprId]()
+                if ce.args() {
+                    for (const a, _: (*ce.args()).args()) {
+                        argVals.push(ctx.lowerExprHook(a, true))
+                    }
+                }
+                ctx.lastExprCxyType = simdTy
+                if segs.size() == 1 {
+                    if argVals.size() == 1 {
+                        var v0 = argVals.[0]
+                        if ctx.b.exprType(v0) != elemIr { v0 = ctx.b.cast(v0, elemIr) }
+                        var one = Vector[IrExprId]()
+                        one.push(v0)
+                        return emitSimdOpExpr(ctx, "splat".s, simdIr, &one)
+                    }
+                    var castVals = Vector[IrExprId]()
+                    for (const av, _: argVals) {
+                        castVals.push(ctx.b.exprType(av) != elemIr ? ctx.b.cast(av, elemIr) : av)
+                    }
+                    return emitSimdOpExpr(ctx, "init".s, simdIr, &castVals)
+                }
+                if segs.size() == 2 && segs.[1].name() {
+                    var meth = (*segs.[1].name()).text()
+                    if meth == "zero".s {
+                        return ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: simdIr})
+                    }
+                    if meth == "splat".s && !argVals.empty() {
+                        var v0 = argVals.[0]
+                        if ctx.b.exprType(v0) != elemIr { v0 = ctx.b.cast(v0, elemIr) }
+                        var one = Vector[IrExprId]()
+                        one.push(v0)
+                        return emitSimdOpExpr(ctx, "splat".s, simdIr, &one)
+                    }
+                    if meth == "load".s && !argVals.empty() {
+                        return emitSimdOpExpr(ctx, "load".s, simdIr, &argVals)
+                    }
+                    if meth == "loadUnaligned".s && !argVals.empty() {
+                        return emitSimdOpExpr(ctx, "load_u".s, simdIr, &argVals)
+                    }
+                }
+                return null
+            }
+
+            // Case C: `__simd_*` intrinsics
+            if segs.size() == 1 && nm0.startswith("__simd_".s) {
+                var argVals = Vector[IrExprId]()
+                var firstArgTy = NO_TYPE
+                if ce.args() {
+                    var ai = 0.u64
+                    for (const a, _: (*ce.args()).args()) {
+                        var av = ctx.lowerExprHook(a, true)
+                        var aCxy = ctx.resolveExprCxyType(a.rawIndex(), ctx.lastExprCxyType)
+                        var aStrip = ctx.db.types.stripRef(aCxy)
+                        if ctx.db.types.get(aCxy).kind == TypeKind.Reference && ctx.db.types.get(aStrip).kind == TypeKind.Simd {
+                            av = ctx.b.deref(av, ctx.lowerTypeHook(aStrip))
+                        }
+                        if ai == 0 { firstArgTy = aStrip }
+                        argVals.push(av)
+                        ai += 1
+                    }
+                }
+                var opShort = nm0.substr(7)
+                if opShort == "prefetch".s {
+                    ctx.lastExprCxyType = ctx.db.types.tVoid
+                    return emitSimdOpExpr(ctx, "prefetch".s, ctx.mod.types.tVoid, &argVals)
+                }
+                if opShort == "dot_i8".s {
+                    var resTy = ctx.db.types.simd(ctx.db.types.tI32, 4)
+                    ctx.lastExprCxyType = resTy
+                    return emitSimdOpExpr(ctx, "dot_i8".s, ctx.lowerTypeHook(resTy), &argVals)
+                }
+                var effTy = ctx.isValidCxyType(ty) ? ty : firstArgTy
+                if opShort == "select".s && argVals.size() >= 2 {
+                    var resIr = ctx.b.exprType(argVals.[1])
+                    ctx.lastExprCxyType = effTy
+                    return emitSimdOpExpr(ctx, "select".s, resIr, &argVals)
+                }
+                if (opShort == "reduce_add".s || opShort == "reduce_max".s || opShort == "reduce_min".s) && !argVals.empty() {
+                    var vIr = ctx.b.exprType(argVals.[0])
+                    var elemIr = ctx.mod.types.get(vIr).inner
+                    if ctx.db.types.get(firstArgTy).kind == TypeKind.Simd {
+                        ctx.lastExprCxyType = ctx.db.types.get(firstArgTy).inner
+                    } else {
+                        ctx.lastExprCxyType = effTy
+                    }
+                    return emitSimdOpExpr(ctx, opShort, elemIr, &argVals)
+                }
+                var resIr = !argVals.empty() ? ctx.b.exprType(argVals.[0]) : irTy
+                ctx.lastExprCxyType = effTy
+                return emitSimdOpExpr(ctx, opShort, resIr, &argVals)
+            }
+
+            // Case A2: `v.method(...)` parsed as multi-segment PathExpr
+            if segs.size() >= 2 && segs.[<i32>(segs.size() - 1)].name() {
+                var locOpt = ctx.lookupLocal(ctx.db.names.intern(nm0))
+                if locOpt {
+                    var vBase = ctx.db.types.stripRef((*locOpt).1)
+                    if segs.size() == 2 && ctx.db.types.get(vBase).kind == TypeKind.Simd {
+                        var rv = ctx.b.varRef((*locOpt).0, ctx.lowerTypeHook((*locOpt).1))
+                        if ctx.db.types.get((*locOpt).1).kind == TypeKind.Reference {
+                            rv = ctx.b.deref(rv, ctx.lowerTypeHook(vBase))
+                        }
+                        recvExprOpt = rv
+                        recvTy = vBase
+                        instMeth = (*segs.[1].name()).text()
+                    }
+                }
+            }
+        }
+    }
+
+    if recvExprOpt && recvTy != NO_TYPE {
+        var sd = ctx.db.types.get(recvTy)
+        var elemIr = ctx.lowerTypeHook(sd.inner)
+        if instMeth == "lanes".s {
+            ctx.lastExprCxyType = ctx.db.types.tU64
+            return ctx.b.uintConst(sd.count, ctx.mod.types.tU64)
+        }
+        if instMeth == "reduceAdd".s || instMeth == "reduceMax".s || instMeth == "reduceMin".s {
+            var opNm = instMeth == "reduceAdd".s ? "reduce_add".s : (instMeth == "reduceMax".s ? "reduce_max".s : "reduce_min".s)
+            var one = Vector[IrExprId]()
+            one.push(*recvExprOpt)
+            ctx.lastExprCxyType = sd.inner
+            return emitSimdOpExpr(ctx, opNm, elemIr, &one)
+        }
+        if instMeth == "store".s || instMeth == "storeUnaligned".s {
+            var args = Vector[IrExprId]()
+            if ce.args() {
+                for (const a, _: (*ce.args()).args()) {
+                    args.push(ctx.lowerExprHook(a, true))
+                }
+            }
+            args.push(*recvExprOpt)
+            ctx.lastExprCxyType = ctx.db.types.tVoid
+            return emitSimdOpExpr(ctx, instMeth == "store".s ? "store".s : "store_u".s, ctx.mod.types.tVoid, &args)
+        }
+    }
+    return null
+}
+
 pub func lowerCallExpr(ctx: &LowerCtx, ce: CallExpr, ty: TypeId, irTy: IrTypeId): IrExprId {
     if !ce.callee() { return NO_IR_ID }
+    var simdCall = tryLowerSimdCall(ctx, ce, ty, irTy)
+    if simdCall { return *simdCall }
     var callee = *ce.callee()
     var isModCallee = callee.kind() == SyntaxKind.ModulePathExpr && !!(*callee.to[ModulePathExpr]()).inner()
     var effCallee = isModCallee ? *(*callee.to[ModulePathExpr]()).inner() : callee
