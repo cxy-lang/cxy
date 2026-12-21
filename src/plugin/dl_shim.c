@@ -163,7 +163,11 @@ static void cxy_ensure_shared_rt(const char *pluginPath) {
 
 void *cxy_dl_open(const char *path) {
     cxy_ensure_shared_rt(path);
+#ifdef RTLD_NODELETE
+    return dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+#else
     return dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+#endif
 }
 
 void *cxy_dl_sym(void *handle, const char *symbol) {
