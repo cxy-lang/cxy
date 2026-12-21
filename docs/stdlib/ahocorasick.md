@@ -32,11 +32,11 @@ func main(): i32 {
     var ac = builder.compile()
 
     // 3. Fast boolean check (O(N) single pass)
-    if (ac.contains("i would like an apple juice".s)) {
+    if ac.contains("i would like an apple juice".s) {
         println("Found fruit in text!")
     }
 
-    if (!ac.contains("fresh grape soda".s)) {
+    if !ac.contains("fresh grape soda".s) {
         println("No matching fruits found.")
     }
 
@@ -61,7 +61,7 @@ var ac = builder.compile()
 var text = "fresh banana split".s
 var match = ac.find(text)
 
-if (match) {
+if match {
     println("Matched pattern ID: ", match&.patternId) // matches idBanana
     println("Match end offset:   ", match&.offset)    // offset 12
     println("Pattern length:     ", match&.length)    // length 6
@@ -83,7 +83,7 @@ var ac = builder.compile()
 // Text contains overlapping patterns: "she", "he", "hers"
 var matches = ac.findAll("ushers".s)
 
-for (const m, i: matches) {
+for const m, i in matches {
     println("Match #", i, ": patternId=", m.patternId, " end=", m.offset, " len=", m.length)
 }
 ```
@@ -205,12 +205,12 @@ class CustomFilter : RequestFilter {
     @override
     func filter(req: &const Request, route: &const Route?): FilterAction {
         // Drop automated attack probes immediately
-        if (detector.isThreat(req.path().s())) {
+        if detector.isThreat(req.path().s()) {
             return FilterAction.Terminate;
         }
 
         // Custom 404 policy
-        if (!route) {
+        if !route {
             return FilterAction.Close;
         }
 

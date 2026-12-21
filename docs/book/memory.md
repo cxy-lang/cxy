@@ -273,7 +273,7 @@ func main() {
     var p = Parent()
     p.child = Child(p)
     var up = p.child.parent.upgrade()          // Parent?
-    if (up) {
+    if up {
         println("the parent is still alive")
     }
 }

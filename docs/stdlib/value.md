@@ -47,9 +47,9 @@ Three levels of type access for different safety needs:
 
 ### Checking Types
 ```cxy
-if (value.isString()) { /* safe to use as string */ }
-if (value.isObject()) { /* safe to access fields */ }
-if (value.isArray()) { /* safe to iterate */ }
+if value.isString() { /* safe to use as string */ }
+if value.isObject() { /* safe to access fields */ }
+if value.isArray() { /* safe to iterate */ }
 ```
 
 ### Assertive Access  
@@ -62,12 +62,12 @@ var arr = value.asArray()      // Throws TypeError if not array
 ### Optional Access
 ```cxy
 var maybeText = value.getString()  // Returns Optional[&String]
-if (maybeText) {
+if maybeText {
     println("Text: ", **maybeText)
 }
 
 var maybeInt = value.getInt()      // Returns Optional[i64]
-if (maybeInt) {
+if maybeInt {
     println("Number: ", *maybeInt)
 }
 ```
@@ -82,20 +82,20 @@ config.["ssl"] = Value(true)
 
 // Safe navigation with Optional returns
 var host = config.["host"]
-if (host && host&.isString()) {
+if host && host&.isString() {
     println("Host: ", host&.asString())
 }
 
 // Check for missing keys
 var timeout = config.["timeout"]
-if (!timeout) {
+if !timeout {
     println("No timeout configured")
 }
 
 // Iterate over all keys
-if (config.isObject()) {
+if config.isObject() {
     var obj = config.asObject()
-    for (key, value: obj) {
+    for key, value in obj {
         println(key, " = ", value)
     }
 }
@@ -110,16 +110,16 @@ users.push(Value("Bob"))
 users.push(Value("Charlie"))
 
 // Safe iteration
-for (i: 0..users.size()) {
+for i in 0..users.size() {
     var user = users.[i]
-    if (user && user&.isString()) {
+    if user && user&.isString() {
         println("User ", i, ": ", user&.asString())
     }
 }
 
 // Array operations
 var first = users.pop()  // Returns Optional[Value]
-if (first) {
+if first {
     println("Removed: ", *first)
 }
 
@@ -145,11 +145,11 @@ data.["config"]&.asObject().["debug"] = Value(false)
 
 // Navigate nested data safely
 var userName = data.["users"]
-if (userName && userName&.isArray()) {
+if userName && userName&.isArray() {
     var firstUser = userName&.[0]
-    if (firstUser && firstUser&.isObject()) {
+    if firstUser && firstUser&.isObject() {
         var name = firstUser&.["name"]
-        if (name && name&.isString()) {
+        if name && name&.isString() {
             println("First user: ", name&.asString())
         }
     }

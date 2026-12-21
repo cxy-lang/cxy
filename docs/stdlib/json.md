@@ -24,7 +24,7 @@ func main(): i32 {
     var data = json.parse[Value]("""{"name": "Alice", "age": 30}""".s)
     
     var name = data.["name"]
-    if (name && name&.isString()) {
+    if name && name&.isString() {
         println("Name: ", name&.asString())
     }
     
@@ -41,21 +41,21 @@ var config = json.parse[Value](jsonString)
 
 // Navigate dynamic data safely
 var dbConfig = config.["database"]
-if (dbConfig && dbConfig&.isObject()) {
+if dbConfig && dbConfig&.isObject() {
     var host = dbConfig&.["host"]
     var port = dbConfig&.["port"]
     
-    if (host && host&.isString() && port && port&.isInt()) {
+    if host && host&.isString() && port && port&.isInt() {
         println("DB: ", host&.asString(), ":", port&.asInt())
     }
 }
 
 // Handle arrays
 var users = config.["users"]
-if (users && users&.isArray()) {
-    for (i: 0..users&.size()) {
+if users && users&.isArray() {
+    for i in 0..users&.size() {
         var user = users&.[i]
-        if (user && user&.isObject()) {
+        if user && user&.isObject() {
             println("User: ", user)
         }
     }
@@ -430,9 +430,9 @@ struct ApiResponse {
 }
 
 var response = json.parse[ApiResponse](jsonString)
-if (response.data.isArray()) {
+if response.data.isArray() {
     // Handle array data
-} else if (response.data.isObject()) {
+} else if response.data.isObject() {
     // Handle object data  
 }
 ```

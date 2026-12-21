@@ -33,7 +33,7 @@ func main(): !void {
 
     server("GET /users/{id}", (req: &const Request, resp: &Response) => {
         var id = req.param("id")
-        if (id) {
+        if id {
             resp.header("Content-Type", "text/plain")
             resp.body() << "User ID: " << *id
         }
@@ -115,12 +115,12 @@ class SecurityFilter : RequestFilter {
         var path = req.path().s()
 
         // 1. Terminate: drop malicious scans silently without sending any response
-        if (path.contains("..") || path.endswith(".php") || path.contains("/.env")) {
+        if path.contains("..") || path.endswith(".php") || path.contains("/.env") {
             return FilterAction.Terminate
         }
 
         // 2. Close: on 404s, send 404 with Connection: close and bypass body reading
-        if (!route) {
+        if !route {
             return FilterAction.Close
         }
 
@@ -155,12 +155,12 @@ class AppSecurityFilter : RequestFilter {
     @override
     func filter(req: &const Request, route: &const Route?): FilterAction {
         // Drop any detected threat silently (0 bytes sent)
-        if (detector.isThreat(req)) {
+        if detector.isThreat(req) {
             return FilterAction.Terminate;
         }
 
         // Close connection on 404
-        if (!route) {
+        if !route {
             return FilterAction.Close;
         }
 
@@ -266,7 +266,7 @@ class AuthMiddleware {
 
     func before(req: &const Request, resp: &Response, ctx: &AuthContext) {
         var authHeader = req.header("Authorization")
-        if (!authHeader) {
+        if !authHeader {
             resp.status(.Unauthorized)
             resp.end()
             return

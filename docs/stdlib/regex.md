@@ -25,10 +25,10 @@ func main(): void {
     var rx = regex::compile("/(?<num>\\d+) years/g")
     var text = "You are 10 years old, 20 years young"
 
-    for (const m: rx.matches(text)) {
-        const num = m.namedText(text, "num")
-        if (num)
-            println("Number: ", *num)
+    for const m in rx.matches(text) {
+        if const num = m.namedText(text, "num") {
+            println("Number: ", num)
+        }
     }
 }
 ```
@@ -44,7 +44,7 @@ func main(): void {
         return
     }
 
-    if (rx.isMatch("Hello 123")) {
+    if rx.isMatch("Hello 123") {
         println("Matched!")
     }
 

@@ -28,7 +28,7 @@ age: 30
 """)
     
     var name = data.["name"]
-    if (name) {
+    if name {
         println("Name: ", name)
     }
     
@@ -52,21 +52,21 @@ database:
 
 // Navigate dynamic data safely
 var dbConfig = config.["database"]
-if (dbConfig&.isObject()) {
+if dbConfig&.isObject() {
     var host = dbConfig&.get("host")
     var port = dbConfig&.get("port")
     
-    if (host && port) {
+    if host && port {
         println("DB: ", host, ":", port)
     }
 }
 
 // Handle arrays
 var users = config.["users"]
-if (users&.isArray()) {
-    for (i: 0..users&.size()) {
+if users&.isArray() {
+    for i in 0..users&.size() {
         var user = users&.get(i)
-        if (user&.isObject()) {
+        if user&.isObject() {
             println("User: ", user)
         }
     }
@@ -186,10 +186,10 @@ type: schema
 """)
 
 // Returns an array of Values
-if (docs.isArray()) {
+if docs.isArray() {
     println("Loaded ", docs.size(), " documents")
     
-    for (i: 0..docs.size()) {
+    for i in 0..docs.size() {
         var doc = docs.[i]
         var name = doc&.get("name")
         println("Document: ", name)
