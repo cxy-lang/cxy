@@ -1,0 +1,176 @@
+/// Opt-in HTTP response/request compression middleware (`Compress`) for `stdlib/http.cxy` backed by `stdlib/compress.cxy`.
+/// Example:
+///   import { Server, Cors } from "stdlib/http.cxy"
+///   import { Compress } from "stdlib/http-compress.cxy"
+///   var srv = Server[Cors, Compress](cfg)
+///   srv.middleware[Compress]().configure({ minSize: 1024.u64, level: 6 })
+module http_compress
+
+import {
+    Request,
+    Response,
+    Status,
+    Method,
+    HttpEncoding,
+    CONTENT_ENCODING_S,
+    CONTENT_LENGTH_S,
+    CONTENT_TYPE_S,
+    CACHE_CONTROL_S,
+    ETAG_S
+} from "./http.cxy"
+import {
+    Format,
+    LEVEL_DEFAULT,
+    Compressor,
+    decompress
+} from "./compress.cxy"
+
+/// Returns `true` if the MIME media type (before any `; charset=...`) is worth compressing.
+pub func isCompressibleContentType(contentType: strview): bool {
+    if contentType.empty() { return true }
+    var semiOpt = contentType.indexOf(';')
+    var media = (semiOpt ? contentType.substr(0, <i64>(*semiOpt)) : contentType).trim()
+    if media.empty() { return true }
+
+    // Never compress event streams
+    if media.iequals("text/event-stream".s) { return false }
+    if media.istartswith("text/".s) { return true }
+    if media.iequals("application/json".s) { return true }
+    if media.iequals("application/javascript".s) { return true }
+    if media.iequals("application/ecmascript".s) { return true }
+    if media.iequals("application/xml".s) { return true }
+    if media.iequals("application/xhtml+xml".s) { return true }
+    if media.iequals("application/wasm".s) { return true }
+    if media.iequals("image/svg+xml".s) { return true }
+    if media.icontains("+json".s) || media.icontains("+xml".s) { return true }
+    return false
+}
+
+func isStatusCompressible(st: Status): bool {
+    var code = <i32>st
+    if code in 100..200 { return false }
+    if code == 204 || code == 304 { return false }
+    return true
+}
+
+/// Pluggable HTTP compression middleware for `http.Server[...Middlewares]`.
+/// Compresses eligible in-memory responses with `gzip` or `deflate` in `after()`,
+/// merges `Vary: Accept-Encoding`, updates strong `ETag`s, and optionally inflates
+/// incoming `Content-Encoding: gzip|deflate` request bodies in `before()`.
+pub class Compress {
+    minSize = 1024.u64;
+    level = LEVEL_DEFAULT;
+    allowDeflate = true;
+    decompressRequests = false;
+    maxRequestSize = 16777216.u64;
+
+    func `init`() {}
+
+    /// Configures middleware options from a struct literal with any subset of
+    /// `{ minSize, level, allowDeflate, decompressRequests, maxRequestSize }`.
+    func configure[Cfg](cfg: Cfg): void {
+        require!(Cfg.isStruct, "cfg must be a struct {t}", #Cfg)
+        #if (has_member!(#Cfg, "minSize", #u64))
+            minSize = cfg.minSize
+        #if (has_member!(#Cfg, "level", #i32))
+            level = cfg.level
+        #if (has_member!(#Cfg, "allowDeflate", #bool))
+            allowDeflate = cfg.allowDeflate
+        #if (has_member!(#Cfg, "decompressRequests", #bool))
+            decompressRequests = cfg.decompressRequests
+        #if (has_member!(#Cfg, "maxRequestSize", #u64))
+            maxRequestSize = cfg.maxRequestSize
+    }
+
+    /// Optionally inflates incoming `Content-Encoding: gzip|deflate` request bodies when `decompressRequests` is enabled.
+    func before(req: &Request, res: &Response): void {
+        if !decompressRequests { return }
+        var ceOpt = req.header(CONTENT_ENCODING_S)
+        if !ceOpt || ceOpt&.empty() { return }
+
+        var enc = ceOpt&.s().trim()
+        var fmt = Format.Gzip
+        var known = false
+        if enc.iequals("gzip".s) || enc.iequals("x-gzip".s) {
+            fmt = Format.Gzip
+            known = true
+        } else if enc.iequals("deflate".s) {
+            fmt = Format.Zlib
+            known = true
+        } else if enc.iequals("identity".s) {
+            return
+        }
+        if !known { return }
+
+        var raw = req.body()
+        if raw.empty() { return }
+        var inflated = decompress(raw, fmt, maxRequestSize) catch {
+            var msg = strview(ex!.what())
+            if msg.icontains("exceeds limit".s) {
+                res.header(@copy CONTENT_TYPE_S, "text/plain".S)
+                res.body() << "Request body exceeds decompressed size limit"
+                res.end(Status.PayloadTooLarge)
+            } else {
+                res.header(@copy CONTENT_TYPE_S, "text/plain".S)
+                res.body() << "Invalid compressed request body: " << msg
+                res.end(Status.BadRequest)
+            }
+            return
+        }
+        req.replaceBody(&&inflated)
+        req.removeHeader(@copy CONTENT_ENCODING_S)
+    }
+
+    /// Compresses eligible response bodies using the client's negotiated `Accept-Encoding`.
+    func after(req: &const Request, res: &Response): void {
+        if res.isUpgrade() || !isStatusCompressible(res.status()) { return }
+        if res.header(@copy CONTENT_ENCODING_S) { return }
+        if res.hasFileChunks() { return }
+
+        if var cc = res.header(@copy CACHE_CONTROL_S) {
+            if cc&.icontains("no-transform".s) { return }
+        }
+
+        if var ct = res.header(@copy CONTENT_TYPE_S) {
+            if !isCompressibleContentType(ct&.s()) { return }
+        }
+
+        var origSize = res.size()
+        if origSize < minSize { return }
+
+        // RFC 9110 §12.5.5: always advertise Vary: Accept-Encoding on compressible responses
+        res.appendVary("Accept-Encoding".s)
+
+        var chosen = req.negotiateEncoding(allowDeflate)
+        if chosen == HttpEncoding.Identity { return }
+
+        var fmt = chosen == HttpEncoding.Gzip ? Format.Gzip : Format.Zlib
+        var out = String()
+        var comp = Compressor(out, level, fmt)
+        if !res.writeBodyTo(comp) { return }
+        comp.finish() catch { return }
+
+        // Only use compressed representation if it actually saves bytes
+        if out.size() >= origSize { return }
+
+        var encName = chosen == HttpEncoding.Gzip ? "gzip".s : "deflate".s
+        res.header(@copy CONTENT_ENCODING_S, String(encName))
+        res.removeHeader(@copy CONTENT_LENGTH_S)
+
+        // Differentiate strong ETags per content-coding
+        if var etagOpt = res.header(@copy ETAG_S) {
+            var et = etagOpt&.s().trim()
+            if et.size() >= 2 && et.[0] == '"' && et.[et.size() - 1] == '"' {
+                var inner = et.substr(1, <i64>(et.size() - 2))
+                res.header(@copy ETAG_S, f"\"{inner}-{encName}\"")
+            }
+        }
+
+        if req.method() == Method.Head {
+            res.header(@copy CONTENT_LENGTH_S, f"{out.size()}")
+            res.clearBody()
+        } else {
+            res.body(&&out)
+        }
+    }
+}

@@ -118,6 +118,37 @@ func streamDownload(sess: &Session): !void {
 }
 ```
 
+### Automatic Compression & Decompression
+
+`Session` automatically advertises `Accept-Encoding: gzip, deflate` (unless you set `Accept-Encoding` manually) and transparently inflates `gzip`, `x-gzip`, and `deflate` responses in a single streaming pass—working identically for buffered `resp.body()` and streaming `WriterFn` callbacks without double buffering.
+
+```cxy
+import { Session, Request } from "stdlib/fetch.cxy"
+import { Method } from "stdlib/http.cxy"
+import { Format } from "stdlib/compress.cxy"
+
+func compressionExample(): !void {
+    var sess = Session.create("https://api.example.com")
+    sess.maxDecompressedSize(32`u64 * 1024 * 1024) // bomb guard (default 64 MiB)
+
+    // Auto-decompressed response
+    var resp = sess.perform(Method.Get, "/v1/feed".s)
+    println("Was compressed on wire: ", resp.wasDecompressed())
+
+    // Keep raw compressed wire bytes for a single request
+    var raw = sess.perform(Method.Get, "/archive.json".s, (req: &Request): !void => {
+        req.rawBody(true)
+    })
+
+    // Compress an outgoing POST body with gzip (sets Content-Encoding: gzip)
+    var pushed = sess.perform(Method.Post, "/v1/ingest".s, (req: &Request): !void => {
+        req.setContentType("application/json")
+        req.body("""{"events":[...]}""")
+        req.compressBody(Format.Gzip)
+    })
+}
+```
+
 ### HTTP Client API Reference
 
 | Symbol / Method | Signature | Description |
@@ -128,6 +159,7 @@ func streamDownload(sess: &Session): !void {
 | `Session.createUnix` | `@static func createUnix(path: strview, timeout: u64 = 20000.u64): !Session` | Creates a session targeting a Unix domain socket (`Host: localhost`, no TLS). |
 | `sess.tls` | `func tls(ctx: SslContext): void` | Configures a custom `SslContext` for subsequent HTTPS connections. |
 | `sess.header` / `userAgent` / `language` | `func header(name: String, value: String)` | Sets default headers sent on every request in the session. |
+| `sess.autoDecompress` / `maxDecompressedSize` | `autoDecompress(enabled: bool)` / `maxDecompressedSize(maxBytes: u64)` | Toggles automatic `Accept-Encoding` + response inflation (default `true`) and sets the bomb-guard byte cap (default `64 MiB`). |
 | `sess.perform` | `func perform(method: Method, resource: strview, builder: RequestBuilder = null, @escaping writer: WriterFn = null): !Response` | Sends an HTTP request on the session (lazily connecting) and returns the parsed `Response`. |
 | `sess.head` | `func head(resource: strview)` / `head(resource, hdrs)` | Convenience `HEAD` request. |
 | `sess.connect` | `func connect()` / `connect(hdrs: &const HeaderMap): !void` | Sends `CONNECT /` and requires `200 OK`. |
@@ -137,9 +169,11 @@ func streamDownload(sess: &Session): !void {
 | `req.body` | `func body(value: String = null): !&String` | Initializes and returns a mutable `&String` body buffer. |
 | `req.setBytes` | `func setBytes(data: [u8], contentType: String = null): !void` | Sets a binary-safe byte slice body (defaults to `application/octet-stream`). |
 | `req.setForm` / `setFile` | `setForm(fm: Form): !void` / `setFile(path: Path, contentType: String): !void` | Sets a `Form` or streamed disk file as the request body. |
+| `req.rawBody` / `maxDecompressedSize` | `rawBody(raw: bool)` / `maxDecompressedSize(maxBytes: u64)` | Per-request opt-out of automatic decompression or custom bomb-guard limit. |
+| `req.compressBody` | `func compressBody(fmt: Format = Format.Gzip, level: i32 = LEVEL_DEFAULT)` | Compresses an in-memory request body and sets `Content-Encoding` (`gzip`/`deflate`). |
 | `Form` | `Form(boundary: String)` | Builder with `add(k, v)`, `add(k, v, contentType)`, `upload(name, path, contentType)`, `upload(name, filename, bytes, contentType)`. |
 | `resp.ok()` / `statusCode()` / `status()` | `const func ok()`, `statusCode()`, `status()` | Response status (`ok()` checks `200 OK`). |
-| `resp.body()` / `bytes()` | `const func body()` / `const func bytes(): [u8]` | Buffered body as `&const String` or binary-safe `[u8]` slice (borrows from `resp`). |
+| `resp.body()` / `bytes()` / `wasDecompressed()` | `body()`, `bytes(): [u8]`, `wasDecompressed(): bool` | Buffered body, binary-safe `[u8]` slice, and whether the body was transparently inflated. |
 | `resp.header(name)` | `func header(name: String)` | Case-insensitive header lookup returning `&String?`. |
 
 ---

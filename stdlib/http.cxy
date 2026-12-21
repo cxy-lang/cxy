@@ -283,6 +283,20 @@ pub var DATE_S = String("Date");
 pub var SERVER_S = String("Server");
 /// Pre-allocated `"Connection"` header name `String` constant.
 pub var CONNECTION_S = String("Connection");
+/// Pre-allocated `"Vary"` header name.
+pub var VARY_S = String("Vary");
+/// Pre-allocated `"Accept-Encoding"` header name.
+pub var ACCEPT_ENCODING_S = String("Accept-Encoding");
+/// Pre-allocated `"Content-Encoding"` header name.
+pub var CONTENT_ENCODING_S = String("Content-Encoding");
+/// Pre-allocated `"Content-Type"` header name.
+pub var CONTENT_TYPE_S = String("Content-Type");
+/// Pre-allocated `"Cache-Control"` header name.
+pub var CACHE_CONTROL_S = String("Cache-Control");
+/// Pre-allocated `"ETag"` header name.
+pub var ETAG_S = String("ETag");
+/// Pre-allocated `"Range"` header name.
+pub var RANGE_S = String("Range");
 
 /// Descriptor for zero-copy streaming of `count` bytes starting at byte `offset` from an owned `FileDescriptor`.
 pub struct SendFile {
@@ -335,6 +349,13 @@ pub class Upgrade {
 
 /// Outgoing HTTP/1.1 server response builder passed to route handlers and middlewares.
 /// Supports either a single buffered `String` body (`body()`) or a list of `ResponseChunk`s (`chunk()`), never both (mixing asserts).
+/// HTTP content-coding negotiated from a client's `Accept-Encoding` header.
+pub enum HttpEncoding : u8 {
+    Identity = 0,
+    Gzip     = 1,
+    Deflate  = 2
+}
+
 pub class Response {
     @static
     LOG_TAG = "RESPONSE";
@@ -362,10 +383,69 @@ pub class Response {
         return &_body
     }
 
-    /// Replaces the response body buffer with `str` (moves `str`).
+    /// Replaces the response body buffer with `str` (moves `str`) and clears any queued chunks.
     @inline
     func body(str: String) {
+        _chunks = null
         _body = &&str
+    }
+
+    /// Clears the response body and any queued chunks without modifying headers or status.
+    @inline
+    func clearBody(): void {
+        _body = null
+        _chunks = null
+    }
+
+    /// Returns `true` if queued chunks include `SendFile` or `SendTempFile`.
+    const func hasFileChunks(): bool {
+        if _chunks == null { return false }
+        for (const chunk, _: _chunks) {
+            match (chunk) {
+                case SendFile as _ => return true
+                case SendTempFile as _ => return true
+                else => {}
+            }
+        }
+        return false
+    }
+
+    /// Writes the in-memory body or text chunks into `out`; returns `false` if any chunk is a `SendFile`/`SendTempFile`.
+    func writeBodyTo(out: &OutputStream): bool {
+        if _body != null {
+            if !_body.empty() {
+                var w = out.append(_body.str() !: ^const void, _body.size())
+                if !w || *w < _body.size() { return false }
+            }
+            return true
+        }
+
+        if hasFileChunks() { return false }
+        for (var chunk, _: _chunks) {
+            match (chunk) {
+                case string as s => {
+                    var n = len!(s)
+                    if n > 0 {
+                        var w = out.append(s !: ^const void, n)
+                        if !w || *w < n { return false }
+                    }
+                }
+                case strview as s => {
+                    if !s.empty() {
+                        var w = out.append(s.data() !: ^const void, s.size())
+                        if !w || *w < s.size() { return false }
+                    }
+                }
+                case String as s => {
+                    if s != null && !s.empty() {
+                        var w = out.append(s.str() !: ^const void, s.size())
+                        if !w || *w < s.size() { return false }
+                    }
+                }
+                else => return false
+            }
+        }
+        return true
     }
 
     /// Appends a `ResponseChunk` (moved) to the chunked body; asserts `body()` has not been initialized.
@@ -471,6 +551,38 @@ pub class Response {
     /// Looks up a case-insensitive response header by `name`, returning a borrowed `&String?` (`null` if absent).
     @inline
     const func header(name: String) => _headers.[&&name]
+
+    /// Removes a case-insensitive response header if present.
+    @inline
+    func removeHeader(name: String): void {
+        _headers.remove(&&name)
+    }
+
+    /// Appends `token` to the `Vary` response header without clobbering or duplicating existing tokens (respects `*`).
+    func appendVary(token: strview): void {
+        if token.empty() { return }
+        var curOpt = _headers.[VARY_S]
+        if !curOpt || curOpt&.empty() {
+            _headers.[@copy VARY_S] = String(token)
+            return
+        }
+        var cur = curOpt&.s()
+        if cur.trim() == "*".s { return }
+        if token == "*".s {
+            _headers.[@copy VARY_S] = "*".S
+            return
+        }
+        var rest = cur
+        while !rest.empty() {
+            var commaOpt = rest.indexOf(',')
+            var part = (commaOpt ? rest.substr(0, <i64>(*commaOpt)) : rest).trim()
+            if part.iequals(token) { return }
+            rest = commaOpt ? rest.substr(*commaOpt + 1) : "".s
+        }
+        var merged = String(cur)
+        merged << ", " << token
+        _headers.[@copy VARY_S] = &&merged
+    }
 
     /// Returns `true` if `end()`, `redirect()`, `upgrade()`, or `sse()` has marked the response complete.
     @[prop, inline]
@@ -751,6 +863,92 @@ pub class Request {
     /// Looks up a case-insensitive request header by `name`, returning a borrowed `&String?` (`null` if absent).
     @[prop, inline]
     const func header(name: String) => _headers.[name]
+
+    /// Replaces the buffered request body (e.g. after middleware decompression).
+    @inline
+    func replaceBody(body: String): void {
+        _body = &&body
+    }
+
+    /// Removes a case-insensitive request header if present.
+    @inline
+    func removeHeader(name: String): void {
+        _headers.remove(&&name)
+    }
+
+    @static
+    - func parseQuality(params: strview): f32 {
+        var rest = params
+        while !rest.empty() {
+            var scOpt = rest.indexOf(';')
+            var part = scOpt ? rest.substr(0, <i64>(*scOpt)) : rest
+            rest = scOpt ? rest.substr(*scOpt + 1) : "".s
+            part = part.trim()
+            if part.size() >= 2 && (part.[0] == 'q' || part.[0] == 'Q') {
+                var eqOpt = part.indexOf('=')
+                if eqOpt {
+                    var val = part.substr(*eqOpt + 1).trim()
+                    if val.empty() { return 0.0.f32 }
+                    var q = <f32>val.tof[f64]()
+                    if q < 0.0.f32 { return 0.0.f32 }
+                    if q > 1.0.f32 { return 1.0.f32 }
+                    return q
+                }
+            }
+        }
+        return 1.0.f32
+    }
+
+    /// Parses an RFC 9110 `Accept-Encoding` value (handling `q=` weights, `q=0` exclusions, and `*`)
+    /// and returns the highest-priority supported encoding (`Gzip` preferred over `Deflate` on ties).
+    @static
+    func negotiateAcceptEncoding(acceptEncoding: strview, allowDeflate: bool = true): HttpEncoding {
+        if acceptEncoding.empty() { return HttpEncoding.Identity }
+        var gzipQ = -1.0.f32
+        var deflateQ = -1.0.f32
+        var starQ = -1.0.f32
+
+        var rest = acceptEncoding
+        while !rest.empty() {
+            var commaOpt = rest.indexOf(',')
+            var item = commaOpt ? rest.substr(0, <i64>(*commaOpt)) : rest
+            rest = commaOpt ? rest.substr(*commaOpt + 1) : "".s
+            item = item.trim()
+            if item.empty() { continue }
+
+            var semiOpt = item.indexOf(';')
+            var coding = (semiOpt ? item.substr(0, <i64>(*semiOpt)) : item).trim()
+            var q = semiOpt ? Request.parseQuality(item.substr(*semiOpt + 1)) : 1.0.f32
+
+            if coding.iequals("gzip".s) || coding.iequals("x-gzip".s) {
+                if q > gzipQ { gzipQ = q }
+            } else if coding.iequals("deflate".s) {
+                if q > deflateQ { deflateQ = q }
+            } else if coding == "*".s {
+                if q > starQ { starQ = q }
+            }
+        }
+
+        var effGzip = gzipQ >= 0.0.f32 ? gzipQ : (starQ > 0.0.f32 ? starQ : 0.0.f32)
+        var effDeflate = allowDeflate
+            ? (deflateQ >= 0.0.f32 ? deflateQ : (starQ > 0.0.f32 ? starQ : 0.0.f32))
+            : 0.0.f32
+
+        if effGzip > 0.0.f32 && effGzip >= effDeflate {
+            return HttpEncoding.Gzip
+        }
+        if effDeflate > 0.0.f32 {
+            return HttpEncoding.Deflate
+        }
+        return HttpEncoding.Identity
+    }
+
+    /// Negotiates the preferred `HttpEncoding` from this request's `Accept-Encoding` header.
+    const func negotiateEncoding(allowDeflate: bool = true): HttpEncoding {
+        var aeOpt = _headers.[ACCEPT_ENCODING_S]
+        if !aeOpt || aeOpt&.empty() { return HttpEncoding.Identity }
+        return Request.negotiateAcceptEncoding(aeOpt&.s(), allowDeflate)
+    }
 
     /// Returns a reference to the matched `Route` (valid only after routing).
     @[inline, prop]
@@ -1767,40 +1965,70 @@ class Connection[Middlewares] {
 
         @mm(valid: true) var ctxs: Contexts = null
         @[unused, mm(valid: true)] var deps: `Middlewares as T,i => Dependencies[T.Deps], has_type!(#T, :Deps)` = null;
+        var ranCount = 0.u64
         #const j = 0;
         #for (const i: 0..Middlewares.membersCount) {
-            // invoke middlewares
-            #const M = typeat!(#Middlewares, i);
-            #if (has_type!(#M, :Deps)) {
-                deps.#{j}.init[Middlewares](&ctxs)
-                #if (has_type!(#M, :Context)) {
+            if !resp.isComplete() {
+                // invoke middleware `before` hook
+                #const M = typeat!(#Middlewares, i);
+                #if (has_type!(#M, :Deps)) {
+                    deps.#{j}.init[Middlewares](&ctxs)
+                    #if (has_type!(#M, :Context)) {
+                        #const idx = indexof!(#Contexts, M.Context);
+                        ctxs.#{idx} = M.Context()
+                        mws.#{i}.before(&req, &resp, &ctxs.#{idx}, &deps.#{j})
+                    }
+                    else {
+                        mws.#{i}.before(&req, &resp, &deps.#{j})
+                    }
+                    #{j += 1}
+                }
+                else #if (has_type!(#M, :Context)) {
                     #const idx = indexof!(#Contexts, M.Context);
                     ctxs.#{idx} = M.Context()
-                    mws.#{i}.before(&req, &resp, &ctxs.#{idx}, &deps.#{j})
-                    defer mws.#{i}.after(&req, &resp, &ctxs.#{idx}, &deps.#{j})
+                    mws.#{i}.before(&req, &resp, &ctxs.#{idx})
                 }
                 else {
-                    mws.#{i}.before(&req, &resp, &deps.#{j})
-                    defer mws.#{i}.after(&req, &resp, &deps.#{j})
+                    mws.#{i}.before(&req, &resp)
                 }
-                #{j += 1}
+                ranCount = <u64>#{i} + 1.u64
             }
-            else #if (has_type!(#M, :Context)) {
-                #const idx = indexof!(#Contexts, M.Context);
-                ctxs.#{idx} = M.Context()
-                mws.#{i}.before(&req, &resp, &ctxs.#{idx})
-                defer mws.#{i}.after(&req, &resp, &ctxs.#{idx})
-            }
-            else {
-                mws.#{i}.before(&req, &resp)
-                defer mws.#{i}.after(&req, &resp)
-            }
-            if (resp.isComplete())
-                return;
         }
-        // handle route
-        req._middlewareContexts = ptrof ctxs
-        route(&req, &resp)
+        // handle route (unless a `before` middleware already completed the response)
+        if !resp.isComplete() {
+            req._middlewareContexts = ptrof ctxs
+            route(&req, &resp)
+        }
+        // invoke middleware `after` hooks in reverse order (LIFO) for all middlewares that ran
+        #for (const rev: 0..Middlewares.membersCount) {
+            #const i = Middlewares.membersCount - 1 - rev;
+            if (<u64>#{i} < ranCount) {
+                #const M = typeat!(#Middlewares, i);
+                #if (has_type!(#M, :Deps)) {
+                    #const dj = 0;
+                    #for (const k: 0..i) {
+                        #const K = typeat!(#Middlewares, k);
+                        #if (has_type!(#K, :Deps)) {
+                            #{dj += 1}
+                        }
+                    }
+                    #if (has_type!(#M, :Context)) {
+                        #const idx = indexof!(#Contexts, M.Context);
+                        mws.#{i}.after(&req, &resp, &ctxs.#{idx}, &deps.#{dj})
+                    }
+                    else {
+                        mws.#{i}.after(&req, &resp, &deps.#{dj})
+                    }
+                }
+                else #if (has_type!(#M, :Context)) {
+                    #const idx = indexof!(#Contexts, M.Context);
+                    mws.#{i}.after(&req, &resp, &ctxs.#{idx})
+                }
+                else {
+                    mws.#{i}.after(&req, &resp)
+                }
+            }
+        }
     }
 
     @private
@@ -1867,7 +2095,11 @@ class Connection[Middlewares] {
         var sos = BufferedSocketOutputStream(sock);
         var line0 = strview(statusText(resp.status()));
         sos << line0 << "\r\n"
-        if (resp.status() != .Ok && resp.empty() && resp.status() != .NoContent && resp.status() != .SwitchingProtocols) {
+        if (resp.status() != .Ok && resp.empty() &&
+            resp.status() != .NoContent &&
+            resp.status() != .NotModified &&
+            resp.status() != .SwitchingProtocols &&
+            req.method() != .Head) {
             resp.body() << line0.substr(9)
         }
 
@@ -1899,7 +2131,11 @@ class Connection[Middlewares] {
         if (!resp.header(DATE_S))
             sos << "Date: " << Time() << "\r\n"
 
-        if (resp.status() != .SwitchingProtocols && !resp.isUpgrade() && !resp.header(CONTENT_LENGTH_S)) {
+        if (resp.status() != .SwitchingProtocols &&
+            resp.status() != .NoContent &&
+            resp.status() != .NotModified &&
+            !resp.isUpgrade() &&
+            !resp.header(CONTENT_LENGTH_S)) {
             sos << "Content-Length: " << resp.size() << "\r\n"
         }
 
@@ -2195,7 +2431,7 @@ pub class Cors {
         if (origin) {
             res.header(String("Access-Control-Allow-Origin"), @copy *origin)
             if (*origin != "*") {
-                res.header(String("Vary"), String("Origin"))
+                res.appendVary("Origin".s)
             }
         }
 

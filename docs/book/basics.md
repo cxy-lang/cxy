@@ -231,7 +231,8 @@ NUL-terminated `string`.
 ### Common String Operations
 
 String methods in Cxy are lowercase: `startswith`, `endswith`, `substr`,
-`trim`, `contains`, `indexOf`, `size`, and `empty`. For splitting a string into
+`trim`, `contains`, `indexOf`, `size`, and `empty` (plus ASCII case-insensitive
+`iequals`, `istartswith`, `iendswith`, and `icontains`). For splitting a string into
 parts, import `split` from `"stdlib/utils.cxy"`:
 
 ```cxy

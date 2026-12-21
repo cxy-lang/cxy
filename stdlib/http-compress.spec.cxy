@@ -1,0 +1,317 @@
+module http_compress_spec
+
+import "stdio.h" as cstdio
+import "stdlib.h" as cstdlib
+import "unistd.h" as unistd
+import "sys/stat.h" as cstat
+
+import { Address } from "./net.cxy"
+import {
+    Server,
+    Config as HttpConfig,
+    Cors,
+    Request,
+    Response,
+    Method,
+    Status,
+    HttpEncoding
+} from "./http.cxy"
+import { Compress, isCompressibleContentType } from "./http-compress.cxy"
+import { FileServer, Config as FileServerConfig } from "./fserver.cxy"
+import { Session, Request as FetchRequest, fetch } from "./fetch.cxy"
+import { Format, LEVEL_DEFAULT, LEVEL_BEST, compress, decompress } from "./compress.cxy"
+
+func makePayload(repeats: u64): String {
+    var s = String()
+    for i in 0.u64..repeats {
+        s << "{\"id\":" << i << ",\"msg\":\"hello compressed http world from cxy stdlib!\"}\n"
+    }
+    return &&s
+}
+
+func writeTextFile(path: strview, body: strview): !void {
+    var owned = String(path)
+    var fp = cstdio.fopen(owned.str() !: ^const char, "wb".s.data() !: ^const char)
+    ok!(fp != null)
+    defer cstdio.fclose(fp)
+    ok!(cstdio.fwrite(body.data() !: ^const void, 1, body.size(), fp) == body.size())
+}
+
+test "Request.negotiateAcceptEncoding follows RFC 9110 weights, q=0 exclusions, and wildcards" {
+    ok!(Request.negotiateAcceptEncoding("".s) == HttpEncoding.Identity)
+    ok!(Request.negotiateAcceptEncoding("identity".s) == HttpEncoding.Identity)
+    ok!(Request.negotiateAcceptEncoding("gzip".s) == HttpEncoding.Gzip)
+    ok!(Request.negotiateAcceptEncoding("X-GZIP".s) == HttpEncoding.Gzip)
+    ok!(Request.negotiateAcceptEncoding("deflate".s) == HttpEncoding.Deflate)
+    ok!(Request.negotiateAcceptEncoding("deflate, gzip".s) == HttpEncoding.Gzip)
+    ok!(Request.negotiateAcceptEncoding("gzip;q=0.5, deflate;q=0.9".s) == HttpEncoding.Deflate)
+    ok!(Request.negotiateAcceptEncoding("gzip;q=0, deflate".s) == HttpEncoding.Deflate)
+    ok!(Request.negotiateAcceptEncoding("gzip;q=0, *".s) == HttpEncoding.Deflate)
+    ok!(Request.negotiateAcceptEncoding("gzip;q=0, deflate;q=0, *".s) == HttpEncoding.Identity)
+    ok!(Request.negotiateAcceptEncoding("*".s) == HttpEncoding.Gzip)
+    ok!(Request.negotiateAcceptEncoding("deflate".s, false) == HttpEncoding.Identity)
+}
+
+test "Response.appendVary merges without duplicates and preserves Cors + Compress Vary" {
+    var res = Response()
+    res.appendVary("Origin".s)
+    ok!(*res.header("Vary".S) == "Origin")
+
+    res.appendVary("origin".s) // case-insensitive duplicate ignored
+    ok!(*res.header("Vary".S) == "Origin")
+
+    res.appendVary("Accept-Encoding".s)
+    ok!(*res.header("Vary".S) == "Origin, Accept-Encoding")
+
+    res.appendVary("*".s)
+    ok!(*res.header("Vary".S) == "*")
+    res.appendVary("Origin".s)
+    ok!(*res.header("Vary".S) == "*")
+}
+
+test "Compress middleware unit checks: gzip, deflate, ETag, skip rules, and request decompression" {
+    var mw = Compress()
+    mw.configure({ minSize: 64.u64, level: LEVEL_DEFAULT, decompressRequests: true, maxRequestSize: 2048.u64 })
+
+    var payload = makePayload(20)
+
+    // 1. Gzip response compression + ETag suffix + Vary merge with Cors
+    var cors = Cors()
+    cors.configure({ allowOrigin: "https://example.com".S })
+    var req = Request(Method.Get, "/api".S)
+    req.header("Origin".S, "https://example.com".S)
+    req.header("Accept-Encoding".S, "gzip, deflate".S)
+    var res = Response()
+    res.header("Content-Type".S, "application/json; charset=utf-8".S)
+    res.header("ETag".S, "\"abc123\"".S)
+    res.body() << payload.view()
+    res.end(Status.Ok)
+
+    cors.after(&req, &res)
+    mw.after(&req, &res)
+
+    ok!(*res.header("Content-Encoding".S) == "gzip")
+    ok!(*res.header("Vary".S) == "Origin, Accept-Encoding")
+    ok!(*res.header("ETag".S) == "\"abc123-gzip\"")
+    ok!(res.size() < payload.size())
+    var wireBody = String()
+    ok!(res.writeBodyTo(wireBody))
+    var back = decompress(wireBody.view(), Format.Gzip)
+    ok!(back.view() == payload.view())
+
+    // 2. Skip non-compressible Content-Type (image/png) and Cache-Control: no-transform
+    var pngRes = Response()
+    pngRes.header("Content-Type".S, "image/png".S)
+    pngRes.body() << payload.view()
+    pngRes.end(Status.Ok)
+    mw.after(&req, &pngRes)
+    ok!(!pngRes.header("Content-Encoding".S))
+    ok!(pngRes.size() == payload.size())
+
+    var ntRes = Response()
+    ntRes.header("Content-Type".S, "text/plain".S)
+    ntRes.header("Cache-Control".S, "public, no-transform".S)
+    ntRes.body() << payload.view()
+    ntRes.end(Status.Ok)
+    mw.after(&req, &ntRes)
+    ok!(!ntRes.header("Content-Encoding".S))
+
+    // 3. Incoming request decompression (gzip) + 413 decompression bomb rejection
+    var gzReqBody = compress("{\"hello\":\"world\"}".s, LEVEL_DEFAULT, Format.Gzip)
+    var postReq = Request(Method.Post, "/echo".S)
+    postReq.header("Content-Encoding".S, "gzip".S)
+    postReq.replaceBody(&&gzReqBody)
+    var postRes = Response()
+    mw.before(&postReq, &postRes)
+    ok!(!postRes.isComplete())
+    ok!(postReq.body() == "{\"hello\":\"world\"}".s)
+    ok!(!postReq.header("Content-Encoding".S))
+
+    var zeros = String()
+    for _ in 0..8192 { zeros << 'A' }
+    var bomb = compress(zeros.view(), LEVEL_BEST, Format.Gzip)
+    var bombReq = Request(Method.Post, "/echo".S)
+    bombReq.header("Content-Encoding".S, "gzip".S)
+    bombReq.replaceBody(&&bomb)
+    var bombRes = Response()
+    mw.before(&bombReq, &bombRes)
+    ok!(bombRes.isComplete())
+    ok!(bombRes.status() == Status.PayloadTooLarge)
+
+    ok!(isCompressibleContentType("application/vnd.api+json; charset=utf-8".s))
+    ok!(!isCompressibleContentType("text/event-stream".s))
+    ok!(!isCompressibleContentType("image/jpeg".s))
+}
+
+test "Live loopback: Server[Cors, Compress] + FileServer + fetch auto-decompress, streaming, Range, HEAD, and bomb guard" {
+    var pid = unistd.getpid()
+    var rootDir = f"/tmp/cxy_http_comp_www_{pid}"
+    cstat.mkdir(rootDir.str() !: ^const char, 0o755)
+    defer {
+        var rm = f"rm -rf {rootDir.view()}"
+        cstdlib.system(rm.str() !: ^const char)
+    }
+
+    var staticPayload = makePayload(60) // ~4 KB JSON file
+    var staticFile = f"{rootDir.view()}/data.json"
+    writeTextFile(staticFile.view(), staticPayload.view())
+
+    var srv = Server[Cors, Compress](HttpConfig{
+        address: Address("127.0.0.1", 0),
+        keepAliveTime: 0
+    })
+    srv.middleware[Cors]().configure({ allowOrigin: "https://app.local".S })
+    srv.middleware[Compress]().configure({ minSize: 256.u64, decompressRequests: true })
+
+    var apiPayload = makePayload(40)
+    srv("GET /api/items", |&apiPayload|(req: &const Request, res: &Response) => {
+        res.header("Content-Type".S, "application/json".S)
+        res.body() << apiPayload.view()
+        res.end(Status.Ok)
+    })
+
+    srv("POST /api/echo", (req: &const Request, res: &Response) => {
+        res.header("Content-Type".S, "text/plain".S)
+        res.body() << req.body()
+        res.end(Status.Ok)
+    })
+
+    // Decompression bomb endpoint (100 KiB of 'Z' compressed to ~200 B)
+    var bigZ = String()
+    for _ in 0..102400 { bigZ << 'Z' }
+    var bigBomb = compress(bigZ.view(), LEVEL_BEST, Format.Gzip)
+    srv("GET /api/bomb", |&bigBomb|(req: &const Request, res: &Response) => {
+        res.header("Content-Type".S, "text/plain".S)
+        res.header("Content-Encoding".S, "gzip".S)
+        res.body() << bigBomb.view()
+        res.end(Status.Ok)
+    })
+
+    var fs = FileServer(&srv, FileServerConfig{
+        root: String(rootDir.view()),
+        route: "/static".S,
+        compressMin: 512.u64
+    })
+
+    srv.listen()
+    var port = srv.port()
+    async srv.accept()
+    defer srv.stop()
+
+    var baseUrl = f"http://127.0.0.1:{port}"
+    var itemsUrl = f"{baseUrl.view()}/api/items"
+    var echoUrl = f"@POST {baseUrl.view()}/api/echo"
+    var bombUrl = f"{baseUrl.view()}/api/bomb"
+    var staticUrl = f"{baseUrl.view()}/static/data.json"
+    var headStaticUrl = f"@HEAD {baseUrl.view()}/static/data.json"
+
+    // 1. Auto-negotiated gzip JSON response via fetch()
+    var r1 = fetch(itemsUrl.view(), (req: &FetchRequest): !void => {
+        req.header("Origin".S, "https://app.local".S)
+    })
+    var ce1 = r1.header("Content-Encoding".S)
+    var vary1 = r1.header("Vary".S)
+    ok!(r1.ok(), f"r1 status={r1.statusCode()}")
+    ok!(r1.wasDecompressed(), "r1 should be decompressed")
+    ok!(ce1 && *ce1 == "gzip", "ce1 missing or wrong")
+    ok!(vary1 && *vary1 == "Accept-Encoding, Origin", "vary1 wrong")
+    ok!(r1.body() == apiPayload, "r1 body mismatch")
+
+    // 2. Deflate negotiation explicitly requested
+    var rDeflate = fetch(itemsUrl.view(), (req: &FetchRequest): !void => {
+        req.header("Accept-Encoding".S, "deflate".S)
+    })
+    ok!(rDeflate.ok())
+    ok!(rDeflate.wasDecompressed())
+    ok!(*rDeflate.header("Content-Encoding".S) == "deflate")
+    ok!(rDeflate.body() == apiPayload)
+
+    // 3. Raw wire bytes opt-out (`req.rawBody(true)`)
+    var rRaw = fetch(itemsUrl.view(), (req: &FetchRequest): !void => {
+        req.rawBody(true)
+        req.header("Accept-Encoding".S, "gzip".S)
+    })
+    ok!(rRaw.ok())
+    ok!(!rRaw.wasDecompressed())
+    ok!(*rRaw.header("Content-Encoding".S) == "gzip")
+    ok!(rRaw.body().size() < apiPayload.size())
+    var rawBodyRef = rRaw.body()
+    var manualDec = decompress(rawBodyRef.view(), Format.Gzip)
+    ok!(manualDec.view() == apiPayload.view())
+
+    // 4. Streaming WriterFn receives decompressed bytes directly with zero double-buffering
+    var streamed = String()
+    var sess = Session.create(baseUrl.view())
+    var rStream = sess.perform(
+        Method.Get,
+        "/api/items".s,
+        null,
+        |&streamed|(buf: ^const char, len: u64): bool => {
+            if buf != null && len > 0 {
+                streamed << strview(buf !: string, len)
+            }
+            return buf == null
+        }
+    )
+    ok!(rStream.ok())
+    ok!(rStream.wasDecompressed())
+    ok!(streamed.view() == apiPayload.view())
+
+    // 5. Client-compressed POST body (`req.compressBody`) -> inflated by Compress middleware
+    var rPost = fetch(echoUrl.view(), |&apiPayload|(req: &FetchRequest): !void => {
+        req.body() << apiPayload.view()
+        req.compressBody(Format.Gzip)
+    })
+    ok!(rPost.ok())
+    ok!(rPost.body() == apiPayload)
+
+    // 6. FileServer: lazy gzip cache + ETag + 304 + uncompressed Range + HEAD
+    var rStatic = fetch(staticUrl.view())
+    ok!(rStatic.ok())
+    ok!(rStatic.wasDecompressed())
+    ok!(*rStatic.header("Content-Encoding".S) == "gzip")
+    var staticVary = rStatic.header("Vary".S)
+    ok!(staticVary && staticVary&.s().contains("Accept-Encoding".s))
+    var staticEtag = rStatic.header("ETag".S)
+    ok!(!!staticEtag)
+    var gzEtag = String(staticEtag&.s())
+    ok!(gzEtag.view().endswith("-gzip\"".s))
+    ok!(rStatic.body() == staticPayload)
+
+    // Conditional If-None-Match with gzip ETag -> 304 Not Modified
+    var r304 = fetch(staticUrl.view(), |&gzEtag|(req: &FetchRequest): !void => {
+        req.header("If-None-Match".S, String(gzEtag.view()))
+    })
+    ok!(r304.status() == Status.NotModified)
+
+    // HEAD returns gzip headers + compressed Content-Length with empty body
+    var rHead = fetch(headStaticUrl.view(), (req: &FetchRequest): !void => {
+        req.header("Accept-Encoding".S, "gzip".S)
+    })
+    ok!(rHead.ok())
+    ok!(*rHead.header("Content-Encoding".S) == "gzip")
+    var headLenHdr = rHead.header("Content-Length".S)
+    ok!(!!headLenHdr)
+    var headLen = headLenHdr&.s().toi[u64]()
+    ok!(headLen > 0 && headLen < staticPayload.size())
+
+    // Range request must stay uncompressed identity bytes!
+    var rRange = fetch(staticUrl.view(), (req: &FetchRequest): !void => {
+        req.header("Range".S, "bytes=0-16".S)
+    })
+    ok!(rRange.status() == Status.PartialContent)
+    ok!(!rRange.wasDecompressed())
+    ok!(!rRange.header("Content-Encoding".S))
+    var rangeBodyRef = rRange.body()
+    ok!(rangeBodyRef.view() == staticPayload.view().substr(0, 16))
+
+    // 7. Decompression bomb over HTTP aborts cleanly at maxDecompressedSize!
+    var bombFailed = false
+    var _ = fetch(bombUrl.view(), (req: &FetchRequest): !void => {
+        req.maxDecompressedSize(4096)
+    }) catch {
+        bombFailed = true
+        yield null
+    }
+    ok!(bombFailed, "fetch must abort decompression bomb exceeding maxDecompressedSize")
+}

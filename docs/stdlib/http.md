@@ -233,6 +233,8 @@ var userAgent = req.header("User-Agent")
 var clientIp  = req.ip()
 var method    = req.method()
 var bodyStr   = req.body()
+var encoding  = req.negotiateEncoding() // HttpEncoding.Gzip, .Deflate, or .Identity
+resp.appendVary("Accept-Encoding")      // idempotent, case-insensitive Vary merge
 ```
 
 ---
@@ -330,3 +332,49 @@ func main(): !void {
 | `exposeHeaders` | `string` / `String` | `null` | Response headers exposed to client JavaScript |
 | `allowCredentials` | `bool` | `false` | Sets `Access-Control-Allow-Credentials: true` and mirrors client origin |
 | `maxAge` | `u64` | `86400` | Preflight cache lifetime in seconds (`Access-Control-Max-Age`) |
+
+---
+
+## Compression Middleware (`stdlib/http-compress.cxy`)
+
+Response and request HTTP compression lives in the opt-in `stdlib/http-compress.cxy` module so servers that do not need compression avoid linking `miniz`.
+
+```cxy
+import { Server, Config, Cors, Request, Response } from "stdlib/http.cxy"
+import { Compress } from "stdlib/http-compress.cxy"
+
+func main(): !void {
+    var server = Server[Cors, Compress](Config{})
+
+    server.middleware[Compress]().configure({
+        minSize: 1024`u64,
+        level: 6,
+        allowDeflate: true,
+        decompressRequests: true,
+        maxRequestSize: 16777216`u64
+    })
+
+    server("GET /api/items", (req: &const Request, resp: &Response) => {
+        resp.header("Content-Type", "application/json")
+        resp.body() << """{"items":[...]}"""
+    })
+
+    server.start()
+}
+```
+
+### Supported Compression Options in `configure(...)`
+
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `minSize` | `u64` | `1024` | Minimum uncompressed body size in bytes before compressing |
+| `level` | `i32` | `6` | Compression level (`0..9`) |
+| `allowDeflate` | `bool` | `true` | Allow `deflate` fallback when the client does not accept `gzip` |
+| `decompressRequests` | `bool` | `false` | Inflate incoming `Content-Encoding: gzip\|deflate` request bodies in `before()` |
+| `maxRequestSize` | `u64` | `16 MiB` | Max inflated request size (`413 Payload Too Large` on limit breach, `400` on corrupt input) |
+
+`Compress` automatically skips `HEAD`, `1xx`/`204`/`304`, `text/event-stream` (SSE), `SendFile`, `Cache-Control: no-transform`, non-compressible MIME types (images, video, archives), and already-encoded responses. When compressing, it merges `Vary: Accept-Encoding` (preserving `Vary: Origin` from `Cors`), updates strong `ETag`s with a `-gzip`/`-deflate` suffix, and drops the compressed payload if it does not shrink the body.
+
+### Static File Compression (`stdlib/fserver.cxy`)
+
+`FileServer` lazily caches gzip-compressed representations of compressible MIME types (`text/*`, JS, CSS, JSON, HTML, SVG, XML, WASM) whose size falls within `[compressMin, compressMax]` (defaults: `2048` bytes to `16 MiB`, level `6`). Compressed static responses emit representation-specific ETags (`"<mtime>-<len>-gzip"`), handle `If-None-Match` (`304 Not Modified`) and `HEAD`, merge `Vary: Accept-Encoding`, and serve byte-`Range` requests uncompressed.

@@ -13,7 +13,8 @@ import { HashMap } from "./hash.cxy"
 import "./log.cxy"
 import { Stat, stat, fstat, FileDescriptor } from "stdlib/os.cxy"
 import { Path } from "stdlib/path.cxy"
-import { Request, Response, Server, Method, Status, SendFile } from "./http.cxy"
+import { Request, Response, Server, Method, Status, SendFile, HttpEncoding } from "./http.cxy"
+import { Format, LEVEL_DEFAULT, Compressor, compress } from "./compress.cxy"
 
 import "stdlib.h" as stdlib
 import "unistd.h" as unistd
@@ -30,9 +31,15 @@ import "limits.h" as limits // for PATH_MAX! macro
 /// Thresholds (`compressMin`, `mappedMin`) are in bytes; `cacheExpires` is in seconds (default 86400).
 @json
 pub struct Config {
-    /// Minimum size in bytes for compression (currently unused).
+    /// Minimum size in bytes for gzip compression (default 2048).
     @json(optional:true)
     compressMin = 2048`u64;
+    /// Maximum size in bytes for cached gzip compression (default 16 MiB).
+    @json(optional:true)
+    compressMax = 16777216`u64;
+    /// Gzip compression level (`0..9`, default 6).
+    @json(optional:true)
+    compressLevel = LEVEL_DEFAULT;
     /// When `true`, serves files via `SendFile` using cached file descriptors instead of loading into memory.
     @json(optional:true)
     enableSendFile = false;
@@ -65,6 +72,8 @@ struct CachedFile {
     isMapped = false;
     valid = false;
     flags = 0`u8;
+    gzBody: String = null;
+    gzTried = false;
 
     func `init`() {}
 
@@ -80,6 +89,8 @@ struct CachedFile {
             }
             data = null
         }
+        gzBody = null
+        gzTried = false
         unistd.close(fd)
         isMapped = false
         useFd = false
@@ -199,15 +210,18 @@ pub class FileServer {
             mConfig.config.allowRange = false
     }
 
-    - func initialize() : void {
-        // add text mime types
+    @private
+    func initialize() : void {
+        // add text mime types (compressible by default)
         DBG!( "Server config: " << config )
-        mime(".html", "text/html", { allowCaching: false })
-        mime(".css", "text/css", {})
-        mime(".csv", "text/csv", {})
-        mime(".txt", "text/plain", {})
-        mime(".sgml","text/sgml", {})
-        mime(".tsv", "text/tab-separated-values", {})
+        mime(".html", "text/html", { allowCaching: false, allowCompress: true })
+        mime(".htm",  "text/html", { allowCaching: false, allowCompress: true })
+        mime(".css",  "text/css", { allowCompress: true })
+        mime(".csv",  "text/csv", { allowCompress: true })
+        mime(".txt",  "text/plain", { allowCompress: true })
+        mime(".md",   "text/markdown", { allowCompress: true })
+        mime(".sgml", "text/sgml", { allowCompress: true })
+        mime(".tsv",  "text/tab-separated-values", { allowCompress: true })
 
         // add compressed mime types
         mime(".bz", "application/x-bzip", { allowCompress: false })
@@ -221,11 +235,11 @@ pub class FileServer {
         // add image mime types
         mime(".jpg", "image/jpeg", {})
         mime(".png", "image/png", {})
-        mime(".svg", "image/svg+xml", {})
+        mime(".svg", "image/svg+xml", { allowCompress: true })
         mime(".gif", "image/gif", {})
         mime(".bmp", "image/bmp", {})
         mime(".tiff","image/tiff", {})
-        mime(".ico", "image/x-icon", {})
+        mime(".ico", "image/x-icon", { allowCompress: true })
 
         // add video mime types
         mime(".avi",  "video/avi", {})
@@ -244,17 +258,20 @@ pub class FileServer {
         mime(".wav", "audio/wav, audio/x-wav", {})
 
         // Other common mime types
-        mime(".json",  "application/json", {})
-        mime(".map",   "application/json", {})
-        mime(".js",    "application/javascript", {})
+        mime(".json",  "application/json", { allowCompress: true })
+        mime(".map",   "application/json", { allowCompress: true })
+        mime(".js",    "application/javascript", { allowCompress: true })
+        mime(".mjs",   "application/javascript", { allowCompress: true })
+        mime(".wasm",  "application/wasm", { allowCompress: true })
         mime(".ttf",   "font/ttf", {})
-        mime(".xhtml", "application/xhtml+xml", {})
-        mime(".xml",   "application/xml", {})
+        mime(".xhtml", "application/xhtml+xml", { allowCompress: true })
+        mime(".xml",   "application/xml", { allowCompress: true })
 
         setupWwwDir()
     }
 
-    - func setupWwwDir() : void {
+    @private
+    func setupWwwDir() : void {
         var absolute: [char, PATH_MAX!] = [];
         if (config.root.empty()) {
             unistd.getcwd(absolute !: ^char, PATH_MAX!)
@@ -279,9 +296,70 @@ pub class FileServer {
         }
     }
 
-    - func requestPrologue(
+    @private
+    func ensureGzip(cf: &CachedFile): bool {
+        if cf.gzTried { return cf.gzBody != null }
+        cf.gzTried = true
+        if cf.data != null {
+            var gz = compress(strview(cf.data !: string, cf.len), config.compressLevel, Format.Gzip) catch {
+                return false
+            }
+            if gz.size() < cf.len {
+                cf.gzBody = &&gz
+                return true
+            }
+            return false
+        }
+        if cf.useFd && cf.fd >= 0 {
+            var out = String()
+            var comp = Compressor(out, config.compressLevel, Format.Gzip)
+            var buf: [u8, 16384] = []
+            var off = 0.u64
+            while off < cf.len {
+                var rem = cf.len - off
+                var want = rem < 16384.u64 ? rem : 16384.u64
+                var n = unistd.pread(cf.fd, ptrof buf.[0] !: ^void, want, <i64>off)
+                if n <= 0 { return false }
+                var w = comp.append(ptrof buf.[0] !: ^const void, <u64>n)
+                if !w { return false }
+                off += <u64>n
+            }
+            comp.finish() catch { return false }
+            if out.size() < cf.len {
+                cf.gzBody = &&out
+                return true
+            }
+        }
+        return false
+    }
+
+    @private
+    func formatEtag(cf: &const CachedFile, useGzip: bool): String {
+        var etag = String()
+        etag << '"' << cf.lastMod << '-' << cf.len
+        if useGzip { etag << "-gzip" }
+        etag << '"'
+        return &&etag
+    }
+
+    @private
+    func etagMatches(headerVal: strview, expected: strview): bool {
+        var rest = headerVal
+        while !rest.empty() {
+            var commaOpt = rest.indexOf(',')
+            var tok = (commaOpt ? rest.substr(0, <i64>(*commaOpt)) : rest).trim()
+            rest = commaOpt ? rest.substr(*commaOpt + 1) : "".s
+            if tok == "*".s { return true }
+            if tok.startswith("W/".s) { tok = tok.substr(2) }
+            if tok == expected { return true }
+        }
+        return false
+    }
+
+    @private
+    func requestPrologue(
         req: &const Request, resp: &Response, path: String, ext: String
-    ) : Status | (&MimeType, &CachedFile) {
+    ) : Status | (&MimeType, &CachedFile, bool) {
         var mime = mimeTypes.[ext]
         if (!mime) {
             TRC!("extension type " << ext << " not supported")
@@ -297,28 +375,43 @@ pub class FileServer {
 
         var cf = *sf
         resp.header("X-Content-Type-Options", "nosniff")
-        if (mm.config.allowCaching) {
-            // if file supports cache headers employ cache headers
-            const cc = req.header("If-Modified-Since")
-            if cc {
-                const ifMod = Time(cc&.str());
-                if (ifMod.timestamp() >= cf.lastMod) {
-                    // file was not modified
-                    return Status.NotModified
-                }
-            }
 
+        var canCompress = mm.config.allowCompress &&
+            cf.len >= config.compressMin &&
+            (config.compressMax == 0 || cf.len <= config.compressMax)
+        if canCompress {
+            resp.appendVary("Accept-Encoding".s)
+        }
+
+        var useGzip = false
+        if canCompress && !req.header("Range") {
+            if req.negotiateEncoding(false) == HttpEncoding.Gzip {
+                useGzip = ensureGzip(cf)
+            }
+        }
+
+        if (mm.config.allowCaching) {
+            var expectedEtag = formatEtag(cf, useGzip)
             // ETag validation: If-None-Match takes priority over If-Modified-Since
             const inm = req.header("If-None-Match")
             if inm {
-                var etag = String();
-                etag << '"' << cf.lastMod << '-' << cf.len << '"'
-                if inm&.s() == etag.s() {
+                if etagMatches(inm&.s(), expectedEtag.s()) {
+                    resp.header("ETag", &&expectedEtag)
                     return Status.NotModified
                 }
             }
+            else {
+                const cc = req.header("If-Modified-Since")
+                if cc {
+                    const ifMod = Time(cc&.str());
+                    if (ifMod.timestamp() >= cf.lastMod) {
+                        resp.header("ETag", &&expectedEtag)
+                        return Status.NotModified
+                    }
+                }
+            }
 
-            cacheControl(req, resp, &cf, mm);
+            cacheControl(req, resp, &cf, mm, useGzip);
         }
         else {
             resp.header("Cache-Control", "no-store")
@@ -333,17 +426,18 @@ pub class FileServer {
             resp.header("Accept-Ranges", "none");
         }
 
-        return (mm, cf)
+        return (mm, cf, useGzip)
     }
 
-    - func get(req: &const Request, resp: &Response, path: String, ext: String): Status {
+    @private
+    func get(req: &const Request, resp: &Response, path: String, ext: String): Status {
         match (requestPrologue(req, resp, path, ext)) {
             case Status as s => return s
-            case (&MimeType, &CachedFile) as s {
+            case (&MimeType, &CachedFile, bool) as s {
                 // set the content type
                 resp.header("Content-Type", s.0.mime)
                 // prepare the Response
-                return prepareResponse(req, resp, s.1, s.0)
+                return prepareResponse(req, resp, s.1, s.0, s.2)
             }
             else => return Status.InternalError
         }
@@ -354,17 +448,38 @@ pub class FileServer {
     func head(req: &const Request, resp: &Response, path: String, ext: String) {
         match (requestPrologue(req, resp, path, ext)) {
             case Status as s => return s
-            else => return Status.Ok
+            case (&MimeType, &CachedFile, bool) as s {
+                resp.header("Content-Type", s.0.mime)
+                if s.2 && s.1.gzBody != null {
+                    resp.header("Content-Encoding", "gzip")
+                    resp.header("Content-Length", f"{s.1.gzBody.size()}")
+                } else {
+                    resp.header("Content-Length", f"{s.1.len}")
+                }
+                return Status.Ok
+            }
+            else => return Status.InternalError
         }
     }
 
-    /// Attaches either a partial byte-range chunk or the full file payload (`SendFile` or memory view) to `resp`.
+    /// Attaches either a partial byte-range chunk, cached gzip variant, or full identity file payload to `resp`.
     /// Returns `Status.Ok`, `Status.PartialContent`, `Status.RequestRangeInvalid`, or `Status.NotAcceptable` (for multi-range requests).
-    func prepareResponse(req: &const Request, resp: &Response, cf: &CachedFile, mm: &const MimeType): Status {
+    func prepareResponse(
+        req: &const Request,
+        resp: &Response,
+        cf: &CachedFile,
+        mm: &const MimeType,
+        useGzip: bool = false
+    ): Status {
         const rng = req.header("Range");
         if (!!rng && mm.config.allowRange) {
-            // prepare range based Request
+            // prepare range based Request (always uncompressed identity bytes)
             return buildRangeResponse(resp, *rng, cf);
+        }
+        else if useGzip && cf.gzBody != null {
+            resp.header("Content-Encoding", "gzip")
+            resp.chunk(cf.gzBody.view())
+            return Status.Ok
         }
         else {
             if (cf.useFd)
@@ -375,7 +490,8 @@ pub class FileServer {
         }
     }
 
-    - func buildRangeResponse(
+    @private
+    func buildRangeResponse(
         resp: &Response,
         rng: &const String,
         cf: &CachedFile
@@ -443,19 +559,19 @@ pub class FileServer {
         return Status.Ok
     }
 
-    /// Writes `Last-Modified`, `ETag` (`"<mtime>-<len>"`), and (when `mm.config.cacheExpires > 0`) `Cache-Control` headers to `resp`.
+    /// Writes `Last-Modified`, representation-specific `ETag`, and (when `mm.config.cacheExpires > 0`) `Cache-Control` headers to `resp`.
     func cacheControl(
         _: &const Request,
         resp: &Response, cf: &CachedFile,
-        mm: &const MimeType
+        mm: &const MimeType,
+        useGzip: bool = false
     ) : void {
         // get http date format
         var dt = String();
         dt << Time(cf.lastMod)
         resp.header("Last-Modified", &&dt)
-        // add ETag header: opaque token from lastMod + file size
-        var etag = String();
-        etag << '"' << cf.lastMod << '-' << cf.len << '"'
+        // add ETag header: opaque token from lastMod + file size (+ encoding suffix)
+        var etag = formatEtag(cf, useGzip)
         resp.header("ETag", &&etag)
         // add cache control header
         if (mm.config.cacheExpires > 0) {

@@ -18,7 +18,11 @@ import { Path, getFileSize } from "./path.cxy"
 import { Vector } from "./vector.cxy"
 import { HashMap } from "./hash.cxy"
 import { Time } from "./time.cxy"
-import { HeaderMap, Method, SendFile, Status, HttpError, methodFromString } from "./http.cxy"
+import {
+    HeaderMap, Method, SendFile, Status, HttpError, methodFromString,
+    ACCEPT_ENCODING_S, CONTENT_ENCODING_S, RANGE_S
+} from "./http.cxy"
+import { Format, LEVEL_DEFAULT, DEFAULT_MAX_SIZE, Decompressor, compress } from "./compress.cxy"
 
 import "./log.cxy"
 import "./os.cxy" as os
@@ -392,13 +396,48 @@ pub class Request {
     - _sendFile: SendFile? = null;
     - _method = Method.Get;
     - _resource = strview("");
+    - _rawBody = false;
+    - _maxDecompressedSize: u64? = null;
 
     @inline
-    - func `init`() {}
+    @private
+    func `init`() {}
 
     /// Sets or overwrites a case-insensitive request header (moves `name` and `value`).
     @inline
     func header(name: String, value: String) => _headers.[&&name] = &&value
+
+    /// Returns `true` if a case-insensitive request header `name` is set.
+    @inline
+    const func hasHeader(name: &const String): bool => _headers.contains(name)
+
+    /// When `true`, skips automatic `Accept-Encoding` negotiation and leaves the response body compressed as received on the wire.
+    @inline
+    func rawBody(raw: bool = true): void { _rawBody = raw }
+
+    @inline
+    const func isRawBody(): bool => _rawBody
+
+    /// Overrides the maximum decompressed response size for this request (`0` = unlimited).
+    @inline
+    func maxDecompressedSize(limit: u64): void { _maxDecompressedSize = limit }
+
+    @inline
+    const func effectiveMaxDecompressedSize(fallback: u64): u64 =>
+        _maxDecompressedSize ? *_maxDecompressedSize : fallback
+
+    /// Compresses the buffered string request body in place and sets `Content-Encoding` (`gzip` or `deflate`).
+    func compressBody(format: Format = Format.Gzip, level: i32 = LEVEL_DEFAULT): !void {
+        if _body == null || _body.empty() { return }
+        if format == Format.Raw {
+            raise HttpError("HTTP Content-Encoding does not support raw deflate; use Format.Gzip or Format.Zlib".S)
+        }
+        var comp = compress(_body.view(), level, format) catch {
+            raise HttpError(f"Compressing request body failed: {ex!.what()}")
+        }
+        _body = &&comp
+        _headers.["Content-Encoding".S] = format == Format.Gzip ? "gzip".S : "deflate".S
+    }
 
     /// Sets or overwrites a URL query parameter (moves `name` and `value`), percent-encoded onto the request target on `submit`.
     @inline
@@ -487,6 +526,8 @@ pub class Request {
         _body = null
         _sendFile = null
         _resource = strview();
+        _rawBody = false
+        _maxDecompressedSize = null
     }
 
     /// Clears headers, query arguments, and body state for a new request, updating `method` and `resource` when `clear` is `true` or either changed.
@@ -582,6 +623,30 @@ pub class Request {
 type WriterFn = func(buf: ^const char, size: u64) -> bool
 
 /// Parsed HTTP/1.1 client response returned by `Session.perform`, `Session.head`, and `fetch`.
+class FetchWriterSink : OutputStream {
+    - _writer: lambda_of!(#WriterFn);
+
+    func `init`(@escaping fn: WriterFn) {
+        _writer = &&fn
+    }
+
+    func notifyDone(): void {
+        if _writer != null {
+            _writer(null, 0)
+        }
+    }
+
+    @override
+    func append(data: ^const void, size: u64): u64? {
+        if _writer == null { return null }
+        if size == 0 { return 0.u64 }
+        if _writer(data !: ^const char, size) {
+            return null
+        }
+        return size
+    }
+}
+
 /// Holds status, case-insensitive headers, and the buffered body (unless a streaming writer was supplied).
 pub class Response {
     @static
@@ -598,6 +663,14 @@ pub class Response {
     // Bytes that followed the headers of an event stream or upgrade, they belong
     // to the stream and are not parsed as a body
     - _rest: String = null;
+    - _autoDecompress = false;
+    - _isHead = false;
+    - _maxDecompressedSize = DEFAULT_MAX_SIZE;
+    - _decompressor: Decompressor = null;
+    - _writerSink: FetchWriterSink = null;
+    - _wasDecompressed = false;
+    - _deflateTryRawFallback = false;
+    - _decompressErr: String = null;
 
     /// Allocates an `llhttp` HTTP response parser borrowing `settings` that buffers the response body in memory.
     @inline
@@ -608,9 +681,18 @@ pub class Response {
 
     /// Allocates an `llhttp` HTTP response parser borrowing `settings` and moves streaming body writer callback `fn` (`&&`).
     @inline
-    func `init`(settings: ^const parser.llhttp_settings_t, @escaping fn: WriterFn) {
+    func `init`(
+        settings: ^const parser.llhttp_settings_t,
+        @escaping fn: WriterFn,
+        autoDecompress: bool = false,
+        maxDecompressedSize: u64 = DEFAULT_MAX_SIZE,
+        isHead: bool = false
+    ) {
         this.op__init(settings)
         _writer = &&fn
+        _autoDecompress = autoDecompress
+        _maxDecompressedSize = maxDecompressedSize
+        _isHead = isHead
     }
 
     func `deinit`() {
@@ -663,7 +745,8 @@ pub class Response {
     const func headersComplete() => _headersComplete
 
     // Takes the bytes read after the headers of an event stream, null if none
-    - func takeRest(): String {
+    @private
+    func takeRest(): String {
         var rest = &&_rest
         _rest = null
         return &&rest
@@ -678,9 +761,39 @@ pub class Response {
         return false
     }
 
-    /// Parser callback that forwards `len` body bytes to the streaming writer or appends them to the buffered body.
-    /// Returns `0` to continue or `-1` if the streaming writer returns `true`.
+    /// Returns `true` if the response body was automatically decompressed (`Content-Encoding: gzip|deflate`).
+    @[inline, prop]
+    const func wasDecompressed() => _wasDecompressed
+
+    /// Parser callback that forwards `len` body bytes through any active streaming `Decompressor` to the streaming writer or buffered body.
+    /// Returns `0` to continue or `-1` if decompression fails or the streaming writer returns `true`.
     func onBodyPart(buf: ^const char, len: u64): i32 {
+        if _decompressor != null {
+            if len == 0 { return 0 }
+            var w = _decompressor.append(buf !: ^const void, len)
+            if !w && _deflateTryRawFallback {
+                // Legacy server sent raw RFC 1951 deflate under `Content-Encoding: deflate`
+                _deflateTryRawFallback = false
+                if _writerSink != null {
+                    _decompressor = Decompressor(_writerSink, Format.Raw, _maxDecompressedSize)
+                } else {
+                    _body = String()
+                    _decompressor = Decompressor(_body, Format.Raw, _maxDecompressedSize)
+                }
+                w = _decompressor.append(buf !: ^const void, len)
+            }
+            _deflateTryRawFallback = false
+            if !w {
+                _decompressor.finish() catch {
+                    _decompressErr = String(ex!.what())
+                }
+                if _decompressErr == null {
+                    _decompressErr = "response decompression failed".S
+                }
+                return -1`i32
+            }
+            return 0
+        }
         if (_writer != null) {
             // Write the body to the writer
             return _writer(buf, len)? (-1`i32) : 0
@@ -694,22 +807,65 @@ pub class Response {
         return 0
     }
 
-    /// Parser callback invoked after headers complete; notifies a streaming writer with `(null, contentLength())`.
-    /// Returns `0` when no writer is set or writer returns `true`, otherwise `-1` to abort parsing.
+    /// Parser callback invoked after headers complete; initializes streaming decompression if negotiated and notifies any streaming writer.
+    /// Returns `0` to continue or `-1` to abort parsing.
     func onHeadersComplete(): i32 {
+        if _isHead {
+            // llhttp return code 1 tells the parser this HEAD response carries no body even with Content-Length > 0
+            return 1`i32
+        }
+        var code = statusCode()
+        var shouldDecompress = _autoDecompress && code != 204 && code != 304 && !isEventStream()
+        if shouldDecompress {
+            if var ceOpt = _headers.[CONTENT_ENCODING_S] {
+                var enc = ceOpt&.s().trim()
+                var fmt = Format.Gzip
+                var matched = false
+                if enc.iequals("gzip".s) || enc.iequals("x-gzip".s) {
+                    fmt = Format.Gzip
+                    matched = true
+                } else if enc.iequals("deflate".s) {
+                    fmt = Format.Zlib
+                    _deflateTryRawFallback = true
+                    matched = true
+                }
+                if matched {
+                    _wasDecompressed = true
+                    if _writer != null {
+                        if !_writer(null, 0) { return -1`i32 }
+                        _writerSink = FetchWriterSink(&&_writer)
+                        _decompressor = Decompressor(_writerSink, fmt, _maxDecompressedSize)
+                        return 0
+                    } else {
+                        _body = String()
+                        _decompressor = Decompressor(_body, fmt, _maxDecompressedSize)
+                        return 0
+                    }
+                }
+            }
+        }
+
         if (_writer == null)
             return 0
 
-        // invoke _writer with null and contentLength to initialized
+        // invoke _writer with null and contentLength to initialize
         if (_writer(null, contentLength()))
             return 0
         return -1
     }
 
-    /// Notifies a streaming writer of message completion by calling `_writer(null, 0)`.
+    /// Finalizes any active streaming `Decompressor` and notifies a streaming writer of message completion by calling `_writer(null, 0)`.
     func onMessageComplete(): i32 {
-        if (_writer != null) {
-            // notify writer that message os complete
+        if _decompressor != null {
+            _decompressor.finish() catch {
+                _decompressErr = String(ex!.what())
+                return -1`i32
+            }
+        }
+        if _writerSink != null {
+            _writerSink.notifyDone()
+        } else if (_writer != null) {
+            // notify writer that message is complete
             _writer(null, 0)
         }
         return 0
@@ -749,6 +905,9 @@ pub class Response {
                 raise HttpError("Connection closed by server before response was complete")
             }
             if (!feed(buffer, *count)) {
+                if _decompressErr != null {
+                    raise HttpError(f"Decompressing fetch response failed: {_decompressErr.view()}")
+                }
                 const err = parser.llhttp_get_error_reason(_parser) !: string
                 raise HttpError(f"Parsing fetch response failed: {err}")
             }
@@ -840,6 +999,8 @@ pub class Session {
     - _hostname: String = null;
     // Bytes of the last response that followed its headers, see takeSocketAndPending
     - _pending: String = null;
+    - _autoDecompress = true;
+    - _maxDecompressedSize = DEFAULT_MAX_SIZE;
 
     /// Initializes a `Session` for `proto` (`"https"` enables TLS), moving `host` and `addr` (`&&`), with `timeout` in milliseconds (default `20000`) and a default `Host` header.
     func `init`(proto: strview, host: String, port: u16, addr: Address, timeout: u64 = 20000`u64) {
@@ -873,6 +1034,14 @@ pub class Session {
     @inline
     func userAgent(agent: String) { header("User-Agent", &&agent) }
 
+    /// Enables or disables automatic `Accept-Encoding: gzip, deflate` and transparent response decompression (default `true`).
+    @inline
+    func autoDecompress(enable: bool): void { _autoDecompress = enable }
+
+    /// Sets the default maximum decompressed response size in bytes (`0` = unlimited; default `64 MiB`).
+    @inline
+    func maxDecompressedSize(limit: u64): void { _maxDecompressedSize = limit }
+
     /// Sends an HTTP request for `resource` with `method`, lazily opening the connection if needed, and returns the parsed `Response`.
     /// Applies session headers before calling `builder`; optional `writer` streams body chunks instead of buffering. Raises `HttpError`, `TcpError`, `UnixError`, `SslError`, `IOError`, or any exception raised by `builder`.
     func perform(
@@ -894,6 +1063,12 @@ pub class Session {
             builder(&_req)
         }
 
+        var useDecompress = _autoDecompress && !_req.isRawBody() && method != Method.Head
+        var maxDec = _req.effectiveMaxDecompressedSize(_maxDecompressedSize)
+        if useDecompress && !_req.hasHeader(&ACCEPT_ENCODING_S) && !_req.hasHeader(&RANGE_S) {
+            _req.header(@copy ACCEPT_ENCODING_S, "gzip, deflate".S)
+        }
+
         @unlikely if (_sock == null || !_sock) {
             if (_addr.isUnix()) {
                 var fd = unixConnect(_addr, _timeout)
@@ -911,7 +1086,7 @@ pub class Session {
         }
         // Submit request
         _req.submit(&_sock, _timeout)
-        var resp: Response = Response(ptrof HTTP_PARSER_SETTINGS, &&writer);
+        var resp: Response = Response(ptrof HTTP_PARSER_SETTINGS, &&writer, useDecompress, maxDec, method == Method.Head);
         resp.receive(&_sock, _timeout)
         _pending = resp.takeRest()
         return &&resp
