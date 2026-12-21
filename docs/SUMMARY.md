@@ -36,6 +36,7 @@
 - [Collections & Sorting](stdlib/collections.md)
 - [Time, Paths, Logging & Dotenv](stdlib/time-and-path.md)
 - [Crypto, Encoding, SQLite, Atomics & Testing](stdlib/crypto-and-data.md)
+- [Compression & Archives (`stdlib/compress`)](stdlib/compress.md)
 - [OS & Processes (`stdlib/os`)](stdlib/os.md)
 - [Arguments (`stdlib/args`)](stdlib/args.md)
 - [JSON (`stdlib/json`)](stdlib/json.md)

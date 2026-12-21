@@ -9,6 +9,7 @@ API references and practical guides for the Cxy standard library (`stdlib/`).
 | `vector`, `hash`, `list`, `buffer`, `sort` | [collections.md](collections.md) | `Vector[T]`, `HashMap`, `HashSet`, `List`/`LinkedList`, `CircularBuffer`, and sorting. |
 | `time`, `path`, `log`, `dotenv` | [time-and-path.md](time-and-path.md) | Date/time formatting, filesystem paths, leveled logging, and `.env` loading. |
 | `crypto`, `base64`, `jwt`, `sqlite`, `atomic`, `testing` | [crypto-and-data.md](crypto-and-data.md) | SHA/HMAC hashing, Base64/URL encoding, HS256 JWTs, SQLite ORM/queries, atomics, and test assertions. |
+| `stdlib/compress.cxy` | [compress.md](compress.md) | Zero-dependency Deflate, Zlib, Gzip, CRC-32/Adler-32, streaming codecs, and ZIP/TAR.GZ archive extraction. |
 | `stdlib/os.cxy` | [os.md](os.md) | POSIX file I/O streams, environment variables, temp files, signals, and child processes. |
 | `stdlib/args.cxy` | [args.md](args.md) | Command-line argument, flag, and subcommand parser. |
 

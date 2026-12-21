@@ -1,0 +1,395 @@
+module compress_spec
+
+import "stdio.h" as cstdio
+import "stdlib.h" as cstdlib
+import "unistd.h" as unistd
+import { Vector } from "./vector.cxy"
+import {
+    Format,
+    CompressError,
+    LEVEL_NONE,
+    LEVEL_FAST,
+    LEVEL_DEFAULT,
+    LEVEL_BEST,
+    crc32,
+    adler32,
+    compress,
+    decompress,
+    compressTo,
+    decompressTo,
+    Compressor,
+    Decompressor,
+    compressGzipFile,
+    decompressGzipFile,
+    isSafeArchivePath,
+    ZipReader,
+    TarExtractor,
+    extractTarGzFile
+} from "./compress.cxy"
+
+func makeBytes(bytes: const [u8]): String {
+    var s = String()
+    for b in bytes {
+        s.append(ptrof b !: ^const void, 1)
+    }
+    return &&s
+}
+
+func makePattern(n: u64, mode: i32): String {
+    var out = String()
+    var state = 0x12345678.u32
+    var i = 0.u64
+    while i < n {
+        var b = 0.u8
+        if mode == 0 {
+            // All zeros (highly compressible)
+            b = 0.u8
+        } else if mode == 1 {
+            // Repeating English-like text
+            var phrase = "The quick brown fox jumps over the lazy dog 0123456789.\n".s
+            b = <u8>phrase.[i % phrase.size()]
+        } else {
+            // xorshift32 pseudo-random (incompressible)
+            state ^= state << 13
+            state ^= state >> 17
+            state ^= state << 5
+            b = <u8>(state & 0xFF.u32)
+        }
+        out.append(ptrof b !: ^const void, 1)
+        i += 1
+    }
+    return &&out
+}
+
+func writeFileBytes(path: strview, data: strview): !void {
+    var p = String(path)
+    var fp = cstdio.fopen(p.str() !: ^const char, "wb".s.data() !: ^const char)
+    ok!(fp != null)
+    defer cstdio.fclose(fp)
+    if !data.empty() {
+        ok!(cstdio.fwrite(data.data() !: ^const void, 1, data.size(), fp) == data.size())
+    }
+}
+
+func readFileBytes(path: strview): !String {
+    var p = String(path)
+    var fp = cstdio.fopen(p.str() !: ^const char, "rb".s.data() !: ^const char)
+    ok!(fp != null)
+    defer cstdio.fclose(fp)
+    var out = String()
+    var buf: [u8, 4096] = []
+    while true {
+        var n = cstdio.fread(ptrof buf.[0] !: ^void, 1, 4096, fp)
+        if n > 0 { out.append(ptrof buf.[0] !: ^const void, n) }
+        if n < 4096 { break }
+    }
+    return &&out
+}
+
+func writeTarOctal(hdr: [u8], off: u64, width: u64, val: u64): void {
+    var v = val
+    hdr.[off + width - 1] = 0
+    var i = width - 1
+    while i > 0 {
+        i -= 1
+        hdr.[off + i] = <u8>('0'.u8 + <u8>(v & 7.u64))
+        v >>= 3
+    }
+}
+
+func appendTarFile(tarOut: &String, name: strview, content: strview): void {
+    var hdr: [u8, 512] = []
+    for i in 0.u64..name.size() {
+        hdr.[i] = <u8>name.[i]
+    }
+    writeTarOctal(hdr.[..], 100, 8, 0o644)
+    writeTarOctal(hdr.[..], 108, 8, 0)
+    writeTarOctal(hdr.[..], 116, 8, 0)
+    writeTarOctal(hdr.[..], 124, 12, content.size())
+    writeTarOctal(hdr.[..], 136, 12, 0)
+    for i in 148.u64..156.u64 { hdr.[i] = <u8>' ' }
+    hdr.[156] = <u8>'0'
+    var magic = "ustar".s
+    for i in 0.u64..magic.size() { hdr.[257 + i] = <u8>magic.[i] }
+    hdr.[263] = <u8>'0'
+    hdr.[264] = <u8>'0'
+    var sum = 0.u64
+    for i in 0.u64..512.u64 { sum += <u64>hdr.[i] }
+    writeTarOctal(hdr.[..], 148, 7, sum)
+    hdr.[155] = <u8>' '
+
+    tarOut.append(ptrof hdr.[0] !: ^const void, 512)
+    if !content.empty() {
+        tarOut.append(content.data() !: ^const void, content.size())
+        var pad = (512.u64 - (content.size() % 512.u64)) % 512.u64
+        if pad > 0 {
+            var zeros: [u8, 512] = []
+            tarOut.append(ptrof zeros.[0] !: ^const void, pad)
+        }
+    }
+}
+
+test "CRC-32 and Adler-32 standard check vectors and incremental seeding" {
+    ok!(crc32("123456789".s) == 0xCBF43926.u32)
+    ok!(adler32("123456789".s) == 0x091E01DE.u32)
+
+    // Incremental update must match one-shot
+    var c1 = crc32("1234".s)
+    var c2 = crc32("56789".s, c1)
+    ok!(c2 == 0xCBF43926.u32)
+
+    var a1 = adler32("1234".s)
+    var a2 = adler32("56789".s, a1)
+    ok!(a2 == 0x091E01DE.u32)
+
+    ok!(crc32("".s) == 0.u32)
+    ok!(adler32("".s) == 1.u32)
+}
+
+test "Known gzip/zlib vectors and reproducible output" {
+    // Standard zlib encoding of "hello" (python3 zlib.compress(b"hello"))
+    var zlibHello = makeBytes([
+        0x78.u8, 0x9c.u8, 0xcb.u8, 0x48.u8, 0xcd.u8, 0xc9.u8, 0xc9.u8,
+        0x07.u8, 0x00.u8, 0x06.u8, 0x2c.u8, 0x02.u8, 0x15.u8
+    ])
+    var decZlib = decompress(zlibHello.view(), Format.Zlib)
+    ok!(decZlib.view() == "hello".s)
+
+    // Standard gzip encoding of "hello" with FNAME ("hello.txt\0") and FEXTRA set
+    var gzRaw = compress("hello".s, LEVEL_DEFAULT, Format.Raw)
+    var gzCustom = String()
+    var hdrFixed: [u8, 10] = [0x1F, 0x8B, 0x08, 0x0C, 0, 0, 0, 0, 0, 0xFF] // FEXTRA|FNAME
+    gzCustom.append(ptrof hdrFixed.[0] !: ^const void, 10)
+    var extra: [u8, 6] = [4, 0, 0x41, 0x42, 0x43, 0x44]
+    gzCustom.append(ptrof extra.[0] !: ^const void, 6)
+    var fname = "hello.txt".s
+    gzCustom << fname
+    var nul = 0.u8
+    gzCustom.append(ptrof nul !: ^const void, 1)
+    gzCustom << gzRaw.view()
+    var c = crc32("hello".s)
+    var sz = 5.u32
+    var tr: [u8, 8] = [
+        <u8>(c & 0xFF), <u8>((c >> 8) & 0xFF), <u8>((c >> 16) & 0xFF), <u8>((c >> 24) & 0xFF),
+        <u8>(sz & 0xFF), <u8>((sz >> 8) & 0xFF), <u8>((sz >> 16) & 0xFF), <u8>((sz >> 24) & 0xFF)
+    ]
+    gzCustom.append(ptrof tr.[0] !: ^const void, 8)
+    var decCustom = decompress(gzCustom.view(), Format.Gzip)
+    ok!(decCustom.view() == "hello".s)
+
+    // Reproducible gzip header (mtime=0, OS=255)
+    var g1 = compress("deterministic".s, LEVEL_DEFAULT, Format.Gzip)
+    var g2 = compress("deterministic".s, LEVEL_DEFAULT, Format.Gzip)
+    ok!(g1.view() == g2.view())
+    ok!(<u8>g1.view().[0] == 0x1F.u8 && <u8>g1.view().[1] == 0x8B.u8 && <u8>g1.view().[9] == 0xFF.u8)
+}
+
+test "Round-trips across sizes, patterns, formats, and levels" {
+    var sizes = [0.u64, 1.u64, 2.u64, 3.u64, 32767.u64, 32768.u64, 32769.u64, 65536.u64, 131072.u64]
+    var formats = [Format.Raw, Format.Zlib, Format.Gzip]
+    var levels = [LEVEL_NONE, LEVEL_FAST, LEVEL_DEFAULT, LEVEL_BEST]
+
+    for sz in sizes {
+        var text = makePattern(sz, 1)
+        for fmt in formats {
+            var comp = compress(text.view(), LEVEL_DEFAULT, fmt)
+            var back = decompress(comp.view(), fmt)
+            ok!(back.view() == text.view())
+        }
+    }
+
+    // All levels on repeating text + incompressible random data
+    var sampleText = makePattern(40000, 1)
+    var sampleRand = makePattern(20000, 2)
+    for lvl in levels {
+        var cText = compress(sampleText.view(), lvl, Format.Gzip)
+        var dText = decompress(cText.view(), Format.Gzip)
+        ok!(dText.view() == sampleText.view())
+        var cRand = compress(sampleRand.view(), lvl, Format.Gzip)
+        var dRand = decompress(cRand.view(), Format.Gzip)
+        ok!(dRand.view() == sampleRand.view())
+        ok!(cRand.size() < sampleRand.size() + 256)
+    }
+}
+
+test "Streaming 1-byte/7-byte chunks, mid-stream flush(), and multi-member gzip" {
+    var input = makePattern(4096, 1)
+    var oneShot = compress(input.view(), LEVEL_DEFAULT, Format.Gzip)
+
+    // Compress in 7-byte chunks
+    var streamed = String()
+    var comp = Compressor(streamed, LEVEL_DEFAULT, Format.Gzip)
+    var pos = 0.u64
+    while pos < input.size() {
+        var step = (input.size() - pos) < 7.u64 ? (input.size() - pos) : 7.u64
+        var w = comp.append(ptroff!(input.str() + pos) !: ^const void, step)
+        ok!(w && *w == step)
+        pos += step
+    }
+    comp.finish()
+    ok!(streamed.view() == oneShot.view())
+
+    // Decompress 1 byte at a time (splits 10-byte header and 8-byte trailer!)
+    var out = String()
+    var dec = Decompressor(out, Format.Gzip)
+    for i in 0.u64..streamed.size() {
+        var w = dec.append(ptroff!(streamed.str() + i) !: ^const void, 1)
+        ok!(w && *w == 1.u64)
+    }
+    ok!(dec.done)
+    dec.finish()
+    ok!(out.view() == input.view())
+
+    // Sync flush() mid-stream allows decoding the first half immediately
+    var wire = String()
+    var c2 = Compressor(wire, LEVEL_DEFAULT, Format.Zlib)
+    var part1 = "first half of message ".s
+    var part2 = "second half of message!".s
+    c2 << part1
+    c2.flush()
+
+    var midOut = String()
+    var d2 = Decompressor(midOut, Format.Zlib)
+    var wMid = d2.append(wire.str() !: ^const void, wire.size())
+    ok!(!!wMid)
+    ok!(midOut.view() == part1)
+
+    var prevWireLen = wire.size()
+    c2 << part2
+    c2.finish()
+    var remLen = wire.size() - prevWireLen
+    var wRest = d2.append(ptroff!(wire.str() + prevWireLen) !: ^const void, remLen)
+    ok!(!!wRest)
+    d2.finish()
+    ok!(midOut.view() == "first half of message second half of message!".s)
+
+    // Multi-member concatenated gzip stream
+    var m1 = compress("member-one ".s, LEVEL_DEFAULT, Format.Gzip)
+    var m2 = compress("member-two!".s, LEVEL_BEST, Format.Gzip)
+    var combined = String()
+    combined << m1.view() << m2.view()
+    var decCombined = decompress(combined.view(), Format.Gzip)
+    ok!(decCombined.view() == "member-one member-two!".s)
+}
+
+test "Corrupt inputs and decompression bomb maxSize guard raise CompressError" {
+    // Empty input
+    var threw = false
+    decompress("".s, Format.Gzip) catch { threw = true; yield "".S }
+    ok!(threw, "empty gzip must fail")
+
+    // Bad magic
+    threw = false
+    decompress("not a gzip stream at all".s, Format.Gzip) catch { threw = true; yield "".S }
+    ok!(threw, "bad gzip magic must fail")
+
+    // Truncated stream
+    var good = compress("hello compression world!".s, LEVEL_DEFAULT, Format.Gzip)
+    threw = false
+    decompress(good.view().substr(0, <i64>(good.size() - 3)), Format.Gzip) catch { threw = true; yield "".S }
+    ok!(threw, "truncated gzip must fail")
+
+    // Corrupted CRC byte in trailer
+    var badCrc = String(good.view())
+    var crcIdx = badCrc.size() - 6
+    var pBad = badCrc.str() !: ^u8
+    pBad.[crcIdx] = pBad.[crcIdx] ^ 0xFF.u8
+    threw = false
+    decompress(badCrc.view(), Format.Gzip) catch { threw = true; yield "".S }
+    ok!(threw, "bad gzip CRC must fail")
+
+    // Trailing garbage after gzip stream
+    var trailing = String(good.view())
+    trailing << "junk"
+    threw = false
+    decompress(trailing.view(), Format.Gzip) catch { threw = true; yield "".S }
+    ok!(threw, "trailing garbage after gzip must fail")
+
+    // Decompression bomb: 1 MiB of zeros compresses to ~1 KiB; must stop at maxSize = 4096!
+    var zeros = makePattern(1024 * 1024, 0)
+    var bomb = compress(zeros.view(), LEVEL_BEST, Format.Gzip)
+    ok!(bomb.size() < 2048, "expected 1 MiB zeros to compress under 2 KiB")
+    var bombOut = String()
+    var bombThrew = false
+    decompressTo(bombOut, bomb.view(), Format.Gzip, 4096) catch { bombThrew = true }
+    ok!(bombThrew, "decompression bomb must raise CompressError at maxSize")
+    ok!(bombOut.size() <= 4096, "output must never exceed maxSize")
+}
+
+test "File helpers, path safety, streaming TAR.GZ extraction, and ZIP reader" {
+    // Path traversal safety
+    ok!(isSafeArchivePath("model.gguf".s))
+    ok!(isSafeArchivePath("dir/sub/model.gguf".s))
+    ok!(!isSafeArchivePath("".s))
+    ok!(!isSafeArchivePath("/etc/passwd".s))
+    ok!(!isSafeArchivePath("../escape.gguf".s))
+    ok!(!isSafeArchivePath("a/b/../../escape.gguf".s))
+    ok!(!isSafeArchivePath("dir\\file.gguf".s))
+
+    // Gzip file round-trip
+    var pid = unistd.getpid()
+    var srcPath = f"/tmp/cxy_z_src_{pid}.bin"
+    var gzPath = f"/tmp/cxy_z_out_{pid}.gz"
+    var dstPath = f"/tmp/cxy_z_dst_{pid}.bin"
+    defer cstdio.remove(srcPath.str() !: ^const char)
+    defer cstdio.remove(gzPath.str() !: ^const char)
+    defer cstdio.remove(dstPath.str() !: ^const char)
+
+    var payload = makePattern(100000, 1)
+    writeFileBytes(srcPath.view(), payload.view())
+    var compBytes = compressGzipFile(srcPath.view(), gzPath.view(), LEVEL_FAST)
+    ok!(compBytes > 0 && compBytes < payload.size())
+    var decBytes = decompressGzipFile(gzPath.view(), dstPath.view())
+    ok!(decBytes == payload.size())
+    var dstData = readFileBytes(dstPath.view())
+    ok!(dstData.view() == payload.view())
+
+    // Streaming TAR.GZ extraction
+    var tarBytes = String()
+    appendTarFile(&tarBytes, "hello.txt".s, "hello from tar.gz!".s)
+    appendTarFile(&tarBytes, "sub/weights.bin".s, "GGUF-test-payload-0123456789".s)
+    var endBlocks: [u8, 1024] = []
+    tarBytes.append(ptrof endBlocks.[0] !: ^const void, 1024)
+
+    var tgzPath = f"/tmp/cxy_z_arch_{pid}.tar.gz"
+    var outDir = f"/tmp/cxy_z_extr_{pid}"
+    defer cstdio.remove(tgzPath.str() !: ^const char)
+    var tgzData = compress(tarBytes.view(), LEVEL_DEFAULT, Format.Gzip)
+    writeFileBytes(tgzPath.view(), tgzData.view())
+
+    var files = extractTarGzFile(tgzPath.view(), outDir.view())
+    ok!(files.size() == 2.u64)
+    var p1 = f"{outDir.view()}/hello.txt"
+    var p2 = f"{outDir.view()}/sub/weights.bin"
+    var f1 = readFileBytes(p1.view())
+    var f2 = readFileBytes(p2.view())
+    ok!(f1.view() == "hello from tar.gz!".s)
+    ok!(f2.view() == "GGUF-test-payload-0123456789".s)
+    var rmCmd = f"rm -rf {outDir.view()}"
+    cstdlib.system(rmCmd.str() !: ^const char)
+
+    // System gzip interop check (if gzip is installed)
+    var interopCmd = f"gzip -dc {gzPath.view()} > /dev/null 2>&1"
+    ok!(cstdlib.system(interopCmd.str() !: ^const char) == 0, "system gzip -dc must decode our output")
+
+    // ZIP reader test using a minimal valid ZIP created with system zip (or python3 zipfile)
+    var zipPath = f"/tmp/cxy_z_test_{pid}.zip"
+    defer cstdio.remove(zipPath.str() !: ^const char)
+    var mkZip = f"python3 -c \"import zipfile; z=zipfile.ZipFile('{zipPath.view()}','w',zipfile.ZIP_DEFLATED); z.writestr('a.txt','hello zip!'); z.writestr('nested/b.txt','second entry'); z.close()\""
+    if cstdlib.system(mkZip.str() !: ^const char) == 0 {
+        var zr = ZipReader.open(zipPath.view())
+        ok!(zr.count == 2.u32)
+        var e0 = zr.entry(0)
+        ok!(e0.name.view() == "a.txt".s)
+        ok!(e0.size == 10.u64)
+        var z0 = zr.extractBytes(0)
+        var z1 = zr.extractBytes(1)
+        ok!(z0.view() == "hello zip!".s)
+        ok!(z1.view() == "second entry".s)
+
+        // Verify maxSize enforcement on ZIP extraction
+        var zipThrew = false
+        zr.extractBytes(0, 4) catch { zipThrew = true; yield "".S }
+        ok!(zipThrew, "ZipReader.extractBytes must enforce maxSize")
+    }
+}

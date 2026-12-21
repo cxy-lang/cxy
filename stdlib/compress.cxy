@@ -1,0 +1,1011 @@
+/// Deflate, Zlib, Gzip compression/decompression, CRC-32/Adler-32 checksums, and ZIP/TAR.GZ archive extraction (`compress`, `decompress`, `Compressor`, `Decompressor`, `ZipReader`, `TarExtractor`, `crc32`, `adler32`).
+/// Example:
+///   import { compress, decompress, Format } from "stdlib/compress.cxy"
+///   var gz = compress("hello world".s)
+///   var plain = decompress(gz.view())
+module compress
+
+import "stdio.h" as cstdio
+import "string.h" as cstring
+import "sys/stat.h" as cstat
+import "errno.h" as cerrno
+import "native/compress/compress.h" as cz
+@__cc "native/compress/compress.c"
+
+import { Vector } from "./vector.cxy"
+
+/// Wire format for deflate-family compression and decompression.
+pub enum Format : i32 {
+    Raw  = 0,
+    Zlib = 1,
+    Gzip = 2
+}
+
+/// Error raised on invalid compression parameters, corrupt streams, checksum mismatches, or archive failures.
+pub exception CompressError(msg: String) => msg != null ? msg.str() : "Compression error"
+
+/// Store-only compression level (no LZ77 matching; fastest, deterministic).
+pub const LEVEL_NONE = 0
+/// Fast compression level.
+pub const LEVEL_FAST = 1
+/// Default gzip/zlib compression level (6).
+pub const LEVEL_DEFAULT = 6
+/// Maximum compression ratio (9).
+pub const LEVEL_BEST = 9
+
+/// Default decompressed output limit (64 MiB) guarding against decompression bombs.
+/// Pass `maxSize: 0` explicitly to disable the limit.
+pub const DEFAULT_MAX_SIZE: u64 = 64.u64 * 1024.u64 * 1024.u64
+
+const CXY_Z_OK = 0
+const CXY_Z_DONE = 1
+const CXY_Z_BUF_ERROR = 2
+const CXY_Z_DATA_ERROR = -1
+const CXY_Z_FORMAT_ERROR = -2
+const CXY_Z_CHECK_ERROR = -3
+const CXY_Z_MEM_ERROR = -4
+const CXY_Z_ARG_ERROR = -5
+
+const CXY_Z_NO_FLUSH = 0
+const CXY_Z_SYNC_FLUSH = 2
+const CXY_Z_FINISH = 4
+
+const SCRATCH_SIZE = 32768.u64
+
+// Cxy memory-allocator hooks passed into miniz & the C shim so every allocation is tracked by Cxy MM / --memory-trace.
+@pure
+func cxyZAlloc(@unused ctx: ^void, size: u64): ^void =>
+    __alloc_buffer(size > 0 ? size : 1.u64)
+
+@pure
+func cxyZCalloc(@unused ctx: ^void, count: u64, size: u64): ^void {
+    var total = count * size
+    return __calloc_buffer(total > 0 ? total : 1.u64)
+}
+
+@pure
+func cxyZRealloc(@unused ctx: ^void, ptr: ^void, size: u64): ^void {
+    var sz = size > 0 ? size : 1.u64
+    return ptr == null ? __alloc_buffer(sz) : __realloc_buffer(ptr, sz)
+}
+
+@pure
+func cxyZFree(@unused ctx: ^void, ptr: ^void): void {
+    if ptr != null { __free_buffer(ptr) }
+}
+
+func makeCxyZAlloc(): cz.CxyZAlloc => cz.CxyZAlloc{
+    ctx: null,
+    alloc: cxyZAlloc,
+    calloc: cxyZCalloc,
+    realloc: cxyZRealloc,
+    free: cxyZFree
+}
+
+func statusErrorMessage(rc: i32, format: Format): String {
+    if rc == CXY_Z_FORMAT_ERROR {
+        if format == Format.Gzip { return "not a valid gzip stream".S }
+        if format == Format.Zlib { return "not a valid zlib stream".S }
+        return "unexpected trailing bytes in stream".S
+    }
+    if rc == CXY_Z_CHECK_ERROR { return "checksum or length mismatch".S }
+    if rc == CXY_Z_MEM_ERROR   { return "out of memory".S }
+    if rc == CXY_Z_ARG_ERROR   { return "invalid compression argument".S }
+    return "corrupt compressed data".S
+}
+
+/// Computes IEEE 802.3 CRC-32 checksum over `data` (pass previous result as `seed` for incremental updates).
+pub func crc32(data: strview, seed: u32 = 0): u32 =>
+    cz.cxy_z_crc32(seed, data.data() !: ^const void, data.size())
+
+/// Computes Adler-32 checksum over `data` (pass previous result as `seed` for incremental updates).
+pub func adler32(data: strview, seed: u32 = 1): u32 =>
+    cz.cxy_z_adler32(seed, data.data() !: ^const void, data.size())
+
+/// Streaming compressor implementing `OutputStream`: plain bytes written via `append`/`<<`
+/// are compressed and forwarded to `out`. Call `finish()` to flush the stream trailer.
+pub class Compressor : OutputStream {
+    - _state: ^void = null;
+    - _out: OutputStream = null;
+    - _format = Format.Gzip;
+    - _finished = false;
+    - _failed = false;
+    - _errMsg: String = null;
+    - _bytesIn = 0.u64;
+    - _bytesOut = 0.u64;
+
+    func `init`(out: OutputStream, level: i32 = LEVEL_DEFAULT, format: Format = Format.Gzip) {
+        _out = out
+        _format = format
+        var alloc = makeCxyZAlloc()
+        _state = cz.cxy_z_deflate_new(level, <i32>format, ptrof alloc)
+        if _state == null {
+            _failed = true
+            _errMsg = f"invalid compression level {level}"
+        }
+    }
+
+    func `deinit`() {
+        if _state != null {
+            cz.cxy_z_free(_state)
+            _state = null
+        }
+    }
+
+    @property
+    const func bytesIn(): u64 => _bytesIn
+
+    @property
+    const func bytesOut(): u64 => _bytesOut
+
+    @property
+    const func finished(): bool => _finished
+
+    - func pump(ptr: ^const u8, len: u64, flushMode: i32): bool {
+        if _failed || _state == null || _out == null { return false }
+        var scratch: [u8, 32768] = []
+        var pos = 0.u64
+        while true {
+            var consumed = 0.u64
+            var produced = 0.u64
+            var inPtr: ^const void = pos < len ? (ptroff!(ptr + pos) !: ^const void) : null
+            var rc = cz.cxy_z_deflate(
+                _state,
+                inPtr,
+                len - pos,
+                ptrof scratch.[0] !: ^void,
+                SCRATCH_SIZE,
+                flushMode,
+                ptrof consumed,
+                ptrof produced
+            )
+            pos += consumed
+            _bytesIn += consumed
+            if produced > 0 {
+                var wOpt = _out.append(ptrof scratch.[0] !: ^const void, produced)
+                if !wOpt || *wOpt < produced {
+                    _failed = true
+                    _errMsg = "underlying output stream write failed".S
+                    return false
+                }
+                _bytesOut += produced
+            }
+            if rc == CXY_Z_DONE {
+                _finished = true
+                return true
+            }
+            if rc < 0 {
+                _failed = true
+                _errMsg = statusErrorMessage(rc, _format)
+                return false
+            }
+            if flushMode == CXY_Z_NO_FLUSH {
+                if pos >= len && produced < SCRATCH_SIZE { return true }
+                if consumed == 0 && produced == 0 { return true }
+            } else {
+                // SYNC_FLUSH or FINISH: keep draining until buffer isn't full and all input consumed
+                if pos >= len && produced < SCRATCH_SIZE && flushMode == CXY_Z_SYNC_FLUSH {
+                    return true
+                }
+                if consumed == 0 && produced == 0 {
+                    if flushMode == CXY_Z_SYNC_FLUSH { return true }
+                    _failed = true
+                    _errMsg = "compressor stalled while finishing stream".S
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    @override
+    func append(data: ^const void, size: u64): u64? {
+        if _failed || _finished { return null }
+        if size == 0 { return 0.u64 }
+        if data == null {
+            _failed = true
+            _errMsg = "null input buffer".S
+            return null
+        }
+        if !pump(data !: ^const u8, size, CXY_Z_NO_FLUSH) {
+            return null
+        }
+        return size
+    }
+
+    /// Emits a sync-flush boundary so a receiver can decode all bytes written so far.
+    func flush(): !void {
+        if _failed {
+            raise CompressError(_errMsg != null ? String(_errMsg.view()) : "compression failed".S)
+        }
+        if _finished {
+            raise CompressError("compressor already finished".S)
+        }
+        if !pump(null, 0, CXY_Z_SYNC_FLUSH) {
+            raise CompressError(_errMsg != null ? String(_errMsg.view()) : "flush failed".S)
+        }
+    }
+
+    /// Finalizes the stream and writes its trailer (e.g. gzip CRC-32 + ISIZE or zlib Adler-32).
+    func finish(): !void {
+        if _failed {
+            raise CompressError(_errMsg != null ? String(_errMsg.view()) : "compression failed".S)
+        }
+        if _finished { return }
+        if !pump(null, 0, CXY_Z_FINISH) {
+            raise CompressError(_errMsg != null ? String(_errMsg.view()) : "finish failed".S)
+        }
+    }
+}
+
+/// Streaming decompressor implementing `OutputStream`: compressed bytes written via `append`/`<<`
+/// are inflated and forwarded to `out`. Supports multi-member gzip streams and enforces `maxSize`.
+pub class Decompressor : OutputStream {
+    - _state: ^void = null;
+    - _out: OutputStream = null;
+    - _format = Format.Gzip;
+    - _maxSize: u64 = DEFAULT_MAX_SIZE;
+    - _bytesOut = 0.u64;
+    - _done = false;
+    - _failed = false;
+    - _errMsg: String = null;
+
+    func `init`(out: OutputStream, format: Format = Format.Gzip, maxSize: u64 = DEFAULT_MAX_SIZE) {
+        _out = out
+        _format = format
+        _maxSize = maxSize
+        var alloc = makeCxyZAlloc()
+        _state = cz.cxy_z_inflate_new(<i32>format, ptrof alloc)
+        if _state == null {
+            _failed = true
+            _errMsg = "failed to initialize decompressor".S
+        }
+    }
+
+    func `deinit`() {
+        if _state != null {
+            cz.cxy_z_free(_state)
+            _state = null
+        }
+    }
+
+    @property
+    const func done(): bool => _done
+
+    @property
+    const func bytesOut(): u64 => _bytesOut
+
+    @override
+    func append(data: ^const void, size: u64): u64? {
+        if _failed || _state == null || _out == null { return null }
+        if size == 0 { return 0.u64 }
+        if data == null {
+            _failed = true
+            _errMsg = "null input buffer".S
+            return null
+        }
+
+        var ptr = data !: ^const u8
+        var scratch: [u8, 32768] = []
+        var pos = 0.u64
+        while pos < size {
+            var outCap = SCRATCH_SIZE
+            if _maxSize > 0 {
+                if _bytesOut >= _maxSize {
+                    // Probe 1 byte to distinguish stream trailer vs extra output past limit
+                    outCap = 1
+                } else {
+                    var rem = _maxSize - _bytesOut
+                    // Request at most rem + 1 bytes so overflow is detected immediately without over-decoding
+                    outCap = rem + 1 < SCRATCH_SIZE ? rem + 1 : SCRATCH_SIZE
+                }
+            }
+            var consumed = 0.u64
+            var produced = 0.u64
+            var rc = cz.cxy_z_inflate(
+                _state,
+                ptroff!(ptr + pos) !: ^const void,
+                size - pos,
+                ptrof scratch.[0] !: ^void,
+                outCap,
+                ptrof consumed,
+                ptrof produced
+            )
+            pos += consumed
+            if produced > 0 {
+                if _maxSize > 0 && _bytesOut + produced > _maxSize {
+                    _failed = true
+                    _errMsg = f"decompressed output exceeds limit of {_maxSize} bytes"
+                    return null
+                }
+                var wOpt = _out.append(ptrof scratch.[0] !: ^const void, produced)
+                if !wOpt || *wOpt < produced {
+                    _failed = true
+                    _errMsg = "underlying output stream write failed".S
+                    return null
+                }
+                _bytesOut += produced
+            }
+            if rc == CXY_Z_DONE {
+                _done = true
+                if pos < size {
+                    // For raw/zlib, trailing bytes after stream end are invalid;
+                    // for gzip, the C state machine resumes if a concatenated member follows.
+                    if _format != Format.Gzip {
+                        _failed = true
+                        _errMsg = statusErrorMessage(CXY_Z_FORMAT_ERROR, _format)
+                        return null
+                    }
+                    _done = false
+                    continue
+                }
+                return size
+            }
+            if rc < 0 {
+                _failed = true
+                _errMsg = statusErrorMessage(rc, _format)
+                return null
+            }
+            _done = false
+            if consumed == 0 && produced == 0 {
+                break
+            }
+        }
+        return size
+    }
+
+    /// Verifies that the compressed stream reached a valid end-of-stream marker and trailer.
+    func finish(): !void {
+        if _failed {
+            raise CompressError(_errMsg != null ? String(_errMsg.view()) : "decompression failed".S)
+        }
+        if !_done {
+            raise CompressError("truncated compressed stream".S)
+        }
+    }
+}
+
+/// Compresses `data` directly into `out`.
+pub func compressTo(
+    out: OutputStream,
+    data: strview,
+    level: i32 = LEVEL_DEFAULT,
+    format: Format = Format.Gzip
+): !void {
+    var comp = Compressor(out, level, format)
+    if !data.empty() {
+        var written = comp.append(data.data() !: ^const void, data.size())
+        if !written {
+            comp.finish() // raises with detailed reason
+        }
+    }
+    comp.finish()
+}
+
+/// Decompresses `data` directly into `out`, enforcing `maxSize` (`0` = unlimited).
+pub func decompressTo(
+    out: OutputStream,
+    data: strview,
+    format: Format = Format.Gzip,
+    maxSize: u64 = DEFAULT_MAX_SIZE
+): !void {
+    var dec = Decompressor(out, format, maxSize)
+    if !data.empty() {
+        var written = dec.append(data.data() !: ^const void, data.size())
+        if !written {
+            dec.finish() // raises with detailed reason
+        }
+    }
+    dec.finish()
+}
+
+/// One-shot compression of `data` into a `String` byte buffer.
+pub func compress(
+    data: strview,
+    level: i32 = LEVEL_DEFAULT,
+    format: Format = Format.Gzip
+): !String {
+    var out = String()
+    compressTo(out, data, level, format)
+    return &&out
+}
+
+/// One-shot decompression of `data` into a `String` byte buffer, enforcing `maxSize` (`0` = unlimited).
+pub func decompress(
+    data: strview,
+    format: Format = Format.Gzip,
+    maxSize: u64 = DEFAULT_MAX_SIZE
+): !String {
+    var out = String()
+    decompressTo(out, data, format, maxSize)
+    return &&out
+}
+
+// ---- Streaming File Helpers ----
+
+class StdioSink : OutputStream {
+    - _fp: ^cstdio.FILE = null;
+    - _written = 0.u64;
+    - _maxSize = 0.u64;
+    - _overflow = false;
+
+    func `init`(fp: ^cstdio.FILE, maxSize: u64 = 0) {
+        _fp = fp
+        _maxSize = maxSize
+    }
+
+    @property
+    const func written(): u64 => _written
+
+    @property
+    const func overflow(): bool => _overflow
+
+    @override
+    func append(data: ^const void, size: u64): u64? {
+        if _fp == null || _overflow { return null }
+        if size == 0 { return 0.u64 }
+        if _maxSize > 0 && _written + size > _maxSize {
+            _overflow = true
+            return null
+        }
+        var n = cstdio.fwrite(data, 1, size, _fp)
+        _written += n
+        if n < size { return null }
+        return n
+    }
+}
+
+/// Streams a `.gz` file at `srcPath` straight to `dstPath` using constant (~64 KiB) memory.
+pub func decompressGzipFile(srcPath: strview, dstPath: strview, maxSize: u64 = 0): !u64 {
+    var srcOwned = String(srcPath)
+    var dstOwned = String(dstPath)
+    var inFp = cstdio.fopen(srcOwned.str() !: ^const char, "rb".s.data() !: ^const char)
+    if inFp == null {
+        raise CompressError(f"cannot open gzip file '{srcPath}' for reading")
+    }
+    defer cstdio.fclose(inFp)
+
+    var outFp = cstdio.fopen(dstOwned.str() !: ^const char, "wb".s.data() !: ^const char)
+    if outFp == null {
+        raise CompressError(f"cannot open output file '{dstPath}' for writing")
+    }
+    defer cstdio.fclose(outFp)
+
+    var sink = StdioSink(outFp, maxSize)
+    var dec = Decompressor(sink, Format.Gzip, maxSize)
+    var buf: [u8, 65536] = []
+    while true {
+        var n = cstdio.fread(ptrof buf.[0] !: ^void, 1, 65536, inFp)
+        if n > 0 {
+            var w = dec.append(ptrof buf.[0] !: ^const void, n)
+            if !w { dec.finish() }
+        }
+        if n < 65536 {
+            if cstdio.ferror(inFp) != 0 {
+                raise CompressError(f"read error while decompressing '{srcPath}'")
+            }
+            break
+        }
+    }
+    dec.finish()
+    return sink.written
+}
+
+/// Streams a plain file at `srcPath` into a `.gz` file at `dstPath` using constant (~64 KiB) memory.
+pub func compressGzipFile(srcPath: strview, dstPath: strview, level: i32 = LEVEL_DEFAULT): !u64 {
+    var srcOwned = String(srcPath)
+    var dstOwned = String(dstPath)
+    var inFp = cstdio.fopen(srcOwned.str() !: ^const char, "rb".s.data() !: ^const char)
+    if inFp == null {
+        raise CompressError(f"cannot open input file '{srcPath}' for reading")
+    }
+    defer cstdio.fclose(inFp)
+
+    var outFp = cstdio.fopen(dstOwned.str() !: ^const char, "wb".s.data() !: ^const char)
+    if outFp == null {
+        raise CompressError(f"cannot open gzip file '{dstPath}' for writing")
+    }
+    defer cstdio.fclose(outFp)
+
+    var sink = StdioSink(outFp, 0)
+    var comp = Compressor(sink, level, Format.Gzip)
+    var buf: [u8, 65536] = []
+    while true {
+        var n = cstdio.fread(ptrof buf.[0] !: ^void, 1, 65536, inFp)
+        if n > 0 {
+            var w = comp.append(ptrof buf.[0] !: ^const void, n)
+            if !w { comp.finish() }
+        }
+        if n < 65536 {
+            if cstdio.ferror(inFp) != 0 {
+                raise CompressError(f"read error while compressing '{srcPath}'")
+            }
+            break
+        }
+    }
+    comp.finish()
+    return sink.written
+}
+
+// ---- Safe Archive Path Validation & Directory Creation ----
+
+/// Validates that an archive entry path is relative and cannot escape the extraction directory (`..`, leading `/`, `\`, NUL).
+pub func isSafeArchivePath(entryName: strview): bool {
+    if entryName.empty() { return false }
+    if entryName.[0] == '/' || entryName.[0] == '\\' { return false }
+    var segStart = 0.u64
+    var i = 0.u64
+    while i <= entryName.size() {
+        var ch = i < entryName.size() ? entryName.[i] : '/'
+        if ch == '\0' || ch == '\\' { return false }
+        if ch == '/' {
+            var segLen = i - segStart
+            if segLen == 2 && entryName.[segStart] == '.' && entryName.[segStart + 1] == '.' {
+                return false
+            }
+            segStart = i + 1
+        }
+        i += 1
+    }
+    return true
+}
+
+func mkdirRecursive(path: strview): !void {
+    if path.empty() { return }
+    var cur = String()
+    var i = 0.u64
+    while i < path.size() {
+        var ch = path.[i]
+        cur << ch
+        if ch == '/' && cur.size() > 1 {
+            var rc = cstat.mkdir(cur.str() !: ^const char, 0o755)
+            if rc != 0 && errno! != EEXIST! {
+                raise CompressError(f"failed to create directory '{cur.view()}'")
+            }
+        }
+        i += 1
+    }
+    var rc = cstat.mkdir(cur.str() !: ^const char, 0o755)
+    if rc != 0 && errno! != EEXIST! {
+        raise CompressError(f"failed to create directory '{cur.view()}'")
+    }
+}
+
+func ensureParentDir(filePath: strview): !void {
+    var i = filePath.size()
+    while i > 0 {
+        i -= 1
+        if filePath.[i] == '/' {
+            if i > 0 {
+                mkdirRecursive(filePath.substr(0, <i64>i))
+            }
+            return
+        }
+    }
+}
+
+/// Metadata for a single file or directory entry inside a ZIP or TAR archive.
+pub struct ArchiveEntry {
+    name = "".S
+    size = 0.u64
+    compressedSize = 0.u64
+    isDir = false
+}
+
+// ---- ZIP Archive Reader ----
+
+struct ZipStreamCtx {
+    out: OutputStream = null
+    written = 0.u64
+    maxSize = 0.u64
+    overflow = false
+    writeFailed = false
+}
+
+@pure
+func zipWriteTrampoline(userData: ^void, chunk: ^const void, len: u64): i32 {
+    var ctx = userData !: ^ZipStreamCtx
+    if ctx == null || ctx.out == null { return -1 }
+    if ctx.maxSize > 0 && ctx.written + len > ctx.maxSize {
+        ctx.overflow = true
+        return -1
+    }
+    var wOpt = ctx.out.append(chunk, len)
+    if !wOpt || *wOpt < len {
+        ctx.writeFailed = true
+        return -1
+    }
+    ctx.written += len
+    return 0
+}
+
+/// Zero-dependency ZIP archive reader backed by vendored `miniz_zip`.
+pub class ZipReader {
+    - _zip: ^void = null;
+
+    - func `init`(handle: ^void) {
+        _zip = handle
+    }
+
+    func `deinit`() {
+        if _zip != null {
+            cz.cxy_zip_close(_zip)
+            _zip = null
+        }
+    }
+
+    /// Opens a ZIP archive file on disk for inspection and streaming extraction.
+    @static
+    func open(path: strview): !ZipReader {
+        var owned = String(path)
+        var alloc = makeCxyZAlloc()
+        var h = cz.cxy_zip_open_file(owned.str() !: ^const char, ptrof alloc)
+        if h == null {
+            raise CompressError(f"failed to open zip archive '{path}'")
+        }
+        return ZipReader(h)
+    }
+
+    /// Opens a ZIP archive directly from an in-memory byte slice (`data` must outlive `ZipReader`).
+    @static
+    func fromBytes(data: strview): !ZipReader {
+        var alloc = makeCxyZAlloc()
+        var h = cz.cxy_zip_open_mem(data.data() !: ^const void, data.size(), ptrof alloc)
+        if h == null {
+            raise CompressError("failed to parse zip archive from memory".S)
+        }
+        return ZipReader(h)
+    }
+
+    @property
+    const func count(): u32 => _zip != null ? cz.cxy_zip_entry_count(_zip) : 0.u32
+
+    /// Returns metadata for archive entry `index` (`0 .. count - 1`).
+    func entry(index: u32): !ArchiveEntry {
+        if _zip == null { raise CompressError("zip archive is closed".S) }
+        var nameBuf: [char, 1024] = [0]
+        var nameLen = 0.u64
+        var uncompSize = 0.u64
+        var compSize = 0.u64
+        var isDir = 0.i32
+        var rc = cz.cxy_zip_entry_info(
+            _zip,
+            index,
+            ptrof nameBuf.[0],
+            1024,
+            ptrof nameLen,
+            ptrof uncompSize,
+            ptrof compSize,
+            ptrof isDir
+        )
+        if rc != CXY_Z_OK {
+            raise CompressError(f"invalid zip entry index {index}")
+        }
+        var actualLen = nameLen < 1023.u64 ? nameLen : 1023.u64
+        return ArchiveEntry{
+            name: String(strview(ptrof nameBuf.[0] !: string, actualLen)),
+            size: uncompSize,
+            compressedSize: compSize,
+            isDir: isDir != 0
+        }
+    }
+
+    /// Streams entry `index` into `out`, enforcing `maxSize` (`0` = unlimited).
+    func extractTo(index: u32, out: OutputStream, maxSize: u64 = DEFAULT_MAX_SIZE): !u64 {
+        if _zip == null { raise CompressError("zip archive is closed".S) }
+        var ctx = ZipStreamCtx{ out, maxSize }
+        var rc = cz.cxy_zip_extract_cb(_zip, index, zipWriteTrampoline, ptrof ctx !: ^void)
+        if ctx.overflow {
+            raise CompressError(f"zip entry exceeds limit of {maxSize} bytes")
+        }
+        if ctx.writeFailed {
+            raise CompressError("failed writing extracted zip entry to output stream".S)
+        }
+        if rc != CXY_Z_OK {
+            raise CompressError(f"failed extracting zip entry {index}")
+        }
+        return ctx.written
+    }
+
+    /// Extracts entry `index` into a `String` byte buffer.
+    func extractBytes(index: u32, maxSize: u64 = DEFAULT_MAX_SIZE): !String {
+        var out = String()
+        extractTo(index, out, maxSize)
+        return &&out
+    }
+
+    /// Streams entry `index` directly to `dstPath` on disk using constant memory.
+    func extractToFile(index: u32, dstPath: strview, maxSize: u64 = 0): !u64 {
+        ensureParentDir(dstPath)
+        var owned = String(dstPath)
+        var fp = cstdio.fopen(owned.str() !: ^const char, "wb".s.data() !: ^const char)
+        if fp == null {
+            raise CompressError(f"cannot open '{dstPath}' for writing")
+        }
+        defer cstdio.fclose(fp)
+        var sink = StdioSink(fp, maxSize)
+        return extractTo(index, sink, maxSize)
+    }
+
+    /// Safely extracts all entries in the ZIP archive into `dstDir` (rejecting unsafe paths).
+    func extractAll(dstDir: strview, maxTotalSize: u64 = 0): !Vector[String] {
+        mkdirRecursive(dstDir)
+        var extracted = Vector[String]()
+        var total = 0.u64
+        var n = count
+        for i in 0.u32..n {
+            var info = entry(i)
+            if !isSafeArchivePath(info.name.view()) {
+                raise CompressError(f"unsafe archive path '{info.name.view()}'")
+            }
+            var fullPath = f"{dstDir}/{info.name.view()}"
+            if info.isDir {
+                mkdirRecursive(fullPath.view())
+                continue
+            }
+            var remLimit = maxTotalSize > 0
+                ? (total < maxTotalSize ? maxTotalSize - total : 1.u64)
+                : 0.u64
+            if maxTotalSize > 0 && total >= maxTotalSize {
+                raise CompressError(f"archive exceeds total limit of {maxTotalSize} bytes")
+            }
+            var written = extractToFile(i, fullPath.view(), remLimit)
+            total += written
+            extracted.push(String(info.name.view()))
+        }
+        return &&extracted
+    }
+}
+
+// ---- Streaming POSIX/USTAR TAR Extractor (Composes with `Decompressor` for `.tar.gz`) ----
+
+func parseTarOctal(buf: ^const u8, off: u64, len: u64): u64 {
+    var val = 0.u64
+    var i = 0.u64
+    while i < len {
+        var b = buf.[off + i]
+        if b == 0 || b == <u8>' ' {
+            if val > 0 { break }
+            i += 1
+            continue
+        }
+        if b !in <u8>'0'..=<u8>'7' { break }
+        val = (val << 3) | <u64>(b - <u8>'0')
+        i += 1
+    }
+    return val
+}
+
+func isTarZeroBlock(buf: ^const u8): bool {
+    for i in 0.u64..512.u64 {
+        if buf.[i] != 0 { return false }
+    }
+    return true
+}
+
+func readTarCString(buf: ^const u8, off: u64, maxLen: u64): strview {
+    var n = 0.u64
+    while n < maxLen && buf.[off + n] != 0 { n += 1 }
+    return strview(ptroff!(buf + off) !: string, n)
+}
+
+/// Streaming POSIX/USTAR `.tar` extractor implementing `OutputStream`.
+/// Plug directly into `Decompressor` to extract `.tar.gz` / `.tgz` archives with constant RAM!
+pub class TarExtractor : OutputStream {
+    - _dstDir = "".S;
+    - _maxTotalSize = 0.u64;
+    - _totalWritten = 0.u64;
+    - _hdr: [u8, 512] = [];
+    - _hdrPos = 0.u64;
+    - _fileRem = 0.u64;
+    - _padRem = 0.u64;
+    - _curFp: ^cstdio.FILE = null;
+    - _zeroBlocks = 0.u32;
+    - _failed = false;
+    - _errMsg: String = null;
+    - _files = Vector[String]();
+
+    func `init`(dstDir: strview, maxTotalSize: u64 = 0) {
+        _dstDir = String(dstDir)
+        _maxTotalSize = maxTotalSize
+    }
+
+    func `deinit`() {
+        closeCurrent()
+    }
+
+    - func closeCurrent(): void {
+        if _curFp != null {
+            cstdio.fclose(_curFp)
+            _curFp = null
+        }
+    }
+
+    @property
+    const func totalWritten(): u64 => _totalWritten
+
+    /// Returns the list of relative file paths extracted so far.
+    func extractedFiles(): &const Vector[String] => &_files
+
+    - func handleHeader(): bool {
+        if isTarZeroBlock(ptrof _hdr.[0]) {
+            _zeroBlocks += 1
+            return true
+        }
+        _zeroBlocks = 0
+
+        // Verify tar header checksum (bytes 148..155 treated as spaces)
+        var expectedSum = parseTarOctal(ptrof _hdr.[0], 148, 8)
+        var actualSum = 0.u64
+        for i in 0.u64..512.u64 {
+            actualSum += (i in 148..156) ? 32.u64 : <u64>_hdr.[i]
+        }
+        if actualSum != expectedSum {
+            _failed = true
+            _errMsg = "corrupt tar header checksum".S
+            return false
+        }
+
+        var namePart = readTarCString(ptrof _hdr.[0], 0, 100)
+        var prefixPart = readTarCString(ptrof _hdr.[0], 345, 155)
+        var relPath = !prefixPart.empty()
+            ? f"{prefixPart}/{namePart}"
+            : String(namePart)
+        // Strip leading "./" if present (common in tar archives)
+        var relView = relPath.view()
+        while relView.startswith("./".s) {
+            relView = relView.substr(2)
+        }
+
+        var typeFlag = _hdr.[156]
+        var fileSize = parseTarOctal(ptrof _hdr.[0], 124, 12)
+        _fileRem = fileSize
+        _padRem = (512.u64 - (fileSize % 512.u64)) % 512.u64
+
+        // Skip PAX extended headers ('x'/'g') and non-regular metadata cleanly
+        if typeFlag == <u8>'x' || typeFlag == <u8>'g' {
+            return true
+        }
+        if relView.empty() || relView == ".".s {
+            return true
+        }
+        if !isSafeArchivePath(relView) {
+            _failed = true
+            _errMsg = f"unsafe tar entry path '{relView}'"
+            return false
+        }
+
+        var fullPath = f"{_dstDir.view()}/{relView}"
+        if typeFlag == <u8>'5' {
+            mkdirRecursive(fullPath.view()) catch {
+                _failed = true
+                _errMsg = String(ex!.what())
+                return false
+            }
+            return true
+        }
+
+        // Regular file ('0' or '\0')
+        if typeFlag == 0 || typeFlag == <u8>'0' {
+            if _maxTotalSize > 0 && _totalWritten + fileSize > _maxTotalSize {
+                _failed = true
+                _errMsg = f"tar archive exceeds total limit of {_maxTotalSize} bytes"
+                return false
+            }
+            ensureParentDir(fullPath.view()) catch {
+                _failed = true
+                _errMsg = String(ex!.what())
+                return false
+            }
+            _curFp = cstdio.fopen(fullPath.str() !: ^const char, "wb".s.data() !: ^const char)
+            if _curFp == null {
+                _failed = true
+                _errMsg = f"cannot create extracted file '{fullPath.view()}'"
+                return false
+            }
+            _files.push(String(relView))
+            if _fileRem == 0 {
+                closeCurrent()
+            }
+        }
+        return true
+    }
+
+    @override
+    func append(data: ^const void, size: u64): u64? {
+        if _failed { return null }
+        if size == 0 { return 0.u64 }
+        var ptr = data !: ^const u8
+        var pos = 0.u64
+        while pos < size {
+            if _fileRem > 0 {
+                var take = (size - pos) < _fileRem ? (size - pos) : _fileRem
+                if _curFp != null {
+                    if _maxTotalSize > 0 && _totalWritten + take > _maxTotalSize {
+                        closeCurrent()
+                        _failed = true
+                        _errMsg = f"tar archive exceeds total limit of {_maxTotalSize} bytes"
+                        return null
+                    }
+                    var w = cstdio.fwrite(ptroff!(ptr + pos) !: ^const void, 1, take, _curFp)
+                    if w < take {
+                        closeCurrent()
+                        _failed = true
+                        _errMsg = "write failed during tar extraction".S
+                        return null
+                    }
+                    _totalWritten += w
+                }
+                pos += take
+                _fileRem -= take
+                if _fileRem == 0 {
+                    closeCurrent()
+                }
+                continue
+            }
+            if _padRem > 0 {
+                var skip = (size - pos) < _padRem ? (size - pos) : _padRem
+                pos += skip
+                _padRem -= skip
+                continue
+            }
+            var need = 512.u64 - _hdrPos
+            var take = (size - pos) < need ? (size - pos) : need
+            cstring.memcpy(ptrof _hdr.[_hdrPos] !: ^void, ptroff!(ptr + pos) !: ^const void, take)
+            _hdrPos += take
+            pos += take
+            if _hdrPos == 512.u64 {
+                _hdrPos = 0
+                if !handleHeader() { return null }
+            }
+        }
+        return size
+    }
+
+    /// Finalizes extraction and raises `CompressError` if the archive was truncated or corrupt.
+    func finish(): !void {
+        closeCurrent()
+        if _failed {
+            raise CompressError(_errMsg != null ? String(_errMsg.view()) : "tar extraction failed".S)
+        }
+        if _fileRem > 0 || _hdrPos != 0 {
+            raise CompressError("truncated tar archive".S)
+        }
+    }
+}
+
+/// Streams a `.tar.gz` / `.tgz` archive directly from `srcPath` into `dstDir` using constant RAM.
+/// Returns the list of extracted relative file paths.
+pub func extractTarGzFile(srcPath: strview, dstDir: strview, maxTotalSize: u64 = 0): !Vector[String] {
+    mkdirRecursive(dstDir)
+    var srcOwned = String(srcPath)
+    var inFp = cstdio.fopen(srcOwned.str() !: ^const char, "rb".s.data() !: ^const char)
+    if inFp == null {
+        raise CompressError(f"cannot open tar.gz archive '{srcPath}'")
+    }
+    defer cstdio.fclose(inFp)
+
+    var tar = TarExtractor(dstDir, maxTotalSize)
+    var dec = Decompressor(tar, Format.Gzip, maxTotalSize)
+    var buf: [u8, 65536] = []
+    while true {
+        var n = cstdio.fread(ptrof buf.[0] !: ^void, 1, 65536, inFp)
+        if n > 0 {
+            var w = dec.append(ptrof buf.[0] !: ^const void, n)
+            if !w { dec.finish() }
+        }
+        if n < 65536 {
+            if cstdio.ferror(inFp) != 0 {
+                raise CompressError(f"read error reading '{srcPath}'")
+            }
+            break
+        }
+    }
+    dec.finish()
+    tar.finish()
+    var out = Vector[String]()
+    for const f, _: tar.extractedFiles() {
+        out.push(String(f.view()))
+    }
+    return &&out
+}
