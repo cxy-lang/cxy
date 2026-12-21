@@ -15,6 +15,33 @@
 #define CXY_RT_LIB_NAME "libcxy-rt.so"
 #endif
 
+int cxy_exe_path(char *buf, size_t cap) {
+    if (buf == NULL || cap == 0)
+        return 0;
+    char exeRaw[PATH_MAX];
+    char exeReal[PATH_MAX];
+    const char *exePath = NULL;
+#if defined(__APPLE__)
+    uint32_t exeSize = (uint32_t)sizeof(exeRaw);
+    if (_NSGetExecutablePath(exeRaw, &exeSize) == 0) {
+        exePath = realpath(exeRaw, exeReal) ? exeReal : exeRaw;
+    }
+#else
+    ssize_t n = readlink("/proc/self/exe", exeRaw, sizeof(exeRaw) - 1);
+    if (n > 0) {
+        exeRaw[n] = '\0';
+        exePath = realpath(exeRaw, exeReal) ? exeReal : exeRaw;
+    }
+#endif
+    if (exePath == NULL)
+        return 0;
+    size_t len = strlen(exePath);
+    if (len == 0 || len >= cap)
+        return 0;
+    memcpy(buf, exePath, len + 1);
+    return (int)len;
+}
+
 int cxy_exe_dir(char *buf, size_t cap) {
     if (buf == NULL || cap == 0)
         return 0;

@@ -15,7 +15,8 @@ import { Vector } from "stdlib/vector.cxy"
 import { execute } from "stdlib/os.cxy"
 import { Command, Flag, PositionalArg } from "stdlib/args.cxy"
 import { parseCxyInt } from "@cxy-core/src/base/strings.cxy"
-import { DriverOptions, extractDriverOptions, isAiMode } from "../options.cxy"
+import { DriverOptions, OptLevel, DumpStatsMode, extractDriverOptions, isAiMode } from "../options.cxy"
+import { currentExePath } from "../../plugin/host.cxy"
 import { buildCmd } from "./build.cxy"
 
 pub func resolveParallelJobs(requested: i64): u64 {
@@ -73,6 +74,136 @@ pub func waitChildExitCode(pid: i32): i32 {
         return (st >> 8) & 0xff
     }
     return 128 + sig
+}
+
+func optLevelArgStr(level: OptLevel): strview {
+    switch level {
+        case OptLevel.O0 => return "0".s
+        case OptLevel.Od => return "d".s
+        case OptLevel.O1 => return "1".s
+        case OptLevel.O2 => return "2".s
+        case OptLevel.O3 => return "3".s
+        case OptLevel.Os => return "s".s
+    }
+    return "d".s
+}
+
+func dumpStatsArgStr(mode: DumpStatsMode): strview {
+    switch mode {
+        case DumpStatsMode.None => return "NONE".s
+        case DumpStatsMode.Summary => return "SUMMARY".s
+        case DumpStatsMode.Full => return "FULL".s
+    }
+    return "SUMMARY".s
+}
+
+// Re-execs the current `cxy` binary as `cxy test ...` inside a forked test child.
+// On macOS, calling macOS frameworks (e.g. Metal / MTLCompilerService XPC) in a
+// forked child without `exec` fails because Mach bootstrap ports are invalidated
+// across `fork()`. Falls back to in-process `testCmd` only if `execv` fails.
+pub func execTestChild(
+    path: strview,
+    buildDir: strview,
+    keepBin: bool,
+    opts: &DriverOptions
+): void {
+    var exePath = currentExePath()
+    if !exePath.empty() && !exePath.view().find("cxy_test_".s) {
+        var argv = Vector[String]()
+        argv.push(String(exePath.view()))
+        argv.push(String("test"))
+        if !buildDir.empty() {
+            argv.push(String("--build-dir"))
+            argv.push(String(buildDir))
+        }
+        if keepBin {
+            argv.push(String("--keep"))
+        }
+        if !opts.stdlibDir.empty() {
+            argv.push(String("--stdlib"))
+            argv.push(String(opts.stdlibDir.view()))
+        }
+        if !opts.depsDir.empty() {
+            argv.push(String("--deps-dir"))
+            argv.push(String(opts.depsDir.view()))
+        }
+        if !opts.pluginsDir.empty() {
+            argv.push(String("--plugins-dir"))
+            argv.push(String(opts.pluginsDir.view()))
+        }
+        if opts.maxErrors > 0 && opts.maxErrors != 10 {
+            argv.push(String("--max-errors"))
+            argv.push(f"{opts.maxErrors}")
+        }
+        if !opts.warnings.empty() {
+            argv.push(String("--warnings"))
+            argv.push(String(opts.warnings.view()))
+        }
+        if opts.warningsAll { argv.push(String("--warnings-all")) }
+        if !opts.warningAsError.empty() {
+            argv.push(String("--warning-as-error"))
+            argv.push(String(opts.warningAsError.view()))
+        }
+        if opts.noColor { argv.push(String("--no-color")) }
+        if opts.noProgress { argv.push(String("--no-progress")) }
+        if opts.withoutBuiltins { argv.push(String("--without-builtins")) }
+        if opts.withoutMm { argv.push(String("--without-mm")) }
+        if opts.sharedRt { argv.push(String("--shared-rt")) }
+        if opts.noPie { argv.push(String("--no-pie")) }
+        if opts.debug { argv.push(String("--debug")) }
+        if opts.memoryTrace { argv.push(String("--memory-trace")) }
+        argv.push(String("-O"))
+        argv.push(String(optLevelArgStr(opts.optLevel)))
+        if !opts.targetCpu.empty() {
+            argv.push(String("--target-cpu"))
+            argv.push(String(opts.targetCpu.view()))
+        }
+        argv.push(String("--dump-stats"))
+        argv.push(String(dumpStatsArgStr(opts.dumpStats)))
+        for (const d, _: opts.defines) {
+            argv.push(String("-D"))
+            argv.push(String(d.view()))
+        }
+        for (const pa, _: opts.pluginAliases) {
+            argv.push(String("--plugin-alias"))
+            argv.push(String(pa.view()))
+        }
+        for (const cf, _: opts.cflags) {
+            argv.push(String("--cflags"))
+            argv.push(String(cf.view()))
+        }
+        for (const cd, _: opts.cDefines) {
+            argv.push(String("--c-define"))
+            argv.push(String(cd.view()))
+        }
+        for (const hd, _: opts.cHeaderDirs) {
+            argv.push(String("--c-header-dir"))
+            argv.push(String(hd.view()))
+        }
+        for (const ld, _: opts.cLibDirs) {
+            argv.push(String("--c-lib-dir"))
+            argv.push(String(ld.view()))
+        }
+        for (const cl, _: opts.cLibs) {
+            argv.push(String("--c-lib"))
+            argv.push(String(cl.view()))
+        }
+        argv.push(String(path))
+
+        var ptrs = Vector[string]()
+        for (const a, _: argv) {
+            ptrs.push(a.str())
+        }
+        ptrs.push(null)
+        unistd.execv(exePath.str() !: ^const char, ptrs.data() !: ^const ^char)
+    }
+
+    var childRc = testCmd(path, buildDir, keepBin, opts) catch {
+        stderr << "error: " << ex!.what() << "\n"
+        yield 1
+    }
+    cstdio.fflush(null)
+    unistd._exit(childRc)
 }
 
 pub func testCmd(
@@ -171,12 +302,7 @@ func runTestFilesParallel(
                 unistd.dup2(pfd.[1], 2)
                 unistd.close(pfd.[1])
                 opts.noProgress = true
-                var childRc = testCmd(path, buildDir, keepBin, opts) catch {
-                    stderr << "error: " << ex!.what() << "\n"
-                    yield 1
-                }
-                cstdio.fflush(null)
-                unistd._exit(childRc)
+                execTestChild(path, buildDir, keepBin, opts)
             }
 
             unistd.close(pfd.[1])
@@ -283,12 +409,7 @@ pub func testFilesCmd(
                 unistd.dup2(pfd.[1], 1)
                 unistd.dup2(pfd.[1], 2)
                 unistd.close(pfd.[1])
-                var childRc = testCmd(@copy f, buildDir, keepBin, opts) catch {
-                    stderr << "error: " << ex!.what() << "\n"
-                    yield 1
-                }
-                cstdio.fflush(null)
-                unistd._exit(childRc)
+                execTestChild(@copy f, buildDir, keepBin, opts)
             } else if pid > 0 {
                 unistd.close(pfd.[1])
                 var childOut = String("")
