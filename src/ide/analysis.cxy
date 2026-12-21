@@ -88,6 +88,27 @@ pub struct DocumentSymbolItem {
     children: Vector[DocumentSymbolItem] = Vector[DocumentSymbolItem]()
 }
 
+pub enum DocumentHighlightKind : u8 {
+    Text  = 1,
+    Read  = 2,
+    Write = 3
+}
+
+pub struct DocumentHighlightItem {
+    span: TextRange = TextRange{}
+    kind: DocumentHighlightKind = DocumentHighlightKind.Read
+}
+
+pub struct PrepareRenameInfo {
+    span: TextRange = TextRange{}
+    placeholder: String = String("")
+}
+
+pub struct RenameFileEdits {
+    file: FileId = NO_FILE
+    spans: Vector[TextRange] = Vector[TextRange]()
+}
+
 // ---- diagnostics
 
 pub func fileDiagnostics(db: CompilerDb, file: FileId): !Vector[IdeDiagnostic] {
@@ -867,4 +888,237 @@ pub func findReferences(
         }
     }
     return &&out
+}
+
+// ---- document highlights
+
+func isTriviaKind(k: SyntaxKind): bool {
+    return k == SyntaxKind.Whitespace || k == SyntaxKind.LineComment || k == SyntaxKind.BlockComment
+}
+
+func firstNonTriviaChild(tree: SyntaxTree, node: u32): u32 {
+    var ch = tree.firstChild(node)
+    while ch != NO_ELEMENT {
+        if !isTriviaKind(tree.kind(ch)) { return ch }
+        ch = tree.nextSibling(ch)
+    }
+    return NO_ELEMENT
+}
+
+func lastIdentChild(tree: SyntaxTree, node: u32): u32 {
+    var last = NO_ELEMENT
+    var ch = tree.firstChild(node)
+    while ch != NO_ELEMENT {
+        if tree.kind(ch) == SyntaxKind.Ident { last = ch }
+        ch = tree.nextSibling(ch)
+    }
+    return last
+}
+
+func isWriteOccurrence(tree: SyntaxTree, tokIdx: u32, file: FileId, target: &const Resolution): bool {
+    var sp = tree.span(tokIdx)
+    if file == target.file && sp == target.span {
+        return true
+    }
+    var cur = tree.parent(tokIdx)
+    if cur == NO_ELEMENT { return false }
+
+    // Unwrap PathSegment -> PathExpr
+    if tree.kind(cur) == SyntaxKind.PathSegment {
+        var p = tree.parent(cur)
+        if p == NO_ELEMENT { return false }
+        // Only the final segment of a multi-segment path is the target being written
+        var lastSeg = NO_ELEMENT
+        var ch = tree.firstChild(p)
+        while ch != NO_ELEMENT {
+            if tree.kind(ch) == SyntaxKind.PathSegment { lastSeg = ch }
+            ch = tree.nextSibling(ch)
+        }
+        if lastSeg != cur { return false }
+        cur = p
+    } else if tree.kind(cur) == SyntaxKind.MemberExpr {
+        if lastIdentChild(tree, cur) != tokIdx { return false }
+    } else if tree.kind(cur) == SyntaxKind.FieldInit {
+        // `Pt{ x: 1 }` initializes field `x` -> Write
+        var firstId = NO_ELEMENT
+        var ch = tree.firstChild(cur)
+        while ch != NO_ELEMENT {
+            if tree.kind(ch) == SyntaxKind.Ident { firstId = ch; break }
+            ch = tree.nextSibling(ch)
+        }
+        return firstId == tokIdx
+    } else {
+        return false
+    }
+
+    var parent = tree.parent(cur)
+    if parent == NO_ELEMENT { return false }
+    var pk = tree.kind(parent)
+    if pk == SyntaxKind.AssignExpr {
+        return firstNonTriviaChild(tree, parent) == cur
+    }
+    if pk == SyntaxKind.PrefixExpr || pk == SyntaxKind.PostfixExpr {
+        var ch = tree.firstChild(parent)
+        while ch != NO_ELEMENT {
+            var ck = tree.kind(ch)
+            if ck == SyntaxKind.PlusPlus || ck == SyntaxKind.MinusMinus {
+                return true
+            }
+            ch = tree.nextSibling(ch)
+        }
+    }
+    return false
+}
+
+pub func documentHighlights(
+    db: CompilerDb,
+    file: FileId,
+    offset: u32
+): !Vector[DocumentHighlightItem] {
+    var out = Vector[DocumentHighlightItem]()
+    var targetOpt = resolveAt(db, file, offset)
+    if !targetOpt { return &&out }
+    var target = *targetOpt
+    if target.name == 0 { return &&out }
+    var targetName = db.names.lookup(target.name)
+
+    var tree = db.parse(file)
+    var i = 0.u32
+    while i < tree.size() {
+        if tree.kind(i) == SyntaxKind.Ident && tree.textOf(i) == targetName {
+            var sp = tree.span(i)
+            var rOpt = resolveAt(db, file, sp.start)
+            if rOpt {
+                var r = *rOpt
+                var matched = target.defId != NO_DEF
+                    ? (r.defId == target.defId)
+                    : (r.defId == NO_DEF && r.file == target.file && r.span == target.span)
+                if matched {
+                    var kind = isWriteOccurrence(tree, i, file, &target)
+                        ? DocumentHighlightKind.Write
+                        : DocumentHighlightKind.Read
+                    out.push(DocumentHighlightItem{span: sp, kind: kind})
+                }
+            }
+        }
+        i += 1
+    }
+    return &&out
+}
+
+// ---- prepareRename & rename
+
+func findIdentTokenTouching(tree: SyntaxTree, offset: u32): u32 {
+    var idx = tree.tokenAt(offset)
+    if idx != NO_ELEMENT && tree.kind(idx) == SyntaxKind.Ident {
+        return idx
+    }
+    if offset > 0 {
+        var prev = tree.tokenAt(offset - 1)
+        if prev != NO_ELEMENT && tree.kind(prev) == SyntaxKind.Ident {
+            return prev
+        }
+    }
+    return NO_ELEMENT
+}
+
+pub func isValidRenameIdentifier(name: strview): bool {
+    if name.empty() { return false }
+    var first = name.[0]
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+        return false
+    }
+    var i = 1.u64
+    while i < name.size() {
+        if !isIdentByte(name.[i]) { return false }
+        i += 1
+    }
+    var reserved = [
+        "func", "struct", "class", "interface", "enum", "type", "var", "const",
+        "pub", "import", "export", "module", "return", "if", "else", "for",
+        "while", "switch", "match", "case", "default", "break", "continue",
+        "defer", "raise", "catch", "discard", "true", "false", "null",
+        "this", "This", "super", "async", "await", "macro", "exception", "test",
+        "extend", "yield", "in", "virtual", "override", "static", "unsafe",
+        "as", "from", "plugin", "new", "void", "bool", "char", "wchar",
+        "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+        "f16", "bf16", "f32", "f64", "string", "auto"
+    ]
+    for (const kw, _: reserved) {
+        if name == strview(kw) { return false }
+    }
+    return true
+}
+
+pub func prepareRename(
+    db: CompilerDb,
+    file: FileId,
+    offset: u32
+): !PrepareRenameInfo? {
+    var tree = db.parse(file)
+    var tokIdx = findIdentTokenTouching(tree, offset)
+    if tokIdx == NO_ELEMENT { return null }
+
+    var targetOpt = resolveAt(db, file, tree.span(tokIdx).start)
+    if !targetOpt { return null }
+    var target = *targetOpt
+    if target.name == 0 { return null }
+
+    // Reject non-renameable kinds (modules, extensions, tests, defines)
+    if target.kind == DefKind.Module || target.kind == DefKind.Extend ||
+       target.kind == DefKind.Test || target.kind == DefKind.Define {
+        return null
+    }
+
+    var sp = tree.span(tokIdx)
+    var txt = tree.textOf(tokIdx)
+    if txt.empty() { return null }
+
+    return PrepareRenameInfo{
+        span: sp,
+        placeholder: String(txt)
+    }
+}
+
+pub func renameSymbol(
+    db: CompilerDb,
+    file: FileId,
+    offset: u32,
+    files: &const Vector[FileId]
+): !Vector[RenameFileEdits]? {
+    var prepOpt = prepareRename(db, file, offset)
+    if !prepOpt { return null }
+
+    var locs = findReferences(db, file, offset, files, true)
+    if locs.empty() { return null }
+
+    // Group & deduplicate spans per FileId so WorkspaceEdit never emits overlapping edits
+    var groups = Vector[RenameFileEdits]()
+    for (const loc, _: locs) {
+        var gIdx = -1.i64
+        var gi = 0.u64
+        while gi < groups.size() {
+            if groups.[<i32>gi].file == loc.file {
+                gIdx = <i64>gi
+                break
+            }
+            gi += 1
+        }
+        if gIdx < 0 {
+            var spVec = Vector[TextRange]()
+            spVec.push(loc.span)
+            groups.push(RenameFileEdits{file: loc.file, spans: &&spVec})
+        } else {
+            var dup = false
+            var si = 0.u64
+            while si < groups.[<i32>gIdx].spans.size() {
+                if groups.[<i32>gIdx].spans.[<i32>si] == loc.span { dup = true; break }
+                si += 1
+            }
+            if !dup {
+                groups.[<i32>gIdx].spans.push(loc.span)
+            }
+        }
+    }
+    return &&groups
 }
