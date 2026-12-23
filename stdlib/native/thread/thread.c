@@ -18,6 +18,9 @@ __attribute__((weak)) extern void __cxy_run_thread_finis(void);
 #ifndef CXY_THREAD_CLOSURE_POOL_CAP
 #define CXY_THREAD_CLOSURE_POOL_CAP 64
 #endif
+#if CXY_THREAD_CLOSURE_POOL_CAP <= 0
+#error "CXY_THREAD_CLOSURE_POOL_CAP must be greater than 0"
+#endif
 #ifndef CXY_THREAD_CLOSURE_SLOT_SIZE
 #define CXY_THREAD_CLOSURE_SLOT_SIZE 64
 #endif
@@ -31,10 +34,27 @@ typedef union __cxy_closure_slot {
 static __cxy_closure_slot __cxy_cl_slots[CXY_THREAD_CLOSURE_POOL_CAP];
 static __cxy_closure_slot *__cxy_cl_free = NULL;
 static int __cxy_cl_init = 0;
-static volatile int __cxy_cl_lock = 0;
+static unsigned char __cxy_cl_lock = 0;
+
+static inline void __cxy_cl_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ volatile("yield" ::: "memory");
+#else
+    thrd_yield();
+#endif
+}
 
 static inline void __cxy_cl_acquire(void) {
-    while (__atomic_test_and_set(&__cxy_cl_lock, __ATOMIC_ACQUIRE)) {}
+    for (;;) {
+        while (__atomic_load_n(&__cxy_cl_lock, __ATOMIC_RELAXED)) {
+            __cxy_cl_pause();
+        }
+        if (!__atomic_test_and_set(&__cxy_cl_lock, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
 }
 
 static inline void __cxy_cl_release(void) {
@@ -92,6 +112,9 @@ static int __cxy_thread_entry(void *arg) {
 }
 
 bool __cxy_thread_launch(thrd_t *hdl, void *closure_struct, unsigned long size) {
+    if (!hdl || !closure_struct || size < sizeof(__cxy_thread_closure)) {
+        return false;
+    }
     void *mem = __cxy_cl_alloc(size);
     if (!mem) return false;
     memcpy(mem, closure_struct, size);

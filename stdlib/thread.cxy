@@ -14,7 +14,7 @@ module thread
 ##if (defined __CXY_THREADS_ENABLED__) {
     import "native/thread/tinythread.h" as tinyThread
     import { Atomic, MemoryOrder } from "./atomic.cxy"
-    import { Mutex, ConditionVariable, WaitGroup } from "./coro.cxy"
+    import { Mutex, ConditionVariable, WaitGroup, yld } from "./coro.cxy"
     import { Vector } from "./vector.cxy"
     __cc "native/thread/tinythread.c"
     __cc "native/thread/thread.c"
@@ -136,21 +136,73 @@ pub class ThreadPool {
     - _workers = Vector[Thread]();
     - _shutdown = false;
 
-    // General FIFO task queue
-    - _queue = Vector[PoolTaskFn]();
+    // General FIFO task queue (dynamically growing power-of-two ring buffer)
+    - _queue: ^PoolTaskFn = null;
+    - _queueCap = 0.u64;
     - _queueHead = 0.u64;
+    - _queueCount = 0.u64;
     - _pendingTasks = 0.u64;
 
     // Fork-join range dispatch state (valid strictly during barrier in `dispatchRange`)
     - _rangeGen = 0.u64;
-    - _rangeNext = Atomic[u64](0);
+    - _rangeStart = 0.u64;
     - _rangeEnd = 0.u64;
     - _rangeChunk = 1.u64;
+    - _rangeNumChunks = 0.u64;
+    - _rangeNext = Atomic[u64](0);
     - _rangeWorkers = 0.u64;
     - _rangeRemaining = 0.u64;
     - _rangeFn: ^RangeChunkFn = null;
 
     - func `init`() {}
+
+    - func enqueueTask(task: PoolTaskFn): void {
+        if _queueCount == _queueCap {
+            var newCap = _queueCap == 0 ? 16.u64 : _queueCap * 2
+            assert!(newCap > _queueCap)
+            const es = sizeof!(#PoolTaskFn)
+            assert!(es == 0 || newCap <= (~0`u64) / es)
+            var newBuf = __calloc_buffer(newCap * es) !: ^PoolTaskFn
+            assert!(newBuf != null)
+            for const i: 0.._queueCount {
+                var srcIdx = (_queueHead + i) & (_queueCap - 1)
+                newBuf.[i] = &&_queue.[srcIdx]
+                zero!(ptrof _queue.[srcIdx])
+            }
+            if _queue != null {
+                __free_buffer(_queue !: ^void)
+            }
+            _queue = newBuf
+            _queueCap = newCap
+            _queueHead = 0
+        }
+        var tail = (_queueHead + _queueCount) & (_queueCap - 1)
+        _queue.[tail] = &&task
+        _queueCount += 1
+    }
+
+    - func dequeueTask(): PoolTaskFn {
+        assert!(_queueCount > 0)
+        var task = &&_queue.[_queueHead]
+        zero!(ptrof _queue.[_queueHead])
+        _queueHead = (_queueHead + 1) & (_queueCap - 1)
+        _queueCount -= 1
+        return &&task
+    }
+
+    - func clearQueue(): void {
+        if _queue != null {
+            for const i: 0.._queueCount {
+                var idx = (_queueHead + i) & (_queueCap - 1)
+                delete _queue.[idx]
+            }
+            __free_buffer(_queue !: ^void)
+            _queue = null
+        }
+        _queueCap = 0
+        _queueHead = 0
+        _queueCount = 0
+    }
 
     /// Creates and starts a `ThreadPool` with `numWorkers` background worker threads (`0` = `cpuCount()`).
     /// Raises `ThreadError` if spawning any worker fails (automatically shutting down already-started workers).
@@ -171,20 +223,25 @@ pub class ThreadPool {
     }
 
     /// Returns the number of persistent background worker threads in this pool.
-    @inline
-    const func workerCount(): u64 => _workers.size()
+    func workerCount(): u64 {
+        _mtx.lock()
+        defer _mtx.unlock()
+        return _workers.size()
+    }
 
     /// Submits a task closure to run asynchronously on a worker thread.
+    /// Falls back to inline execution if the pool has been shut down or has no workers.
     func submit(@escaping task: PoolTaskFn): void {
-        if _workers.empty() {
+        _mtx.lock()
+        if _shutdown || _workers.empty() {
+            _mtx.unlock()
             task()
             return
         }
-        _mtx.lock()
-        defer _mtx.unlock()
-        _queue.push(&&task)
+        enqueueTask(&&task)
         _pendingTasks += 1
         _workCnd.notify()
+        _mtx.unlock()
     }
 
     /// Suspends the calling coroutine/thread until all tasks submitted via `submit()` have completed.
@@ -200,7 +257,7 @@ pub class ThreadPool {
     /// returning its value (`void` or `R`) while keeping the caller's coroutine event loop responsive.
     func offload[R = void](@escaping fn: func() -> R): R {
         #if #R == #void {
-            if _workers.empty() || gInPoolWorker {
+            if gInPoolWorker {
                 fn()
                 return
             }
@@ -212,7 +269,7 @@ pub class ThreadPool {
             })
             wg.wait()
         } else {
-            if _workers.empty() || gInPoolWorker {
+            if gInPoolWorker {
                 return fn()
             }
             var wg = WaitGroup()
@@ -228,14 +285,16 @@ pub class ThreadPool {
     }
 
     - func drainRangeChunks(): void {
+        var start = _rangeStart
         var end = _rangeEnd
         var chunk = _rangeChunk
+        var numChunks = _rangeNumChunks
         var fnPtr = _rangeFn
         while true {
-            var lo = _rangeNext.fetchAdd(chunk, MemoryOrder.Relaxed)
-            if lo >= end { break }
-            var hi = lo + chunk
-            if hi > end { hi = end }
+            var idx = _rangeNext.fetchAdd(1, MemoryOrder.Relaxed)
+            if idx >= numChunks { break }
+            var lo = start + idx * chunk
+            var hi = (end - lo) < chunk ? end : lo + chunk;
             (*fnPtr)(lo, hi)
         }
     }
@@ -243,7 +302,7 @@ pub class ThreadPool {
     /// Dispatches a fork-join range job over `[start, end)` across pool workers.
     ///
     /// Suspends the caller via coroutine-aware `Mutex`/`ConditionVariable` while workers claim
-    /// chunks lock-free. Nested calls inside a pool worker run inline (deadlock-free).
+    /// chunks lock-free. Nested calls inside a pool worker or after shutdown run inline (deadlock-free).
     func dispatchRange(
         start: u64,
         end: u64,
@@ -253,8 +312,26 @@ pub class ThreadPool {
     ): void {
         if start >= end { return }
 
-        var total = end - start
+        if gInPoolWorker {
+            body(start, end)
+            return
+        }
+
+        _rangeMtx.lock()
+        defer _rangeMtx.unlock()
+        _mtx.lock()
+
         var nWorkers = _workers.size()
+        if _shutdown || nWorkers == 0 {
+            _mtx.unlock()
+            var prev = gInPoolWorker
+            gInPoolWorker = true
+            defer { gInPoolWorker = prev }
+            body(start, end)
+            return
+        }
+
+        var total = end - start
         var want = (maxWorkers > 0 && maxWorkers < nWorkers) ? maxWorkers : nWorkers
         var chunk = chunkSize
         if chunk == 0 {
@@ -262,9 +339,10 @@ pub class ThreadPool {
             chunk = total / targetChunks
             if chunk == 0 { chunk = 1 }
         }
-        var numChunks = (total + chunk - 1) / chunk
+        var numChunks = (total - 1) / chunk + 1
 
-        if gInPoolWorker || nWorkers == 0 || want <= 1 || numChunks <= 1 {
+        if want <= 1 || numChunks <= 1 {
+            _mtx.unlock()
             var prev = gInPoolWorker
             gInPoolWorker = true
             defer { gInPoolWorker = prev }
@@ -274,14 +352,11 @@ pub class ThreadPool {
 
         var useWorkers = want < numChunks ? want : numChunks
 
-        _rangeMtx.lock()
-        defer _rangeMtx.unlock()
-        _mtx.lock()
-        defer _mtx.unlock()
-
-        _rangeNext.store(start, MemoryOrder.Relaxed)
+        _rangeStart = start
         _rangeEnd = end
         _rangeChunk = chunk
+        _rangeNumChunks = numChunks
+        _rangeNext.store(0, MemoryOrder.Relaxed)
         _rangeFn = ptrof body
         defer { _rangeFn = null }
         _rangeWorkers = useWorkers
@@ -291,28 +366,24 @@ pub class ThreadPool {
         while _rangeRemaining > 0 {
             _doneCnd.wait(&_mtx)
         }
+        _mtx.unlock()
     }
 
     - func nextWork(workerId: u64, seenGen: &u64): WorkerAction {
         _mtx.lock()
         defer _mtx.unlock()
 
-        while !_shutdown && _rangeGen == seenGen && _queueHead >= _queue.size() {
+        while !_shutdown && _rangeGen == seenGen && _queueCount == 0 {
             _workCnd.wait(&_mtx)
         }
-        if _shutdown && _queueHead >= _queue.size() && _rangeGen == seenGen {
+        if _shutdown && _queueCount == 0 && _rangeGen == seenGen {
             return WorkerAction.Shutdown
         }
         if _rangeGen != seenGen {
             seenGen = _rangeGen
             return WorkerAction.Range(workerId < _rangeWorkers)
         }
-        var task = _queue.move(<i32>_queueHead)
-        _queueHead += 1
-        if _queueHead >= _queue.size() {
-            _queue.clear()
-            _queueHead = 0
-        }
+        var task = dequeueTask()
         return WorkerAction.Task(&&task)
     }
 
@@ -355,19 +426,29 @@ pub class ThreadPool {
 
     /// Gracefully drains queued tasks, stops, and joins all worker threads.
     func shutdown(): void {
-        if _workers.empty() { return }
+        var toJoin = Vector[Thread]()
         {
             _mtx.lock()
             defer _mtx.unlock()
+            if _workers.empty() {
+                _shutdown = true
+                clearQueue()
+                return
+            }
             _shutdown = true
             _workCnd.notifyAll()
+            while !_workers.empty() {
+                toJoin.push(_workers.pop())
+            }
         }
-        for const i: 0.._workers.size() {
-            _workers.[<i32>i].join()
+        for const i: 0..toJoin.size() {
+            toJoin.[<i32>i].join()
         }
-        _workers.clear()
-        _queue.clear()
-        _queueHead = 0
+        {
+            _mtx.lock()
+            defer _mtx.unlock()
+            clearQueue()
+        }
     }
 
     func `deinit`() {
@@ -384,18 +465,100 @@ pub func defaultThreadPool(): !&ThreadPool {
     if gDefaultPoolState.load(MemoryOrder.Acquire) == 2 {
         return &gDefaultPool
     }
-    if gDefaultPoolState.compareAndSwap(0, 1, MemoryOrder.AcqRel) {
-        defer! gDefaultPoolState.store(0, MemoryOrder.Release)
-        var pool = ThreadPool.create(0)
-        gDefaultPool = &&pool
-        gDefaultPoolState.store(2, MemoryOrder.Release)
-    } else {
-        while gDefaultPoolState.load(MemoryOrder.Acquire) == 1 {}
-        if gDefaultPoolState.load(MemoryOrder.Acquire) != 2 {
+    while true {
+        var state = gDefaultPoolState.load(MemoryOrder.Acquire)
+        if state == 2 {
+            return &gDefaultPool
+        }
+        if state == 0 {
+            var expected = 0.i32
+            if gDefaultPoolState.compareExchange(&expected, 1, MemoryOrder.AcqRel, MemoryOrder.Acquire) {
+                defer! gDefaultPoolState.store(0, MemoryOrder.Release)
+                var pool = ThreadPool.create(0)
+                gDefaultPool = &&pool
+                gDefaultPoolState.store(2, MemoryOrder.Release)
+                return &gDefaultPool
+            }
+        }
+        yld()
+        tinyThread.thrd_yield()
+        if gDefaultPoolState.load(MemoryOrder.Acquire) == 0 {
             raise ThreadError("Default thread pool initialization failed")
         }
     }
     return &gDefaultPool
+}
+
+test "ThreadPool dispatchRange u64::MAX edge cases and huge chunkSize" {
+    var pool = ThreadPool.create(2) catch { ok!(false); return }
+    defer pool.shutdown()
+
+    var maxU64 = ~0`u64
+    var start = maxU64 - 10`u64
+    var count = Atomic[u64](0)
+    var countPtr = ptrof count
+
+    var bad = Atomic[bool](false)
+    var badPtr = ptrof bad
+
+    // Near u64::MAX with small chunkSize (previously overflowed lo + chunk -> infinite loop)
+    pool.dispatchRange(start, maxU64, (lo: u64, hi: u64): void => {
+        if !(lo < hi && lo >= start && hi <= maxU64) {
+            badPtr.store(true, MemoryOrder.Release)
+        }
+        countPtr.fetchAdd(hi - lo, MemoryOrder.Relaxed)
+    }, 3.u64)
+    ok!(!bad.load(MemoryOrder.Acquire))
+    ok!(count.load(MemoryOrder.Acquire) == 10`u64)
+
+    // Huge chunkSize near u64::MAX (previously overflowed total + chunk - 1)
+    count.store(0, MemoryOrder.Release)
+    pool.dispatchRange(start, maxU64, (lo: u64, hi: u64): void => {
+        if !(lo == start && hi == maxU64) {
+            badPtr.store(true, MemoryOrder.Release)
+        }
+        countPtr.fetchAdd(hi - lo, MemoryOrder.Relaxed)
+    }, maxU64)
+    ok!(!bad.load(MemoryOrder.Acquire))
+    ok!(count.load(MemoryOrder.Acquire) == 10`u64)
+}
+
+test "ThreadPool ring buffer steady load and shutdown fallback" {
+    var pool = ThreadPool.create(2) catch { ok!(false); return }
+    var sum = Atomic[i64](0)
+    var sumPtr = ptrof sum
+
+    for const i: 1.i64..=2000.i64 {
+        var v = <i64>i
+        pool.submit(() => {
+            sumPtr.fetchAdd(v, MemoryOrder.Relaxed)
+        })
+    }
+    pool.waitIdle()
+    ok!(sum.load(MemoryOrder.Acquire) == 2001000.i64)
+
+    // Offload stress (exercises WaitGroup.done/destroy race fix)
+    var total = 0.i64
+    for const i: 1.i64..=100.i64 {
+        var v = <i64>i
+        total += pool.offload[i64]((): i64 => v * 2)
+    }
+    ok!(total == 10100.i64)
+
+    // Shutdown and verify submit/dispatchRange fall back to inline without deadlocking
+    pool.shutdown()
+    ok!(pool.workerCount() == 0)
+    var ran = false
+    var ranPtr = ptrof ran
+    pool.submit(() => { ranPtr.[0] = true })
+    ok!(ran)
+
+    var rangeSum = 0.u64
+    var rangeSumPtr = ptrof rangeSum
+    pool.dispatchRange(0.u64, 10.u64, (lo: u64, hi: u64): void => {
+        rangeSumPtr.[0] += (hi - lo)
+    }, 2.u64)
+    ok!(rangeSum == 10.u64)
 }
 
 } else {

@@ -15,45 +15,43 @@ struct TrieNode[T] {
     - tag: char;
     - data: T?;
 
-    func `init`(c: char =  '\0'as char) {
+    func `init`(c: char = '\0' as char) {
         tag = c
         data = null
-        children = HashMap[wchar, ^This]();
+        children = null
     }
 
     @memtrace(callsite)
     func add(c: wchar) {
-        if (var child = children.[c]) {
+        if children == null {
+            children = HashMap[wchar, ^This]()
+        } else if (var child = children.[c]) {
             return *child
         }
 
         var node = __calloc_buffer(sizeof!(This)) !: ^This;
+        if node == null {
+            panic!("out of memory")
+        }
         node.op__init(c)
         children.[c] = node
         return node
     }
 
-    func `deinit`(): void {
-        if children != null {
-            var nodes = Vector[^This]()
-            for node in children {
-                nodes.push(node.1)
-            }
-            children.clear()
-
-            for node, _ in nodes {
-                delete *node
-                __free_buffer(node !: ^void)
-            }
-        }
-    }
-
     @inline
-    func get(c: wchar) => children.[c]
+    func get(c: wchar): ^This? {
+        if children == null {
+            return null
+        }
+        if (var child = children.[c]) {
+            return *child
+        }
+        return null
+    }
 }
 
 /// Byte-indexed prefix tree (trie) mapping string keys to owned `Data` values.
-/// Supports the empty string `""` key; duplicate key insertion triggers an assertion failure.
+/// Supports the empty string `""` key; duplicate keys are rejected unless `replace` is `true`.
 pub class Trie[Data] {
     - root: TrieNode[Data];
     - x: i32
@@ -62,47 +60,91 @@ pub class Trie[Data] {
         root = TrieNode[Data]();
     }
 
-    /// Inserts `data` (by move) under `key`, returning nothing; asserts that `key` is not already present.
-    @inline
-    func add(key: string, data: Data) {
-        add(key, len!(key), &&data)
+    /// Iteratively destroys all allocated trie nodes using an explicit work stack (O(1) call-stack depth).
+    func `deinit`() {
+        if root.children == null {
+            return
+        }
+        var stack = Vector[^TrieNode[Data]]()
+        for entry in root.children {
+            stack.push(entry.1)
+        }
+        root.children.clear()
+
+        while !stack.empty() {
+            var node = stack.pop()
+            if node.children != null {
+                for entry in node.children {
+                    stack.push(entry.1)
+                }
+                node.children.clear()
+            }
+            delete *node
+            __free_buffer(node !: ^void)
+        }
     }
 
-    /// Inserts `data` (by move) under `key` and returns a borrowed `&Data` reference; asserts that `key` is not already present.
+    /// Inserts `data` (by move) under `key`, returning `true` on success or `false` if `key == null` or duplicate (when `replace == false`).
     @inline
-    func add(key: strview, data: Data) {
-        return add(key.str(), key.size(), &&data)
+    func add(key: string, data: Data, replace: bool = false): bool {
+        if key == null {
+            return false
+        }
+        return !!add(key, len!(key), &&data, replace)
     }
 
-    /// Looks up an exact match for `key` and returns a borrowed `&Data` reference, or `null` if absent.
+    /// Inserts `data` (by move) under `key` and returns a borrowed `&Data` reference, or `null` if duplicate (when `replace == false`).
+    @inline
+    func add(key: strview, data: Data, replace: bool = false): &Data? {
+        return add(key.str(), key.size(), &&data, replace)
+    }
+
+    /// Looks up an exact match for `key` and returns a borrowed `&Data` reference, or `null` if absent or `key == null`.
     /// Does not match proper prefixes; requires mutable access and returned reference is tied to trie lifetime.
     func find(key: string) : &Data? {
+        if key == null {
+            return null
+        }
         var size = len!(key);
-        var found = find(key, size);
-        if (found) {
-            var idx, data = *found;
-            if (idx == size)
-                return data
+        var node = ptrof root
+        for (var i: 0..size) {
+            var child = node.get(key.[i])
+            if (!child)
+                return null
+            node = *child
+        }
+        if node.data {
+            return &*node.data
         }
         return null
     }
 
-    - func add(prefix: string, len: u64, data: Data) : &Data {
+    - func add(prefix: string, len: u64, data: Data, replace: bool = false) : &Data? {
+        if prefix == null && len > 0 {
+            return null
+        }
         var node = ptrof root;
         for (var i: 0..len) {
             node = node.add(prefix.[i])
         }
-        assert!(!node.data)
+        if node.data && !replace {
+            return null
+        }
         node.data = &&data
         return &*node.data
     }
 
     /// Looks up the longest matching prefix of `prefix[0..len]` and returns `(consumed, &Data)`, or `null` if none matched.
     func find(prefix: string, len: u64) : (i64, &Data)? {
+        if prefix == null && len > 0 {
+            return null
+        }
         var node = ptrof root
-        var found: (i64, &Data)? = null
+        var bestNode: ^TrieNode[Data] = null
+        var bestLen: i64 = 0
         if node.data {
-            found = (0.i64, &*node.data)
+            bestNode = node
+            bestLen = 0.i64
         }
 
         for (var i: 0..len) {
@@ -112,10 +154,15 @@ pub class Trie[Data] {
 
             node = *child;
             if (node.data) {
-                found = (<i64>(i+1), &*node.data)
+                bestNode = node
+                bestLen = <i64>(i + 1)
             }
         }
-        return found
+        if bestNode != null {
+            var dataRef: &Data = &*bestNode.data
+            return (bestLen, dataRef)
+        }
+        return null
     }
 }
 
@@ -171,4 +218,39 @@ test "Trie empty string key" {
 
     res = t.find("nonexistent")
     ok!(!res)
+}
+
+test "Trie duplicate keys, replace flag, and null key safety" {
+    var t = Trie[i32]()
+    ok!(t.add("dup", 1))
+    // Duplicate rejected by default without aborting
+    ok!(!t.add("dup", 2))
+    var hit = t.find("dup")
+    ok!(hit && *hit == 1)
+
+    // Explicit replace updates stored value
+    ok!(t.add("dup", 99, true))
+    hit = t.find("dup")
+    ok!(hit && *hit == 99)
+
+    // Null key guarded safely
+    var nullKey: string = null
+    ok!(!t.add(nullKey, 7))
+    ok!(!t.find(nullKey))
+    ok!(!t.find(nullKey, 5))
+}
+
+test "Trie deep key iterative deinit without stack overflow" {
+    var longKey = String()
+    for (var i: 0..60000) {
+        longKey << <char>('a' + <char>(i % 26))
+    }
+    {
+        var t = Trie[String]()
+        var added = t.add(longKey.view(), String("deep-leaf-value"))
+        ok!(!!added && *added == "deep-leaf-value")
+        var found = t.find(longKey.str())
+        ok!(found && *found == "deep-leaf-value")
+        // Trie.deinit runs here iteratively over 60,000 depth levels
+    }
 }

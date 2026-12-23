@@ -17,8 +17,20 @@ pub enum MemoryOrder {
     SeqCst = 5      // __ATOMIC_SEQ_CST - Sequentially consistent (default, strongest)
 }
 
+/// Maps a CAS success ordering to a valid C11/LLVM failure memory ordering.
+/// `Release` maps to `Relaxed` and `AcqRel` maps to `Acquire` (C11 prohibits `Release`/`AcqRel` on failure).
+@inline
+func casFailureOrder(order: MemoryOrder): i32 {
+    if (order == MemoryOrder.AcqRel)
+        return MemoryOrder.Acquire as i32
+    if (order == MemoryOrder.Release)
+        return MemoryOrder.Relaxed as i32
+    return order as i32
+}
+
 /// Thread-safe atomic wrapper for integer, boolean, or pointer types (`T`) backed by compiler atomic built-ins.
-/// Default-initialized to `0`, `false`, or `null`; all methods default to `MemoryOrder.SeqCst` and require mutable access.
+/// Default-initialized to `0`, `false`, or `null`; non-copyable (`@nocopy`); all methods default to `MemoryOrder.SeqCst`.
+@nocopy
 pub struct Atomic[T] {
     require!(T.isInteger || T.isBoolean || T.isPointer,
         "Atomic {t} must be an integer, boolean, or pointer",
@@ -46,15 +58,23 @@ pub struct Atomic[T] {
 
 
     /// Atomically reads and returns the current value using `order` (`MemoryOrder.SeqCst` by default).
+    /// `order` must not be `Release` or `AcqRel`.
     @inline
     func load(order: MemoryOrder = MemoryOrder.SeqCst): T {
-        return mk_bc!(bfiAtomicLoad!, #T, ptrof _value, order as i32)
+        assert!(order != MemoryOrder.Release && order != MemoryOrder.AcqRel)
+        var ord = casFailureOrder(order)
+        return mk_bc!(bfiAtomicLoad!, #T, ptrof _value, ord)
     }
 
     /// Atomically writes `value` using `order` (`MemoryOrder.SeqCst` by default).
+    /// `order` must not be `Acquire` or `AcqRel`.
     @inline
     func store(value: T, order: MemoryOrder = MemoryOrder.SeqCst): void {
-        mk_bc!(bfiAtomicStore!, #void, ptrof _value, value, order as i32)
+        assert!(order != MemoryOrder.Acquire && order != MemoryOrder.AcqRel)
+        var ord = (order == MemoryOrder.AcqRel) ? (MemoryOrder.Release as i32)
+            : (order == MemoryOrder.Acquire) ? (MemoryOrder.Relaxed as i32)
+            : (order as i32)
+        mk_bc!(bfiAtomicStore!, #void, ptrof _value, value, ord)
     }
 
     /// Atomically replaces the stored value with `value` and returns the previous value.
@@ -64,7 +84,8 @@ pub struct Atomic[T] {
     }
 
     /// Strong atomic compare-and-swap: sets the value to `desired` if it equals `expected`, returning `true` on swap.
-    /// Takes `expected` by value (does not update caller's variable on failure) and passes `order` as both success and failure ordering.
+    /// Takes `expected` by value (does not update caller's variable on failure); automatically maps `Release`/`AcqRel`
+    /// to valid C11 failure orderings (`Relaxed`/`Acquire`).
     @inline
     func compareAndSwap(
         expected: T,
@@ -75,14 +96,15 @@ pub struct Atomic[T] {
             ptrof _value,
             ptrof expected,
             desired,
-            false,          // strong (not weak)
-            order as i32,   // success order
-            order as i32    // failure order
+            false,                      // strong (not weak)
+            order as i32,               // success order
+            casFailureOrder(order)      // valid C11 failure order
         )
     }
 
     /// Weak atomic compare-and-swap for retry loops: may spuriously return `false` even when the value equals `expected`.
-    /// Takes `expected` by value (does not update caller's variable on failure) and passes `order` as both success and failure ordering.
+    /// Takes `expected` by value (does not update caller's variable on failure); automatically maps `Release`/`AcqRel`
+    /// to valid C11 failure orderings (`Relaxed`/`Acquire`).
     @inline
     func compareAndSwapWeak(
         expected: T,
@@ -93,55 +115,127 @@ pub struct Atomic[T] {
             ptrof _value,
             ptrof expected,
             desired,
-            true,           // weak (may spuriously fail)
-            order as i32,   // success order
-            order as i32    // failure order
+            true,                       // weak (may spuriously fail)
+            order as i32,               // success order
+            casFailureOrder(order)      // valid C11 failure order
         )
     }
 
-    #if (T.isInteger || T.isBoolean) {
-        /// Atomically adds `value` to the stored value and returns the previous value (integers and `bool` only).
+    /// Strong atomic compare-exchange: updates `expected` in-place with the observed current value on failure.
+    /// Automatically maps `Release`/`AcqRel` to valid C11 failure orderings (`Relaxed`/`Acquire`).
+    @inline
+    func compareExchange(
+        expected: &T,
+        desired: T,
+        order: MemoryOrder = MemoryOrder.SeqCst
+    ): bool {
+        return mk_bc!(bfiAtomicCompareExchange!, #bool,
+            ptrof _value,
+            ptrof expected,
+            desired,
+            false,
+            order as i32,
+            casFailureOrder(order)
+        )
+    }
+
+    /// Strong atomic compare-exchange with explicit `successOrder` and `failureOrder`; updates `expected` on failure.
+    @inline
+    func compareExchange(
+        expected: &T,
+        desired: T,
+        successOrder: MemoryOrder,
+        failureOrder: MemoryOrder
+    ): bool {
+        assert!(failureOrder != MemoryOrder.Release && failureOrder != MemoryOrder.AcqRel)
+        return mk_bc!(bfiAtomicCompareExchange!, #bool,
+            ptrof _value,
+            ptrof expected,
+            desired,
+            false,
+            successOrder as i32,
+            casFailureOrder(failureOrder)
+        )
+    }
+
+    /// Weak atomic compare-exchange for retry loops: updates `expected` in-place with the observed value on failure,
+    /// avoiding an extra atomic `load()` per iteration.
+    @inline
+    func compareExchangeWeak(
+        expected: &T,
+        desired: T,
+        order: MemoryOrder = MemoryOrder.SeqCst
+    ): bool {
+        return mk_bc!(bfiAtomicCompareExchange!, #bool,
+            ptrof _value,
+            ptrof expected,
+            desired,
+            true,
+            order as i32,
+            casFailureOrder(order)
+        )
+    }
+
+    /// Weak atomic compare-exchange with explicit `successOrder` and `failureOrder`; updates `expected` on failure.
+    @inline
+    func compareExchangeWeak(
+        expected: &T,
+        desired: T,
+        successOrder: MemoryOrder,
+        failureOrder: MemoryOrder
+    ): bool {
+        assert!(failureOrder != MemoryOrder.Release && failureOrder != MemoryOrder.AcqRel)
+        return mk_bc!(bfiAtomicCompareExchange!, #bool,
+            ptrof _value,
+            ptrof expected,
+            desired,
+            true,
+            successOrder as i32,
+            casFailureOrder(failureOrder)
+        )
+    }
+
+    #if (T.isInteger) {
+        /// Atomically adds `value` to the stored value and returns the previous value (integers only).
         @inline
         func fetchAdd(value: T, order: MemoryOrder = MemoryOrder.SeqCst): T {
             return mk_bc!(bfiAtomicFetchAdd!, #T, ptrof _value, value, order as i32)
         }
 
-        /// Atomically subtracts `value` from the stored value and returns the previous value (integers and `bool` only).
+        /// Atomically subtracts `value` from the stored value and returns the previous value (integers only).
         @inline
         func fetchSub(value: T, order: MemoryOrder = MemoryOrder.SeqCst): T {
             return mk_bc!(bfiAtomicFetchSub!, #T, ptrof _value, value, order as i32)
         }
 
-        /// Atomically bitwise-ORs `value` into the stored value and returns the previous value (integers and `bool` only).
+        /// Atomically bitwise-ORs `value` into the stored value and returns the previous value (integers only).
         @inline
         func fetchOr(value: T, order: MemoryOrder = MemoryOrder.SeqCst): T {
             return mk_bc!(bfiAtomicFetchOr!, #T, ptrof _value, value, order as i32)
         }
 
-        /// Atomically bitwise-ANDs `value` into the stored value and returns the previous value (integers and `bool` only).
+        /// Atomically bitwise-ANDs `value` into the stored value and returns the previous value (integers only).
         @inline
         func fetchAnd(value: T, order: MemoryOrder = MemoryOrder.SeqCst): T {
             return mk_bc!(bfiAtomicFetchAnd!, #T, ptrof _value, value, order as i32)
         }
 
-        /// Atomically bitwise-XORs `value` into the stored value and returns the previous value (integers and `bool` only).
+        /// Atomically bitwise-XORs `value` into the stored value and returns the previous value (integers only).
         @inline
         func fetchXor(value: T, order: MemoryOrder = MemoryOrder.SeqCst): T {
             return mk_bc!(bfiAtomicFetchXor!, #T, ptrof _value, value, order as i32)
         }
 
-        #if (T.isInteger) {
-            /// Atomically increments the integer by `1` and returns the previous value (post-increment).
-            @inline
-            func increment(order: MemoryOrder = MemoryOrder.SeqCst): T {
-                return fetchAdd(1 as T, order)
-            }
+        /// Atomically increments the integer by `1` and returns the previous value (post-increment).
+        @inline
+        func increment(order: MemoryOrder = MemoryOrder.SeqCst): T {
+            return fetchAdd(1 as T, order)
+        }
 
-            /// Atomically decrements the integer by `1` and returns the previous value (post-decrement).
-            @inline
-            func decrement(order: MemoryOrder = MemoryOrder.SeqCst): T {
-                return fetchSub(1 as T, order)
-            }
+        /// Atomically decrements the integer by `1` and returns the previous value (post-decrement).
+        @inline
+        func decrement(order: MemoryOrder = MemoryOrder.SeqCst): T {
+            return fetchSub(1 as T, order)
         }
     }
 }
@@ -159,7 +253,8 @@ pub func signalFence(order: MemoryOrder = MemoryOrder.SeqCst): void {
 }
 
 /// Thread-safe boolean flag backed by `Atomic[bool]` supporting atomic test-and-set and clear operations.
-/// Defaults to `false` when constructed with no arguments.
+/// Non-copyable (`@nocopy`); defaults to `false` when constructed with no arguments.
+@nocopy
 pub struct AtomicFlag {
     - _flag: Atomic[bool]
 
@@ -377,4 +472,32 @@ test "Atomic[^i32] pointer operations" {
     // Failed CAS
     ok!(!ptr.compareAndSwap(ptrof value2, ptrof value3))
     ok!(*ptr.load() == 42)  // Unchanged
+}
+
+test "Atomic CAS with Release/AcqRel ordering and compareExchange updates expected" {
+    var val = Atomic[i32](10`i32)
+
+    // Failing CAS with AcqRel and Release must clamp failure order cleanly (no UB)
+    ok!(!val.compareAndSwap(99, 20, MemoryOrder.AcqRel))
+    ok!(!val.compareAndSwap(99, 20, MemoryOrder.Release))
+    ok!(!val.compareAndSwapWeak(99, 20, MemoryOrder.AcqRel))
+    ok!(!val.compareAndSwapWeak(99, 20, MemoryOrder.Release))
+    ok!(val.load(MemoryOrder.Acquire) == 10)
+
+    // Succeeding CAS with Release and AcqRel
+    ok!(val.compareAndSwap(10, 20, MemoryOrder.Release))
+    ok!(val.compareAndSwap(20, 30, MemoryOrder.AcqRel))
+    ok!(val.load(MemoryOrder.Acquire) == 30)
+
+    // compareExchange updates `expected` on failure
+    var exp: i32 = 5
+    ok!(!val.compareExchange(&exp, 40, MemoryOrder.AcqRel))
+    ok!(exp == 30)
+    ok!(val.compareExchange(&exp, 40, MemoryOrder.AcqRel, MemoryOrder.Acquire))
+    ok!(val.load(MemoryOrder.Acquire) == 40)
+
+    // compareExchangeWeak retry loop without reloading
+    var cur = val.load(MemoryOrder.Relaxed)
+    while !val.compareExchangeWeak(&cur, cur + 5, MemoryOrder.AcqRel, MemoryOrder.Relaxed) {}
+    ok!(val.load(MemoryOrder.Acquire) == 45)
 }

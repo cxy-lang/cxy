@@ -10,17 +10,20 @@
 #include <time.h>
 #include <unistd.h>
 
-// Entries of a directory that name a number, but not the descriptor used to read it
-static int countEntries(const char *path, uint64_t *count)
+// Entries of a directory that name a number; when skip_own_fd is non-zero,
+// also skip the descriptor used to read the directory itself.
+static int countEntries(const char *path, uint64_t *count, int skip_own_fd)
 {
     DIR *d = opendir(path);
     if (d == NULL)
         return -1;
-    int own = dirfd(d);
+    int own = skip_own_fd ? dirfd(d) : -1;
     uint64_t n = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9' || atoi(e->d_name) == own)
+        if (e->d_name[0] < '0' || e->d_name[0] > '9')
+            continue;
+        if (skip_own_fd && atoi(e->d_name) == own)
             continue;
         n++;
     }
@@ -50,14 +53,19 @@ int cxy_sysinfo_memory(uint64_t *total,
 
     mach_port_t host = mach_host_self();
     vm_size_t pageSize = 0;
-    if (host_page_size(host, &pageSize) != KERN_SUCCESS)
+    if (host_page_size(host, &pageSize) != KERN_SUCCESS) {
+        mach_port_deallocate(mach_task_self(), host);
         return -1;
+    }
 
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) !=
-        KERN_SUCCESS)
+        KERN_SUCCESS) {
+        mach_port_deallocate(mach_task_self(), host);
         return -1;
+    }
+    mach_port_deallocate(mach_task_self(), host);
 
     // free_count already holds the speculative pages
     *total = memsize;
@@ -82,10 +90,13 @@ int cxy_sysinfo_cpu_ticks(uint64_t out[4])
 {
     host_cpu_load_info_data_t info;
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-    if (host_statistics(mach_host_self(),
-                        HOST_CPU_LOAD_INFO,
-                        (host_info_t)&info,
-                        &count) != KERN_SUCCESS)
+    mach_port_t host = mach_host_self();
+    kern_return_t kr = host_statistics(host,
+                                       HOST_CPU_LOAD_INFO,
+                                       (host_info_t)&info,
+                                       &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS)
         return -1;
     out[0] = info.cpu_ticks[CPU_STATE_USER];
     out[1] = info.cpu_ticks[CPU_STATE_NICE];
@@ -108,7 +119,7 @@ int cxy_sysinfo_self_memory(uint64_t *rss, uint64_t *virtualSize)
 
 int cxy_sysinfo_open_fds(uint64_t *count)
 {
-    return countEntries("/dev/fd", count);
+    return countEntries("/dev/fd", count, 1);
 }
 
 int cxy_sysinfo_threads(uint64_t *count)
@@ -127,11 +138,15 @@ int cxy_sysinfo_threads(uint64_t *count)
 
 int cxy_sysinfo_cpu_cores(uint64_t *out, int max)
 {
+    if (max <= 0 || out == NULL)
+        return 0;
     natural_t n = 0;
-    processor_info_array_t info;
+    processor_info_array_t info = NULL;
     mach_msg_type_number_t count = 0;
-    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &n, &info, &count) !=
-        KERN_SUCCESS)
+    mach_port_t host = mach_host_self();
+    kern_return_t kr = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &n, &info, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS)
         return -1;
     processor_cpu_load_info_t load = (processor_cpu_load_info_t)info;
     for (natural_t i = 0; i < n && i < (natural_t)max; i++) {
@@ -148,6 +163,8 @@ int cxy_sysinfo_cpu_cores(uint64_t *out, int max)
 // interface MIB gives 64 bit ones
 int cxy_sysinfo_net(char *names, uint64_t *values, int max)
 {
+    if (max <= 0 || names == NULL || values == NULL)
+        return 0;
     int count = 0;
     size_t len = sizeof(count);
     int countMib[5] = {CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_SYSTEM, IFMIB_IFCOUNT};
@@ -176,10 +193,40 @@ int cxy_sysinfo_net(char *names, uint64_t *values, int max)
     return n;
 }
 
+// Thread-safe getfsstat snapshot into a caller-owned heap buffer (replaces non-reentrant getmntinfo).
+static int getfsstatSnapshot(struct statfs **outList)
+{
+    *outList = NULL;
+    int count = getfsstat(NULL, 0, MNT_NOWAIT);
+    if (count < 0)
+        return -1;
+    if (count == 0)
+        return 0;
+
+    int cap = count + 8;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t bytes = (size_t)cap * sizeof(struct statfs);
+        struct statfs *buf = (struct statfs *)malloc(bytes);
+        if (buf == NULL)
+            return -1;
+        int n = getfsstat(buf, (int)bytes, MNT_NOWAIT);
+        if (n < 0) {
+            free(buf);
+            return -1;
+        }
+        if (n < cap || attempt == 3) {
+            *outList = buf;
+            return n;
+        }
+        free(buf);
+        cap *= 2;
+    }
+    return -1;
+}
+
 int cxy_sysinfo_mount_count(void)
 {
-    struct statfs *list = NULL;
-    return getmntinfo(&list, MNT_NOWAIT);
+    return getfsstat(NULL, 0, MNT_NOWAIT);
 }
 
 int cxy_sysinfo_mount_at(int index,
@@ -189,15 +236,52 @@ int cxy_sysinfo_mount_at(int index,
                          size_t size,
                          int *readOnly)
 {
-    struct statfs *list = NULL;
-    int n = getmntinfo(&list, MNT_NOWAIT);
-    if (index < 0 || index >= n)
+    if (index < 0 || device == NULL || mountPoint == NULL ||
+        fsType == NULL || readOnly == NULL || size == 0)
         return -1;
+    struct statfs *list = NULL;
+    int n = getfsstatSnapshot(&list);
+    if (n < 0 || index >= n) {
+        free(list);
+        return -1;
+    }
     snprintf(device, size, "%s", list[index].f_mntfromname);
     snprintf(mountPoint, size, "%s", list[index].f_mntonname);
     snprintf(fsType, size, "%s", list[index].f_fstypename);
     *readOnly = (list[index].f_flags & MNT_RDONLY) != 0;
+    free(list);
     return 0;
+}
+
+// Single-snapshot macOS mount listing using getfsstat() (O(N), thread-safe, no TOCTOU).
+int cxy_sysinfo_mounts(char *devices,
+                       char *mountPoints,
+                       char *fsTypes,
+                       int *readOnly,
+                       size_t fieldSize,
+                       int max,
+                       int *totalOut)
+{
+    struct statfs *list = NULL;
+    int n = getfsstatSnapshot(&list);
+    if (n < 0)
+        return -1;
+    if (totalOut != NULL)
+        *totalOut = n;
+    if (max <= 0 || devices == NULL || mountPoints == NULL ||
+        fsTypes == NULL || readOnly == NULL || fieldSize == 0) {
+        free(list);
+        return 0;
+    }
+    int copied = n < max ? n : max;
+    for (int i = 0; i < copied; i++) {
+        snprintf(devices + (size_t)i * fieldSize, fieldSize, "%s", list[i].f_mntfromname);
+        snprintf(mountPoints + (size_t)i * fieldSize, fieldSize, "%s", list[i].f_mntonname);
+        snprintf(fsTypes + (size_t)i * fieldSize, fieldSize, "%s", list[i].f_fstypename);
+        readOnly[i] = (list[i].f_flags & MNT_RDONLY) != 0;
+    }
+    free(list);
+    return copied;
 }
 
 int cxy_sysinfo_uptime(uint64_t *seconds)
@@ -257,6 +341,26 @@ int cxy_sysinfo_mount_at(int index,
     (void)readOnly;
     return -1;
 }
+
+int cxy_sysinfo_mounts(char *devices,
+                       char *mountPoints,
+                       char *fsTypes,
+                       int *readOnly,
+                       size_t fieldSize,
+                       int max,
+                       int *totalOut)
+{
+    (void)devices;
+    (void)mountPoints;
+    (void)fsTypes;
+    (void)readOnly;
+    (void)fieldSize;
+    (void)max;
+    if (totalOut != NULL)
+        *totalOut = 0;
+    return -1;
+}
+
 int cxy_sysinfo_cpu_cores(uint64_t *out, int max)
 {
     (void)out;
@@ -282,12 +386,12 @@ int cxy_sysinfo_self_memory(uint64_t *rss, uint64_t *virtualSize)
 
 int cxy_sysinfo_open_fds(uint64_t *count)
 {
-    return countEntries("/proc/self/fd", count);
+    return countEntries("/proc/self/fd", count, 1);
 }
 
 int cxy_sysinfo_threads(uint64_t *count)
 {
-    return countEntries("/proc/self/task", count);
+    return countEntries("/proc/self/task", count, 0);
 }
 #endif
 

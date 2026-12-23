@@ -40,7 +40,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define JSON_MAX_DEPTH 16
+#define JSON_MAX_DEPTH 64
 #define JSON_BUFFER_SIZE 1024
 
 // Takes `len` bytes, false when they could not be taken
@@ -180,7 +180,7 @@ static inline void jsonBegin(JsonWriter *w, char kind, char open)
 {
     if (!jsonBeforeValue(w))
         return;
-    if (w->depth == JSON_MAX_DEPTH) {
+    if (w->depth >= JSON_MAX_DEPTH) {
         jsonFail(w);
         return;
     }

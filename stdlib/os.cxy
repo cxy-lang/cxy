@@ -154,7 +154,7 @@ pub func readPrompt(prompt: strview, echo: bool = true): !String {
     macro PIDFD_NONBLOCK = O_NONBLOCK!
     @inline
     func pidfd_open(pid: Pid, flags: i32) {
-        var fd = unistd.syscall(SYS_pidfd_open!, pid) as i32
+        var fd = unistd.syscall(SYS_pidfd_open!, pid, 0`u32) as i32
         if (fd >= 0 && (flags & PIDFD_NONBLOCK!) != 0)
             setNonblocking(fd)
         return fd
@@ -190,18 +190,19 @@ pub struct FileDescriptor {
         this.closeAfter = closeAfter
     }
 
-    /// Closes `fd` if it is not `-1`.
-    /// Does not reset `fd` to `-1`, so avoid calling manually when `closeAfter` is `true` (e.g. from `os.open`).
+    /// Closes `fd` if it is not `-1` and resets `fd` to `-1` (safe to call even when `closeAfter` is `true`).
     @inline
     func close() {
-        if (fd != -1)
-            unistd.close(fd)
+        if (fd != -1) {
+            var f = fd
+            fd = -1
+            unistd.close(f)
+        }
     }
 
     func `deinit`() {
         if (closeAfter) {
             close()
-            fd = -1
             closeAfter = false
         }
     }
@@ -221,21 +222,43 @@ pub struct FileDescriptor {
 }
 
 /// Opens `path` with POSIX `flags` (default `O_RDONLY!`) and permissions `mode` (default `0o666`), returning an owning `FileDescriptor` that closes on drop.
-/// Sets `O_NONBLOCK` when `nonBlocking` is `true` (default); raises `IOError` on failure. Pass a null-terminated `strview` when using `strview`.
+/// Sets `O_NONBLOCK` when `nonBlocking` is `true` (default); raises `IOError` on failure. Safely handles non-NUL-terminated `strview`s.
 pub func open(
     path: string|strview|String,
     nonBlocking: bool = true,
     flags: i32 = O_RDONLY!,
     mode: i32 = 0o666
 ): !FileDescriptor {
-    var spath:string = null;
+    var spath: ^const char = null
+    var stackBuf: [char, 1024] = []
+    var heapPath: String = null
     match (path) {
-        case string as s => spath = s;
-        case strview as s => spath = s.str()
-        case String as s => spath = s.str()
+        case string as s => {
+            if (s == null)
+                raise IOError("opening file failed: path is null")
+            spath = s !: ^const char
+        }
+        case strview as s => {
+            if (s.data() == null && s.size() > 0)
+                raise IOError("opening file failed: path is null")
+            if (s.size() < 1024) {
+                if (s.size() > 0)
+                    memcpy(stackBuf !: ^void, s.data() !: ^const void, s.size())
+                stackBuf.[s.size()] = '\0'`char
+                spath = stackBuf !: ^const char
+            } else {
+                heapPath = String(s.data(), s.size())
+                spath = heapPath.str() !: ^const char
+            }
+        }
+        case String as s => {
+            if (s == null)
+                raise IOError("opening file failed: path is null")
+            spath = s.str() !: ^const char
+        }
     }
 
-    var fd = fcntl.open(spath !: ^const char, flags, mode);
+    var fd = fcntl.open(spath, flags, mode);
     if (fd < 0)
         raise IOError(f"opening file '{path}' failed: {strerr()}")
     if (nonBlocking)
@@ -243,8 +266,8 @@ pub func open(
     return FileDescriptor(fd, true)
 }
 
-/// Handle to a temporary file created by `mkstemp` that unlinks `path` on drop unless `keep()` is called.
-/// Note: `deinit` unlinks `path` but does not close `fd`; callers should close `fd` if needed. Evaluates truthy (`!!`) while `path != null`.
+/// Handle to a temporary file created by `mkstemp` that closes `fd` and unlinks `path` on drop unless `keep()` is called (in which case `fd` is still closed).
+/// Evaluates truthy (`!!`) while `path != null`.
 pub struct TempFile {
     fd = -1`i32;
     path: String = null;
@@ -255,11 +278,21 @@ pub struct TempFile {
         this.path = &&path
     }
 
+    /// Closes the underlying file descriptor if open and resets `fd` to `-1`.
+    @inline
+    func close() {
+        if (fd != -1) {
+            var f = fd
+            fd = -1
+            unistd.close(f)
+        }
+    }
+
     func `deinit`() {
+        close()
         if (path != null) {
             unistd.unlink(path.str() !: ^const char)
             path = null
-            fd = -1;
         }
     }
 
@@ -310,9 +343,9 @@ pub func mkstemp(
 }
 
 @inline
-func getFileDescriptor[T](src: &const T): !FileDescriptor {
+func getFileDescriptor[T](src: &const T, flags: i32 = O_RDONLY!): !FileDescriptor {
     #if (T.isString) {
-        return open(src)
+        return open(src, flags: flags)
     }
     else #if (#T == #TempFile || #T == #FileDescriptor) {
         return FileDescriptor(src.fd)
@@ -321,12 +354,20 @@ func getFileDescriptor[T](src: &const T): !FileDescriptor {
         error!("type {t} is unsupported", #T)
 }
 
+func waitErrorReason(ret: i32): string {
+    if (ret == -2)
+        return "cancelled"
+    if (ret == 0)
+        return "timed out"
+    return "event loop wait failed"
+}
+
 /// Copies file data (and metadata on macOS via `fcopyfile`, or via `sendfile` on Linux) from `src` to `dst`.
-/// `src` and `dst` may be `FileDescriptor`, `TempFile`, or a path string (note: string `dst` is opened `O_RDONLY!`, so pass a writable `FileDescriptor`/`TempFile` for `dst`).
-/// Raises `IOError` on failure; yields on `EAGAIN` via `fdWaitRead` on Linux.
+/// `src` and `dst` may be `FileDescriptor`, `TempFile`, or a path string (string `dst` is opened `O_WRONLY! | O_CREAT! | O_TRUNC!`).
+/// Raises `IOError` on failure; yields on `EAGAIN`/`EWOULDBLOCK` via `fdWaitWrite` on Linux.
 pub func copy[Src, Dest](dst: &const Dest, src: &const Src): !void {
-    var dstFd = getFileDescriptor(dst);
-    var srcFd = getFileDescriptor(src);
+    var dstFd = getFileDescriptor(dst, O_WRONLY! | O_CREAT! | O_TRUNC!);
+    var srcFd = getFileDescriptor(src, O_RDONLY!);
     #if (defined MACOS) {
          var status = copyfile.fcopyfile(srcFd.fd, dstFd.fd, null, COPYFILE_ALL!)
          if (status < 0) {
@@ -334,20 +375,26 @@ pub func copy[Src, Dest](dst: &const Dest, src: &const Src): !void {
          }
     }
     else #if (defined UNIX) {
-        const size = srcFd.size()
+        const size = <i64>srcFd.size()
         var copied = 0`i64
         while (copied < size) {
-            var numWritten = sendfile.sendfile(dstFd.fd, srcFd.fd, ptrof copied, size-copied);
-            if (numWritten == -1 || numWritten == 0) {
+            var numWritten = sendfile.sendfile(dstFd.fd, srcFd.fd, ptrof copied, <u64>(size - copied));
+            if (numWritten < 0) {
+                if (errno! == EINTR!)
+                    continue
                 if (errno! == EAGAIN! || errno! == EWOULDBLOCK!) {
-                    const ret = fdWaitRead(srcFd.fd)
-                    if (ret != State.AE_READABLE)
-                        raise IOError(f"Waiting for file {srcFd.fd} to be readable failed: {strerr()}")
+                    const ret = fdWaitWrite(dstFd.fd)
+                    if (ret != State.AE_WRITABLE)
+                        raise IOError(f"Waiting for file {dstFd.fd} to be writable failed: {waitErrorReason(ret)}")
                     continue
                 }
                 raise IOError(f"copy file {srcFd.fd}->{dstFd.fd} failed: {strerr()}")
             }
-            copied += numWritten;
+            if (numWritten == 0) {
+                // Unexpected EOF (e.g. source file truncated while copying)
+                break
+            }
+            // sendfile() with non-NULL offset already advances `copied` by `numWritten`
         }
     }
     else {
@@ -414,17 +461,19 @@ pub class FileInputStream: InputStream {
         return <u64>pos
     }
 
-    /// Asynchronously reads until EOF, appending all bytes to `os` and yielding the coroutine on `EAGAIN` via `fdWaitRead`.
+    /// Asynchronously reads until EOF, appending all bytes to `os` and yielding the coroutine on `EAGAIN`/`EWOULDBLOCK` via `fdWaitRead`.
     /// `timeout` is per-wait in milliseconds (`0` waits indefinitely); raises `IOError` on timeout, cancellation, or read error.
     func readAsync(os: &OutputStream, timeout: u64 = 0): !void {
         var buf: [char, 4092] = []
         while {
             var tmp = read(buf, 4092)
             if (!tmp) {
-                if (errno! == EAGAIN!) {
+                if (errno! == EINTR!)
+                    continue
+                if (errno! == EAGAIN! || errno! == EWOULDBLOCK!) {
                     const ret = fdWaitRead(fd, timeout)
                     if (ret != State.AE_READABLE)
-                        raise IOError(f"Waiting for file {fd} to be readable failed: {strerr()}")
+                        raise IOError(f"Waiting for file {fd} to be readable failed: {waitErrorReason(ret)}")
                     continue
                 }
                 raise IOError(f"reading from file {fd} failed: {strerr()}")
@@ -437,7 +486,7 @@ pub class FileInputStream: InputStream {
         }
     }
 
-    /// Asynchronously reads up to `size` bytes into `buf`, looping until `size` bytes are filled or EOF, yielding on `EAGAIN`.
+    /// Asynchronously reads up to `size` bytes into `buf`, looping until `size` bytes are filled or EOF, yielding on `EAGAIN`/`EWOULDBLOCK`.
     /// `timeout` is per-wait in milliseconds (`0` waits indefinitely); returns total bytes read and raises `IOError` on failure.
     @inline
     func readToBufferAsync(buf: ^void, size: u64, timeout: u64 = 0): !u64 {
@@ -446,10 +495,12 @@ pub class FileInputStream: InputStream {
         while {
             var tmp = read(ptroff!(s + nread), (size-nread))
             if (!tmp) {
-                if (errno! == EAGAIN!) {
+                if (errno! == EINTR!)
+                    continue
+                if (errno! == EAGAIN! || errno! == EWOULDBLOCK!) {
                     const ret = fdWaitRead(fd, timeout)
                     if (ret != State.AE_READABLE)
-                        raise IOError(f"Waiting for file {fd} to be readable failed: {strerr()}")
+                        raise IOError(f"Waiting for file {fd} to be readable failed: {waitErrorReason(ret)}")
                     continue
                 }
                 raise IOError(f"reading from file {fd} failed: {strerr()}")
@@ -489,13 +540,18 @@ pub class FileInputStream: InputStream {
             return &&s
         }
 
-        var buf = s.reserve(st.st_size);
+        var buf = s.reserve(<u64>st.st_size);
         var nRead = 0`u64;
-        while (nRead < st.st_size) {
+        while (nRead < <u64>st.st_size) {
             var p = ptroff!(buf + nRead)
-            var tmp = read(p, st.st_size - nRead)
-            if (!tmp)
+            var tmp = read(p, <u64>st.st_size - nRead)
+            if (!tmp) {
+                if (errno! == EINTR!)
+                    continue
                 raise IOError(f"error reading file {fd}: {strerr()}")
+            }
+            if (*tmp == 0)
+                break
             nRead += *tmp
         }
         s.resize(nRead)
@@ -508,8 +564,11 @@ pub class FileInputStream: InputStream {
         var buf: [char, 4092] = []
         while {
             var tmp = read(buf, 4092)
-            if (!tmp || *tmp < 0)
+            if (!tmp) {
+                if (errno! == EINTR!)
+                    continue
                 raise IOError(f"reading command output failed: {strerr()}")
+            }
             if (*tmp == 0)
                 return;
 
@@ -584,7 +643,7 @@ pub class FileOutputStream : OutputStream {
     @inline
     func write(buf: ^const void, size: u64) => append(buf, size)
 
-    /// Writes all `size` bytes from `buf` in a loop, yielding on `EAGAIN` with `timeout` in milliseconds (`0` = no timeout).
+    /// Writes all `size` bytes from `buf` in a loop, yielding on `EAGAIN`/`EWOULDBLOCK` with `timeout` in milliseconds (`0` = no timeout).
     /// Raises `IOError` on write or wait error; returns total bytes written.
     func writeAsync(buf: ^const void, size: u64, timeout: u64 = 0): !u64 {
         var numWritten = 0`u64;
@@ -592,10 +651,12 @@ pub class FileOutputStream : OutputStream {
             var p = ptroff!((buf !: ^char) + numWritten)
             var tmp = append(p, size - numWritten)
             if (!tmp) {
-                if (errno! == EAGAIN!) {
+                if (errno! == EINTR!)
+                    continue
+                if (errno! == EAGAIN! || errno! == EWOULDBLOCK!) {
                     const ret = fdWaitWrite(fd, timeout)
                     if (ret != State.AE_WRITABLE)
-                        raise IOError(f"Waiting for file {fd} to be writable failed: {strerr()}")
+                        raise IOError(f"Waiting for file {fd} to be writable failed: {waitErrorReason(ret)}")
                     continue
                 }
                 raise IOError(f"writing to file {fd} failed: {strerr()}")
@@ -667,15 +728,15 @@ pub struct Process {
     }
 
     func `deinit`() {
-        if (_fdin > 0) {
+        if (_fdin >= 0) {
             unistd.close(_fdin)
             _fdin = -1
         }
-        if (_fdout > 0) {
+        if (_fdout >= 0) {
             unistd.close(_fdout)
             _fdout = -1
         }
-        if (_fderr > 0) {
+        if (_fderr >= 0) {
             unistd.close(_fderr)
             _fderr = -1
         }
@@ -777,8 +838,6 @@ pub struct Process {
             if (ret == 0) {
                 const pidFd = pidfd_open(_pid, PIDFD_NONBLOCK!);
                 if (pidFd < 0) {
-                    if (errno! == EINVAL!)
-                        return -(<i32>EINVAL!)
                     if (errno! == ESRCH!) {
                         ret = syswait.waitpid(_pid, ptrof status, 0)
                         while (ret < 0 && errno! == EINTR!) {
@@ -817,13 +876,11 @@ pub struct Process {
     }
 }
 
-func writeStderr(s: string) {
-    unistd.write(STDERR_FILENO!, s !: ^const void, strlen(s))
-}
-
 /// Waits, without blocking other coroutines, until one of `signals` (e.g. `[SIGTERM!, SIGINT!]`, must be non-empty) arrives, returning its signal number.
 /// The first call for a signal installs its handler, replacing the default action (such as terminating the process); raises `IOError` on setup or read failure.
 pub func waitSignal(signals: [i32]): !i32 {
+    if (len!(signals) == 0)
+        raise IOError("waitSignal requires at least one signal")
     const fd = nos.nos_signal_fd(ptrof signals.[0], <i32>len!(signals))
     if (fd < 0)
         raise IOError(f"installing the signal handlers failed: {strerr()}")
@@ -832,28 +889,90 @@ pub func waitSignal(signals: [i32]): !i32 {
         const got = unistd.read(fd, ptrof byte, 1)
         if (got == 1)
             return <i32>byte
-        if (got < 0 && errno! != EAGAIN!)
-            raise IOError(f"reading the signal pipe failed: {strerr()}")
+        if (got < 0) {
+            if (errno! == EINTR!)
+                continue
+            if (errno! != EAGAIN! && errno! != EWOULDBLOCK!)
+                raise IOError(f"reading the signal pipe failed: {strerr()}")
+        }
         const ret = fdWaitRead(fd, 0)
         if (ret != State.AE_READABLE)
-            raise IOError(f"waiting for a signal failed: {strerr()}")
+            raise IOError(f"waiting for a signal failed: {waitErrorReason(ret)}")
     }
     return 0
 }
 
-/// Forks and executes `cmd` via `execvp` with piped stdin/stdout/stderr, placing the child in its own process group and closing parent fds >= 3.
+func buildEnvp(env: [(string, string)]): !^^char {
+    const n = len!(env)
+    if (n == 0)
+        return null
+    var keys = stdlib.malloc(n * sizeof!(#^const char)) !: ^^const char
+    if (keys == null)
+        raise IOError("allocating environment keys failed")
+    defer stdlib.free(keys !: ^void)
+    var vals = stdlib.malloc(n * sizeof!(#^const char)) !: ^^const char
+    if (vals == null)
+        raise IOError("allocating environment values failed")
+    defer stdlib.free(vals !: ^void)
+    for (const x, i: env) {
+        keys.[i] = x.0 !: ^const char
+        vals.[i] = x.1 !: ^const char
+    }
+    var envp = nos.nos_build_envp(keys, vals, n)
+    if (envp == null)
+        raise IOError(f"building child environment failed: {strerr()}")
+    return envp
+}
+
+func buildEnvpSeq[S](env: S): !^^char {
+    const n = len!(env)
+    if (n == 0)
+        return null
+    var keys = stdlib.malloc(n * sizeof!(#^const char)) !: ^^const char
+    if (keys == null)
+        raise IOError("allocating environment keys failed")
+    defer stdlib.free(keys !: ^void)
+    var vals = stdlib.malloc(n * sizeof!(#^const char)) !: ^^const char
+    if (vals == null)
+        raise IOError("allocating environment values failed")
+    defer stdlib.free(vals !: ^void)
+    for (const x, i: env) {
+        keys.[i] = x.0 !: ^const char
+        vals.[i] = x.1 !: ^const char
+    }
+    var envp = nos.nos_build_envp(keys, vals, n)
+    if (envp == null)
+        raise IOError(f"building child environment failed: {strerr()}")
+    return envp
+}
+
+/// Forks and executes `cmd` via `execve` (with `PATH` lookup) with piped stdin/stdout/stderr, placing the child in its own process group and closing parent fds >= 3.
 /// `argv` must have at least 2 elements with `argv.[0] == cmd` and a trailing `null`; `env` entries override the inherited environment.
-/// Raises `IOError` if validation, pipe creation, or `fork` fails (an `execvp` failure exits the child with code `127`).
+/// Raises `IOError` if validation, pipe creation, or `fork` fails (an `exec` failure exits the child with code `127`).
 pub func execvpe(cmd: string, argv: [string], env: [(string, string)]): !Process {
-    var input:[i32, 2] = []
-    var out:[i32, 2] = []
-    var err:[i32, 2] = []
+    var input: [i32, 2] = [-1, -1]
+    var out: [i32, 2] = [-1, -1]
+    var err: [i32, 2] = [-1, -1]
 
     const sz = len!(argv)
     if (sz < 2 || argv.[sz-1] != null)
         raise IOError("arguments `argv` must be null terminated and argv[0] must be the command")
     if (strview(cmd) != strview(argv.[0]))
         raise IOError("first entry of `argv` must be the same as the command name")
+
+    // Build child envp before fork() so the child performs only async-signal-safe calls.
+    var envp = buildEnvp(env)
+    defer nos.nos_free_envp(envp)
+
+    // Ensure any created pipe descriptors are closed on error paths.
+    defer {
+        if (input.[0] >= 0) unistd.close(input.[0])
+        if (input.[1] >= 0) unistd.close(input.[1])
+        if (out.[0] >= 0) unistd.close(out.[0])
+        if (out.[1] >= 0) unistd.close(out.[1])
+        if (err.[0] >= 0) unistd.close(err.[0])
+        if (err.[1] >= 0) unistd.close(err.[1])
+    }
 
     if (unistd.pipe(input) != 0)
         raise IOError(f"opening process input stream failed: {strerr()}")
@@ -867,42 +986,59 @@ pub func execvpe(cmd: string, argv: [string], env: [(string, string)]): !Process
         raise IOError(f"creating a process failed: {strerr()}")
 
     if (pid == 0) {
-        // Child process
+        // Child process: async-signal-safe calls only.
         unistd.setpgid(0, 0)
-        unistd.dup2(input.[0], STDIN_FILENO!)
-        unistd.dup2(out.[1], STDOUT_FILENO!)
-        unistd.dup2(err.[1], STDERR_FILENO!)
-        if (input.[0] != STDIN_FILENO!)
-            unistd.close(input.[0])
+
+        var inFd = input.[0]
+        var outFd = out.[1]
+        var errFd = err.[1]
+
+        // Close parent-side ends first (distinct from inFd/outFd/errFd).
         unistd.close(input.[1])
         unistd.close(out.[0])
-        if (out.[1] != STDOUT_FILENO!)
-            unistd.close(out.[1])
         unistd.close(err.[0])
-        if (err.[1] != STDERR_FILENO!)
-            unistd.close(err.[1])
-        // Nothing else the parent holds (listening sockets, connections, other children's pipes)
-        // may reach the child: a leaked pipe end would keep a sibling from seeing its input close.
+
+        // Relocate any child pipe end that landed on fd 0, 1, or 2 before dup2 to avoid clobbering.
+        if (inFd < 3) {
+            var tmp = fcntl.fcntl(inFd, F_DUPFD!, 3)
+            if (tmp < 0) unistd._exit(127)
+            unistd.close(inFd)
+            inFd = tmp
+        }
+        if (outFd < 3) {
+            var tmp = fcntl.fcntl(outFd, F_DUPFD!, 3)
+            if (tmp < 0) unistd._exit(127)
+            unistd.close(outFd)
+            outFd = tmp
+        }
+        if (errFd < 3) {
+            var tmp = fcntl.fcntl(errFd, F_DUPFD!, 3)
+            if (tmp < 0) unistd._exit(127)
+            unistd.close(errFd)
+            errFd = tmp
+        }
+
+        if (unistd.dup2(inFd, STDIN_FILENO!) < 0) unistd._exit(127)
+        if (unistd.dup2(outFd, STDOUT_FILENO!) < 0) unistd._exit(127)
+        if (unistd.dup2(errFd, STDERR_FILENO!) < 0) unistd._exit(127)
+
+        // Close inFd, outFd, errFd and all other inherited parent fds >= 3.
         nos.nos_close_from(3)
-        for (const x, _: env)
-            stdlib.setenv(x.0 !: ^const char, x.1 !: ^const char, 1)
-        unistd.execvp(cmd !: ^const char, ptrof argv.[0] !: ^^const char)
-        // exec failed: the child must never return into the caller's code
-        // Plain writes, no allocation is safe between fork and exit
-        const reason = strerror(errno!) !: string
-        writeStderr("starting ")
-        writeStderr(cmd)
-        writeStderr(" failed: ")
-        writeStderr(reason)
-        writeStderr("\n")
+        nos.nos_execve_path(cmd !: ^const char, ptrof argv.[0] !: ^^const char, envp)
+        // exec failed: report with async-signal-safe writes and terminate via _exit.
+        nos.nos_write_exec_error(cmd !: ^const char, errno!)
         unistd._exit(127)
     }
     else if (pid > 0) {
         unistd.setpgid(pid, pid)
-        unistd.close(input.[0])
-        unistd.close(out.[1])
-        unistd.close(err.[1])
-        return Process(pid, input.[1], out.[0], err.[0])
+        var pIn = input.[1]
+        var pOut = out.[0]
+        var pErr = err.[0]
+        // Transfer ownership of parent-side pipe ends to Process; defer closes child-side ends.
+        input.[1] = -1
+        out.[0] = -1
+        err.[0] = -1
+        return Process(pid, pIn, pOut, pErr)
     }
     raise IOError(f"forking process failed: {strerr()}")
 }
@@ -972,11 +1108,11 @@ pub func capture(cmd: string, ...args: auto): !Process {
                         #{i += 1}
                     }
                 }
-                env = slice!(_env, #{i})
+                env = _env
                 #{hasEnv = true}
             }
             else #if (T.isArray) {
-                env = slice!(#{arg}, len!(#{arg}))
+                env = #{arg}
                 #{hasEnv = true}
             }
             else #if (T.isSlice) {
@@ -1000,13 +1136,20 @@ pub func capture(cmd: string, ...args: auto): !Process {
     }
 }
 
-/// Spawns `sh -c` with `cmd` and any extra `args` joined by single spaces (without shell escaping), returning a piped `Process`.
-/// Raises `IOError` on pipe or `fork` failure.
-pub func shell(cmd: string, ...args: string): !Process {
+/// Spawns `sh -c <cmd> -- <args...>` passing extra string arguments safely as positional parameters (`$1`, `$2`, ...) without shell concatenation/injection, and optional trailing environment overrides (anonymous struct or `[(string, string)]` slice/array).
+/// Returns a piped `Process`; raises `IOError` on pipe or `fork` failure.
+pub func shell(cmd: string, ...args: auto): !Process {
     var env: [(string, string)] = []
     #if (len!(args)) {
-        var s = String(cmd);
+        var argv: [string, #{len!(args) + 5}] = [];
+        var ownedArgs: [String, #{len!(args)}] = [];
         #const hasEnv = false
+        #const argc = 4
+        #const ownedCount = 0
+        argv.[0] = "sh"
+        argv.[1] = "-c"
+        argv.[2] = cmd
+        argv.[3] = "--"
         #for (const arg: args) {
             require!(!hasEnv, "environment variables must be the last argument")
             #const T = typeof!(#{arg})
@@ -1019,7 +1162,7 @@ pub func shell(cmd: string, ...args: string): !Process {
                         #{i += 1}
                     }
                 }
-                env = slice!(_env, #{i})
+                env = _env
                 #{hasEnv = true}
             }
             else #if (T.isSlice) {
@@ -1027,17 +1170,36 @@ pub func shell(cmd: string, ...args: string): !Process {
                 #{hasEnv = true}
             }
             else #if (T.isArray) {
-                env = slice!(#{arg}, len!(#{arg}))
+                env = #{arg}
                 #{hasEnv = true}
             }
             else {
-                s << " " << #{arg}
+                require!(T.isString, "unsupported argument of type '{t}', argument must be of string type", #T)
+                #if (#T == #strview) {
+                    ownedArgs.[#{ownedCount}] = String(#{arg}.data(), #{arg}.size())
+                    argv.[#{argc}] = ownedArgs.[#{ownedCount}].str()
+                    #{ownedCount += 1}
+                }
+                else #if (T.isClass || T.isStruct) {
+                    argv.[#{argc}] = #{arg}.str()
+                }
+                else {
+                    argv.[#{argc}] = #{arg}
+                }
+                #{argc += 1}
             }
         }
-        return execlpe("sh", env, "-c", s.str())
+        #if (argc == 4) {
+            // Only env was passed, no positional arguments
+            return execvpe("sh", ["sh", "-c", cmd, null], env)
+        }
+        else {
+            argv.[#{argc}] = null
+            return execvpe("sh", slice!(argv, #{argc + 1}), env)
+        }
     }
     else
-        return execlpe("sh", env, "-c", cmd)
+        return execvpe("sh", ["sh", "-c", cmd, null], env)
 }
 
 /// Runs `cmd` via `sh -c` inheriting parent stdio, blocks the OS thread until it finishes, and returns its exit code (`-1` if killed by a signal).
@@ -1049,29 +1211,43 @@ pub func execute[T](
     require!(T.isStruct || T.isSlice || T.isArray,
         "type {t} must be struct whose fields are environment variables or a slice/array of type [(string, string)]",
         #T)
+
+    // Build envp BEFORE fork() so child executes only async-signal-safe calls.
+    var envp: ^^char = null
+    #if (T.isStruct) {
+        #const fieldCount = 0
+        #for (const M: T.members) {
+            #if (M.isField && M.Tinfo == #string) {
+                #{fieldCount += 1}
+            }
+        }
+        #if (fieldCount > 0) {
+            var _env: [(string, string), #{fieldCount}] = [];
+            #const idx = 0
+            #for (const M: T.members) {
+                #if (M.isField && M.Tinfo == #string) {
+                    _env.[#{idx}] = (#{M.name}, env.#{mk_ident!(M.name)})
+                    #{idx += 1}
+                }
+            }
+            envp = buildEnvpSeq(_env)
+        }
+    }
+    else {
+        envp = buildEnvpSeq(env)
+    }
+    defer nos.nos_free_envp(envp)
+
     const pid = unistd.fork();
     if (pid == -1)
         raise IOError(f"creating a process failed: {strerr()}")
 
     if (pid == 0) {
         unistd.setpgid(0, 0)
+        nos.nos_close_from(3)
         var argv = [ "sh", "-c", cmd, null ]
-        // Child process
-        #if (T.isStruct) {
-            #for(const M: T.members) {
-                #if (M.isField && M.Tinfo == #string)
-                    stdlib.setenv(#{M.name} !: ^const char,
-                                  env.#{mk_ident!(M.name)} !: ^const char, 1)
-            }
-        }
-        else {
-            for (const x,_: env)
-                stdlib.setenv(x.0 !: ^const char, x.1 !: ^const char, 1)
-        }
-
-        var ret = unistd.execvp("sh" !: ^const char, argv !: ^^const char)
-        // raise IOError(f"starting {cmd} failed: {strerr()}")
-        stdlib.exit(ret)
+        nos.nos_execve_path("sh" !: ^const char, argv !: ^^const char, envp)
+        unistd._exit(127)
     }
     else if (pid > 0) {
         unistd.setpgid(pid, pid)
@@ -1099,11 +1275,12 @@ test "readAll: a file that reports a size of 0 is read to its end" {
 }
 
 test "readAll: an empty file is empty" {
-    var fd = mkstemp("/tmp/cxy-os-empty-XXXXXX") catch {
+    var fd = mkstemp("/tmp/cxy-os-empty-") catch {
         ok!(false, "mkstemp raised")
         return
     }
-    var text = readAll(fd.name().s()) catch {
+    var fname = fd.name()
+    var text = readAll(fname.s()) catch {
         ok!(false, "readAll raised")
         return
     }
@@ -1165,4 +1342,129 @@ test "Process::waitAsync returns actual non-zero exit code" {
     }
     var c2 = p2.waitAsync() catch -1
     ok!(c2 == 7)
+}
+
+test "FileDescriptor::close resets fd to -1 and prevents double-close" {
+    var tmp = mkstemp("/tmp/cxy-os-fd-") catch {
+        ok!(false, "mkstemp failed")
+        return
+    }
+    var fname = tmp.name()
+    var savedFd = -1`i32
+    var reusedFd = -1`i32
+    {
+        var fd = open(fname.s()) catch {
+            ok!(false, "open failed")
+            return
+        }
+        savedFd = fd.fd
+        ok!(!!fd && savedFd >= 0)
+        fd.close()
+        ok!(!fd && fd.fd == -1)
+        // Open another fd; kernel typically reuses savedFd
+        reusedFd = fcntl.open(fname.str() !: ^const char, O_RDONLY!, 0)
+        ok!(reusedFd >= 0)
+        // Calling close() again and letting fd deinit must NOT close reusedFd
+        fd.close()
+    }
+    // Verify reusedFd is still open (fcntl F_GETFD succeeds)
+    ok!(fcntl.fcntl(reusedFd, F_GETFD!, 0) != -1)
+    unistd.close(reusedFd)
+}
+
+test "TempFile closes fd on drop and after keep()" {
+    var rawFd = -1`i32
+    {
+        var tmp = mkstemp("/tmp/cxy-os-tmp-") catch {
+            ok!(false, "mkstemp failed")
+            return
+        }
+        rawFd = tmp.fd
+        ok!(rawFd >= 0)
+        ok!(fcntl.fcntl(rawFd, F_GETFD!, 0) != -1)
+    }
+    // After drop, rawFd must be closed (EBADF)
+    ok!(fcntl.fcntl(rawFd, F_GETFD!, 0) == -1 && errno! == EBADF!)
+
+    var keptPath: String = null
+    var keptFd = -1`i32
+    {
+        var tmp = mkstemp("/tmp/cxy-os-tmp-keep-") catch {
+            ok!(false, "mkstemp failed")
+            return
+        }
+        keptFd = tmp.fd
+        keptPath = tmp.keep()
+        ok!(keptFd >= 0)
+    }
+    // Even after keep(), fd must be closed on drop, while file remains on disk
+    ok!(fcntl.fcntl(keptFd, F_GETFD!, 0) == -1 && errno! == EBADF!)
+    var st = Stat{}
+    ok!(stat(keptPath.str(), ptrof st) == 0)
+    unistd.unlink(keptPath.str() !: ^const char)
+}
+
+test "os::open safely handles non-NUL-terminated strview sub-slice" {
+    var tmp = mkstemp("/tmp/cxy-os-slice-") catch {
+        ok!(false, "mkstemp failed")
+        return
+    }
+    var padded = String()
+    padded << tmp.name() << "TRAILING_GARBAGE"
+    var sub = padded.s().substr(0, <i64>tmp.name().size())
+    var fd = open(sub) catch {
+        ok!(false, "open on sub-slice strview failed")
+        return
+    }
+    ok!(!!fd)
+}
+
+test "os::copy works with string destination path" {
+    var src = mkstemp("/tmp/cxy-os-copy-src-") catch {
+        ok!(false, "mkstemp failed")
+        return
+    }
+    var payload = "hello copy payload 1234567890"
+    ok!(unistd.write(src.fd, payload !: ^const void, strlen(payload)) == <i64>strlen(payload))
+
+    var dstPath = String()
+    dstPath << src.name() << ".dst"
+    defer unistd.unlink(dstPath.str() !: ^const char)
+
+    var srcName = src.name()
+    var srcStr = srcName.str()
+    var dstStr = dstPath.str()
+    copy(&dstStr, &srcStr) catch {
+        ok!(false, "copy failed")
+        return
+    }
+    var got = readAll(dstPath.s()) catch {
+        ok!(false, "readAll dst failed")
+        return
+    }
+    ok!(got == payload)
+}
+
+test "os::shell passes positional args safely and supports env struct" {
+    // Metacharacters in argument must NOT be executed as shell commands
+    var marker = "/tmp/cxy-shell-inj-should-not-exist"
+    unistd.unlink(marker !: ^const char)
+    var p = shell("printf '%s|%s' \"$1\" \"$MY_VAR\"", "safe; touch /tmp/cxy-shell-inj-should-not-exist", { MY_VAR: "ok" }) catch {
+        ok!(false, "shell failed")
+        return
+    }
+    var out = p.stdout().readAsync() catch {
+        ok!(false, "readAsync failed")
+        return
+    }
+    var code = p.waitAsync() catch -1
+    ok!(code == 0)
+    ok!(out == "safe; touch /tmp/cxy-shell-inj-should-not-exist|ok")
+    var st = Stat{}
+    ok!(stat(marker, ptrof st) != 0)
+}
+
+test "os::execute passes env overrides safely" {
+    var code = execute("test \"$CXY_EXEC_TEST\" = \"hello\"", { CXY_EXEC_TEST: "hello" }) catch -1
+    ok!(code == 0)
 }

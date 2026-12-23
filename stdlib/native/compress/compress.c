@@ -78,11 +78,17 @@ static CxyZAlloc resolve_alloc(const CxyZAlloc *alloc) {
 }
 
 static void *cxy_mz_alloc(void *opaque, size_t items, size_t size) {
+    if (size != 0 && items > SIZE_MAX / size) {
+        return NULL;
+    }
     CxyZAlloc *a = (CxyZAlloc *)opaque;
     return a->calloc(a->ctx, items, size);
 }
 
 static void *cxy_mz_realloc(void *opaque, void *address, size_t items, size_t size) {
+    if (size != 0 && items > SIZE_MAX / size) {
+        return NULL;
+    }
     CxyZAlloc *a = (CxyZAlloc *)opaque;
     return a->realloc(a->ctx, address, items * size);
 }
@@ -294,7 +300,8 @@ int cxy_z_deflate(
     s->mz.next_out = out + out_written;
     s->mz.avail_out = (unsigned int)step_out;
 
-    int rc = mz_deflate(&s->mz, mz_flush);
+    int step_flush = (in_len > step_in) ? MZ_NO_FLUSH : mz_flush;
+    int rc = mz_deflate(&s->mz, step_flush);
     size_t got_in = step_in - (size_t)s->mz.avail_in;
     size_t got_out = step_out - (size_t)s->mz.avail_out;
     out_written += got_out;
@@ -520,41 +527,43 @@ int cxy_z_inflate(
         }
 
         if (s->gz_state == CXY_GZ_HDR_FNAME) {
-            int found_nul = 0;
-            while (in_used < in_len) {
-                uint8_t b = in_bytes[in_used++];
-                s->gz_hdr_crc = (uint32_t)mz_crc32(s->gz_hdr_crc, &b, 1);
-                if (b == 0) {
-                    found_nul = 1;
-                    break;
-                }
+            size_t avail = in_len - in_used;
+            const uint8_t *start = in_bytes + in_used;
+            const uint8_t *nul = avail > 0 ? (const uint8_t *)memchr(start, 0, avail) : NULL;
+            if (nul) {
+                size_t chunk = (size_t)(nul - start) + 1u;
+                s->gz_hdr_crc = (uint32_t)mz_crc32(s->gz_hdr_crc, start, chunk);
+                in_used += chunk;
+                gz_advance_after_fname(s);
+                continue;
             }
-            if (!found_nul) {
-                if (consumed) *consumed = in_used;
-                if (produced) *produced = out_written;
-                return in_used > 0 ? CXY_Z_OK : CXY_Z_BUF_ERROR;
+            if (avail > 0) {
+                s->gz_hdr_crc = (uint32_t)mz_crc32(s->gz_hdr_crc, start, avail);
+                in_used += avail;
             }
-            gz_advance_after_fname(s);
-            continue;
+            if (consumed) *consumed = in_used;
+            if (produced) *produced = out_written;
+            return in_used > 0 ? CXY_Z_OK : CXY_Z_BUF_ERROR;
         }
 
         if (s->gz_state == CXY_GZ_HDR_FCOMMENT) {
-            int found_nul = 0;
-            while (in_used < in_len) {
-                uint8_t b = in_bytes[in_used++];
-                s->gz_hdr_crc = (uint32_t)mz_crc32(s->gz_hdr_crc, &b, 1);
-                if (b == 0) {
-                    found_nul = 1;
-                    break;
-                }
+            size_t avail = in_len - in_used;
+            const uint8_t *start = in_bytes + in_used;
+            const uint8_t *nul = avail > 0 ? (const uint8_t *)memchr(start, 0, avail) : NULL;
+            if (nul) {
+                size_t chunk = (size_t)(nul - start) + 1u;
+                s->gz_hdr_crc = (uint32_t)mz_crc32(s->gz_hdr_crc, start, chunk);
+                in_used += chunk;
+                gz_advance_after_fcomment(s);
+                continue;
             }
-            if (!found_nul) {
-                if (consumed) *consumed = in_used;
-                if (produced) *produced = out_written;
-                return in_used > 0 ? CXY_Z_OK : CXY_Z_BUF_ERROR;
+            if (avail > 0) {
+                s->gz_hdr_crc = (uint32_t)mz_crc32(s->gz_hdr_crc, start, avail);
+                in_used += avail;
             }
-            gz_advance_after_fcomment(s);
-            continue;
+            if (consumed) *consumed = in_used;
+            if (produced) *produced = out_written;
+            return in_used > 0 ? CXY_Z_OK : CXY_Z_BUF_ERROR;
         }
 
         if (s->gz_state == CXY_GZ_HDR_FHCRC) {

@@ -3,6 +3,7 @@
 //
 #pragma once
 
+#include <stddef.h>
 #include <sys/stat.h>
 #include <dirent.h>
 
@@ -12,11 +13,7 @@ int fs_stat(const char *path, struct stat *st);
 int fs_lstat(const char *path, struct stat *st);
 int fs_fstat(int fd, struct stat *st);
 
-#if __APPLE__
-typedef struct _Dirent __DARWIN_STRUCT_DIRENTRY __attribute__((__packed__)) Dirent;
-#else
 typedef struct dirent Dirent;
-#endif
 
 Dirent *nos_readdir(DIR *dir);
 int nos_read_prompt(const char *prompt, char *buf, size_t buf_len, int echo);
@@ -30,3 +27,18 @@ void nos_close_from(int low);
 // to wait on. Installs the handler for the `count` signals in `signals` (their default action,
 // such as ending the process, no longer runs); gives the pipe's read end, or -1 with errno set.
 int nos_signal_fd(const int *signals, int count);
+
+// Builds a heap-allocated NULL-terminated envp array merging the current process environment
+// with `count` key/value overrides. Must be called BEFORE fork(); free in parent with nos_free_envp.
+// Returns NULL if allocation fails (with errno = ENOMEM).
+char **nos_build_envp(const char *const *keys, const char *const *vals, size_t count);
+
+// Frees an envp array returned by nos_build_envp.
+void nos_free_envp(char **envp);
+
+// Async-signal-safe execve with PATH lookup (safe to call in a forked child).
+// If `envp` is NULL, uses the inherited process environment.
+int nos_execve_path(const char *cmd, char *const argv[], char *const envp[]);
+
+// Async-signal-safe stderr error report for failed exec in a forked child.
+void nos_write_exec_error(const char *cmd, int errnum);

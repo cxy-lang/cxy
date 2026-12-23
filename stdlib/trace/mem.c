@@ -7,11 +7,15 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -48,6 +52,7 @@
 #define CXY_QUERY_DEFAULT_LIMIT 20
 
 typedef struct {
+    uint32_t seq; // seqlock: odd while writer updates, even when stable
     void *ptr;
     const char *op;
     const char *path;
@@ -63,6 +68,8 @@ typedef struct {
     const char *path;
     uint64_t line;
     uint64_t gen; // birth tick, for most-recent-first reports and `mark`
+    uint32_t refs;
+    const char *typeName;
     bool raw;     // unused until the exact graph replaces the scan
     bool buffer;  // container storage from __alloc_buffer, listed like an object
 } LiveEntry;
@@ -123,14 +130,16 @@ _Static_assert(sizeof(TraceRec) == 64, "must mirror __TraceHeader");
 typedef struct TraceList {
     pthread_mutex_t lock;
     TraceRec *head;
-    struct TraceList *next; // every list, push-only: a finished thread keeps its entries
+    struct TraceList *next; // protected by listsLock + pauseLock on mutation
     uint64_t objects, objectBytes;
     uint64_t buffers, bufferBytes;
     uint64_t zombies, zombieBytes;
     uint64_t objectAllocs; // objects registered since start
-    uint64_t lastHookNs;   // when the thread last allocated or freed, for pausing
+    uint64_t hookSeq;      // monotonic counter bumped on every hook (thread-private writer)
+    uint64_t seenHookSeq;  // snapshot taken by pauseThreads under pauseLock
+    bool active;           // changed hookSeq during probe window, under pauseLock
     bool parked;           // waiting at a safepoint, under pauseLock
-    bool exited;           // the thread is gone
+    bool exited;           // the thread is gone, under pauseLock
 } TraceList;
 
 static TraceEvent ring[CXY_TRACE_RING_SIZE];
@@ -138,6 +147,7 @@ static uint32_t ringIdx = 0;
 
 static __thread TraceList *threadList;
 static TraceList *allLists;
+static uint64_t retiredObjectAllocs = 0; // protected by listsLock
 static pthread_mutex_t listsLock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t tick;      // allocation clock, entries are stamped with it
 static uint64_t startTick; // entries older than this are static, never reported
@@ -150,51 +160,302 @@ static char socketPath[sizeof(((struct sockaddr_un *)0)->sun_path)];
 // Defined in the generated program; weak so this library links standalone
 __attribute__((weak)) extern uint32_t __cxy_mem_header_refs(void *ptr);
 
+/* ----------------------------------------------------- fork-safe helpers */
+
+static bool inForkedChild = false;
+
+typedef struct ChildChunk {
+    struct ChildChunk *next;
+    size_t used;
+    size_t cap;
+} ChildChunk;
+
+static ChildChunk *childArenaHead = NULL;
+
+static void *childArenaAlloc(size_t size)
+{
+    if (size > SIZE_MAX - 32)
+        return NULL;
+    size_t total = (size + 16 + 15) & ~(size_t)15;
+    if (childArenaHead == NULL || childArenaHead->cap - childArenaHead->used < total) {
+        size_t headerSz = (sizeof(ChildChunk) + 15) & ~(size_t)15;
+        size_t chunkSz = 4 * 1024 * 1024;
+        if (chunkSz < headerSz + total)
+            chunkSz = (headerSz + total + 4095) & ~(size_t)4095;
+        void *mem = mmap(NULL, chunkSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED)
+            return NULL;
+        ChildChunk *chunk = mem;
+        chunk->next = childArenaHead;
+        chunk->used = headerSz;
+        chunk->cap = chunkSz;
+        childArenaHead = chunk;
+    }
+    char *base = (char *)childArenaHead + childArenaHead->used;
+    childArenaHead->used += total;
+    *(size_t *)base = size;
+    return base + 16;
+}
+
+static void *traceMalloc(size_t size)
+{
+    size_t sz = size ? size : 1;
+    if (!inForkedChild)
+        return malloc(sz);
+    return childArenaAlloc(sz);
+}
+
+static void *traceCalloc(size_t n, size_t size)
+{
+    if (!inForkedChild)
+        return calloc(n ? n : 1, size ? size : 1);
+    if (n != 0 && size > SIZE_MAX / n)
+        return NULL;
+    size_t total = n * size;
+    // mmap pages are zero-filled and bump-allocated once
+    return childArenaAlloc(total ? total : 1);
+}
+
+static void *traceRealloc(void *ptr, size_t size)
+{
+    size_t sz = size ? size : 1;
+    if (!inForkedChild)
+        return realloc(ptr, sz);
+    if (ptr == NULL)
+        return childArenaAlloc(sz);
+    size_t oldSize = *(size_t *)((char *)ptr - 16);
+    if (sz <= oldSize)
+        return ptr;
+    void *np = childArenaAlloc(sz);
+    if (np == NULL)
+        return NULL;
+    memcpy(np, ptr, oldSize);
+    return np;
+}
+
+static void traceFree(void *ptr)
+{
+    if (!inForkedChild)
+        free(ptr);
+}
+
+static void swapBytes(unsigned char *a, unsigned char *b, size_t size)
+{
+    unsigned char tmp[64];
+    while (size > 0) {
+        size_t chunk = size > sizeof(tmp) ? sizeof(tmp) : size;
+        memcpy(tmp, a, chunk);
+        memcpy(a, b, chunk);
+        memcpy(b, tmp, chunk);
+        a += chunk;
+        b += chunk;
+        size -= chunk;
+    }
+}
+
+static void heapSiftDown(unsigned char *base,
+                         size_t start,
+                         size_t end,
+                         size_t size,
+                         int (*cmp)(const void *, const void *))
+{
+    size_t root = start;
+    while (root * 2 + 1 <= end) {
+        size_t child = root * 2 + 1;
+        size_t swapIdx = root;
+        if (cmp(base + swapIdx * size, base + child * size) < 0)
+            swapIdx = child;
+        if (child + 1 <= end && cmp(base + swapIdx * size, base + (child + 1) * size) < 0)
+            swapIdx = child + 1;
+        if (swapIdx == root)
+            return;
+        swapBytes(base + root * size, base + swapIdx * size, size);
+        root = swapIdx;
+    }
+}
+
+// Guarded sort: safe on NULL/empty arrays and allocation-free in forked children
+static void traceSort(void *base, size_t nmemb, size_t size, int (*cmp)(const void *, const void *))
+{
+    if (base == NULL || nmemb <= 1 || size == 0)
+        return;
+    if (!inForkedChild) {
+        qsort(base, nmemb, size, cmp);
+        return;
+    }
+    unsigned char *arr = base;
+    for (size_t start = nmemb / 2; start > 0; start--)
+        heapSiftDown(arr, start - 1, nmemb - 1, size, cmp);
+    for (size_t end = nmemb - 1; end > 0; end--) {
+        swapBytes(arr, arr + end * size, size);
+        heapSiftDown(arr, 0, end - 1, size, cmp);
+    }
+}
+
+static void writeAllFd(int fd, const char *data, size_t len)
+{
+    while (len > 0) {
+        ssize_t n = write(fd, data, len);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return;
+        }
+        if (n == 0)
+            return;
+        data += n;
+        len -= (size_t)n;
+    }
+}
+
+__attribute__((format(printf, 2, 3)))
+static void fdPrintf(int fd, const char *fmt, ...)
+{
+    char buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0)
+        return;
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+    writeAllFd(fd, buf, len);
+}
+
+static long parseEnvLongClamped(const char *name, long defVal, long minVal, long maxVal)
+{
+    const char *env = getenv(name);
+    if (env == NULL || env[0] == '\0')
+        return defVal;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(env, &end, 10);
+    if (end == env || *end != '\0')
+        return defVal;
+    if (errno == ERANGE)
+        return v < 0 ? minVal : maxVal;
+    if (v < minVal)
+        return minVal;
+    if (v > maxVal)
+        return maxVal;
+    return v;
+}
+
 /* ---------------------------------------------------------------- symbols */
+
+#if defined(__APPLE__) || defined(__linux__)
+static FILE *spawnSymbolizer(char *const argv[], pid_t *childPid)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        return NULL;
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        if (dup2(pfd[1], STDOUT_FILENO) < 0)
+            _exit(127);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    FILE *fp = fdopen(pfd[0], "r");
+    if (fp == NULL) {
+        close(pfd[0]);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        return NULL;
+    }
+    *childPid = pid;
+    return fp;
+}
+
+static void closeSymbolizer(FILE *fp, pid_t pid)
+{
+    fclose(fp);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+#endif
 
 static void symbolizeStackFd(int fd, void *const *stack, int count)
 {
     if (count <= 0 || stack == NULL)
         return;
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
     Dl_info info;
     if (dladdr(stack[0], &info) && info.dli_fname != NULL) {
-        char cmd[1024];
-        int pos = snprintf(cmd, sizeof(cmd), "atos -o \"%s\" -l %p", info.dli_fname, info.dli_fbase);
-        for (int i = 0; i < count && pos < (int)sizeof(cmd) - 30; i++) {
-            pos += snprintf(cmd + pos, sizeof(cmd) - pos, " %p", stack[i]);
-        }
-        FILE *pipe = popen(cmd, "r");
-        if (pipe != NULL) {
+        int n = count > 64 ? 64 : count;
+        char addrs[64][32];
+        for (int i = 0; i < n; i++)
+            snprintf(addrs[i], sizeof(addrs[i]), "0x%llx", (unsigned long long)(uintptr_t)stack[i]);
+
+#if defined(__APPLE__)
+        char baseAddr[32];
+        snprintf(baseAddr, sizeof(baseAddr), "0x%llx", (unsigned long long)(uintptr_t)info.dli_fbase);
+        char *argv[64 + 6];
+        int argc = 0;
+        argv[argc++] = "atos";
+        argv[argc++] = "-o";
+        argv[argc++] = (char *)info.dli_fname;
+        argv[argc++] = "-l";
+        argv[argc++] = baseAddr;
+        for (int i = 0; i < n; i++)
+            argv[argc++] = addrs[i];
+        argv[argc] = NULL;
+
+        pid_t pid = -1;
+        FILE *fp = spawnSymbolizer(argv, &pid);
+        if (fp != NULL) {
             char line[256];
             int frame = 0;
-            while (fgets(line, sizeof(line), pipe) != NULL) {
-                dprintf(fd, "    #%-2d %s", frame++, line);
+            while (fgets(line, sizeof(line), fp) != NULL) {
+                fdPrintf(fd, "    #%-2d %s", frame++, line);
             }
-            pclose(pipe);
-            return;
+            closeSymbolizer(fp, pid);
+            if (frame > 0)
+                return;
         }
-    }
 #elif defined(__linux__)
-    Dl_info info;
-    if (dladdr(stack[0], &info) && info.dli_fname != NULL) {
-        char cmd[1024];
-        int pos = snprintf(cmd, sizeof(cmd), "addr2line -e \"%s\" -f -C", info.dli_fname);
-        for (int i = 0; i < count && pos < (int)sizeof(cmd) - 30; i++) {
-            pos += snprintf(cmd + pos, sizeof(cmd) - pos, " %p", stack[i]);
-        }
-        FILE *pipe = popen(cmd, "r");
-        if (pipe != NULL) {
+        char *argv[64 + 6];
+        int argc = 0;
+        argv[argc++] = "addr2line";
+        argv[argc++] = "-e";
+        argv[argc++] = (char *)info.dli_fname;
+        argv[argc++] = "-f";
+        argv[argc++] = "-C";
+        for (int i = 0; i < n; i++)
+            argv[argc++] = addrs[i];
+        argv[argc] = NULL;
+
+        pid_t pid = -1;
+        FILE *fp = spawnSymbolizer(argv, &pid);
+        if (fp != NULL) {
             char func[128], fileline[256];
             int frame = 0;
-            while (fgets(func, sizeof(func), pipe) != NULL && fgets(fileline, sizeof(fileline), pipe) != NULL) {
+            while (fgets(func, sizeof(func), fp) != NULL && fgets(fileline, sizeof(fileline), fp) != NULL) {
                 func[strcspn(func, "\r\n")] = 0;
-                dprintf(fd, "    #%-2d %s @ %s", frame++, func, fileline);
+                fdPrintf(fd, "    #%-2d %s @ %s", frame++, func, fileline);
             }
-            pclose(pipe);
-            return;
+            closeSymbolizer(fp, pid);
+            if (frame > 0)
+                return;
         }
+#endif
     }
 #endif
 
@@ -202,7 +463,7 @@ static void symbolizeStackFd(int fd, void *const *stack, int count)
     backtrace_symbols_fd((void *const *)stack, count, fd);
 #else
     for (int i = 0; i < count; i++) {
-        dprintf(fd, "    #%-2d %p\n", i, stack[i]);
+        fdPrintf(fd, "    #%-2d %p\n", i, stack[i]);
     }
 #endif
 }
@@ -222,7 +483,7 @@ static void printFrames(int fd, void *const *stack, int count, bool sym)
         return;
     }
     for (int i = 0; i < count; i++)
-        dprintf(fd, "    #%-2d %p\n", i, stack[i]);
+        fdPrintf(fd, "    #%-2d %p\n", i, stack[i]);
 }
 
 static void printEventStack(int fd, const TraceEvent *ev, bool sym)
@@ -244,14 +505,17 @@ static void printEventStack(int fd, const TraceEvent *ev, bool sym)
  * but does not reach a safepoint before the timeout is reported: the answer is
  * then marked approximate.
  */
-#define PAUSE_ACTIVE_NS 20000000ull // a thread is active if it hooked this recently
 #define PAUSE_DEFAULT_MS 200
 
 static int pauseRequested; // atomic
 static pthread_mutex_t pauseLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pauseCond = PTHREAD_COND_INITIALIZER;
 static pthread_key_t threadKey;
+static pthread_key_t countersKey;
 static pthread_once_t threadKeyOnce = PTHREAD_ONCE_INIT;
+
+static void countersThreadExited(void *arg);
+static const char *objectTypeName(const void *payload);
 
 static uint64_t nowNs(void)
 {
@@ -260,19 +524,77 @@ static uint64_t nowNs(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-// A finished thread must not be waited for
+// Reap exited lists that have no remaining live/zombie entries.
+// Caller must hold listsLock (and NOT pauseLock or any l->lock).
+static void reapExitedListsLocked(TraceList **deadOut)
+{
+    TraceList **pp = &allLists;
+    while (*pp != NULL) {
+        TraceList *l = *pp;
+        pthread_mutex_lock(&l->lock);
+        pthread_mutex_lock(&pauseLock);
+        if (l->exited && l->head == NULL) {
+            retiredObjectAllocs += l->objectAllocs;
+            TraceList *next = l->next;
+            __atomic_store_n(pp, next, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&pauseLock);
+            pthread_mutex_unlock(&l->lock);
+            l->next = *deadOut;
+            *deadOut = l;
+            continue;
+        }
+        pthread_mutex_unlock(&pauseLock);
+        pthread_mutex_unlock(&l->lock);
+        pp = &l->next;
+    }
+}
+
+static void freeDeadLists(TraceList *dead)
+{
+    while (dead != NULL) {
+        TraceList *next = dead->next;
+        pthread_mutex_destroy(&dead->lock);
+        free(dead);
+        dead = next;
+    }
+}
+
+// A finished thread must not be waited for; reclaim its list if already empty
 static void threadExited(void *arg)
 {
     TraceList *list = arg;
+    if (list == NULL)
+        return;
+    threadList = NULL;
+    bool reclaim = false;
+    pthread_mutex_lock(&listsLock);
+    pthread_mutex_lock(&list->lock);
     pthread_mutex_lock(&pauseLock);
     list->exited = true;
     pthread_cond_broadcast(&pauseCond);
+    if (list->head == NULL) {
+        TraceList **pp = &allLists;
+        while (*pp != NULL && *pp != list)
+            pp = &(*pp)->next;
+        if (*pp == list) {
+            retiredObjectAllocs += list->objectAllocs;
+            __atomic_store_n(pp, list->next, __ATOMIC_RELEASE);
+            reclaim = true;
+        }
+    }
     pthread_mutex_unlock(&pauseLock);
+    pthread_mutex_unlock(&list->lock);
+    pthread_mutex_unlock(&listsLock);
+    if (reclaim) {
+        pthread_mutex_destroy(&list->lock);
+        free(list);
+    }
 }
 
 static void createThreadKey(void)
 {
     pthread_key_create(&threadKey, threadExited);
+    pthread_key_create(&countersKey, countersThreadExited);
 }
 
 static TraceList *threadListGet(void)
@@ -286,10 +608,15 @@ static TraceList *threadListGet(void)
     pthread_mutex_init(&list->lock, NULL);
     pthread_once(&threadKeyOnce, createThreadKey);
     pthread_setspecific(threadKey, list);
+    TraceList *dead = NULL;
     pthread_mutex_lock(&listsLock);
+    reapExitedListsLocked(&dead);
+    pthread_mutex_lock(&pauseLock);
     list->next = allLists;
-    allLists = list;
+    __atomic_store_n(&allLists, list, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&pauseLock);
     pthread_mutex_unlock(&listsLock);
+    freeDeadLists(dead);
     threadList = list;
     return list;
 }
@@ -308,7 +635,7 @@ static void parkThread(TraceList *list)
 // Runs at the start of every allocation and free of a registered block
 static inline void safepoint(TraceList *list)
 {
-    __atomic_store_n(&list->lastHookNs, nowNs(), __ATOMIC_RELAXED);
+    __atomic_store_n(&list->hookSeq, list->hookSeq + 1, __ATOMIC_RELAXED);
     if (__builtin_expect(__atomic_load_n(&pauseRequested, __ATOMIC_ACQUIRE), 0))
         parkThread(list);
 }
@@ -316,13 +643,11 @@ static inline void safepoint(TraceList *list)
 // Active threads that are not parked yet. Called with pauseLock held.
 static uint32_t threadsStillRunning(void)
 {
-    uint64_t now = nowNs();
     uint32_t running = 0;
     for (TraceList *l = __atomic_load_n(&allLists, __ATOMIC_ACQUIRE); l != NULL; l = l->next) {
-        if (l->exited || l->parked)
+        if (l->exited || l->parked || !l->active)
             continue;
-        if (now - __atomic_load_n(&l->lastHookNs, __ATOMIC_RELAXED) < PAUSE_ACTIVE_NS)
-            running++;
+        running++;
     }
     return running;
 }
@@ -331,15 +656,29 @@ static uint32_t threadsStillRunning(void)
 // active threads did not stop within the timeout (0 = a consistent snapshot).
 static uint32_t pauseThreads(void)
 {
-    const char *env = getenv("CXY_MEM_PAUSE_MS");
-    long timeoutMs = env != NULL ? atol(env) : PAUSE_DEFAULT_MS;
+    long timeoutMs = parseEnvLongClamped("CXY_MEM_PAUSE_MS", PAUSE_DEFAULT_MS, 1, 60000);
     uint64_t deadline = nowNs() + (uint64_t)timeoutMs * 1000000ull;
+
+    // Probe which threads are actively hooking across a 1ms interval
+    pthread_mutex_lock(&pauseLock);
+    for (TraceList *l = __atomic_load_n(&allLists, __ATOMIC_ACQUIRE); l != NULL; l = l->next) {
+        l->seenHookSeq = __atomic_load_n(&l->hookSeq, __ATOMIC_RELAXED);
+        l->active = false;
+    }
+    pthread_mutex_unlock(&pauseLock);
+
+    usleep(1000);
 
     __atomic_store_n(&pauseRequested, 1, __ATOMIC_RELEASE);
     pthread_mutex_lock(&pauseLock);
+    for (TraceList *l = __atomic_load_n(&allLists, __ATOMIC_ACQUIRE); l != NULL; l = l->next) {
+        if (!l->exited && !l->parked &&
+            __atomic_load_n(&l->hookSeq, __ATOMIC_RELAXED) != l->seenHookSeq) {
+            l->active = true;
+        }
+    }
     uint32_t running;
     while ((running = threadsStillRunning()) > 0 && nowNs() < deadline) {
-        // Wake up often: a thread that went idle after the request is not running
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
         until.tv_nsec += 2000000;
@@ -503,67 +842,112 @@ static void snapshotAppend(LiveEntry **snap, size_t *n, size_t *cap, const Trace
 {
     if (*n == *cap) {
         size_t newCap = *cap ? *cap * 2 : 256;
-        LiveEntry *grown = realloc(*snap, newCap * sizeof(LiveEntry));
+        LiveEntry *grown = traceRealloc(*snap, newCap * sizeof(LiveEntry));
         if (grown == NULL)
             return;
         *snap = grown;
         *cap = newCap;
     }
-    (*snap)[(*n)++] = (LiveEntry){.ptr = recPayload(rec),
+    void *payload = recPayload(rec);
+    bool isBuffer = rec->kind == KIND_BUFFER;
+    uint32_t refs = (!isBuffer && __cxy_mem_header_refs != NULL) ? __cxy_mem_header_refs(payload) : 0;
+    const char *typeName = !isBuffer ? objectTypeName(payload) : NULL;
+    (*snap)[(*n)++] = (LiveEntry){.ptr = payload,
                                   .size = rec->size,
                                   .path = rec->site ? rec->site->file : NULL,
                                   .line = rec->site ? rec->site->line : 0,
                                   .gen = rec->birthTick,
-                                  .buffer = rec->kind == KIND_BUFFER};
+                                  .refs = refs,
+                                  .typeName = typeName,
+                                  .buffer = isBuffer};
 }
 
-// Copies live entries born after minGen (most recent first); caller frees
+// Copies live entries born after minGen (most recent first); caller frees with traceFree
 static LiveEntry *liveSnapshot(uint64_t minGen, size_t *count)
 {
     LiveEntry *snap = NULL;
     size_t n = 0, cap = 0;
-    pthread_mutex_lock(&listsLock);
+    bool locked = !inForkedChild;
+    if (locked)
+        pthread_mutex_lock(&listsLock);
     for (TraceList *l = allLists; l != NULL; l = l->next) {
-        pthread_mutex_lock(&l->lock);
+        if (locked)
+            pthread_mutex_lock(&l->lock);
         for (const TraceRec *rec = l->head; rec != NULL; rec = rec->next) {
             if (rec->birthTick > minGen && rec->kind != KIND_ZOMBIE)
                 snapshotAppend(&snap, &n, &cap, rec);
         }
-        pthread_mutex_unlock(&l->lock);
+        if (locked)
+            pthread_mutex_unlock(&l->lock);
     }
-    pthread_mutex_unlock(&listsLock);
+    if (locked)
+        pthread_mutex_unlock(&listsLock);
 
-    if (snap != NULL)
-        qsort(snap, n, sizeof(LiveEntry), compareByGenDesc);
+    traceSort(snap, n, sizeof(LiveEntry), compareByGenDesc);
     *count = n;
     return snap;
 }
 
 /* ----------------------------------------------------------------- reports */
 
-static const TraceEvent *findAllocEvent(const void *ptr)
+static bool readRingSlot(uint32_t idx, TraceEvent *out)
+{
+    const TraceEvent *ev = &ring[idx];
+    for (int tries = 0; tries < 8; tries++) {
+        uint32_t s1 = __atomic_load_n(&ev->seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0)
+            return false;
+        if (s1 & 1U)
+            continue;
+        TraceEvent tmp;
+        tmp.seq = s1;
+        tmp.ptr = __atomic_load_n(&ev->ptr, __ATOMIC_RELAXED);
+        tmp.op = __atomic_load_n(&ev->op, __ATOMIC_RELAXED);
+        tmp.path = __atomic_load_n(&ev->path, __ATOMIC_RELAXED);
+        tmp.line = __atomic_load_n(&ev->line, __ATOMIC_RELAXED);
+        tmp.refs = __atomic_load_n(&ev->refs, __ATOMIC_RELAXED);
+        tmp.stackSize = __atomic_load_n(&ev->stackSize, __ATOMIC_RELAXED);
+        if (tmp.stackSize < 0)
+            tmp.stackSize = 0;
+        if (tmp.stackSize > CXY_TRACE_STACK_DEPTH)
+            tmp.stackSize = CXY_TRACE_STACK_DEPTH;
+        for (int k = 0; k < tmp.stackSize; k++)
+            tmp.stack[k] = __atomic_load_n(&ev->stack[k], __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&ev->seq, __ATOMIC_RELAXED);
+        if (s1 == s2) {
+            *out = tmp;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool findAllocEvent(const void *ptr, TraceEvent *out)
 {
     uint32_t current = __atomic_load_n(&ringIdx, __ATOMIC_RELAXED);
     for (uint32_t i = 0; i < CXY_TRACE_RING_SIZE; i++) {
         uint32_t idx = (current + CXY_TRACE_RING_SIZE - 1 - i) % CXY_TRACE_RING_SIZE;
-        const TraceEvent *ev = &ring[idx];
-        if (ev->ptr == ptr && ev->op != NULL && strcmp(ev->op, "alloc") == 0)
-            return ev;
+        TraceEvent ev;
+        if (readRingSlot(idx, &ev) && ev.ptr == ptr && ev.op != NULL && strcmp(ev.op, "alloc") == 0) {
+            *out = ev;
+            return true;
+        }
     }
-    return NULL;
+    return false;
 }
 
 // The latest lifecycle epoch of `ptr`, newest event first, ending at its alloc
-static uint32_t ringEpoch(const void *ptr, const TraceEvent *epoch[64])
+static uint32_t ringEpoch(const void *ptr, TraceEvent epoch[64])
 {
     uint32_t current = __atomic_load_n(&ringIdx, __ATOMIC_RELAXED);
     uint32_t epochCount = 0;
     for (uint32_t i = 0; i < CXY_TRACE_RING_SIZE && epochCount < 64; i++) {
         uint32_t idx = (current + CXY_TRACE_RING_SIZE - 1 - i) % CXY_TRACE_RING_SIZE;
-        const TraceEvent *ev = &ring[idx];
-        if (ev->ptr == ptr && ev->op != NULL) {
+        TraceEvent ev;
+        if (readRingSlot(idx, &ev) && ev.ptr == ptr && ev.op != NULL) {
             epoch[epochCount++] = ev;
-            if (strcmp(ev->op, "alloc") == 0)
+            if (strcmp(ev.op, "alloc") == 0)
                 break;
         }
     }
@@ -572,27 +956,27 @@ static uint32_t ringEpoch(const void *ptr, const TraceEvent *epoch[64])
 
 static void ringDumpFd(int fd, const void *ptr, bool sym)
 {
-    dprintf(fd, "\n--- Lifecycle Timeline for %p in __cxy_mem_ring ---\n", ptr);
-    const TraceEvent *epoch[64];
+    fdPrintf(fd, "\n--- Lifecycle Timeline for %p in __cxy_mem_ring ---\n", ptr);
+    TraceEvent epoch[64];
     uint32_t epochCount = ringEpoch(ptr, epoch);
 
     if (epochCount == 0) {
-        dprintf(fd, "  (no trace events recorded for %p)\n", ptr);
+        fdPrintf(fd, "  (no trace events recorded for %p)\n", ptr);
     }
     else {
         for (uint32_t i = 0; i < epochCount; i++) {
-            const TraceEvent *ev = epoch[epochCount - 1 - i];
-            dprintf(fd,
-                    "  [%u] %-5s refs=%-3u @ %s:%llu\n",
-                    i + 1,
-                    ev->op,
-                    (unsigned)ev->refs,
-                    ev->path ? ev->path : "<unknown>",
-                    (unsigned long long)ev->line);
+            const TraceEvent *ev = &epoch[epochCount - 1 - i];
+            fdPrintf(fd,
+                     "  [%u] %-5s refs=%-3u @ %s:%llu\n",
+                     i + 1,
+                     ev->op,
+                     (unsigned)ev->refs,
+                     ev->path ? ev->path : "<unknown>",
+                     (unsigned long long)ev->line);
             printEventStack(fd, ev, sym);
         }
     }
-    dprintf(fd, "---------------------------------------------------\n\n");
+    fdPrintf(fd, "---------------------------------------------------\n\n");
 }
 
 /*
@@ -607,8 +991,6 @@ typedef struct {
     void *ctx;
 } ReportHooks;
 
-static const char *objectTypeName(const void *payload);
-
 // One live allocation as a JSON object. Buffers have no refs and no type.
 static void jsonLiveEntry(JsonWriter *json, const LiveEntry *e)
 {
@@ -621,8 +1003,8 @@ static void jsonLiveEntry(JsonWriter *json, const LiveEntry *e)
         jsonFieldNull(json, "type");
     }
     else {
-        jsonFieldUint(json, "refs", __cxy_mem_header_refs ? __cxy_mem_header_refs(e->ptr) : 0);
-        jsonFieldString(json, "type", objectTypeName(e->ptr));
+        jsonFieldUint(json, "refs", e->refs);
+        jsonFieldString(json, "type", e->typeName);
     }
     jsonFieldString(json, "file", e->path);
     jsonFieldUint(json, "line", e->line);
@@ -668,13 +1050,13 @@ static void liveReportFd(int fd,
     }
     if (json != NULL) {
         liveReportJson(json, snap, count, limit);
-        free(snap);
+        traceFree(snap);
         return;
     }
     if (count == 0) {
         if (!leakStyle)
-            dprintf(fd, "no live allocations\n");
-        free(snap);
+            fdPrintf(fd, "no live allocations\n");
+        traceFree(snap);
         return;
     }
 
@@ -684,7 +1066,7 @@ static void liveReportFd(int fd,
 
     size_t shown = (limit == 0 || limit > count) ? count : limit;
     if (leakStyle)
-        dprintf(fd, "\n=== CXY Memory Leak Summary ===\n");
+        fdPrintf(fd, "\n=== CXY Memory Leak Summary ===\n");
 
     for (size_t i = 0; i < shown; i++) {
         const LiveEntry *e = &snap[i];
@@ -692,51 +1074,50 @@ static void liveReportFd(int fd,
         if (hooks != NULL && hooks->note != NULL)
             hooks->note(e, hooks->ctx, note, sizeof(note));
         if (e->buffer) {
-            dprintf(fd,
-                    "%sptr=%p size=%llu buffer @ %s:%llu%s\n",
-                    leakStyle ? "[LEAK] " : "",
-                    e->ptr,
-                    (unsigned long long)e->size,
-                    e->path ? e->path : "<unknown>",
-                    (unsigned long long)e->line,
-                    note);
+            fdPrintf(fd,
+                     "%sptr=%p size=%llu buffer @ %s:%llu%s\n",
+                     leakStyle ? "[LEAK] " : "",
+                     e->ptr,
+                     (unsigned long long)e->size,
+                     e->path ? e->path : "<unknown>",
+                     (unsigned long long)e->line,
+                     note);
             continue;
         }
-        uint32_t refs = __cxy_mem_header_refs ? __cxy_mem_header_refs(e->ptr) : 0;
-        dprintf(fd,
-                "%sptr=%p size=%llu refs=%u @ %s:%llu%s\n",
-                leakStyle ? "[LEAK] " : "",
-                e->ptr,
-                (unsigned long long)e->size,
-                (unsigned)refs,
-                e->path ? e->path : "<unknown>",
-                (unsigned long long)e->line,
-                note);
+        fdPrintf(fd,
+                 "%sptr=%p size=%llu refs=%u @ %s:%llu%s\n",
+                 leakStyle ? "[LEAK] " : "",
+                 e->ptr,
+                 (unsigned long long)e->size,
+                 (unsigned)e->refs,
+                 e->path ? e->path : "<unknown>",
+                 (unsigned long long)e->line,
+                 note);
 
-        const TraceEvent *allocEv = findAllocEvent(e->ptr);
-        if (allocEv != NULL && allocEv->stackSize > CXY_TRACE_SKIP_FRAMES) {
-            dprintf(fd, "  Allocation callstack:\n");
+        TraceEvent allocEv;
+        if (findAllocEvent(e->ptr, &allocEv) && allocEv.stackSize > CXY_TRACE_SKIP_FRAMES) {
+            fdPrintf(fd, "  Allocation callstack:\n");
             printFrames(fd,
-                        allocEv->stack + CXY_TRACE_SKIP_FRAMES,
-                        allocEv->stackSize - CXY_TRACE_SKIP_FRAMES,
+                        allocEv.stack + CXY_TRACE_SKIP_FRAMES,
+                        allocEv.stackSize - CXY_TRACE_SKIP_FRAMES,
                         sym);
         }
     }
 
     if (leakStyle) {
-        dprintf(fd,
-                "Total: %llu active allocations (%llu bytes leaked)\n",
-                (unsigned long long)count,
-                (unsigned long long)totalBytes);
+        fdPrintf(fd,
+                 "Total: %llu active allocations (%llu bytes leaked)\n",
+                 (unsigned long long)count,
+                 (unsigned long long)totalBytes);
     }
     else {
-        dprintf(fd,
-                "Total: %llu live allocations (%llu bytes)%s\n",
-                (unsigned long long)count,
-                (unsigned long long)totalBytes,
-                shown < count ? ", showing most recent" : "");
+        fdPrintf(fd,
+                 "Total: %llu live allocations (%llu bytes)%s\n",
+                 (unsigned long long)count,
+                 (unsigned long long)totalBytes,
+                 shown < count ? ", showing most recent" : "");
     }
-    free(snap);
+    traceFree(snap);
 }
 
 static void jsonErrorTo(JsonWriter *json, const char *message);
@@ -761,13 +1142,13 @@ static void refsReportFd(int fd, size_t limit, JsonWriter *json)
 {
     size_t count = 0;
     LiveEntry *snap = liveSnapshot(0, &count);
-    RefEntry *items = malloc((count + 1) * sizeof(RefEntry));
+    RefEntry *items = traceMalloc((count + 1) * sizeof(RefEntry));
     if (items == NULL) {
-        free(snap);
+        traceFree(snap);
         if (json != NULL)
             jsonErrorTo(json, "out of memory");
         else
-            dprintf(fd, "error: out of memory\n");
+            fdPrintf(fd, "error: out of memory\n");
         return;
     }
     size_t n = 0;
@@ -775,12 +1156,12 @@ static void refsReportFd(int fd, size_t limit, JsonWriter *json)
     for (size_t i = 0; i < count; i++) {
         if (snap[i].buffer)
             continue;
-        uint32_t refs = __cxy_mem_header_refs ? __cxy_mem_header_refs(snap[i].ptr) : 0;
+        uint32_t refs = snap[i].refs;
         items[n++] = (RefEntry){.entry = snap[i], .refs = refs};
         totalRefs += refs;
     }
-    free(snap);
-    qsort(items, n, sizeof(RefEntry), compareRefsDesc);
+    traceFree(snap);
+    traceSort(items, n, sizeof(RefEntry), compareRefsDesc);
     size_t shown = (limit == 0 || limit > n) ? n : limit;
     uint32_t maxRefs = n > 0 ? items[0].refs : 0;
 
@@ -798,30 +1179,30 @@ static void refsReportFd(int fd, size_t limit, JsonWriter *json)
         jsonEndObject(json);
     }
     else if (n == 0) {
-        dprintf(fd, "no live objects\n");
+        fdPrintf(fd, "no live objects\n");
     }
     else {
         for (size_t i = 0; i < shown; i++) {
             const RefEntry *r = &items[i];
-            const char *type = objectTypeName(r->entry.ptr);
-            dprintf(fd,
-                    "ptr=%p size=%llu refs=%u @ %s:%llu%s%s%s\n",
-                    r->entry.ptr,
-                    (unsigned long long)r->entry.size,
-                    (unsigned)r->refs,
-                    r->entry.path ? r->entry.path : "<unknown>",
-                    (unsigned long long)r->entry.line,
-                    type ? " (" : "",
-                    type ? type : "",
-                    type ? ")" : "");
+            const char *type = r->entry.typeName;
+            fdPrintf(fd,
+                     "ptr=%p size=%llu refs=%u @ %s:%llu%s%s%s\n",
+                     r->entry.ptr,
+                     (unsigned long long)r->entry.size,
+                     (unsigned)r->refs,
+                     r->entry.path ? r->entry.path : "<unknown>",
+                     (unsigned long long)r->entry.line,
+                     type ? " (" : "",
+                     type ? type : "",
+                     type ? ")" : "");
         }
-        dprintf(fd,
-                "Total: %llu objects, max refs %u%s\n",
-                (unsigned long long)n,
-                (unsigned)maxRefs,
-                shown < n ? ", showing the highest" : "");
+        fdPrintf(fd,
+                 "Total: %llu objects, max refs %u%s\n",
+                 (unsigned long long)n,
+                 (unsigned)maxRefs,
+                 shown < n ? ", showing the highest" : "");
     }
-    free(items);
+    traceFree(items);
 }
 
 static int compareSiteKey(const void *lhs, const void *rhs)
@@ -886,20 +1267,20 @@ static void sitesReportFd(int fd, uint64_t minGen, size_t limit, JsonWriter *jso
             jsonEndObject(json);
         }
         else {
-            dprintf(fd, "no live allocations\n");
+            fdPrintf(fd, "no live allocations\n");
         }
-        free(snap);
+        traceFree(snap);
         return;
     }
 
-    qsort(snap, count, sizeof(LiveEntry), compareSiteKey);
-    SiteEntry *sites = malloc(count * sizeof(SiteEntry));
+    traceSort(snap, count, sizeof(LiveEntry), compareSiteKey);
+    SiteEntry *sites = traceMalloc(count * sizeof(SiteEntry));
     if (sites == NULL) {
         if (json != NULL)
             jsonErrorTo(json, "out of memory");
         else
-            dprintf(fd, "error: out of memory\n");
-        free(snap);
+            fdPrintf(fd, "error: out of memory\n");
+        traceFree(snap);
         return;
     }
 
@@ -916,7 +1297,7 @@ static void sitesReportFd(int fd, uint64_t minGen, size_t limit, JsonWriter *jso
                 .path = snap[i].path, .line = snap[i].line, .count = 1, .bytes = snap[i].size};
         }
     }
-    qsort(sites, nSites, sizeof(SiteEntry), compareSiteBytesDesc);
+    traceSort(sites, nSites, sizeof(SiteEntry), compareSiteBytesDesc);
 
     size_t shown = (limit == 0 || limit > nSites) ? nSites : limit;
     if (json != NULL) {
@@ -937,28 +1318,36 @@ static void sitesReportFd(int fd, uint64_t minGen, size_t limit, JsonWriter *jso
         jsonFieldUint(json, "siteCount", nSites);
         jsonFieldBool(json, "limited", shown < nSites);
         jsonEndObject(json);
-        free(sites);
-        free(snap);
+        traceFree(sites);
+        traceFree(snap);
         return;
     }
-    dprintf(fd, "%12s %8s  %s\n", "bytes", "count", "site");
+    fdPrintf(fd, "%12s %8s  %s\n", "bytes", "count", "site");
     for (size_t i = 0; i < shown; i++) {
-        dprintf(fd,
-                "%12llu %8llu  %s:%llu\n",
-                (unsigned long long)sites[i].bytes,
-                (unsigned long long)sites[i].count,
-                sites[i].path ? sites[i].path : "<unknown>",
-                (unsigned long long)sites[i].line);
+        fdPrintf(fd,
+                 "%12llu %8llu  %s:%llu\n",
+                 (unsigned long long)sites[i].bytes,
+                 (unsigned long long)sites[i].count,
+                 sites[i].path ? sites[i].path : "<unknown>",
+                 (unsigned long long)sites[i].line);
     }
-    dprintf(fd,
-            "Total: %llu live allocations (%llu bytes) across %llu sites%s\n",
-            (unsigned long long)count,
-            (unsigned long long)totalBytes,
-            (unsigned long long)nSites,
-            shown < nSites ? ", showing largest" : "");
-    free(sites);
-    free(snap);
+    fdPrintf(fd,
+             "Total: %llu live allocations (%llu bytes) across %llu sites%s\n",
+             (unsigned long long)count,
+             (unsigned long long)totalBytes,
+             (unsigned long long)nSites,
+             shown < nSites ? ", showing largest" : "");
+    traceFree(sites);
+    traceFree(snap);
 }
+
+typedef struct {
+    void *ptr;
+    uint64_t size;
+    uint32_t weak;
+    const char *path;
+    uint64_t line;
+} ZombieEntry;
 
 /*
  * Destroyed objects whose block weak references still keep, newest registration
@@ -967,69 +1356,105 @@ static void sitesReportFd(int fd, uint64_t minGen, size_t limit, JsonWriter *jso
  */
 static void zombiesReportFd(int fd, size_t limit, bool exitStyle, JsonWriter *json)
 {
-    uint64_t total[2];
-    __cxy_mem_trace_zombies(total);
-    if (exitStyle && total[0] == 0)
+    uint64_t totalCount = 0, totalBytes = 0;
+    ZombieEntry *entries = NULL;
+    size_t n = 0, cap = 0;
+    bool oom = false;
+
+    pthread_mutex_lock(&listsLock);
+    for (TraceList *l = allLists; l != NULL; l = l->next) {
+        pthread_mutex_lock(&l->lock);
+        totalCount += l->zombies;
+        totalBytes += l->zombieBytes;
+        for (const TraceRec *rec = l->head; rec != NULL; rec = rec->next) {
+            if (rec->kind != KIND_ZOMBIE || (limit != 0 && n >= limit) || oom)
+                continue;
+            if (n == cap) {
+                size_t newCap = cap ? cap * 2 : 64;
+                ZombieEntry *grown = traceRealloc(entries, newCap * sizeof(ZombieEntry));
+                if (grown == NULL) {
+                    oom = true;
+                    continue;
+                }
+                entries = grown;
+                cap = newCap;
+            }
+            void *payload = recPayload(rec);
+            // weakFlags is the second word of the header in front of the payload
+            const uint32_t *flags = (const uint32_t *)((const char *)payload - OBJ_HEADER_SIZE + 4);
+            uint32_t wf = __atomic_load_n(flags, __ATOMIC_RELAXED);
+            entries[n++] = (ZombieEntry){
+                .ptr = payload,
+                .size = rec->size,
+                .weak = wf >> 8,
+                .path = rec->site ? rec->site->file : NULL,
+                .line = rec->site ? rec->site->line : 0,
+            };
+        }
+        pthread_mutex_unlock(&l->lock);
+    }
+    pthread_mutex_unlock(&listsLock);
+
+    if (oom) {
+        traceFree(entries);
+        if (json != NULL)
+            jsonErrorTo(json, "out of memory");
+        else
+            fdPrintf(fd, "error: out of memory\n");
         return;
+    }
+
+    if (exitStyle && totalCount == 0) {
+        traceFree(entries);
+        return;
+    }
     if (exitStyle)
-        dprintf(fd, "=== Weak references keep destroyed objects alive ===\n");
+        fdPrintf(fd, "=== Weak references keep destroyed objects alive ===\n");
 
     if (json != NULL) {
         jsonBeginObject(json);
         jsonKey(json, "zombies");
         jsonBeginArray(json);
-    }
-    size_t shown = 0;
-    pthread_mutex_lock(&listsLock);
-    for (TraceList *l = allLists; l != NULL; l = l->next) {
-        pthread_mutex_lock(&l->lock);
-        for (const TraceRec *rec = l->head; rec != NULL; rec = rec->next) {
-            if (rec->kind != KIND_ZOMBIE || (limit != 0 && shown >= limit))
-                continue;
-            // weakFlags is the second word of the header in front of the payload
-            const uint32_t *flags = (const uint32_t *)((const char *)recPayload(rec) - OBJ_HEADER_SIZE + 4);
-            if (json != NULL) {
-                jsonBeginObject(json);
-                jsonFieldPtr(json, "ptr", recPayload(rec));
-                jsonFieldUint(json, "size", rec->size);
-                jsonFieldUint(json, "weak", *flags >> 8);
-                jsonFieldString(json, "file", rec->site ? rec->site->file : NULL);
-                jsonFieldUint(json, "line", rec->site ? rec->site->line : 0);
-                jsonEndObject(json);
-                shown++;
-                continue;
-            }
-            dprintf(fd,
-                    "%sptr=%p size=%llu weak=%u @ %s:%llu\n",
-                    exitStyle ? "[ZOMBIE] " : "",
-                    recPayload(rec),
-                    (unsigned long long)rec->size,
-                    (unsigned)(*flags >> 8),
-                    rec->site ? rec->site->file : "<unknown>",
-                    (unsigned long long)(rec->site ? rec->site->line : 0));
-            shown++;
+        for (size_t i = 0; i < n; i++) {
+            jsonBeginObject(json);
+            jsonFieldPtr(json, "ptr", entries[i].ptr);
+            jsonFieldUint(json, "size", entries[i].size);
+            jsonFieldUint(json, "weak", entries[i].weak);
+            jsonFieldString(json, "file", entries[i].path);
+            jsonFieldUint(json, "line", entries[i].line);
+            jsonEndObject(json);
         }
-        pthread_mutex_unlock(&l->lock);
-    }
-    pthread_mutex_unlock(&listsLock);
-    if (json != NULL) {
         jsonEndArray(json);
-        jsonFieldUint(json, "total", total[0]);
-        jsonFieldUint(json, "bytes", total[1]);
-        jsonFieldBool(json, "limited", shown < total[0]);
+        jsonFieldUint(json, "total", totalCount);
+        jsonFieldUint(json, "bytes", totalBytes);
+        jsonFieldBool(json, "limited", n < totalCount);
         jsonEndObject(json);
+        traceFree(entries);
         return;
     }
-    dprintf(fd,
-            "Total: %llu zombies (%llu bytes)\n",
-            (unsigned long long)total[0],
-            (unsigned long long)total[1]);
+
+    for (size_t i = 0; i < n; i++) {
+        fdPrintf(fd,
+                 "%sptr=%p size=%llu weak=%u @ %s:%llu\n",
+                 exitStyle ? "[ZOMBIE] " : "",
+                 entries[i].ptr,
+                 (unsigned long long)entries[i].size,
+                 (unsigned)entries[i].weak,
+                 entries[i].path ? entries[i].path : "<unknown>",
+                 (unsigned long long)entries[i].line);
+    }
+    fdPrintf(fd,
+             "Total: %llu zombies (%llu bytes)\n",
+             (unsigned long long)totalCount,
+             (unsigned long long)totalBytes);
+    traceFree(entries);
 }
 
 static void summaryFd(int fd, JsonWriter *json)
 {
     uint64_t count = 0, bytes = 0, gen = 0, buffers = 0, bufferBytes = 0;
     pthread_mutex_lock(&listsLock);
+    gen = retiredObjectAllocs;
     for (TraceList *l = allLists; l != NULL; l = l->next) {
         pthread_mutex_lock(&l->lock);
         count += l->objects;
@@ -1076,21 +1501,21 @@ static void summaryFd(int fd, JsonWriter *json)
                  "zombies: %llu destroyed, %llu bytes\n",
                  (unsigned long long)zombies[0],
                  (unsigned long long)zombies[1]);
-    dprintf(fd,
-            "live: %llu allocations, %llu bytes\n"
-            "buffers: %llu live, %llu bytes\n"
-            "%s"
-            "allocations since start: %llu\n"
-            "trace events: %u\n"
-            "mark: %llu\n",
-            (unsigned long long)count,
-            (unsigned long long)bytes,
-            (unsigned long long)buffers,
-            (unsigned long long)bufferBytes,
-            zombieLine,
-            (unsigned long long)gen,
-            (unsigned)__atomic_load_n(&ringIdx, __ATOMIC_RELAXED),
-            (unsigned long long)__atomic_load_n(&markGen, __ATOMIC_RELAXED));
+    fdPrintf(fd,
+             "live: %llu allocations, %llu bytes\n"
+             "buffers: %llu live, %llu bytes\n"
+             "%s"
+             "allocations since start: %llu\n"
+             "trace events: %u\n"
+             "mark: %llu\n",
+             (unsigned long long)count,
+             (unsigned long long)bytes,
+             (unsigned long long)buffers,
+             (unsigned long long)bufferBytes,
+             zombieLine,
+             (unsigned long long)gen,
+             (unsigned)__atomic_load_n(&ringIdx, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&markGen, __ATOMIC_RELAXED));
 }
 
 
@@ -1124,7 +1549,9 @@ typedef struct Counters {
 } Counters;
 
 static __thread Counters *threadCounters;
-static Counters *allCounters; // grows only, a finished thread keeps its numbers
+static Counters *allCounters;
+static SiteCount *retiredSites = NULL; // protected by countersLock
+static TypeCount *retiredTypes = NULL; // protected by countersLock
 static pthread_mutex_t countersLock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint32_t siteTableSize(void)
@@ -1135,6 +1562,48 @@ static uint32_t siteTableSize(void)
 static uint32_t typeTableSize(void)
 {
     return &__cxy_type_count != NULL ? __cxy_type_count : 0;
+}
+
+static void countersThreadExited(void *arg)
+{
+    Counters *c = arg;
+    if (c == NULL)
+        return;
+    threadCounters = NULL;
+
+    uint32_t ns = siteTableSize(), nt = typeTableSize();
+    bool freeNow = false;
+    pthread_mutex_lock(&countersLock);
+    if (retiredSites == NULL && ns > 0)
+        retiredSites = calloc(ns + 1, sizeof(SiteCount));
+    if (retiredTypes == NULL && nt > 0)
+        retiredTypes = calloc(nt + 1, sizeof(TypeCount));
+    if ((ns == 0 || retiredSites != NULL) && (nt == 0 || retiredTypes != NULL)) {
+        Counters **pp = &allCounters;
+        while (*pp != NULL && *pp != c)
+            pp = &(*pp)->next;
+        if (*pp == c) {
+            *pp = c->next;
+            for (uint32_t i = 0; i < ns; i++) {
+                retiredSites[i].allocs += c->sites[i].allocs;
+                retiredSites[i].bytes += c->sites[i].bytes;
+                retiredSites[i].bufferAllocs += c->sites[i].bufferAllocs;
+            }
+            for (uint32_t i = 0; i < nt; i++) {
+                retiredTypes[i].allocs += c->types[i].allocs;
+                retiredTypes[i].bytes += c->types[i].bytes;
+                retiredTypes[i].frees += c->types[i].frees;
+            }
+            freeNow = true;
+        }
+    }
+    pthread_mutex_unlock(&countersLock);
+
+    if (freeNow) {
+        free(c->sites);
+        free(c->types);
+        free(c);
+    }
 }
 
 static Counters *countersForThread(void)
@@ -1155,9 +1624,11 @@ static Counters *countersForThread(void)
         return NULL;
     }
 
+    pthread_once(&threadKeyOnce, createThreadKey);
+    pthread_setspecific(countersKey, c);
     pthread_mutex_lock(&countersLock);
     c->next = allCounters;
-    allCounters = c;
+    __atomic_store_n(&allCounters, c, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&countersLock);
     threadCounters = c;
     return c;
@@ -1171,15 +1642,15 @@ void __cxy_mem_trace_count(uint32_t type, uint32_t site, uint64_t bytes)
     if (c == NULL)
         return;
     if (type < typeTableSize()) {
-        __atomic_fetch_add(&c->types[type].allocs, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&c->types[type].bytes, bytes, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->types[type].allocs, c->types[type].allocs + 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->types[type].bytes, c->types[type].bytes + bytes, __ATOMIC_RELAXED);
     }
     if (site < siteTableSize()) {
-        __atomic_fetch_add(&c->sites[site].allocs, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&c->sites[site].bytes, bytes, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->sites[site].allocs, c->sites[site].allocs + 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->sites[site].bytes, c->sites[site].bytes + bytes, __ATOMIC_RELAXED);
         // buffers are counted with no class (mm_trace.h)
         if (type == 0xFFFFFFFFU)
-            __atomic_fetch_add(&c->sites[site].bufferAllocs, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->sites[site].bufferAllocs, c->sites[site].bufferAllocs + 1, __ATOMIC_RELAXED);
     }
 }
 
@@ -1189,21 +1660,35 @@ void __cxy_mem_trace_type_free(uint32_t type)
         return;
     Counters *c = countersForThread();
     if (c != NULL)
-        __atomic_fetch_add(&c->types[type].frees, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->types[type].frees, c->types[type].frees + 1, __ATOMIC_RELAXED);
 }
 
 // Sums every thread's arrays into freshly allocated tables. A forked child passes
-// `locked` false: the lock may have been held by a thread that is not in the copy.
+// `locked` false: countersLock was held across fork() and released in the child.
 static void sumCountersEx(SiteCount **sites, TypeCount **types, bool locked)
 {
     uint32_t ns = siteTableSize(), nt = typeTableSize();
-    *sites = calloc(ns + 1, sizeof(SiteCount));
-    *types = calloc(nt + 1, sizeof(TypeCount));
+    *sites = traceCalloc(ns + 1, sizeof(SiteCount));
+    *types = traceCalloc(nt + 1, sizeof(TypeCount));
     if (*sites == NULL || *types == NULL)
         return;
 
     if (locked)
         pthread_mutex_lock(&countersLock);
+    if (retiredSites != NULL) {
+        for (uint32_t i = 0; i < ns; i++) {
+            (*sites)[i].allocs += retiredSites[i].allocs;
+            (*sites)[i].bytes += retiredSites[i].bytes;
+            (*sites)[i].bufferAllocs += retiredSites[i].bufferAllocs;
+        }
+    }
+    if (retiredTypes != NULL) {
+        for (uint32_t i = 0; i < nt; i++) {
+            (*types)[i].allocs += retiredTypes[i].allocs;
+            (*types)[i].bytes += retiredTypes[i].bytes;
+            (*types)[i].frees += retiredTypes[i].frees;
+        }
+    }
     for (Counters *c = allCounters; c != NULL; c = c->next) {
         for (uint32_t i = 0; i < ns; i++) {
             (*sites)[i].allocs += __atomic_load_n(&c->sites[i].allocs, __ATOMIC_RELAXED);
@@ -1249,19 +1734,19 @@ static void typesReportFd(int fd, JsonWriter *json)
         if (json != NULL)
             jsonErrorTo(json, "no type information, was the program built with --memory-trace?");
         else
-            dprintf(fd, "no type information, was the program built with --memory-trace?\n");
-        free(sites);
-        free(types);
+            fdPrintf(fd, "no type information, was the program built with --memory-trace?\n");
+        traceFree(sites);
+        traceFree(types);
         return;
     }
 
-    RankEntry *rank = calloc(nt, sizeof(RankEntry));
+    RankEntry *rank = traceCalloc(nt, sizeof(RankEntry));
     size_t n = 0;
     for (uint32_t i = 0; rank != NULL && i < nt; i++) {
         if (types[i].allocs > 0)
             rank[n++] = (RankEntry){.index = i, .allocs = types[i].allocs};
     }
-    qsort(rank, n, sizeof(RankEntry), compareRankDesc);
+    traceSort(rank, n, sizeof(RankEntry), compareRankDesc);
 
     if (json != NULL) {
         jsonBeginObject(json);
@@ -1281,28 +1766,28 @@ static void typesReportFd(int fd, JsonWriter *json)
         jsonEndArray(json);
         jsonFieldUint(json, "total", n);
         jsonEndObject(json);
-        free(rank);
-        free(sites);
-        free(types);
+        traceFree(rank);
+        traceFree(sites);
+        traceFree(types);
         return;
     }
 
-    dprintf(fd, "%10s %10s %10s %12s  %s\n", "allocs", "frees", "live", "bytes", "type");
+    fdPrintf(fd, "%10s %10s %10s %12s  %s\n", "allocs", "frees", "live", "bytes", "type");
     for (size_t i = 0; i < n; i++) {
         const TypeCount *t = &types[rank[i].index];
         const TypeRecord *info = __cxy_types[rank[i].index];
-        dprintf(fd,
-                "%10llu %10llu %10llu %12llu  %s\n",
-                (unsigned long long)t->allocs,
-                (unsigned long long)t->frees,
-                (unsigned long long)(t->allocs > t->frees ? t->allocs - t->frees : 0),
-                (unsigned long long)t->bytes,
-                info != NULL && info->name != NULL ? info->name : "<unknown>");
+        fdPrintf(fd,
+                 "%10llu %10llu %10llu %12llu  %s\n",
+                 (unsigned long long)t->allocs,
+                 (unsigned long long)t->frees,
+                 (unsigned long long)(t->allocs > t->frees ? t->allocs - t->frees : 0),
+                 (unsigned long long)t->bytes,
+                 info != NULL && info->name != NULL ? info->name : "<unknown>");
     }
-    dprintf(fd, "Total: %llu types\n", (unsigned long long)n);
-    free(rank);
-    free(sites);
-    free(types);
+    fdPrintf(fd, "Total: %llu types\n", (unsigned long long)n);
+    traceFree(rank);
+    traceFree(sites);
+    traceFree(types);
 }
 
 // Allocation points with at least one allocation, most allocating first
@@ -1316,19 +1801,19 @@ static void siteCountsReportFd(int fd, size_t limit, JsonWriter *json)
         if (json != NULL)
             jsonErrorTo(json, "no site information, was the program built with --memory-trace?");
         else
-            dprintf(fd, "no site information, was the program built with --memory-trace?\n");
-        free(sites);
-        free(types);
+            fdPrintf(fd, "no site information, was the program built with --memory-trace?\n");
+        traceFree(sites);
+        traceFree(types);
         return;
     }
 
-    RankEntry *rank = calloc(ns, sizeof(RankEntry));
+    RankEntry *rank = traceCalloc(ns, sizeof(RankEntry));
     size_t n = 0;
     for (uint32_t i = 0; rank != NULL && i < ns; i++) {
         if (sites[i].allocs > 0)
             rank[n++] = (RankEntry){.index = i, .allocs = sites[i].allocs};
     }
-    qsort(rank, n, sizeof(RankEntry), compareRankDesc);
+    traceSort(rank, n, sizeof(RankEntry), compareRankDesc);
 
     size_t shown = (limit == 0 || limit > n) ? n : limit;
     if (json != NULL) {
@@ -1351,28 +1836,28 @@ static void siteCountsReportFd(int fd, size_t limit, JsonWriter *json)
         jsonFieldUint(json, "total", n);
         jsonFieldBool(json, "limited", shown < n);
         jsonEndObject(json);
-        free(rank);
-        free(sites);
-        free(types);
+        traceFree(rank);
+        traceFree(sites);
+        traceFree(types);
         return;
     }
-    dprintf(fd, "%10s %12s  %s\n", "allocs", "bytes", "site");
+    fdPrintf(fd, "%10s %12s  %s\n", "allocs", "bytes", "site");
     for (size_t i = 0; i < shown; i++) {
         const SiteCount *s = &sites[rank[i].index];
         const SiteRecord *info = __cxy_sites[rank[i].index];
-        dprintf(fd,
-                "%10llu %12llu  %s:%u:%u (%s)\n",
-                (unsigned long long)s->allocs,
-                (unsigned long long)s->bytes,
-                info != NULL && info->file != NULL ? info->file : "<unknown>",
-                info != NULL ? info->line : 0,
-                info != NULL ? info->column : 0,
-                info != NULL && info->function != NULL ? info->function : "?");
+        fdPrintf(fd,
+                 "%10llu %12llu  %s:%u:%u (%s)\n",
+                 (unsigned long long)s->allocs,
+                 (unsigned long long)s->bytes,
+                 info != NULL && info->file != NULL ? info->file : "<unknown>",
+                 info != NULL ? info->line : 0,
+                 info != NULL ? info->column : 0,
+                 info != NULL && info->function != NULL ? info->function : "?");
     }
-    dprintf(fd, "Total: %llu sites%s\n", (unsigned long long)n, shown < n ? ", showing most allocating" : "");
-    free(rank);
-    free(sites);
-    free(types);
+    fdPrintf(fd, "Total: %llu sites%s\n", (unsigned long long)n, shown < n ? ", showing most allocating" : "");
+    traceFree(rank);
+    traceFree(sites);
+    traceFree(types);
 }
 
 /* ------------------------------------------------------------------- edges */
@@ -1403,12 +1888,15 @@ typedef struct {
 
 static int compareByPtr(const void *lhs, const void *rhs)
 {
-    const void *l = ((const LiveEntry *)lhs)->ptr, *r = ((const LiveEntry *)rhs)->ptr;
+    uintptr_t l = (uintptr_t)((const LiveEntry *)lhs)->ptr;
+    uintptr_t r = (uintptr_t)((const LiveEntry *)rhs)->ptr;
     return l < r ? -1 : (l > r ? 1 : 0);
 }
 
 static const LiveEntry *findEntry(const EdgePrinter *p, const void *ptr)
 {
+    if (p->sorted == NULL || p->count == 0)
+        return NULL;
     LiveEntry key = {.ptr = (void *)ptr};
     return bsearch(&key, p->sorted, p->count, sizeof(LiveEntry), compareByPtr);
 }
@@ -1446,14 +1934,14 @@ static void printEdge(TraceVisitor *v, const void *from, const void *to)
         snprintf(src, sizeof(src), "%s", p->selfName ? p->selfName : "self");
     else
         snprintf(src, sizeof(src), "%s %p", source && source->buffer ? "buffer" : "object", from);
-    dprintf(p->fd,
-            "  %s -> %p %s size=%llu @ %s:%llu\n",
-            src,
-            to,
-            target->buffer ? "buffer" : "object",
-            (unsigned long long)target->size,
-            target->path ? target->path : "<unknown>",
-            (unsigned long long)target->line);
+    fdPrintf(p->fd,
+             "  %s -> %p %s size=%llu @ %s:%llu\n",
+             src,
+             to,
+             target->buffer ? "buffer" : "object",
+             (unsigned long long)target->size,
+             target->path ? target->path : "<unknown>",
+             (unsigned long long)target->line);
     p->edges++;
 }
 
@@ -1467,12 +1955,14 @@ static VisitFn objectVisitFn(const void *payload, const char **typeName)
 {
     // The object header sits 16 bytes before the payload: strong, flags, type
     const uint32_t *flags = (const uint32_t *)((const char *)payload - OBJ_HEADER_SIZE + 4);
-    const TypeRecord *const *type = (const TypeRecord *const *)((const char *)payload - 8);
-    if ((*flags & HEADER_LEGACY_FLAG) || *type == NULL)
+    const TypeRecord *const *typePtr = (const TypeRecord *const *)((const char *)payload - 8);
+    uint32_t wf = __atomic_load_n(flags, __ATOMIC_RELAXED);
+    const TypeRecord *type = __atomic_load_n(typePtr, __ATOMIC_RELAXED);
+    if ((wf & HEADER_LEGACY_FLAG) || type == NULL)
         return NULL;
     if (typeName != NULL)
-        *typeName = (*type)->name;
-    return (VisitFn)(*type)->visit;
+        *typeName = type->name;
+    return (VisitFn)type->visit;
 }
 
 static const char *objectTypeName(const void *payload)
@@ -1492,7 +1982,7 @@ static void reportError(int fd, JsonWriter *json, const char *text)
     if (json != NULL)
         jsonErrorTo(json, text);
     else
-        dprintf(fd, "%s\n", text);
+        fdPrintf(fd, "%s\n", text);
 }
 
 static void edgesReportFd(int fd, const char *arg, JsonWriter *json)
@@ -1505,13 +1995,13 @@ static void edgesReportFd(int fd, const char *arg, JsonWriter *json)
 
     EdgePrinter p = {.fd = fd, .self = ptr, .json = json};
     p.sorted = liveSnapshot(0, &p.count);
-    qsort(p.sorted, p.count, sizeof(LiveEntry), compareByPtr);
+    traceSort(p.sorted, p.count, sizeof(LiveEntry), compareByPtr);
     const LiveEntry *entry = findEntry(&p, ptr);
     char message[160];
     if (entry == NULL) {
         snprintf(message, sizeof(message), "no live allocation at %p", ptr);
         reportError(fd, json, message);
-        free(p.sorted);
+        traceFree(p.sorted);
         return;
     }
     if (entry->buffer) {
@@ -1520,7 +2010,7 @@ static void edgesReportFd(int fd, const char *arg, JsonWriter *json)
                  "%p is a buffer, its edges are reported by its owner (try `edges <owner>`)",
                  ptr);
         reportError(fd, json, message);
-        free(p.sorted);
+        traceFree(p.sorted);
         return;
     }
 
@@ -1529,7 +2019,7 @@ static void edgesReportFd(int fd, const char *arg, JsonWriter *json)
     if (visit == NULL) {
         snprintf(message, sizeof(message), "%p has no edge visitor", ptr);
         reportError(fd, json, message);
-        free(p.sorted);
+        traceFree(p.sorted);
         return;
     }
 
@@ -1541,7 +2031,7 @@ static void edgesReportFd(int fd, const char *arg, JsonWriter *json)
         jsonBeginArray(json);
     }
     else {
-        dprintf(fd, "edges of %p (%s)\n", ptr, typeName ? typeName : "<unknown>");
+        fdPrintf(fd, "edges of %p (%s)\n", ptr, typeName ? typeName : "<unknown>");
     }
     TraceVisitor visitor = {.edge = printEdge, .bufferBytes = bufferBytesOf, .ctx = &p};
     visit(ptr, &visitor);
@@ -1552,9 +2042,9 @@ static void edgesReportFd(int fd, const char *arg, JsonWriter *json)
         jsonEndObject(json);
     }
     else {
-        dprintf(fd, "Total: %llu edges\n", (unsigned long long)p.edges);
+        fdPrintf(fd, "Total: %llu edges\n", (unsigned long long)p.edges);
     }
-    free(p.sorted);
+    traceFree(p.sorted);
 }
 
 /*
@@ -1582,10 +2072,10 @@ static void jsonDanglingBorrow(DanglingScan *scan, const LiveEntry *owner, const
     jsonFieldPtr(json, "target", to);
     jsonKey(json, "events");
     jsonBeginArray(json);
-    const TraceEvent *epoch[64];
+    TraceEvent epoch[64];
     uint32_t n = ringEpoch(to, epoch);
     for (uint32_t i = 0; i < n; i++) {
-        const TraceEvent *ev = epoch[n - 1 - i];
+        const TraceEvent *ev = &epoch[n - 1 - i];
         jsonBeginObject(json);
         jsonFieldString(json, "op", ev->op);
         jsonFieldUint(json, "refs", ev->refs);
@@ -1608,13 +2098,13 @@ static void reportDanglingBorrow(TraceVisitor *v, const void *from, const void *
         scan->found++;
         return;
     }
-    dprintf(scan->printer.fd,
-            "dangling: %s %p @ %s:%llu borrows %p, which is no longer live\n",
-            scan->ownerType ? scan->ownerType : "object",
-            from,
-            owner && owner->path ? owner->path : "<unknown>",
-            (unsigned long long)(owner ? owner->line : 0),
-            to);
+    fdPrintf(scan->printer.fd,
+             "dangling: %s %p @ %s:%llu borrows %p, which is no longer live\n",
+             scan->ownerType ? scan->ownerType : "object",
+             from,
+             owner && owner->path ? owner->path : "<unknown>",
+             (unsigned long long)(owner ? owner->line : 0),
+             to);
     ringDumpFd(scan->printer.fd, to, false);
     scan->found++;
 }
@@ -1639,7 +2129,7 @@ static void danglingReportFd(int fd, JsonWriter *json)
 {
     DanglingScan scan = {.printer = {.fd = fd}, .json = json};
     scan.printer.sorted = liveSnapshot(0, &scan.printer.count);
-    qsort(scan.printer.sorted, scan.printer.count, sizeof(LiveEntry), compareByPtr);
+    traceSort(scan.printer.sorted, scan.printer.count, sizeof(LiveEntry), compareByPtr);
     TraceVisitor visitor = {.edge = ignoreEdge,
                             .bufferBytes = noBufferBytes,
                             .borrow = reportDanglingBorrow,
@@ -1666,11 +2156,11 @@ static void danglingReportFd(int fd, JsonWriter *json)
         jsonFieldUint(json, "total", scan.found);
         jsonFieldUint(json, "approximate", graphApproximate);
         jsonEndObject(json);
-        free(scan.printer.sorted);
+        traceFree(scan.printer.sorted);
         return;
     }
-    dprintf(fd, "Total: %llu dangling borrows\n", (unsigned long long)scan.found);
-    free(scan.printer.sorted);
+    fdPrintf(fd, "Total: %llu dangling borrows\n", (unsigned long long)scan.found);
+    traceFree(scan.printer.sorted);
 }
 
 /* -------------------------------------------------------------------- roots */
@@ -1695,13 +2185,13 @@ static void rootsReportFd(int fd, JsonWriter *json)
 {
     uint32_t count = &__cxy_root_count != NULL ? __cxy_root_count : 0;
     if (count == 0 && json == NULL) {
-        dprintf(fd, "no roots: no global variable owns a class, buffer or closure\n");
+        fdPrintf(fd, "no roots: no global variable owns a class, buffer or closure\n");
         return;
     }
 
     EdgePrinter p = {.fd = fd, .json = json};
     p.sorted = liveSnapshot(0, &p.count);
-    qsort(p.sorted, p.count, sizeof(LiveEntry), compareByPtr);
+    traceSort(p.sorted, p.count, sizeof(LiveEntry), compareByPtr);
     TraceVisitor visitor = {.edge = printEdge, .bufferBytes = bufferBytesOf, .ctx = &p};
 
     if (json != NULL) {
@@ -1721,7 +2211,7 @@ static void rootsReportFd(int fd, JsonWriter *json)
             jsonBeginArray(json);
         }
         else {
-            dprintf(fd, "global %s (%p, %llu bytes)\n", root->name, root->addr, (unsigned long long)root->size);
+            fdPrintf(fd, "global %s (%p, %llu bytes)\n", root->name, root->addr, (unsigned long long)root->size);
         }
         p.self = root->addr;
         p.selfName = root->name;
@@ -1732,7 +2222,7 @@ static void rootsReportFd(int fd, JsonWriter *json)
             jsonEndObject(json);
         }
         else if (p.edges == 0) {
-            dprintf(fd, "  (owns nothing right now)\n");
+            fdPrintf(fd, "  (owns nothing right now)\n");
         }
         total += p.edges;
     }
@@ -1744,16 +2234,16 @@ static void rootsReportFd(int fd, JsonWriter *json)
         jsonEndObject(json);
     }
     else {
-        dprintf(fd, "Total: %u roots, %llu edges\n", count, (unsigned long long)total);
+        fdPrintf(fd, "Total: %u roots, %llu edges\n", count, (unsigned long long)total);
     }
-    free(p.sorted);
+    traceFree(p.sorted);
 }
 
 /* ------------------------------------------------------------ query server */
 
 static void helpFd(int fd)
 {
-    dprintf(fd,
+    fdPrintf(fd,
             "commands (append 'nosym' to skip symbolization, 'json' for the answer as one "
             "line of JSON):\n"
             "  summary              live count/bytes and counters\n"
@@ -1861,7 +2351,7 @@ static uint32_t graphAddNode(Graph *g, GraphNode node)
 {
     if (g->count == g->cap) {
         size_t cap = g->cap ? g->cap * 2 : 4096;
-        GraphNode *nodes = realloc(g->nodes, cap * sizeof(GraphNode));
+        GraphNode *nodes = traceRealloc(g->nodes, cap * sizeof(GraphNode));
         if (nodes == NULL)
             return GRAPH_NONE;
         g->nodes = nodes;
@@ -1892,7 +2382,7 @@ static bool graphAddEdge(Graph *g, uint32_t from, uint32_t to)
 {
     if (g->edgeCount == g->edgeCap) {
         size_t cap = g->edgeCap ? g->edgeCap * 2 : 4096;
-        GraphEdge *edges = realloc(g->edges, cap * sizeof(GraphEdge));
+        GraphEdge *edges = traceRealloc(g->edges, cap * sizeof(GraphEdge));
         if (edges == NULL)
             return false;
         g->edges = edges;
@@ -1905,15 +2395,15 @@ static bool graphAddEdge(Graph *g, uint32_t from, uint32_t to)
 static bool graphIndex(Graph *g)
 {
     size_t n = g->count, m = g->edgeCount;
-    g->outStart = calloc(n + 1, sizeof(uint32_t));
-    g->inStart = calloc(n + 1, sizeof(uint32_t));
-    g->outEdge = malloc((m ? m : 1) * sizeof(uint32_t));
-    g->inEdge = malloc((m ? m : 1) * sizeof(uint32_t));
-    uint32_t *oc = malloc((n ? n : 1) * sizeof(uint32_t));
-    uint32_t *ic = malloc((n ? n : 1) * sizeof(uint32_t));
+    g->outStart = traceCalloc(n + 1, sizeof(uint32_t));
+    g->inStart = traceCalloc(n + 1, sizeof(uint32_t));
+    g->outEdge = traceMalloc((m ? m : 1) * sizeof(uint32_t));
+    g->inEdge = traceMalloc((m ? m : 1) * sizeof(uint32_t));
+    uint32_t *oc = traceMalloc((n ? n : 1) * sizeof(uint32_t));
+    uint32_t *ic = traceMalloc((n ? n : 1) * sizeof(uint32_t));
     if (!g->outStart || !g->inStart || !g->outEdge || !g->inEdge || !oc || !ic) {
-        free(oc);
-        free(ic);
+        traceFree(oc);
+        traceFree(ic);
         return false;
     }
 
@@ -1931,8 +2421,8 @@ static bool graphIndex(Graph *g)
         g->outEdge[oc[g->edges[e].from]++] = (uint32_t)e;
         g->inEdge[ic[g->edges[e].to]++] = (uint32_t)e;
     }
-    free(oc);
-    free(ic);
+    traceFree(oc);
+    traceFree(ic);
     return true;
 }
 
@@ -1961,8 +2451,7 @@ static uint64_t collectBufferBytes(TraceVisitor *v, const void *ptr)
     return id != GRAPH_NONE && g->nodes[id].raw && !g->nodes[id].root ? g->nodes[id].size : 0;
 }
 
-// Runs in the forked child: the registry is a private, consistent copy, no lock
-// is needed and the visit functions read the copy of the program's memory
+// Runs in the forked child (private consistent copy) or at exit under lockAllLists()
 static bool graphBuild(Graph *g)
 {
     for (const TraceList *l = allLists; l != NULL; l = l->next) {
@@ -1997,13 +2486,13 @@ static bool graphBuild(Graph *g)
             return false;
     }
 
-    g->keys = malloc((g->count ? g->count : 1) * sizeof(GraphKey));
+    g->keys = traceMalloc((g->count ? g->count : 1) * sizeof(GraphKey));
     if (g->keys == NULL)
         return false;
     for (size_t i = 0; i < g->count; i++)
         g->keys[i] = (GraphKey){.start = g->nodes[i].start, .id = (uint32_t)i};
     g->keyCount = g->count;
-    qsort(g->keys, g->keyCount, sizeof(GraphKey), compareGraphKey);
+    traceSort(g->keys, g->keyCount, sizeof(GraphKey), compareGraphKey);
 
     CollectCtx ctx = {.g = g};
     TraceVisitor visitor = {.edge = collectEdge, .bufferBytes = collectBufferBytes, .ctx = &ctx};
@@ -2023,27 +2512,27 @@ static void printGraphNode(int fd, const Graph *g, uint32_t id)
 {
     const GraphNode *n = &g->nodes[id];
     if (n->root) {
-        dprintf(fd, "global %s (%p, %llu bytes)", n->name, (void *)n->start, (unsigned long long)n->size);
+        fdPrintf(fd, "global %s (%p, %llu bytes)", n->name, (void *)n->start, (unsigned long long)n->size);
     }
     else if (!n->raw) {
-        dprintf(fd,
-                "%p size=%llu refs=%u @ %s:%llu",
-                (void *)n->start,
-                (unsigned long long)n->size,
-                (unsigned)n->refs,
-                n->path ? n->path : "<unknown>",
-                (unsigned long long)n->line);
+        fdPrintf(fd,
+                 "%p size=%llu refs=%u @ %s:%llu",
+                 (void *)n->start,
+                 (unsigned long long)n->size,
+                 (unsigned)n->refs,
+                 n->path ? n->path : "<unknown>",
+                 (unsigned long long)n->line);
     }
     else if (n->path != NULL) {
-        dprintf(fd,
-                "%p size=%llu buffer @ %s:%llu",
-                (void *)n->start,
-                (unsigned long long)n->size,
-                n->path,
-                (unsigned long long)n->line);
+        fdPrintf(fd,
+                 "%p size=%llu buffer @ %s:%llu",
+                 (void *)n->start,
+                 (unsigned long long)n->size,
+                 n->path,
+                 (unsigned long long)n->line);
     }
     else {
-        dprintf(fd, "%p size=%llu buffer", (void *)n->start, (unsigned long long)n->size);
+        fdPrintf(fd, "%p size=%llu buffer", (void *)n->start, (unsigned long long)n->size);
     }
 }
 
@@ -2051,11 +2540,11 @@ static void printGraphNode(int fd, const Graph *g, uint32_t id)
 static void printChain(int fd, const Graph *g, const uint32_t *ids, size_t len)
 {
     for (size_t i = 0; i < len; i++) {
-        dprintf(fd, "%*s", (int)(2 + i * 2), "");
+        fdPrintf(fd, "%*s", (int)(2 + i * 2), "");
         if (i > 0)
-            dprintf(fd, "-> ");
+            fdPrintf(fd, "-> ");
         printGraphNode(fd, g, ids[i]);
-        dprintf(fd, "\n");
+        fdPrintf(fd, "\n");
     }
 }
 
@@ -2141,44 +2630,44 @@ static void graphHolders(int fd, const Graph *g, uint32_t id, JsonWriter *json)
         return;
     }
     printGraphNode(fd, g, id);
-    dprintf(fd, "\n");
+    fdPrintf(fd, "\n");
     size_t holders = 0;
     for (uint32_t k = g->inStart[id]; k < g->inStart[id + 1]; k++) {
         const GraphEdge *e = &g->edges[g->inEdge[k]];
         if (holders++ < 50) {
-            dprintf(fd, "  held by ");
+            fdPrintf(fd, "  held by ");
             printGraphNode(fd, g, e->from);
-            dprintf(fd, "\n");
+            fdPrintf(fd, "\n");
         }
     }
     if (holders > 50)
-        dprintf(fd, "  ... %llu more\n", (unsigned long long)(holders - 50));
+        fdPrintf(fd, "  ... %llu more\n", (unsigned long long)(holders - 50));
     if (holders == 0)
-        dprintf(fd, "  not owned by any object, buffer or named global\n");
+        fdPrintf(fd, "  not owned by any object, buffer or named global\n");
 
     // externalRefs: the references the glue cannot account for are held by a
     // stack, a coroutine, or a global the compiler did not name
     const GraphNode *n = &g->nodes[id];
     if (!n->raw && n->refs > holders)
-        dprintf(fd,
-                "  externalRefs = %llu (%u reference(s), %llu held by heap objects)\n",
-                (unsigned long long)(n->refs - holders),
-                (unsigned)n->refs,
-                (unsigned long long)holders);
+        fdPrintf(fd,
+                 "  externalRefs = %llu (%u reference(s), %llu held by heap objects)\n",
+                 (unsigned long long)(n->refs - holders),
+                 (unsigned)n->refs,
+                 (unsigned long long)holders);
     else if (!n->raw && n->refs < holders)
-        dprintf(fd,
-                "  note: %llu edges but only %u reference(s), the graph is approximate here\n",
-                (unsigned long long)holders,
-                (unsigned)n->refs);
+        fdPrintf(fd,
+                 "  note: %llu edges but only %u reference(s), the graph is approximate here\n",
+                 (unsigned long long)holders,
+                 (unsigned)n->refs);
 }
 
 // Shortest chain from a node nothing tracked points at, down to `target`
 static void graphPath(int fd, const Graph *g, uint32_t target, JsonWriter *json)
 {
     size_t n = g->count;
-    uint32_t *queue = malloc(n * sizeof(uint32_t)), *prev = malloc(n * sizeof(uint32_t));
-    uint32_t *ids = malloc(n * sizeof(uint32_t));
-    uint8_t *seen = calloc(n, 1);
+    uint32_t *queue = traceMalloc(n * sizeof(uint32_t)), *prev = traceMalloc(n * sizeof(uint32_t));
+    uint32_t *ids = traceMalloc(n * sizeof(uint32_t));
+    uint8_t *seen = traceCalloc(n, 1);
     if (!queue || !prev || !ids || !seen) {
         reportError(fd, json, json ? "out of memory" : "error: out of memory");
         goto done;
@@ -2215,7 +2704,7 @@ static void graphPath(int fd, const Graph *g, uint32_t target, JsonWriter *json)
             jsonGraphEnd(json);
         }
         else {
-            dprintf(fd, "no root: every chain of holders ends in a cycle\n");
+            fdPrintf(fd, "no root: every chain of holders ends in a cycle\n");
         }
         goto done;
     }
@@ -2237,16 +2726,16 @@ static void graphPath(int fd, const Graph *g, uint32_t target, JsonWriter *json)
         jsonGraphEnd(json);
         goto done;
     }
-    dprintf(fd, "retention path (%llu holders deep):\n", (unsigned long long)(len - 1));
+    fdPrintf(fd, "retention path (%llu holders deep):\n", (unsigned long long)(len - 1));
     printChain(fd, g, ids, len);
     if (!g->nodes[root].root)
-        dprintf(fd, "  (the first object is held from outside the heap: a stack, a coroutine or an unnamed global)\n");
+        fdPrintf(fd, "  (the first object is held from outside the heap: a stack, a coroutine or an unnamed global)\n");
 
 done:
-    free(queue);
-    free(prev);
-    free(ids);
-    free(seen);
+    traceFree(queue);
+    traceFree(prev);
+    traceFree(ids);
+    traceFree(seen);
 }
 
 // Is `inner` held, directly or through other objects and buffers, by `outer`
@@ -2266,13 +2755,13 @@ static void graphContains(int fd, const Graph *g, uint32_t outer, uint32_t inner
         if (json != NULL)
             jsonContainsDoc(json, false, true, g, NULL, 0);
         else
-            dprintf(fd, "same allocation\n");
+            fdPrintf(fd, "same allocation\n");
         return;
     }
     size_t n = g->count;
-    uint32_t *queue = malloc(n * sizeof(uint32_t)), *prev = malloc(n * sizeof(uint32_t));
-    uint32_t *ids = malloc(n * sizeof(uint32_t));
-    uint8_t *seen = calloc(n, 1);
+    uint32_t *queue = traceMalloc(n * sizeof(uint32_t)), *prev = traceMalloc(n * sizeof(uint32_t));
+    uint32_t *ids = traceMalloc(n * sizeof(uint32_t));
+    uint8_t *seen = traceCalloc(n, 1);
     if (!queue || !prev || !ids || !seen) {
         reportError(fd, json, json ? "out of memory" : "error: out of memory");
         goto done;
@@ -2302,7 +2791,7 @@ static void graphContains(int fd, const Graph *g, uint32_t outer, uint32_t inner
         if (json != NULL)
             jsonContainsDoc(json, false, false, g, NULL, 0);
         else
-            dprintf(fd, "no, %p does not hold %p\n", (void *)g->nodes[outer].start, (void *)g->nodes[inner].start);
+            fdPrintf(fd, "no, %p does not hold %p\n", (void *)g->nodes[outer].start, (void *)g->nodes[inner].start);
         goto done;
     }
 
@@ -2318,14 +2807,14 @@ static void graphContains(int fd, const Graph *g, uint32_t outer, uint32_t inner
         jsonContainsDoc(json, true, false, g, chain, len + 1);
         goto done;
     }
-    dprintf(fd, "yes, held through %llu step(s):\n", (unsigned long long)len);
+    fdPrintf(fd, "yes, held through %llu step(s):\n", (unsigned long long)len);
     printChain(fd, g, chain, len + 1);
 
 done:
-    free(queue);
-    free(prev);
-    free(ids);
-    free(seen);
+    traceFree(queue);
+    traceFree(prev);
+    traceFree(ids);
+    traceFree(seen);
 }
 
 static void jsonTreeNode(JsonWriter *json, const Graph *g, uint32_t id, int depth, int maxDepth, uint8_t *seen)
@@ -2357,26 +2846,26 @@ static void graphTreeNode(int fd,
                           int maxDepth,
                           uint8_t *seen)
 {
-    dprintf(fd, "%*s", 2 + depth * 2, "");
+    fdPrintf(fd, "%*s", 2 + depth * 2, "");
     if (depth > 0)
-        dprintf(fd, "-> ");
+        fdPrintf(fd, "-> ");
     printGraphNode(fd, g, id);
     uint32_t children = g->outStart[id + 1] - g->outStart[id];
     if (seen[id]) {
-        dprintf(fd, " (shown above)\n");
+        fdPrintf(fd, " (shown above)\n");
         return;
     }
     seen[id] = 1;
     if (depth >= maxDepth) {
-        dprintf(fd, children ? " ...\n" : "\n");
+        fdPrintf(fd, children ? " ...\n" : "\n");
         return;
     }
-    dprintf(fd, "\n");
+    fdPrintf(fd, "\n");
 
     uint32_t shown = 0;
     for (uint32_t k = g->outStart[id]; k < g->outStart[id + 1]; k++) {
         if (shown++ == 20) {
-            dprintf(fd, "%*s... %u more\n", 4 + depth * 2, "", children - 20);
+            fdPrintf(fd, "%*s... %u more\n", 4 + depth * 2, "", children - 20);
             break;
         }
         const GraphEdge *e = &g->edges[g->outEdge[k]];
@@ -2408,7 +2897,7 @@ static size_t topSites(const Graph *g, uint32_t *ids, size_t count, size_t top, 
         top = 8;
 
     sortGraph = g;
-    qsort(ids, count, sizeof(uint32_t), compareNodeSite);
+    traceSort(ids, count, sizeof(uint32_t), compareNodeSite);
     for (size_t i = 0; i < count;) {
         const GraphNode *first = &g->nodes[ids[i]];
         TopSite s = {.path = first->path, .line = first->line};
@@ -2452,17 +2941,17 @@ static void printTopSites(int fd, const Graph *g, uint32_t *ids, size_t count, s
     size_t found = topSites(g, ids, count, top, best);
     for (size_t j = 0; j < found; j++) {
         if (best[j].path != NULL)
-            dprintf(fd,
-                    "      %12llu bytes %8llu objs  %s:%llu\n",
-                    (unsigned long long)best[j].bytes,
-                    (unsigned long long)best[j].objs,
-                    best[j].path,
-                    (unsigned long long)best[j].line);
+            fdPrintf(fd,
+                     "      %12llu bytes %8llu objs  %s:%llu\n",
+                     (unsigned long long)best[j].bytes,
+                     (unsigned long long)best[j].objs,
+                     best[j].path,
+                     (unsigned long long)best[j].line);
         else
-            dprintf(fd,
-                    "      %12llu bytes %8llu objs  (buffers)\n",
-                    (unsigned long long)best[j].bytes,
-                    (unsigned long long)best[j].objs);
+            fdPrintf(fd,
+                     "      %12llu bytes %8llu objs  (buffers)\n",
+                     (unsigned long long)best[j].bytes,
+                     (unsigned long long)best[j].objs);
     }
 }
 
@@ -2537,13 +3026,13 @@ static void graphRetained(int fd, const Graph *g, size_t limit, JsonWriter *json
             jsonRetainedEnd(json, 0, 0, 0, 0, false, 0, 0, NULL, 0);
         }
         else {
-            dprintf(fd, "no live allocations\n");
+            fdPrintf(fd, "no live allocations\n");
         }
         return;
     }
-    uint32_t *claim = calloc(n, sizeof(uint32_t)), *stamp = calloc(n, sizeof(uint32_t));
-    uint32_t *stack = malloc(n * sizeof(uint32_t)), *ids = malloc(n * sizeof(uint32_t));
-    RootInfo *roots = malloc(n * sizeof(RootInfo));
+    uint32_t *claim = traceCalloc(n, sizeof(uint32_t)), *stamp = traceCalloc(n, sizeof(uint32_t));
+    uint32_t *stack = traceMalloc(n * sizeof(uint32_t)), *ids = traceMalloc(n * sizeof(uint32_t));
+    RootInfo *roots = traceMalloc(n * sizeof(RootInfo));
     if (!claim || !stamp || !stack || !ids || !roots) {
         reportError(fd, json, json ? "out of memory" : "error: out of memory");
         goto done;
@@ -2599,14 +3088,14 @@ static void graphRetained(int fd, const Graph *g, size_t limit, JsonWriter *json
         }
     }
 
-    qsort(roots, rootCount, sizeof(RootInfo), compareRootInfo);
+    traceSort(roots, rootCount, sizeof(RootInfo), compareRootInfo);
     if (json != NULL) {
         jsonBeginObject(json);
         jsonKey(json, "roots");
         jsonBeginArray(json);
     }
     else {
-        dprintf(fd, "%12s %10s %12s %10s  %s\n", "excl.bytes", "excl.objs", "reach.bytes", "reach.objs", "root");
+        fdPrintf(fd, "%12s %10s %12s %10s  %s\n", "excl.bytes", "excl.objs", "reach.bytes", "reach.objs", "root");
     }
     size_t shown = 0, holding = 0;
     for (size_t i = 0; i < rootCount; i++) {
@@ -2618,14 +3107,14 @@ static void graphRetained(int fd, const Graph *g, size_t limit, JsonWriter *json
             continue;
         shown++;
         if (json == NULL) {
-            dprintf(fd,
-                    "%12llu %10llu %12llu %10llu  ",
-                    (unsigned long long)info->exBytes,
-                    (unsigned long long)info->exObjs,
-                    (unsigned long long)info->bytes,
-                    (unsigned long long)info->objs);
+            fdPrintf(fd,
+                     "%12llu %10llu %12llu %10llu  ",
+                     (unsigned long long)info->exBytes,
+                     (unsigned long long)info->exObjs,
+                     (unsigned long long)info->bytes,
+                     (unsigned long long)info->objs);
             printGraphNode(fd, g, info->id);
-            dprintf(fd, "\n");
+            fdPrintf(fd, "\n");
         }
 
         size_t count = 0;
@@ -2671,19 +3160,19 @@ static void graphRetained(int fd, const Graph *g, size_t limit, JsonWriter *json
                         found);
         goto done;
     }
-    dprintf(fd,
-            "Total: %llu objects, %llu edges, %llu roots (%llu hold other objects)%s\n",
-            (unsigned long long)(n - rootNodes),
-            (unsigned long long)g->edgeCount,
-            (unsigned long long)rootCount,
-            (unsigned long long)holding,
-            holding > shown ? ", showing the largest" : "");
+    fdPrintf(fd,
+             "Total: %llu objects, %llu edges, %llu roots (%llu hold other objects)%s\n",
+             (unsigned long long)(n - rootNodes),
+             (unsigned long long)g->edgeCount,
+             (unsigned long long)rootCount,
+             (unsigned long long)holding,
+             holding > shown ? ", showing the largest" : "");
 
     if (unrooted > 0) {
-        dprintf(fd,
-                "\nunrooted: %llu objects, %llu bytes held only through cycles (see `cycles`)\n",
-                (unsigned long long)unrooted,
-                (unsigned long long)unrootedBytes);
+        fdPrintf(fd,
+                 "\nunrooted: %llu objects, %llu bytes held only through cycles (see `cycles`)\n",
+                 (unsigned long long)unrooted,
+                 (unsigned long long)unrootedBytes);
         size_t count = 0;
         for (uint32_t v = 0; v < n; v++) {
             if (claim[v] == 0 && !g->nodes[v].root)
@@ -2693,11 +3182,11 @@ static void graphRetained(int fd, const Graph *g, size_t limit, JsonWriter *json
     }
 
 done:
-    free(claim);
-    free(stamp);
-    free(stack);
-    free(ids);
-    free(roots);
+    traceFree(claim);
+    traceFree(stamp);
+    traceFree(stack);
+    traceFree(ids);
+    traceFree(roots);
 }
 
 static const uint64_t *cycleBytes;
@@ -2720,10 +3209,14 @@ static int compareCycleBytes(const void *lhs, const void *rhs)
 static bool graphComponents(const Graph *g, uint32_t *comp, uint32_t *compCountOut)
 {
     size_t n = g->count;
-    uint32_t *index = calloc(n, sizeof(uint32_t)), *low = calloc(n, sizeof(uint32_t));
-    uint32_t *pos = malloc(n * sizeof(uint32_t));
-    uint32_t *stack = malloc(n * sizeof(uint32_t)), *calls = malloc(n * sizeof(uint32_t));
-    uint8_t *onStack = calloc(n, 1);
+    if (n == 0) {
+        *compCountOut = 0;
+        return true;
+    }
+    uint32_t *index = traceCalloc(n, sizeof(uint32_t)), *low = traceCalloc(n, sizeof(uint32_t));
+    uint32_t *pos = traceMalloc(n * sizeof(uint32_t));
+    uint32_t *stack = traceMalloc(n * sizeof(uint32_t)), *calls = traceMalloc(n * sizeof(uint32_t));
+    uint8_t *onStack = traceCalloc(n, 1);
     bool ok = index && low && pos && stack && calls && onStack;
     if (!ok)
         goto done;
@@ -2771,41 +3264,42 @@ static bool graphComponents(const Graph *g, uint32_t *comp, uint32_t *compCountO
     *compCountOut = compCount;
 
 done:
-    free(index);
-    free(low);
-    free(pos);
-    free(stack);
-    free(calls);
-    free(onStack);
+    traceFree(index);
+    traceFree(low);
+    traceFree(pos);
+    traceFree(stack);
+    traceFree(calls);
+    traceFree(onStack);
     return ok;
 }
 
 static void graphCycles(int fd, const Graph *g, size_t limit, JsonWriter *json)
 {
     size_t n = g->count;
-    uint32_t *comp = malloc((n ? n : 1) * sizeof(uint32_t));
+    uint32_t *comp = traceMalloc((n ? n : 1) * sizeof(uint32_t));
     uint32_t compCount = 0;
     if (comp == NULL || !graphComponents(g, comp, &compCount)) {
         reportError(fd, json, json ? "out of memory" : "error: out of memory");
-        free(comp);
+        traceFree(comp);
         return;
     }
 
-    uint32_t *size = calloc(compCount, sizeof(uint32_t)), *order = malloc(compCount * sizeof(uint32_t));
-    uint64_t *bytes = calloc(compCount, sizeof(uint64_t));
-    uint8_t *selfLoop = calloc(compCount, 1), *entered = calloc(compCount, 1);
-    uint8_t *external = calloc(compCount, 1);
-    uint32_t *fresh = calloc(compCount, sizeof(uint32_t)); // nodes made since the mark
+    size_t cc = compCount ? compCount : 1;
+    uint32_t *size = traceCalloc(cc, sizeof(uint32_t)), *order = traceMalloc(cc * sizeof(uint32_t));
+    uint64_t *bytes = traceCalloc(cc, sizeof(uint64_t));
+    uint8_t *selfLoop = traceCalloc(cc, 1), *entered = traceCalloc(cc, 1);
+    uint8_t *external = traceCalloc(cc, 1);
+    uint32_t *fresh = traceCalloc(cc, sizeof(uint32_t)); // nodes made since the mark
     if (!size || !order || !bytes || !selfLoop || !entered || !external || !fresh) {
         reportError(fd, json, json ? "out of memory" : "error: out of memory");
-        free(size);
-        free(order);
-        free(bytes);
-        free(selfLoop);
-        free(entered);
-        free(external);
-        free(fresh);
-        free(comp);
+        traceFree(size);
+        traceFree(order);
+        traceFree(bytes);
+        traceFree(selfLoop);
+        traceFree(entered);
+        traceFree(external);
+        traceFree(fresh);
+        traceFree(comp);
         return;
     }
 
@@ -2836,7 +3330,7 @@ static void graphCycles(int fd, const Graph *g, size_t limit, JsonWriter *json)
         }
     }
     cycleBytes = bytes;
-    qsort(order, leaked, sizeof(uint32_t), compareCycleBytes);
+    traceSort(order, leaked, sizeof(uint32_t), compareCycleBytes);
 
     size_t shown = limit < leaked ? limit : leaked;
     if (json != NULL) {
@@ -2865,17 +3359,17 @@ static void graphCycles(int fd, const Graph *g, size_t limit, JsonWriter *json)
             jsonEndObject(json);
             continue;
         }
-        dprintf(fd, "cycle: %u nodes, %llu bytes\n", size[c], (unsigned long long)bytes[c]);
+        fdPrintf(fd, "cycle: %u nodes, %llu bytes\n", size[c], (unsigned long long)bytes[c]);
         for (uint32_t v = 0; v < n; v++) {
             if (comp[v] != c)
                 continue;
             if (members++ == 12) {
-                dprintf(fd, "  ... %u more\n", size[c] - 12);
+                fdPrintf(fd, "  ... %u more\n", size[c] - 12);
                 break;
             }
-            dprintf(fd, "  ");
+            fdPrintf(fd, "  ");
             printGraphNode(fd, g, v);
-            dprintf(fd, "\n");
+            fdPrintf(fd, "\n");
         }
     }
     if (json != NULL) {
@@ -2886,21 +3380,21 @@ static void graphCycles(int fd, const Graph *g, size_t limit, JsonWriter *json)
         jsonGraphEnd(json);
     }
     else {
-        dprintf(fd,
-                "Total: %llu leaked cycles, %llu bytes%s\n",
-                (unsigned long long)leaked,
-                (unsigned long long)leakedBytes,
-                leaked > shown ? ", showing the largest" : "");
+        fdPrintf(fd,
+                 "Total: %llu leaked cycles, %llu bytes%s\n",
+                 (unsigned long long)leaked,
+                 (unsigned long long)leakedBytes,
+                 leaked > shown ? ", showing the largest" : "");
     }
 
-    free(size);
-    free(order);
-    free(bytes);
-    free(selfLoop);
-    free(entered);
-    free(external);
-    free(fresh);
-    free(comp);
+    traceFree(size);
+    traceFree(order);
+    traceFree(bytes);
+    traceFree(selfLoop);
+    traceFree(entered);
+    traceFree(external);
+    traceFree(fresh);
+    traceFree(comp);
 }
 
 static void snapshotReport(int fd, JsonWriter *json);
@@ -2956,8 +3450,11 @@ static void runGraphCommand(int fd, const char *cmd, const char *arg1, const cha
             else {
                 int depth = arg2 ? atoi(arg2) : 3;
                 depth = depth < 0 ? 0 : (depth > 8 ? 8 : depth);
-                uint8_t *seen = calloc(g.count, 1);
-                if (seen != NULL) {
+                uint8_t *seen = traceCalloc(g.count ? g.count : 1, 1);
+                if (seen == NULL) {
+                    reportError(fd, json, json ? "out of memory" : "error: out of memory");
+                }
+                else {
                     if (json != NULL) {
                         jsonBeginObject(json);
                         jsonFieldUint(json, "depth", depth);
@@ -2968,41 +3465,61 @@ static void runGraphCommand(int fd, const char *cmd, const char *arg1, const cha
                     else {
                         graphTreeNode(fd, &g, id, 0, depth, seen);
                     }
-                    free(seen);
+                    traceFree(seen);
                 }
             }
         }
     }
 }
 
+static volatile sig_atomic_t graphFlushed = 0;
+
+static bool graphJsonSink(void *ctx, const char *data, size_t len)
+{
+    if (len > 0)
+        graphFlushed = 1;
+    return jsonFdSink(ctx, data, len);
+}
+
 static void graphCrashHandler(int sig)
 {
     static const char msg[] = "error: the scan crashed while reading memory\n";
-    static const char jsonMsg[] = "\n{\"error\":\"the scan crashed while reading memory\"}\n";
-    if (graphJson != NULL)
-        (void)!write(graphFd, jsonMsg, sizeof(jsonMsg) - 1);
-    else
+    static const char jsonMsg[] = "{\"error\":\"the scan crashed while reading memory\"}\n";
+    static const char jsonMsgNl[] = "\n{\"error\":\"the scan crashed while reading memory\"}\n";
+    if (graphJson != NULL) {
+        if (graphFlushed)
+            (void)!write(graphFd, jsonMsgNl, sizeof(jsonMsgNl) - 1);
+        else
+            (void)!write(graphFd, jsonMsg, sizeof(jsonMsg) - 1);
+    }
+    else {
         (void)!write(graphFd, msg, sizeof(msg) - 1);
+    }
     _exit(128 + sig);
 }
 
 /*
  * Graph commands run in a forked child so the program keeps running and the
- * scan sees a stable copy. The table lock is held across the fork so the copy
- * is consistent. The child never takes it again and leaves with _exit() so
- * none of the program's exit handlers run.
+ * scan sees a stable copy. The registry and counter locks are held across the
+ * fork so the copy is consistent. The child allocates only from a private mmap
+ * arena and writes via raw syscalls so it never deadlocks on libc locks, and
+ * exits with _exit() so none of the program's exit handlers run.
  */
 static void graphCommand(int fd, const char *cmd, const char *arg1, const char *arg2, bool asJson)
 {
     uint32_t running = pauseThreads();
     lockAllLists();
+    pthread_mutex_lock(&countersLock);
     pid_t pid = fork();
     if (pid == 0) {
         // The child owns the locks its parent held at the fork, and the program
         // is not paused there: give both back before using the registry
+        inForkedChild = true;
         __atomic_store_n(&pauseRequested, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&countersLock);
         unlockAllLists();
         graphFd = fd;
+        graphFlushed = 0;
         struct sigaction sa = {.sa_handler = graphCrashHandler};
         sigemptyset(&sa.sa_mask);
         sigaction(SIGSEGV, &sa, NULL);
@@ -3014,7 +3531,7 @@ static void graphCommand(int fd, const char *cmd, const char *arg1, const char *
         pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
         JsonWriter writer;
         if (asJson) {
-            jsonInitFd(&writer, fd);
+            jsonInit(&writer, graphJsonSink, (void *)(intptr_t)fd);
             graphJson = &writer;
         }
         graphApproximate = running;
@@ -3023,25 +3540,26 @@ static void graphCommand(int fd, const char *cmd, const char *arg1, const char *
             jsonReplyEnd(&writer, fd);
         _exit(0);
     }
+    pthread_mutex_unlock(&countersLock);
     unlockAllLists();
     resumeThreads();
     if (pid < 0) {
         if (asJson)
             jsonErrorFd(fd, "fork failed", cmd);
         else
-            dprintf(fd, "error: fork failed: %s\n", strerror(errno));
+            fdPrintf(fd, "error: fork failed: %s\n", strerror(errno));
         return;
     }
     if (running > 0 && !asJson)
-        dprintf(fd,
-                "note: approximate, %u active thread(s) did not reach a safepoint in time "
-                "(CXY_MEM_PAUSE_MS)\n",
-                running);
+        fdPrintf(fd,
+                 "note: approximate, %u active thread(s) did not reach a safepoint in time "
+                 "(CXY_MEM_PAUSE_MS)\n",
+                 running);
 
-    const char *env = getenv("CXY_MEM_SCAN_SECONDS");
-    long limitMs = (env != NULL ? atol(env) : 120) * 1000;
+    long scanSecs = parseEnvLongClamped("CXY_MEM_SCAN_SECONDS", 120, 1, 3600);
+    uint64_t limitMs = (uint64_t)scanSecs * 1000ull;
     int status = 0;
-    for (long waited = 0;; waited += 10) {
+    for (uint64_t waited = 0;; waited += 10) {
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid)
             break;
@@ -3049,11 +3567,11 @@ static void graphCommand(int fd, const char *cmd, const char *arg1, const char *
             break; // reaped by the program (SIGCHLD ignored)
         if (waited >= limitMs) {
             kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
             if (asJson)
                 jsonErrorFd(fd, "scan timed out (CXY_MEM_SCAN_SECONDS)", cmd);
             else
-                dprintf(fd, "error: scan timed out (CXY_MEM_SCAN_SECONDS)\n");
+                fdPrintf(fd, "error: scan timed out (CXY_MEM_SCAN_SECONDS)\n");
             return;
         }
         usleep(10000);
@@ -3093,7 +3611,7 @@ typedef struct {
     SiteStat *sites;
 } CounterSet;
 
-// What the process holds in memory, traced or not
+// What the process holds in memory, traced or not (fork-safe: no stdio/malloc)
 static uint64_t currentRssBytes(void)
 {
 #if defined(__APPLE__)
@@ -3103,20 +3621,33 @@ static uint64_t currentRssBytes(void)
         return 0;
     return (uint64_t)info.resident_size;
 #else
-    FILE *f = fopen("/proc/self/statm", "r");
-    if (f == NULL)
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open("/proc/self/statm", flags);
+    if (fd < 0)
         return 0;
-    unsigned long long size = 0, resident = 0;
-    int got = fscanf(f, "%llu %llu", &size, &resident);
-    fclose(f);
-    return got == 2 ? (uint64_t)resident * (uint64_t)sysconf(_SC_PAGESIZE) : 0;
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    char *p = buf;
+    (void)strtoull(p, &p, 10);
+    if (*p == '\0')
+        return 0;
+    unsigned long long resident = strtoull(p, NULL, 10);
+    long pageSize = sysconf(_SC_PAGESIZE);
+    return pageSize > 0 ? (uint64_t)resident * (uint64_t)pageSize : 0;
 #endif
 }
 
 static void freeCounterSet(CounterSet *s)
 {
-    free(s->types);
-    free(s->sites);
+    traceFree(s->types);
+    traceFree(s->sites);
     memset(s, 0, sizeof(*s));
 }
 
@@ -3128,10 +3659,10 @@ static bool collectCounters(CounterSet *s, bool locked)
     SiteCount *sums = NULL;
     TypeCount *types = NULL;
     sumCountersEx(&sums, &types, locked);
-    s->sites = calloc(ns + 1, sizeof(SiteStat));
+    s->sites = traceCalloc(ns + 1, sizeof(SiteStat));
     if (sums == NULL || types == NULL || s->sites == NULL) {
-        free(sums);
-        free(types);
+        traceFree(sums);
+        traceFree(types);
         freeCounterSet(s);
         return false;
     }
@@ -3147,6 +3678,7 @@ static bool collectCounters(CounterSet *s, bool locked)
 
     if (locked)
         pthread_mutex_lock(&listsLock);
+    s->objectsAllocated = retiredObjectAllocs;
     for (TraceList *l = allLists; l != NULL; l = l->next) {
         if (locked)
             pthread_mutex_lock(&l->lock);
@@ -3196,7 +3728,7 @@ static bool collectCounters(CounterSet *s, bool locked)
         s->sites[i].bytes = sums[i].bytes;
         s->sites[i].bufferAllocs = sums[i].bufferAllocs;
     }
-    free(sums);
+    traceFree(sums);
     return true;
 }
 
@@ -3297,7 +3829,7 @@ static void markCommand(int fd, JsonWriter *json)
         jsonEndObject(json);
     }
     else {
-        dprintf(fd, "mark %llu\n", (unsigned long long)gen);
+        fdPrintf(fd, "mark %llu\n", (unsigned long long)gen);
     }
 }
 
@@ -3311,15 +3843,15 @@ static void baselineReport(int fd, JsonWriter *json)
         jsonEndObject(json);
     }
     else if (!hasBaseline) {
-        dprintf(fd, "no baseline, `mark` takes one\n");
+        fdPrintf(fd, "no baseline, `mark` takes one\n");
     }
     else {
-        dprintf(fd,
-                "baseline: tick %llu, %llu live objects (%llu bytes), %llu allocated since start\n",
-                (unsigned long long)baseline.tick,
-                (unsigned long long)baseline.objects,
-                (unsigned long long)baseline.objectBytes,
-                (unsigned long long)baseline.objectsAllocated);
+        fdPrintf(fd,
+                 "baseline: tick %llu, %llu live objects (%llu bytes), %llu allocated since start\n",
+                 (unsigned long long)baseline.tick,
+                 (unsigned long long)baseline.objects,
+                 (unsigned long long)baseline.objectBytes,
+                 (unsigned long long)baseline.objectsAllocated);
     }
 }
 
@@ -3520,7 +4052,8 @@ static void handleCommand(int fd, char *line)
     int nargs = 0;
     bool sym = true;
     bool json = false;
-    for (char *tok = strtok(line, " \t\r\n"); tok; tok = strtok(NULL, " \t\r\n")) {
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(line, " \t\r\n", &saveptr); tok; tok = strtok_r(NULL, " \t\r\n", &saveptr)) {
         if (strcmp(tok, "nosym") == 0)
             sym = false;
         else if (strcmp(tok, "json") == 0)
@@ -3557,7 +4090,7 @@ static void handleCommand(int fd, char *line)
         siteCountsReportFd(fd, parseLimit(args[1]), NULL);
     else if (strcmp(cmd, "ring") == 0) {
         if (args[1] == NULL) {
-            dprintf(fd, "usage: ring <ptr>\n");
+            fdPrintf(fd, "usage: ring <ptr>\n");
             return;
         }
         ringDumpFd(fd, (void *)(uintptr_t)strtoull(args[1], NULL, 0), sym);
@@ -3569,7 +4102,7 @@ static void handleCommand(int fd, char *line)
     else if (strcmp(cmd, "refs") == 0)
         refsReportFd(fd, parseLimit(args[1]), NULL);
     else if (strcmp(cmd, "snapshot") == 0)
-        dprintf(fd, "snapshot answers as JSON only, try `snapshot json`\n");
+        fdPrintf(fd, "snapshot answers as JSON only, try `snapshot json`\n");
     else if (strcmp(cmd, "diff") == 0)
         sitesReportFd(fd, mark, parseLimit(args[1]), NULL);
     else if (strcmp(cmd, "difflist") == 0)
@@ -3577,13 +4110,54 @@ static void handleCommand(int fd, char *line)
     else if (isGraphCommand(cmd))
         graphCommand(fd, cmd, args[1], args[2], false);
     else
-        dprintf(fd, "unknown command '%s', try 'help'\n", cmd);
+        fdPrintf(fd, "unknown command '%s', try 'help'\n", cmd);
 }
 
-static void removeSocketAtExit(void)
+static pthread_mutex_t serverLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t serverThread;
+static bool serverRunning = false;
+static int serverListenerFd = -1;
+static int serverWakePipe[2] = {-1, -1};
+static int serverStopRequested = 0; // atomic
+
+static void stopQueryServer(void)
 {
-    if (socketPath[0] != '\0')
+    pthread_t tid;
+    bool join = false;
+    pthread_mutex_lock(&serverLock);
+    if (serverRunning) {
+        __atomic_store_n(&serverStopRequested, 1, __ATOMIC_RELEASE);
+        if (serverWakePipe[1] >= 0) {
+            char b = 1;
+            (void)!write(serverWakePipe[1], &b, 1);
+        }
+        tid = serverThread;
+        serverRunning = false;
+        join = true;
+    }
+    pthread_mutex_unlock(&serverLock);
+
+    if (join)
+        pthread_join(tid, NULL);
+
+    pthread_mutex_lock(&serverLock);
+    if (serverWakePipe[0] >= 0) {
+        close(serverWakePipe[0]);
+        serverWakePipe[0] = -1;
+    }
+    if (serverWakePipe[1] >= 0) {
+        close(serverWakePipe[1]);
+        serverWakePipe[1] = -1;
+    }
+    if (serverListenerFd >= 0) {
+        close(serverListenerFd);
+        serverListenerFd = -1;
+    }
+    if (socketPath[0] != '\0') {
         unlink(socketPath);
+        socketPath[0] = '\0';
+    }
+    pthread_mutex_unlock(&serverLock);
 }
 
 static void *queryServer(void *arg)
@@ -3596,31 +4170,62 @@ static void *queryServer(void *arg)
     pthread_sigmask(SIG_BLOCK, &noPipe, NULL);
 
     int listener = (int)(intptr_t)arg;
-    for (;;) {
+    int wakeFd = serverWakePipe[0];
+    while (!__atomic_load_n(&serverStopRequested, __ATOMIC_ACQUIRE)) {
+        struct pollfd pfds[2] = {
+            {.fd = listener, .events = POLLIN},
+            {.fd = wakeFd, .events = POLLIN},
+        };
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if ((pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) ||
+            __atomic_load_n(&serverStopRequested, __ATOMIC_ACQUIRE))
+            break;
+        if (!(pfds[0].revents & POLLIN))
+            continue;
+
         int client = accept(listener, NULL, NULL);
         if (client < 0) {
-            if (errno == EINTR || errno == ECONNABORTED)
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED)
                 continue;
             break;
         }
 
+        // Ensure blocking mode with bounded read/write timeouts so a stalled client cannot DoS the server
+        int cflags = fcntl(client, F_GETFL, 0);
+        if (cflags >= 0 && (cflags & O_NONBLOCK))
+            (void)fcntl(client, F_SETFL, cflags & ~O_NONBLOCK);
+        struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+        (void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
         char line[256];
         size_t len = 0;
+        bool timedOut = false;
         while (len < sizeof(line) - 1) {
             ssize_t n = read(client, line + len, sizeof(line) - 1 - len);
             if (n < 0 && errno == EINTR)
                 continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                timedOut = true;
+                break;
+            }
             if (n <= 0)
                 break;
             len += (size_t)n;
             if (memchr(line, '\n', len) != NULL)
                 break;
         }
-        line[len] = '\0';
-        handleCommand(client, line);
+        if (!timedOut) {
+            line[len] = '\0';
+            handleCommand(client, line);
+        }
         close(client);
     }
-    close(listener);
     return NULL;
 }
 
@@ -3630,17 +4235,45 @@ static void startQueryServer(void)
     if (env != NULL && strcmp(env, "0") == 0)
         return;
 
-    if (env != NULL && env[0] != '\0' && strcmp(env, "1") != 0)
-        snprintf(socketPath, sizeof(socketPath), "%s", env);
-    else
-        snprintf(socketPath, sizeof(socketPath), "/tmp/cxy-mem-%d.sock", (int)getpid());
+    if (env != NULL && env[0] != '\0' && strcmp(env, "1") != 0) {
+        size_t envLen = strlen(env);
+        if (envLen >= sizeof(socketPath)) {
+            fdPrintf(STDERR_FILENO,
+                     "[cxy-mem] query socket disabled: CXY_MEM_SOCKET path too long (max %zu bytes)\n",
+                     sizeof(socketPath) - 1);
+            socketPath[0] = '\0';
+            return;
+        }
+        memcpy(socketPath, env, envLen + 1);
+    }
+    else {
+        int n = snprintf(socketPath, sizeof(socketPath), "/tmp/cxy-mem-%d.sock", (int)getpid());
+        if (n < 0 || (size_t)n >= sizeof(socketPath)) {
+            socketPath[0] = '\0';
+            return;
+        }
+    }
 
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0)
         goto failed;
+    (void)fcntl(listener, F_SETFD, FD_CLOEXEC);
+    int lflags = fcntl(listener, F_GETFL, 0);
+    if (lflags >= 0)
+        (void)fcntl(listener, F_SETFL, lflags | O_NONBLOCK);
+
+    if (pipe(serverWakePipe) != 0) {
+        close(listener);
+        goto failed;
+    }
+    (void)fcntl(serverWakePipe[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(serverWakePipe[1], F_SETFD, FD_CLOEXEC);
+    int wflags = fcntl(serverWakePipe[1], F_GETFL, 0);
+    if (wflags >= 0)
+        (void)fcntl(serverWakePipe[1], F_SETFL, wflags | O_NONBLOCK);
 
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socketPath);
+    memcpy(addr.sun_path, socketPath, strlen(socketPath) + 1);
     unlink(socketPath);
 
     // Owner-only socket
@@ -3649,8 +4282,13 @@ static void startQueryServer(void)
     umask(prevMask);
     if (rc < 0 || listen(listener, 4) < 0) {
         close(listener);
+        close(serverWakePipe[0]);
+        close(serverWakePipe[1]);
+        serverWakePipe[0] = serverWakePipe[1] = -1;
         goto failed;
     }
+
+    __atomic_store_n(&serverStopRequested, 0, __ATOMIC_RELEASE);
 
     // The server thread must never receive the program's signals
     sigset_t all, prev;
@@ -3661,16 +4299,23 @@ static void startQueryServer(void)
     pthread_sigmask(SIG_SETMASK, &prev, NULL);
     if (rc != 0) {
         close(listener);
+        close(serverWakePipe[0]);
+        close(serverWakePipe[1]);
+        serverWakePipe[0] = serverWakePipe[1] = -1;
         unlink(socketPath);
         goto failed;
     }
-    pthread_detach(thread);
-    atexit(removeSocketAtExit);
-    dprintf(STDERR_FILENO, "[cxy-mem] query socket: %s\n", socketPath);
+    pthread_mutex_lock(&serverLock);
+    serverListenerFd = listener;
+    serverThread = thread;
+    serverRunning = true;
+    pthread_mutex_unlock(&serverLock);
+    atexit(stopQueryServer);
+    fdPrintf(STDERR_FILENO, "[cxy-mem] query socket: %s\n", socketPath);
     return;
 
 failed:
-    dprintf(STDERR_FILENO, "[cxy-mem] query socket disabled: %s\n", strerror(errno));
+    fdPrintf(STDERR_FILENO, "[cxy-mem] query socket disabled: %s\n", strerror(errno));
     socketPath[0] = '\0';
 }
 
@@ -3686,7 +4331,7 @@ typedef struct {
 // Marks everything owned, directly or not, by a named global
 static void markReachable(const Graph *g, uint8_t *reached)
 {
-    uint32_t *stack = malloc((g->count ? g->count : 1) * sizeof(uint32_t));
+    uint32_t *stack = traceMalloc((g->count ? g->count : 1) * sizeof(uint32_t));
     if (stack == NULL)
         return;
     size_t sp = 0;
@@ -3706,7 +4351,7 @@ static void markReachable(const Graph *g, uint8_t *reached)
             }
         }
     }
-    free(stack);
+    traceFree(stack);
 }
 
 // What is left after the program's finalizers is a leak, unless a named global
@@ -3776,6 +4421,7 @@ void __cxy_mem_trace_report(void)
 {
     if (!__atomic_load_n(&started, __ATOMIC_ACQUIRE))
         return;
+    stopQueryServer();
     fflush(stdout);
 
     Graph g = {0};
@@ -3783,12 +4429,17 @@ void __cxy_mem_trace_report(void)
     uint8_t *reached = NULL;
     uint32_t *comp = NULL, *compSize = NULL;
     uint64_t retained = 0;
-    if (graphBuild(&g)) {
+
+    lockAllLists();
+    bool built = graphBuild(&g);
+    unlockAllLists();
+
+    if (built) {
         uint32_t compCount = 0;
-        reached = calloc(g.count ? g.count : 1, 1);
-        comp = malloc((g.count ? g.count : 1) * sizeof(uint32_t));
+        reached = traceCalloc(g.count ? g.count : 1, 1);
+        comp = traceMalloc((g.count ? g.count : 1) * sizeof(uint32_t));
         if (reached != NULL && comp != NULL && graphComponents(&g, comp, &compCount)) {
-            compSize = calloc(compCount ? compCount : 1, sizeof(uint32_t));
+            compSize = traceCalloc(compCount ? compCount : 1, sizeof(uint32_t));
             for (uint32_t v = 0; compSize != NULL && v < g.count; v++)
                 compSize[comp[v]]++;
         }
@@ -3803,7 +4454,7 @@ void __cxy_mem_trace_report(void)
             }
         }
         else {
-            free(reached);
+            traceFree(reached);
             reached = NULL;
         }
     }
@@ -3818,19 +4469,19 @@ void __cxy_mem_trace_report(void)
                 leaks++;
         }
         if (leaks > 0)
-            dprintf(STDOUT_FILENO, "(%llu blocks owned by named globals are not counted)\n", (unsigned long long)retained);
+            fdPrintf(STDOUT_FILENO, "(%llu blocks owned by named globals are not counted)\n", (unsigned long long)retained);
     }
     zombiesReportFd(STDOUT_FILENO, 0, true, NULL);
-    free(reached);
-    free(comp);
-    free(compSize);
-    free(g.nodes);
-    free(g.keys);
-    free(g.edges);
-    free(g.outStart);
-    free(g.outEdge);
-    free(g.inStart);
-    free(g.inEdge);
+    traceFree(reached);
+    traceFree(comp);
+    traceFree(compSize);
+    traceFree(g.nodes);
+    traceFree(g.keys);
+    traceFree(g.edges);
+    traceFree(g.outStart);
+    traceFree(g.outEdge);
+    traceFree(g.inStart);
+    traceFree(g.inEdge);
 }
 
 /* -------------------------------------------------------------------- hooks */
@@ -3849,18 +4500,44 @@ void __cxy_mem_trace_event(void *ptr, const char *op, uint32_t refs, const char 
 {
     if (ptr == NULL)
         return;
+
+    void *frames[CXY_TRACE_STACK_DEPTH];
+    int nframes = 0;
+#if defined(CXY_HAS_EXECINFO)
+    nframes = backtrace(frames, CXY_TRACE_STACK_DEPTH);
+    if (nframes < 0)
+        nframes = 0;
+    if (nframes > CXY_TRACE_STACK_DEPTH)
+        nframes = CXY_TRACE_STACK_DEPTH;
+#endif
+
     uint32_t idx = __atomic_fetch_add(&ringIdx, 1, __ATOMIC_RELAXED) % CXY_TRACE_RING_SIZE;
     TraceEvent *ev = &ring[idx];
-    ev->ptr = ptr;
-    ev->op = op;
-    ev->path = path;
-    ev->line = line;
-    ev->refs = refs;
-#if defined(CXY_HAS_EXECINFO)
-    ev->stackSize = backtrace(ev->stack, CXY_TRACE_STACK_DEPTH);
-#else
-    ev->stackSize = 0;
-#endif
+
+    // Claim per-slot seqlock (even -> odd) before mutating fields
+    uint32_t s = __atomic_load_n(&ev->seq, __ATOMIC_RELAXED);
+    for (;;) {
+        if (s & 1U) {
+            s = __atomic_load_n(&ev->seq, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (__atomic_compare_exchange_n(&ev->seq, &s, s + 1U, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;
+    }
+
+    __atomic_store_n(&ev->ptr, ptr, __ATOMIC_RELAXED);
+    __atomic_store_n(&ev->op, op, __ATOMIC_RELAXED);
+    __atomic_store_n(&ev->path, path, __ATOMIC_RELAXED);
+    __atomic_store_n(&ev->line, line, __ATOMIC_RELAXED);
+    __atomic_store_n(&ev->refs, refs, __ATOMIC_RELAXED);
+    __atomic_store_n(&ev->stackSize, nframes, __ATOMIC_RELAXED);
+    for (int i = 0; i < nframes; i++)
+        __atomic_store_n(&ev->stack[i], frames[i], __ATOMIC_RELAXED);
+
+    uint32_t nextSeq = s + 2U;
+    if (nextSeq == 0)
+        nextSeq = 2U; // never wrap back to 0 (uninitialized sentinel)
+    __atomic_store_n(&ev->seq, nextSeq, __ATOMIC_RELEASE);
 }
 
 void __cxy_mem_trace_dump(void *ptr)

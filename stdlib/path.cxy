@@ -10,6 +10,7 @@ import { Stat, stat, fstat, lstat, getenv, IOError } from "stdlib/os.cxy"
 
 import "unistd.h" as unistd
 import "stdlib.h" as stdlib
+import "errno.h" as errno
 import "pwd.h" as pwd
 import "dirent.h" as dirent
 import "native/nos.h" as nos
@@ -19,10 +20,20 @@ import "limits.h" as limits // for PATH_MAX! macro
 #if (defined UNIX) {
     /// Platform path separator string (`"/"` on Unix, `"\\"` on Windows).
     macro DIR_SEPARATOR "/"
+    macro DIR_SEP_CHAR '/'`char
 }
 else {
     /// Platform path separator string (`"/"` on Unix, `"\\"` on Windows).
     macro DIR_SEPARATOR "\\"
+    macro DIR_SEP_CHAR '\\'`char
+}
+
+func stripTrailingSep(s: strview): strview {
+    var n = s.size()
+    while (n > 1 && s.[n - 1] == DIR_SEP_CHAR!) {
+        n--
+    }
+    return s.substr(0, <i64>n)
 }
 
 /// Owned filesystem path wrapper backed by a `String`; join segments with the `/` operator.
@@ -54,8 +65,13 @@ pub struct Path {
     }
 
     /// Joins `suffix` onto this path with `DIR_SEPARATOR!` (if not already present) and returns a new `Path`.
+    /// If this path is empty, returns `Path(suffix)`.
     const func `/`(suffix: strview) {
-        var res = String(path.str());
+        if (this.empty())
+            return Path(suffix)
+        if (suffix.empty())
+            return Path(path.s())
+        var res = String(path.s());
         if (res.endswith(DIR_SEPARATOR!))
             res << suffix
         else
@@ -142,14 +158,17 @@ pub struct Path {
     @inline
     const func size() => path.size()
 
-    /// Returns a borrowed `strview` of the final path component after the last separator (or the whole path if none).
+    /// Returns a borrowed `strview` of the final path component after the last separator (ignoring trailing separators, except for root `"/"`).
     /// Must not outlive `this`.
     const func name() {
-        var sep = path.s().rfind(DIR_SEPARATOR!)
+        var s = stripTrailingSep(path.s())
+        if (s == DIR_SEPARATOR!)
+            return s
+        var sep = s.rfind(DIR_SEPARATOR!)
         if (sep) {
-            return path.substr(*sep + 1)
+            return s.substr(*sep + 1)
         }
-        return path.s()
+        return s
     }
 }
 
@@ -191,38 +210,70 @@ pub func cast[T](path: &PathLike): T {
     }
 }
 
-/// Returns the current working directory as a `Path`, or an empty `Path` if `getcwd` fails or exceeds 1024 bytes.
+/// Returns the current working directory as a `Path`, or an empty `Path` if `getcwd` fails.
 pub func cwd(): Path {
-    var buffer: [char, 1024] = [];
+    var buffer: [char, PATH_MAX!] = [];
     var str = unistd.getcwd(buffer !: ^char, sizeof!(buffer));
     if (str != null)
         return Path(str !: string);
+    if (errno! == ERANGE!) {
+        var dyn = unistd.getcwd(null, 0)
+        if (dyn != null) {
+            defer stdlib.free(dyn !: ^void)
+            return Path(dyn !: string)
+        }
+    }
     return Path()
 }
 
-/// Returns the current user's home directory from `HOME` (falling back to `getpwuid`) as a `Path`.
-pub func homedir() {
+/// Returns the current user's home directory from `HOME` (falling back to thread-safe `getpwuid_r`) as a `Path`, or an empty `Path` if unavailable.
+pub func homedir(): Path {
     var dir = getenv("HOME") catch "".s
-    if (dir.empty()) {
-        dir = strview(pwd.getpwuid(unistd.getuid()).pw_dir !: string)
+    if (!dir.empty()) {
+        return Path(dir)
     }
-    return Path(dir)
+    var pw = pwd.passwd{}
+    var res: ^pwd.passwd = null
+    var buf: [char, 1024] = []
+    var rc = pwd.getpwuid_r(unistd.getuid(), ptrof pw, buf, sizeof!(buf), ptrof res)
+    if (rc == 0 && res != null && res.pw_dir != null) {
+        return Path(res.pw_dir !: string)
+    }
+    if (rc == ERANGE!) {
+        var cap = 4096`u64
+        while (cap <= 65536`u64) {
+            var heapBuf = stdlib.malloc(cap) !: ^char
+            if (heapBuf == null)
+                break
+            rc = pwd.getpwuid_r(unistd.getuid(), ptrof pw, heapBuf, cap, ptrof res)
+            if (rc == 0 && res != null && res.pw_dir != null) {
+                var out = Path(res.pw_dir !: string)
+                stdlib.free(heapBuf !: ^void)
+                return &&out
+            }
+            stdlib.free(heapBuf !: ^void)
+            if (rc != ERANGE!)
+                break
+            cap *= 2
+        }
+    }
+    return Path()
 }
 
 /// Expands a leading `~` or `~/` in `path` to the user's home directory, returning a `Path`.
-/// Leaves non-tilde paths unchanged.
+/// Leaves non-tilde and `~user` paths unchanged.
 pub func expand(path: PathLike) {
     var spath = cast[strview](&path);
     var ppath = cast[Path](&path);
-    if (!spath.startswith("~"))
+    if (spath != "~".s && !spath.startswith("~/".s))
         return &&ppath
 
     var home = homedir();
     if (!home)
         return &&ppath
 
-    var i = 0;
-    while (spath.[i] == '~' as char || spath.[i] == '/' as char) i++;
+    var i = 1`u64;
+    while (i < spath.size() && spath.[i] == '/' as char) i++;
     spath = spath.substr(i)
     if (spath.empty())
         return home
@@ -233,17 +284,20 @@ pub func expand(path: PathLike) {
 @inline
 pub func current() => Path( file! )
 
-/// Invokes `fn` with a NUL-terminated C pointer for `s`, copying into a 1024-byte stack buffer only if `s` is not already NUL-terminated.
-/// Asserts `s.size() < 1024` when copying; pointer is only valid during `fn`.
+/// Invokes `fn` with a guaranteed NUL-terminated C pointer for `s` (using a stack buffer for paths `< 1024` bytes and heap allocation for longer paths).
+/// Pointer is only valid during `fn`.
 @inline
 pub func withNullTermination[T](s: &const strview, fn: func(p: ^const char) -> T ) {
-    if (!s.isnt()) {
+    if (s.size() < 1024) {
         var p: [char, 1024] = [];
-        s.copyto(p, sizeof!(p))
+        if (s.size() > 0)
+            memcpy(p !: ^void, s.data() !: ^const void, s.size())
+        p.[s.size()] = '\0'`char
         return fn(p !: ^const char)
     }
     else {
-        return fn(s.data())
+        var heap = String(s.data(), s.size())
+        return fn(heap.str() !: ^const char)
     }
 }
 
@@ -304,8 +358,7 @@ pub func isdir(path: PathLike) {
     })
 }
 
-/// Checks whether `path` is a symbolic link; note: currently calls `stat` instead of `lstat`, so it returns `false` on symlinks.
-/// Use `os.lstat` directly to test for symlinks accurately.
+/// Returns `true` if `path` is a symbolic link (via `lstat`, without following the link).
 pub func islink(path: PathLike) {
     var spath = cast[strview](&path);
     if (spath.empty())
@@ -313,34 +366,46 @@ pub func islink(path: PathLike) {
 
     return withNullTermination[bool](&spath, (p: ^const char) => {
         var s = Stat{};
-        if (stat(p !: string, ptrof s) != 0)
+        if (lstat(p !: string, ptrof s) != 0)
             return false
 
         return (s.st_mode & S_IFMT!) == S_IFLNK!
     })
 }
 
-/// Returns the parent directory portion of `path` before the last separator, or `path` unchanged if no separator is present.
-/// Returns an owned `Path` when a separator is found or `path` as passed in otherwise; convert with `cast[Path]` or `cast[String]`.
+/// Returns the parent directory portion of `path` before the last separator (normalizing trailing separators and returning `"/"` for root children like `"/foo"`), or `path` unchanged if no separator is present.
+/// Returns an owned `Path` when a separator is found or trimmed, or `path` as passed in otherwise; convert with `cast[Path]` or `cast[String]`.
 pub func dirname(path: PathLike) : PathLike {
-    var spath = cast[strview](&path);
+    var orig = cast[strview](&path);
+    var spath = stripTrailingSep(orig);
+    if (spath == DIR_SEPARATOR!)
+        return Path(DIR_SEPARATOR!)
     var sep = spath.rfind(DIR_SEPARATOR!);
     if (sep) {
+        if (*sep == 0)
+            return Path(DIR_SEPARATOR!)
         spath = spath.substr(0, <i64>*sep)
         return Path(spath)
     }
+    if (spath.size() != orig.size())
+        return Path(spath)
     return path
 }
 
-/// Returns the final filename component of `path` after the last separator, or `path` unchanged if no separator is present.
-/// Returns an owned `Path` when a separator is found or `path` as passed in otherwise; convert with `cast[Path]` or `cast[String]`.
+/// Returns the final filename component of `path` after the last separator (normalizing trailing separators), or `path` unchanged if no separator is present.
+/// Returns an owned `Path` when a separator is found or trimmed, or `path` as passed in otherwise; convert with `cast[Path]` or `cast[String]`.
 pub func basename(path: PathLike): PathLike {
-    var spath = cast[strview](&path);
+    var orig = cast[strview](&path);
+    var spath = stripTrailingSep(orig);
+    if (spath == DIR_SEPARATOR!)
+        return Path(DIR_SEPARATOR!)
     var sep = spath.rfind(DIR_SEPARATOR!);
     if (sep) {
         spath = spath.substr(*sep + 1)
         return Path(spath)
     }
+    if (spath.size() != orig.size())
+        return Path(spath)
     return path
 }
 
@@ -363,25 +428,33 @@ pub func mkdir(path: PathLike, mode: u16 = 0o777): !void {
 pub func mkdirs(path: PathLike, mode: u16 = 0o777): !void {
     // libc does not expand `~`, without this `~/dir` makes a directory named `~`
     var full = expand(path);
-    if (!exists(full)) {
-        var base = dirname(full);
+    var clean = Path(stripTrailingSep(full.s()));
+    if (!exists(clean)) {
+        var base = dirname(clean);
         var sbase = cast[strview](&base);
-        var spath = full.s();
+        var spath = clean.s();
 
         if (!sbase.empty() && spath != sbase)
             mkdirs(base, mode)
-        mkdir(full, mode)
+        mkdir(clean, mode)
     }
 }
 
-/// Lists entries in folder `path`, invoking `cb` for each entry (excluding `.` and `..`); return `false` from `cb` to stop early.
-/// When `recursive` is true, recurses depth-first into subdirectories before invoking `cb` on them. Raises `IOError` if `opendir` fails.
-/// Example: `ls("src", (p: PathLike): bool => { println(p); return true }, true)`.
-pub func ls(
+func isRealDir(p: &const Path): bool {
+    var sp = p.s()
+    return withNullTermination[bool](&sp, (cstr: ^const char) => {
+        var st = Stat{}
+        if (lstat(cstr !: string, ptrof st) != 0)
+            return false
+        return (st.st_mode & S_IFMT!) == S_IFDIR!
+    })
+}
+
+func lsImpl(
     path: PathLike,
     cb: func(path: PathLike) -> bool,
-    recursive: bool = false
-): !void {
+    recursive: bool
+): !bool {
     var spath = cast[strview](&path)
     var d = withNullTermination[^dirent.DIR](&spath, (p: ^const char): ^dirent.DIR => dirent.opendir(p))
     if (d == null)
@@ -401,16 +474,32 @@ pub func ls(
 
         var ipath = base / name;
         var isDir = tmp.d_type == DT_DIR!
+        if (!isDir && tmp.d_type == DT_UNKNOWN!) {
+            isDir = isRealDir(&ipath)
+        }
         if (recursive && isDir) {
-            /* recursively iterate current directory*/
-            ls(ipath, cb, recursive);
+            /* recursively iterate current directory */
+            if (!lsImpl(ipath, cb, recursive))
+                return false
         }
 
         if (!cb(ipath)) {
-            /* delegate cancelled travesal*/
-            break;
+            /* delegate cancelled traversal */
+            return false
         }
     }
+    return true
+}
+
+/// Lists entries in folder `path`, invoking `cb` for each entry (excluding `.` and `..`); return `false` from `cb` to stop early.
+/// When `recursive` is true, recurses depth-first into real subdirectories (without following directory symlinks) before invoking `cb` on them. Raises `IOError` if `opendir` fails.
+/// Example: `ls("src", (p: PathLike): bool => { println(p); return true }, true)`.
+pub func ls(
+    path: PathLike,
+    cb: func(path: PathLike) -> bool,
+    recursive: bool = false
+): !void {
+    lsImpl(path, cb, recursive)
 }
 
 /// Returns `true` if directory `path` has no entries other than `.` and `..`.
@@ -422,37 +511,68 @@ pub func isDirEmpty(path: PathLike): !bool {
         raise IOError(f"opendir('{spath}') failed: {strerr()}")
     defer dirent.closedir(d)
 
-    var n = 0
-    while (n <= 2) {
+    while {
         var tmp = nos.nos_readdir(d)
         if (tmp == null)
             break;
-        n++
+        const name = strview(tmp.d_name !: string)
+        if (name == ".".s || name == "..".s)
+            continue
+        return false
     }
 
-    return n <= 2;
+    return true;
 }
 
-/// Deletes a file or directory at `path`; set `recursive = true` to delete non-empty folders.
+/// Deletes a file, symlink (including broken symlinks), or directory at `path`; set `recursive = true` to delete non-empty folders.
+/// Never follows directory symlinks (unlinks the symlink itself without recursing into its target).
 /// Does nothing if `path` does not exist; raises `IOError` if a non-empty folder is deleted with `recursive == false` or `unlink`/`rmdir` fails.
 pub func remove(path: PathLike, recursive: bool = false): !void {
     var spath = cast[strview](&path);
-    if (isdir(spath)) {
+    if (spath.empty())
+        return
+
+    // 0 = non-directory entry, 1 = real directory (S_IFDIR), -1 = ENOENT, -2 = lstat error
+    var kind = withNullTermination[i32](&spath, (p: ^const char): i32 => {
+        var st = Stat{}
+        if (lstat(p !: string, ptrof st) != 0) {
+            return errno! == ENOENT! ? -1`i32 : -2`i32
+        }
+        return (st.st_mode & S_IFMT!) == S_IFDIR! ? 1`i32 : 0`i32
+    })
+    if (kind == -1)
+        return
+    if (kind == -2)
+        raise IOError(f"stat '{spath}' failed: {strerr()}")
+
+    if (kind == 1) {
         if (!isDirEmpty(spath)) {
             if (!recursive)
                 raise IOError(f"attempt to delete a non empty directory {spath}")
 
-            // Recursive delete all directories
-            ls(path, (path: PathLike): bool => {
-                remove(path, true) catch discard
-                return true
-            })
+            // Recursively delete all directory entries, propagating any IOError.
+            var d = withNullTermination[^dirent.DIR](&spath, (p: ^const char): ^dirent.DIR => dirent.opendir(p))
+            if (d == null)
+                raise IOError(f"opendir('{spath}') failed: {strerr()}")
+            defer dirent.closedir(d)
+
+            var base = Path(spath)
+            while {
+                var tmp = nos.nos_readdir(d)
+                if (tmp == null)
+                    break
+                const name = strview(tmp.d_name !: string)
+                if (name == ".".s || name == "..".s)
+                    continue
+                var child = base / name
+                remove(child, true)
+            }
         }
         var status = withNullTermination[i32](&spath, (p: ^const char) => unistd.rmdir(p))
         if (status != 0)
             raise IOError(f"deleting directory '{spath}' failed: {strerr()}")
     }
-    else if (exists(path)) {
+    else {
         var status = withNullTermination[i32](&spath, (p: ^const char) => unistd.unlink(p))
         if (status != 0)
             raise IOError(f"deleting file '{spath}' failed: {strerr()}")
@@ -477,18 +597,149 @@ pub func getFileSize(path: PathLike): !u64 {
 }
 
 /// Resolves `path` to an owned canonical absolute path `String` via POSIX `realpath` (expanding symlinks and `..`).
-/// Raises `IOError` if `path` does not exist on disk or exceeds 2048 bytes.
+/// Raises `IOError` if `path` does not exist on disk.
 pub func absolute(path: PathLike): !String {
     var spath = cast[strview](&path)
     var result = withNullTermination[String](&spath, (p: ^const char): String => {
-        var resolved: [char, 2048] = [];
-        if (stdlib.realpath(p, resolved) == null) {
+        var resolved = stdlib.realpath(p, null)
+        if (resolved == null) {
             return null
         }
+        defer stdlib.free(resolved !: ^void)
         return String(resolved !: string)
     })
 
     if (result == null)
         raise IOError(f"Getting absolute path for '{path}' failed: {strerr()}")
     return result
+}
+
+test "Path joining, dirname, basename, name, and mkdirs normalization" {
+    ok!(Path() / "foo" == "foo")
+    ok!(Path("/a") / "b" == "/a/b")
+    ok!(Path("/a/") / "b" == "/a/b")
+    var p1 = Path("/a/b/")
+    var p2 = Path("/a/b")
+    var p3 = Path("/")
+    ok!(p1.name() == "b")
+    ok!(p2.name() == "b")
+    ok!(p3.name() == "/")
+
+    var dn1 = dirname("/foo")
+    ok!(cast[strview](&dn1) == "/".s)
+    var dn2 = dirname("/a/b/")
+    ok!(cast[strview](&dn2) == "/a".s)
+    var dn3 = dirname("/")
+    ok!(cast[strview](&dn3) == "/".s)
+
+    var bn1 = basename("/a/b/")
+    ok!(cast[strview](&bn1) == "b".s)
+    var bn2 = basename("/foo")
+    ok!(cast[strview](&bn2) == "foo".s)
+
+    // mkdirs with trailing slash
+    var base = f"/tmp/cxy-path-test-mkdirs-{unistd.getpid()}"
+    var target = f"{base}/a/b/"
+    remove(base, true) catch discard
+    mkdirs(target) catch {
+        ok!(false, "mkdirs with trailing slash failed")
+        return
+    }
+    ok!(isdir(f"{base}/a/b"))
+    remove(base, true) catch discard
+}
+
+test "expand handles ~, ~/ sub-slices, and leaves ~user unchanged" {
+    var home = homedir()
+    ok!(!!home)
+
+    var raw = String("~/EXTRA")
+    var tildeSlash = raw.s().substr(0, 2)
+    ok!(expand(tildeSlash) == &home)
+    ok!(expand("~") == &home)
+    ok!(expand("~/sub/dir") == home / "sub/dir")
+    ok!(expand("~otheruser/x") == "~otheruser/x")
+}
+
+test "remove(recursive=true) does not follow directory symlinks and deletes broken symlinks" {
+    var pid = unistd.getpid()
+    var root = Path(f"/tmp/cxy-path-rm-root-{pid}")
+    var outside = Path(f"/tmp/cxy-path-rm-outside-{pid}")
+    remove(root, true) catch discard
+    remove(outside, true) catch discard
+
+    mkdirs(root / "sub") catch { ok!(false); return }
+    mkdirs(outside) catch { ok!(false); return }
+
+    // Create a sentinel file inside `outside`
+    var sentinel = outside / "keep.txt"
+    var touchCmd = f"touch {sentinel}"
+    var rc = stdlib.system(touchCmd.str() !: ^const char)
+    ok!(rc == 0)
+    ok!(exists(sentinel))
+
+    // Symlink inside `root` pointing to `outside`
+    var dirLink = root / "link_to_outside"
+    ok!(unistd.symlink(outside.str() !: ^const char, dirLink.str() !: ^const char) == 0)
+    ok!(islink(dirLink))
+
+    // Broken symlink inside `root/sub`
+    var brokenLink = root / "sub" / "broken_link"
+    ok!(unistd.symlink("/tmp/cxy-nonexistent-target-999999" !: ^const char, brokenLink.str() !: ^const char) == 0)
+    ok!(islink(brokenLink))
+    ok!(!exists(brokenLink))
+
+    // Recursively remove `root`
+    remove(root, true) catch {
+        ok!(false, "remove(root, true) failed")
+        remove(outside, true) catch discard
+        return
+    }
+
+    // `root` must be gone, while `outside` and `sentinel` MUST remain intact!
+    ok!(!exists(root))
+    ok!(exists(outside))
+    ok!(exists(sentinel))
+
+    // Clean up `outside`
+    remove(outside, true) catch discard
+}
+
+test "ls early-stop propagates out of recursion and isDirEmpty works" {
+    var pid = unistd.getpid()
+    var root = Path(f"/tmp/cxy-path-ls-{pid}")
+    remove(root, true) catch discard
+
+    mkdirs(root / "a" / "b") catch { ok!(false); return }
+    mkdirs(root / "c") catch { ok!(false); return }
+    ok!(isDirEmpty(root / "a" / "b") catch false)
+    ok!(!(isDirEmpty(root) catch true))
+
+    var visited = 0`i32
+    var visitedPtr = ptrof visited
+    ls(root, (p: PathLike): bool => {
+        visitedPtr.[0] += 1
+        return false
+    }, true) catch {
+        ok!(false, "ls failed")
+        remove(root, true) catch discard
+        return
+    }
+    ok!(visited == 1)
+
+    remove(root, true) catch discard
+}
+
+test "cwd, absolute, and withNullTermination on sub-slice" {
+    var cur = cwd()
+    ok!(!!cur)
+    var abs = absolute("/tmp") catch {
+        ok!(false, "absolute failed")
+        return
+    }
+    ok!(abs.size() > 0 && abs.s().endswith("/tmp".s))
+
+    var padded = String("/tmpTRAILING")
+    var sub = padded.s().substr(0, 4)
+    ok!(isdir(sub))
 }

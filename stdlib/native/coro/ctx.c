@@ -7,9 +7,10 @@
 // `noreturn` respectively.
 //
 // Context layout (u64 slots), kept in sync with CXY_CTX_SIZE in coro.cxy:
-//   x86_64   8: rbx rbp r12 r13 r14 r15 rsp rip
-//   aarch64 22: pc sp x19-x28 x29 x30 d8-d15
-//   arm     10: pc sp lr r4-r11 (one 32-bit value per slot, untested)
+//   x86_64    8: rbx rbp r12 r13 r14 r15 rsp rip
+//   aarch64  22: pc sp x19-x28 x29 x30 d8-d15
+//   arm      19: pc sp lr r4-r11 (11 slots) + d8-d15 (8 VFP slots when hardfp)
+//   ppc64v2  40: pc sp r2(toc) lr r14-r31 f14-f31
 
 #include <stdint.h>
 
@@ -104,6 +105,10 @@ __attribute__((naked, returns_twice)) int64_t __cxy_coro_setjmp(void *ctx)
         "str r9, [r0, #64]\n"
         "str r10, [r0, #72]\n"
         "str r11, [r0, #80]\n"
+#if defined(__VFP_FP__) && !defined(__SOFTFP__)
+        "add r1, r0, #88\n"
+        "vstmia r1, {d8-d15}\n"
+#endif
         "mov r0, #0\n"
         "mov r1, #0\n"
         "bx lr\n");
@@ -112,7 +117,7 @@ __attribute__((naked, returns_twice)) int64_t __cxy_coro_setjmp(void *ctx)
 __attribute__((naked, noreturn)) void __cxy_coro_longjmp(void *ctx)
 {
     __asm__ volatile(
-        "ldr r1, [r0, #0]\n"
+        "ldr r12, [r0, #0]\n"
         "ldr r2, [r0, #8]\n"
         "mov sp, r2\n"
         "ldr lr, [r0, #16]\n"
@@ -124,9 +129,112 @@ __attribute__((naked, noreturn)) void __cxy_coro_longjmp(void *ctx)
         "ldr r9, [r0, #64]\n"
         "ldr r10, [r0, #72]\n"
         "ldr r11, [r0, #80]\n"
+#if defined(__VFP_FP__) && !defined(__SOFTFP__)
+        "add r2, r0, #88\n"
+        "vldmia r2, {d8-d15}\n"
+#endif
         "mov r0, #1\n"
-        "mov r2, #0\n"
-        "bx r1\n");
+        "mov r1, #0\n"
+        "bx r12\n");
+}
+
+#elif defined(__powerpc64__)
+
+__attribute__((naked, returns_twice)) int64_t __cxy_coro_setjmp(void *ctx)
+{
+    __asm__ volatile(
+        "mflr 0\n"
+        "std 0, 0(3)\n"
+        "std 1, 8(3)\n"
+        "std 2, 16(3)\n"
+        "std 0, 24(3)\n"
+        "std 14, 32(3)\n"
+        "std 15, 40(3)\n"
+        "std 16, 48(3)\n"
+        "std 17, 56(3)\n"
+        "std 18, 64(3)\n"
+        "std 19, 72(3)\n"
+        "std 20, 80(3)\n"
+        "std 21, 88(3)\n"
+        "std 22, 96(3)\n"
+        "std 23, 104(3)\n"
+        "std 24, 112(3)\n"
+        "std 25, 120(3)\n"
+        "std 26, 128(3)\n"
+        "std 27, 136(3)\n"
+        "std 28, 144(3)\n"
+        "std 29, 152(3)\n"
+        "std 30, 160(3)\n"
+        "std 31, 168(3)\n"
+        "stfd 14, 176(3)\n"
+        "stfd 15, 184(3)\n"
+        "stfd 16, 192(3)\n"
+        "stfd 17, 200(3)\n"
+        "stfd 18, 208(3)\n"
+        "stfd 19, 216(3)\n"
+        "stfd 20, 224(3)\n"
+        "stfd 21, 232(3)\n"
+        "stfd 22, 240(3)\n"
+        "stfd 23, 248(3)\n"
+        "stfd 24, 256(3)\n"
+        "stfd 25, 264(3)\n"
+        "stfd 26, 272(3)\n"
+        "stfd 27, 280(3)\n"
+        "stfd 28, 288(3)\n"
+        "stfd 29, 296(3)\n"
+        "stfd 30, 304(3)\n"
+        "stfd 31, 312(3)\n"
+        "li 3, 0\n"
+        "blr\n");
+}
+
+__attribute__((naked, noreturn)) void __cxy_coro_longjmp(void *ctx)
+{
+    __asm__ volatile(
+        "ld 12, 0(3)\n"
+        "ld 1, 8(3)\n"
+        "ld 2, 16(3)\n"
+        "ld 11, 24(3)\n"
+        "ld 14, 32(3)\n"
+        "ld 15, 40(3)\n"
+        "ld 16, 48(3)\n"
+        "ld 17, 56(3)\n"
+        "ld 18, 64(3)\n"
+        "ld 19, 72(3)\n"
+        "ld 20, 80(3)\n"
+        "ld 21, 88(3)\n"
+        "ld 22, 96(3)\n"
+        "ld 23, 104(3)\n"
+        "ld 24, 112(3)\n"
+        "ld 25, 120(3)\n"
+        "ld 26, 128(3)\n"
+        "ld 27, 136(3)\n"
+        "ld 28, 144(3)\n"
+        "ld 29, 152(3)\n"
+        "ld 30, 160(3)\n"
+        "ld 31, 168(3)\n"
+        "lfd 14, 176(3)\n"
+        "lfd 15, 184(3)\n"
+        "lfd 16, 192(3)\n"
+        "lfd 17, 200(3)\n"
+        "lfd 18, 208(3)\n"
+        "lfd 19, 216(3)\n"
+        "lfd 20, 224(3)\n"
+        "lfd 21, 232(3)\n"
+        "lfd 22, 240(3)\n"
+        "lfd 23, 248(3)\n"
+        "lfd 24, 256(3)\n"
+        "lfd 25, 264(3)\n"
+        "lfd 26, 272(3)\n"
+        "lfd 27, 280(3)\n"
+        "lfd 28, 288(3)\n"
+        "lfd 29, 296(3)\n"
+        "lfd 30, 304(3)\n"
+        "lfd 31, 312(3)\n"
+        "mtlr 11\n"
+        "mtctr 12\n"
+        "li 3, 1\n"
+        "bctr\n");
 }
 
 #else
