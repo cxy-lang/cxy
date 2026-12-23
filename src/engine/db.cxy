@@ -31,6 +31,7 @@ import {
     ModuleSignatures, ConstValKind, FuncSig, TypeDefSig, GenericParamSig,
     TypeResolver, SignatureBuilder
 } from "../sema/signatures.cxy"
+import { ComptimeVal, ComptimeEnv, initHostDefines } from "../sema/comptime.cxy"
 import { InstantiationReq, SemaLocalBinding, BodyResult, BodyChecker } from "../sema/bodies.cxy"
 import { TextRange, LineIndex } from "@cxy-core/src/base/text.cxy"
 import { Diagnostics } from "@cxy-core/src/base/diagnostics.cxy"
@@ -125,16 +126,19 @@ pub class CompilerDb {
     defs = DefTable();
     types = TypeTable();
     defines = HashMap[Name, bool]();
+    - _sharedCtDefines: HashMap[Name, ComptimeVal] = null;
+    - _sharedCtDefinesRev: u64 = 0;
+    - _sharedCtDefinesCount: u64 = 0;
     cConfig = CToolchainConfig();
     plugins = PluginManager();
     - _pluginsDir = String("");
 
-    - _parseMemo = MemoTable[SyntaxTree](Q_PARSE);
-    - _itemsMemo = MemoTable[ItemTree](Q_ITEMS);
-    - _spansMemo = MemoTable[ItemSpans](Q_SPANS);
-    - _exportsMemo = MemoTable[ModuleExports](Q_EXPORTS);
-    - _scopeMemo = MemoTable[ModuleScope](Q_SCOPE);
-    - _sigMemo = MemoTable[ModuleSignatures](Q_SIGNATURES);
+    - _parseMemo = MemoTable[SyntaxTree](Q_PARSE, 2048);
+    - _itemsMemo = MemoTable[ItemTree](Q_ITEMS, 2048);
+    - _spansMemo = MemoTable[ItemSpans](Q_SPANS, 2048);
+    - _exportsMemo = MemoTable[ModuleExports](Q_EXPORTS, 2048);
+    - _scopeMemo = MemoTable[ModuleScope](Q_SCOPE, 2048);
+    - _sigMemo = MemoTable[ModuleSignatures](Q_SIGNATURES, 2048);
     - _bodyMemo = MemoTable[BodyResult](Q_BODY);
     - _bodyInstCache = HashMap[BodyInstKey, BodyResult]();
     - _bodyInstActive = HashMap[BodyInstKey, bool]();
@@ -355,6 +359,80 @@ pub class CompilerDb {
     func body(fnDefId: DefId): !BodyResult =>
         _bodyMemo.get[CompilerDb](rt, fnDefId, this, computeBody, hashBodyResult)
 
+    // Uncached body check for IR lowering: reuses the caller's already-fetched
+    // file artifacts, checks `_bodyMemo` first if already computed, and skips
+    // Salsa dep tracking, result hashing, and memo pinning.
+    func bodyForLower(
+        fnDefId: DefId,
+        file: FileId,
+        tree: SyntaxTree,
+        it: ItemTree,
+        spans: ItemSpans,
+        sc: ModuleScope,
+        sigs: ModuleSignatures
+    ): !BodyResult {
+        var cached = _bodyMemo.peek(rt, fnDefId)
+        if cached {
+            return &&*cached
+        }
+        var infoOpt = defs.info(fnDefId)
+        if !infoOpt {
+            return BodyResult(fnDefId, NO_FILE, false)
+        }
+        var env = DbBodyEnv(@copy this)
+        var checker = BodyChecker[DbBodyEnv](
+            file, tree, it, spans, names, defs, types, sc, sigs, &&env, fnDefId, null, sharedComptimeDefines(), false
+        )
+        if (*infoOpt).kind == DefKind.Test {
+            return checker.checkTest(fnDefId)
+        }
+        if (*infoOpt).kind == DefKind.Var {
+            return checker.checkVarInit(fnDefId)
+        }
+        if (*infoOpt).kind == DefKind.Struct || (*infoOpt).kind == DefKind.Class || (*infoOpt).kind == DefKind.Exception {
+            return checker.checkTypeFields(fnDefId)
+        }
+        return checker.checkFunc(fnDefId)
+    }
+
+    func bodyInstanceForLower(
+        fnDefId: DefId,
+        file: FileId,
+        tree: SyntaxTree,
+        it: ItemTree,
+        spans: ItemSpans,
+        sc: ModuleScope,
+        sigs: ModuleSignatures,
+        ownerTypeArgs: &const Vector[TypeId],
+        typeArgs: &const Vector[TypeId],
+        variadicTypes: &const Vector[TypeId]
+    ): !BodyResult {
+        var curRev = rt.revision()
+        if _bodyInstRev != curRev {
+            _bodyInstCache.clear()
+            _bodyInstRev = curRev
+        }
+        var key = makeBodyInstKey(fnDefId, ownerTypeArgs, typeArgs, variadicTypes)
+        var cached = _bodyInstCache.[key]
+        if cached {
+            return @copy *cached
+        }
+        if !!_bodyInstActive.[key] {
+            return BodyResult(fnDefId, file, false)
+        }
+        var activeKey = BodyInstKey{elems: cloneTypeIds(&key.elems)}
+        _bodyInstActive.insert(&&activeKey, true)
+        _bodyInstComputes += 1
+
+        var env = DbBodyEnv(@copy this)
+        var checker = BodyChecker[DbBodyEnv](
+            file, tree, it, spans, names, defs, types, sc, sigs, &&env, fnDefId, null, sharedComptimeDefines(), false
+        )
+        var res = checker.checkFuncInstantiated(fnDefId, ownerTypeArgs, typeArgs, variadicTypes)
+        _bodyInstActive.remove(key)
+        return res
+    }
+
     - func makeBodyInstKey(
         fnDefId: DefId,
         ownerTypeArgs: &const Vector[TypeId],
@@ -371,11 +449,28 @@ pub class CompilerDb {
         return BodyInstKey{elems: &&elems}
     }
 
+    func sharedComptimeDefines(): HashMap[Name, ComptimeVal] {
+        var curRev = rt.revision()
+        if _sharedCtDefines != null && _sharedCtDefinesRev == curRev && _sharedCtDefinesCount == defines.size() {
+            return _sharedCtDefines
+        }
+        var tmp = ComptimeEnv()
+        initHostDefines(tmp, names)
+        for (const k, v: defines) {
+            tmp.setDefine(k, ComptimeVal.makeBool(v))
+        }
+        _sharedCtDefines = tmp.defines
+        _sharedCtDefinesRev = curRev
+        _sharedCtDefinesCount = defines.size()
+        return _sharedCtDefines
+    }
+
     func bodyInstance(
         fnDefId: DefId,
         ownerTypeArgs: &const Vector[TypeId],
         typeArgs: &const Vector[TypeId],
-        variadicTypes: &const Vector[TypeId]
+        variadicTypes: &const Vector[TypeId],
+        cacheResult: bool = true
     ): !BodyResult {
         var curRev = rt.revision()
         if _bodyInstRev != curRev {
@@ -417,13 +512,14 @@ pub class CompilerDb {
             }
         }
         var env = DbBodyEnv(@copy this)
-        var definesCopy = @copy defines
         var checker = BodyChecker[DbBodyEnv](
-            file, tree, it, spans, names, defs, types, sc, sigs, &&env, fnDefId, &&definesCopy
+            file, tree, it, spans, names, defs, types, sc, sigs, &&env, fnDefId, null, sharedComptimeDefines(), cacheResult
         )
         var res = checker.checkFuncInstantiated(fnDefId, ownerTypeArgs, typeArgs, variadicTypes)
         _bodyInstActive.remove(key)
-        _bodyInstCache.insert(&&key, @copy res)
+        if cacheResult {
+            _bodyInstCache.insert(&&key, @copy res)
+        }
         return res
     }
 
@@ -1918,9 +2014,8 @@ func computeBody(db: &CompilerDb, fnDefId: u32): !BodyResult {
         }
     }
     var env = DbBodyEnv(@copy db)
-    var definesCopy = @copy db.defines
     var checker = BodyChecker[DbBodyEnv](
-        file, tree, it, spans, db.names, db.defs, db.types, sc, sigs, &&env, fnDefId, &&definesCopy
+        file, tree, it, spans, db.names, db.defs, db.types, sc, sigs, &&env, fnDefId, null, db.sharedComptimeDefines()
     )
     if (*infoOpt).kind == DefKind.Test {
         return checker.checkTest(fnDefId)

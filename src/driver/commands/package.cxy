@@ -10,7 +10,7 @@ import "poll.h" as cpoll
 import "errno.h" as cerrno
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap, HashSet } from "stdlib/hash.cxy"
-import { Command, Flag, PositionalArg } from "stdlib/args.cxy"
+import { Command, Flag, FlagValues, PositionalArg } from "stdlib/args.cxy"
 import { Process, execute, execvp, getenv, setenv, readAll, readPrompt } from "stdlib/os.cxy"
 import { dirname as pathDirname, absolute as pathAbsolute } from "stdlib/path.cxy"
 import { joinPath } from "../../engine/vfs.cxy"
@@ -18,7 +18,7 @@ import { BufferedFileWriter } from "../../codegen/c.cxy"
 import { parseEnumOr } from "@cxy-core/src/base/enum.cxy"
 import { parseCxyInt } from "@cxy-core/src/base/strings.cxy"
 import { DriverOptions, OptLevel, DumpStatsMode, resolveStdlibDir, isAiMode } from "../options.cxy"
-import { isColorSupported } from "../log.cxy"
+import { isColorSupported, nowMillis } from "../log.cxy"
 import { buildCmd } from "./build.cxy"
 import { testCmd, execTestChild, resolveParallelJobs, emitAiTestOutput, waitChildExitCode } from "./test.cxy"
 import {
@@ -114,6 +114,346 @@ func captureShell(cmd: strview): CmdOutput {
     argv.push(String("-c"))
     argv.push(String(cmd))
     return captureExec(&argv)
+}
+
+struct PkgUi {
+    useColor: bool = false
+    showSpinner: bool = false
+
+    @static
+    func create(noColor: bool, noProgress: bool): PkgUi {
+        var color = isColorSupported(1, noColor)
+        var spin = color && !noProgress && !isAiMode() && unistd.isatty(1) != 0
+        return PkgUi{ useColor: color, showSpinner: spin }
+    }
+
+    const func fmtDuration(ms: u64): String {
+        if ms < 1000 {
+            return f"{ms} ms"
+        }
+        var secs = ms / 1000
+        var hund = (ms % 1000) / 10
+        if hund < 10 {
+            return f"{secs}.0{hund} s"
+        }
+        return f"{secs}.{hund} s"
+    }
+
+    const func fmtCmd(cmd: strview): String {
+        if useColor {
+            return f"\x1b[36m'\x1b[3m{cmd}\x1b[23m'\x1b[0m"
+        }
+        return f"'{cmd}'"
+    }
+
+    const func fmtItalic(text: strview): String {
+        if useColor {
+            return f"\x1b[36;3m{text}\x1b[0m"
+        }
+        return String(text)
+    }
+
+    const func header(msg: strview): void {
+        if useColor {
+            stdout << "\x1b[1;37m" << msg << "\x1b[0m\n"
+        } else {
+            stdout << msg << "\n"
+        }
+    }
+
+    const func step(msg: strview): void {
+        if useColor {
+            stdout << " \x1b[1;36m►\x1b[0m " << msg << "\n"
+        } else {
+            stdout << " ► " << msg << "\n"
+        }
+    }
+
+    const func ok(msg: strview, durationMs: u64 = 0, showDur: bool = false): void {
+        if useColor {
+            stdout << " \x1b[1;32m✔\x1b[0m " << msg
+            if showDur {
+                var d = fmtDuration(durationMs)
+                stdout << " \x1b[2m(" << d.view() << ")\x1b[0m"
+            }
+            stdout << "\n"
+        } else {
+            stdout << " ✔ " << msg
+            if showDur {
+                var d = fmtDuration(durationMs)
+                stdout << " (" << d.view() << ")"
+            }
+            stdout << "\n"
+        }
+    }
+
+    const func fail(msg: strview, durationMs: u64 = 0, showDur: bool = false): void {
+        if useColor {
+            stdout << " \x1b[1;31m✗\x1b[0m " << msg
+            if showDur {
+                var d = fmtDuration(durationMs)
+                stdout << " \x1b[2m(" << d.view() << ")\x1b[0m"
+            }
+            stdout << "\n"
+        } else {
+            stdout << " ✗ " << msg
+            if showDur {
+                var d = fmtDuration(durationMs)
+                stdout << " (" << d.view() << ")"
+            }
+            stdout << "\n"
+        }
+    }
+
+    const func dim(msg: strview): void {
+        if useColor {
+            stdout << " \x1b[2m" << msg << "\x1b[0m\n"
+        } else {
+            stdout << " " << msg << "\n"
+        }
+    }
+
+    const func warn(msg: strview): void {
+        if useColor {
+            stderr << "\x1b[1;33mwarning:\x1b[0m " << msg << "\n"
+        } else {
+            stderr << "warning: " << msg << "\n"
+        }
+    }
+}
+
+func spinnerFrame(idx: u64): strview {
+    switch idx % 10 {
+        case 0 => return "⠋".s
+        case 1 => return "⠙".s
+        case 2 => return "⠹".s
+        case 3 => return "⠸".s
+        case 4 => return "⠼".s
+        case 5 => return "⠴".s
+        case 6 => return "⠦".s
+        case 7 => return "⠧".s
+        case 8 => return "⠇".s
+        default => return "⠏".s
+    }
+}
+
+func emitSpinnerTick(frame: u64, label: strview): void {
+    stdout << "\r\x1b[K \x1b[1;36m" << spinnerFrame(frame) << "\x1b[0m " << label
+    cstdio.fflush(null)
+}
+
+func clearSpinnerLine(): void {
+    stdout << "\r\x1b[K"
+    cstdio.fflush(null)
+}
+
+func optLevelName(level: OptLevel): strview {
+    switch (level) {
+        case OptLevel.O0 => return "0".s
+        case OptLevel.Od => return "d".s
+        case OptLevel.O1 => return "1".s
+        case OptLevel.O2 => return "2".s
+        case OptLevel.O3 => return "3".s
+        case OptLevel.Os => return "s".s
+    }
+    return "d".s
+}
+
+func formatBuildCommand(
+    entry: strview,
+    outName: strview,
+    buildDir: strview,
+    opts: &const DriverOptions,
+    isPlugin: bool
+): String {
+    var cmd = String("cxy build")
+    if isPlugin { cmd << " --plugin" }
+    cmd << " " << entry
+    if opts.noProgress { cmd << " --no-progress" }
+    if !outName.empty() { cmd << " -o " << outName }
+    if !buildDir.empty() { cmd << " --build-dir " << buildDir }
+    if !opts.pluginsDir.empty() { cmd << " --plugins-dir=" << opts.pluginsDir.view() }
+    if !opts.depsDir.empty() && opts.depsDir.view() != ".cxy/packages".s {
+        cmd << " --deps-dir=" << opts.depsDir.view()
+    }
+    if opts.optLevel != OptLevel.Od {
+        cmd << " -O " << optLevelName(opts.optLevel)
+    }
+    if opts.debug { cmd << " -g" }
+    if opts.withoutMm { cmd << " --without-mm" }
+    if opts.memoryTrace { cmd << " --memory-trace" }
+    if opts.sharedRt { cmd << " --shared-rt" }
+    for (const d, _: opts.defines) { cmd << " --define=" << d.view() }
+    for (const pa, _: opts.pluginAliases) { cmd << " --plugin-alias=" << pa.view() }
+    for (const hd, _: opts.cHeaderDirs) { cmd << " --c-header-dir=" << hd.view() }
+    for (const ld, _: opts.cLibDirs) { cmd << " --c-lib-dir=" << ld.view() }
+    for (const l, _: opts.cLibs) { cmd << " --c-lib=" << l.view() }
+    for (const cd, _: opts.cDefines) { cmd << " --c-define=" << cd.view() }
+    for (const cf, _: opts.cflags) { cmd << " --cflags=" << cf.view() }
+    return &&cmd
+}
+
+func formatArgvCommand(argv: &const Vector[String]): String {
+    var out = String("")
+    var i = 0.u64
+    while i < argv.size() {
+        if i > 0 { out << " " }
+        out << argv.[<i32>i].view()
+        i += 1
+    }
+    return &&out
+}
+
+func runBuildWithSpinner(
+    ui: &const PkgUi,
+    label: strview,
+    entry: strview,
+    outName: strview,
+    buildDir: strview,
+    opts: &const DriverOptions,
+    quiet: bool,
+    isPlugin: bool
+): (i32, String) {
+    if !ui.showSpinner {
+        var rc = buildCmd(entry, outName, buildDir, opts, quiet, isPlugin, false) catch {
+            var msg = f"error: {ex!.what()}\n"
+            return (1.i32, &&msg)
+        }
+        return (rc, String(""))
+    }
+
+    var pfd: [i32, 2] = [-1, -1]
+    if unistd.pipe(ptrof pfd.[0]) != 0 {
+        var rc = buildCmd(entry, outName, buildDir, opts, quiet, isPlugin, false) catch {
+            var msg = f"error: {ex!.what()}\n"
+            return (1.i32, &&msg)
+        }
+        return (rc, String(""))
+    }
+
+    cstdio.fflush(null)
+    var pid = unistd.fork()
+    if pid < 0 {
+        unistd.close(pfd.[0])
+        unistd.close(pfd.[1])
+        var rc = buildCmd(entry, outName, buildDir, opts, quiet, isPlugin, false) catch {
+            var msg = f"error: {ex!.what()}\n"
+            return (1.i32, &&msg)
+        }
+        return (rc, String(""))
+    }
+
+    if pid == 0 {
+        unistd.close(pfd.[0])
+        unistd.dup2(pfd.[1], 1)
+        unistd.dup2(pfd.[1], 2)
+        unistd.close(pfd.[1])
+        if ui.useColor {
+            setenv("FORCE_COLOR", "1", true) catch discard
+        }
+        var childRc = buildCmd(entry, outName, buildDir, opts, true, isPlugin, false) catch {
+            stderr << "error: " << ex!.what() << "\n"
+            yield 1
+        }
+        cstdio.fflush(null)
+        unistd._exit(childRc)
+    }
+
+    unistd.close(pfd.[1])
+    var captured = String("")
+    var frame = 0.u64
+    emitSpinnerTick(frame, label)
+    frame += 1
+
+    while true {
+        var pf = cpoll.pollfd{ fd: pfd.[0], events: <i16>POLLIN!, revents: 0 }
+        var ready = cpoll.poll(ptrof pf, 1.u32, 80)
+        if ready > 0 {
+            var chunk: [char, 4096] = []
+            var n = unistd.read(pfd.[0], ptrof chunk.[0] !: ^void, 4096)
+            if n > 0 {
+                captured.append(ptrof chunk.[0] !: ^const char, <u64>n)
+            } else if (n == 0 || (n < 0 && errno! != EINTR! && errno! != EAGAIN!)) {
+                break
+            }
+        } else if ready == 0 {
+            emitSpinnerTick(frame, label)
+            frame += 1
+        } else if (errno! != EINTR!) {
+            break
+        }
+    }
+    unistd.close(pfd.[0])
+    var rc = waitChildExitCode(pid)
+    clearSpinnerLine()
+    return (rc, &&captured)
+}
+
+func runExecWithSpinner(ui: &const PkgUi, label: strview, argvStrs: &const Vector[String]): CmdOutput {
+    if !ui.showSpinner {
+        return captureExec(argvStrs)
+    }
+    var res = CmdOutput{}
+    if argvStrs.empty() { return &&res }
+    var pfd: [i32, 2] = [-1, -1]
+    if unistd.pipe(ptrof pfd.[0]) != 0 {
+        return captureExec(argvStrs)
+    }
+
+    var raw = Vector[string]()
+    for (const s, _: argvStrs) { raw.push(s.str()) }
+    raw.push(null)
+
+    cstdio.fflush(null)
+    var pid = unistd.fork()
+    if pid < 0 {
+        unistd.close(pfd.[0])
+        unistd.close(pfd.[1])
+        return captureExec(argvStrs)
+    }
+    if pid == 0 {
+        unistd.close(pfd.[0])
+        unistd.dup2(pfd.[1], 1)
+        unistd.dup2(pfd.[1], 2)
+        unistd.close(pfd.[1])
+        unistd.execvp(argvStrs.[0].str() !: ^const char, raw.data() !: ^const ^char)
+        unistd._exit(127)
+    }
+
+    unistd.close(pfd.[1])
+    var frame = 0.u64
+    emitSpinnerTick(frame, label)
+    frame += 1
+    while true {
+        var pf = cpoll.pollfd{ fd: pfd.[0], events: <i16>POLLIN!, revents: 0 }
+        var ready = cpoll.poll(ptrof pf, 1.u32, 80)
+        if ready > 0 {
+            var chunk: [char, 4096] = []
+            var n = unistd.read(pfd.[0], ptrof chunk.[0] !: ^void, 4096)
+            if n > 0 {
+                res.out.append(ptrof chunk.[0] !: ^const char, <u64>n)
+            } else if (n == 0 || (n < 0 && errno! != EINTR! && errno! != EAGAIN!)) {
+                break
+            }
+        } else if ready == 0 {
+            emitSpinnerTick(frame, label)
+            frame += 1
+        } else if (errno! != EINTR!) {
+            break
+        }
+    }
+    unistd.close(pfd.[0])
+    res.rc = waitChildExitCode(pid)
+    clearSpinnerLine()
+    return &&res
+}
+
+func runShellWithSpinner(ui: &const PkgUi, label: strview, cmd: strview): CmdOutput {
+    var argv = Vector[String]()
+    argv.push(String("sh"))
+    argv.push(String("-c"))
+    argv.push(String(cmd))
+    return runExecWithSpinner(ui, label, &argv)
 }
 
 func pushSelfBinPath(): String {
@@ -466,7 +806,11 @@ func packageBuildCmd(
     }
 
     var ai = baseOpts.aiMode || isAiMode()
-    if !ai { println("Building package '", meta.name, "'...") }
+    var ui = PkgUi.create(baseOpts.noColor, baseOpts.noProgress || verbose)
+    if !ai {
+        var hdr = f"Building package '{meta.name}'..."
+        ui.header(hdr.view())
+    }
     var allOk = true
     var emittedAiFailure = false
     for (const target, _: targets) {
@@ -500,24 +844,51 @@ func packageBuildCmd(
         var opts = cloneDriverOptions(baseOpts)
         applyBuildConfigToOpts(&target.config, &installFlags, buildDir.view(), release, &opts)
 
-        if !ai { println("  Building target '", target.name, "' (", entry, " -> ", outName, ")") }
-        var rc = buildCmd(entry.view(), outName.view(), buildDir.view(), &opts, ai ? false : !verbose, false, ai) catch {
-            if ai {
+        var label = f"Building target '{target.name}'"
+        var t0 = nowMillis()
+        var rc = 0.i32
+        var captured = String("")
+        if ai {
+            rc = buildCmd(entry.view(), outName.view(), buildDir.view(), &opts, false, false, true) catch {
                 stdout << "error: " << ex!.what() << "\n"
-            } else {
-                stderr << "error: build failed for target '" << target.name << "': " << ex!.what() << "\n"
+                yield 1
             }
-            yield 1
+        } else if ui.showSpinner {
+            var res = runBuildWithSpinner(&ui, label.view(), entry.view(), outName.view(), buildDir.view(), &opts, true, false)
+            rc = res.0
+            captured = &&res.1
+        } else {
+            if verbose {
+                var fullCmd = formatBuildCommand(entry.view(), outName.view(), buildDir.view(), &opts, false)
+                var styled = ui.fmtCmd(fullCmd.view())
+                var stepMsg = f"Building {styled.view()}"
+                ui.step(stepMsg.view())
+            } else {
+                ui.step(label.view())
+            }
+            rc = buildCmd(entry.view(), outName.view(), buildDir.view(), &opts, !verbose, false, false) catch {
+                stderr << "error: build failed for target '" << target.name << "': " << ex!.what() << "\n"
+                yield 1
+            }
         }
+        var elapsed = nowMillis() - t0
         if rc != 0 {
             if ai {
                 emittedAiFailure = true
             } else {
-                stderr << "error: build failed for target '" << target.name << "'\n"
+                ui.fail(label.view(), elapsed, true)
+                if !captured.empty() {
+                    stderr << captured.view()
+                }
+                if ui.useColor {
+                    stderr << "\x1b[1;31merror:\x1b[0m build failed for target '" << target.name << "'\n"
+                } else {
+                    stderr << "error: build failed for target '" << target.name << "'\n"
+                }
             }
             allOk = false
         } else if !ai {
-            println("  Built target '", target.name, "'")
+            ui.ok(label.view(), elapsed, true)
         }
     }
 
@@ -664,8 +1035,12 @@ func packageTestCmd(
     }
 
     var ai = baseOpts.aiMode || isAiMode()
+    var testUi = PkgUi.create(baseOpts.noColor, baseOpts.noProgress)
     var effectiveAffected = affectedFlag || !sinceRef.empty()
-    if !ai && !listOnly { println("Running tests for package '", meta.name, "'...") }
+    if !ai && !listOnly {
+        var hdr = f"Running tests for package '{meta.name}'..."
+        testUi.header(hdr.view())
+    }
     if allTestFiles.empty() {
         if ai {
             stdout << "tests: 0 passed, 0 failed\n"
@@ -921,15 +1296,19 @@ func packageTestCmd(
                         totalCasesPassed += counts.0
                         totalCasesFailed += counts.1
                     } else if verbose {
-                        println("Running test ", tfDone)
+                        var styledTf = testUi.fmtItalic(tfDone)
+                        var tLabel = f"Running test {styledTf.view()}"
+                        if rc == 0 { testUi.ok(tLabel.view()) } else { testUi.fail(tLabel.view()) }
                         if !w.buf.empty() {
                             stdout << w.buf.view()
                         }
                     } else {
+                        var styledTf = testUi.fmtItalic(tfDone)
+                        var tLabel = f"Running test {styledTf.view()}"
                         if rc == 0 {
-                            println(" ✔ Running test ", tfDone)
+                            testUi.ok(tLabel.view())
                         } else {
-                            println(" ✗ Running test ", tfDone)
+                            testUi.fail(tLabel.view())
                             if !w.buf.empty() {
                                 stdout << w.buf.view()
                             }
@@ -1040,11 +1419,20 @@ func packageTestCmd(
         return failed == 0 ? 0 : 1
     }
 
-    println("\nTest Summary:")
-    println("  Total:  ", passed + failed)
-    println("  Passed: ", passed)
-    if failed > 0 {
-        println("  Failed: ", failed)
+    if testUi.useColor {
+        stdout << "\n\x1b[1;37mTest Summary:\x1b[0m\n"
+        stdout << "  Total:  " << (passed + failed) << "\n"
+        stdout << "  \x1b[1;32mPassed: " << passed << "\x1b[0m\n"
+        if failed > 0 {
+            stdout << "  \x1b[1;31mFailed: " << failed << "\x1b[0m\n"
+        }
+    } else {
+        println("\nTest Summary:")
+        println("  Total:  ", passed + failed)
+        println("  Passed: ", passed)
+        if failed > 0 {
+            println("  Failed: ", failed)
+        }
     }
     return failed == 0 ? 0 : 1
 }
@@ -1287,19 +1675,64 @@ func pushUniqueFlag(flags: &Vector[String], flag: strview): void {
     flags.push(String(flag))
 }
 
+func findRootDepOverride(
+    name: strview,
+    rootDeps: &const Vector[PackageDependency],
+    rootDevDeps: &const Vector[PackageDependency],
+    includeDev: bool
+): (i32, bool) {
+    var i = 0.u64
+    while i < rootDeps.size() {
+        if rootDeps.[<i32>i].name.view() == name {
+            return (<i32>i, false)
+        }
+        i += 1
+    }
+    if includeDev {
+        var j = 0.u64
+        while j < rootDevDeps.size() {
+            if rootDevDeps.[<i32>j].name.view() == name {
+                return (<i32>j, true)
+            }
+            j += 1
+        }
+    }
+    return (-1.i32, false)
+}
+
+func symlinkMatchesTarget(linkPath: strview, expectedTarget: strview): bool {
+    var owned = String(linkPath)
+    var buf: [char, 4096] = []
+    var n = unistd.readlink(owned.str() !: ^const char, ptrof buf.[0], 4095)
+    if n < 0 { return false }
+    var actual = String()
+    actual.append(ptrof buf.[0] !: ^const char, <u64>n)
+    return actual.view() == expectedTarget
+}
+
 func installOneDep(
-    dep: &const PackageDependency,
-    parentDir: strview,
+    depArg: &const PackageDependency,
+    parentDirArg: strview,
+    rootDir: strview,
+    rootDeps: &const Vector[PackageDependency],
+    rootDevDeps: &const Vector[PackageDependency],
+    includeDev: bool,
     packagesDir: strview,
     clean: bool,
     offline: bool,
     verbose: bool,
+    ui: &const PkgUi,
     visited: &HashMap[String, bool],
     locked: &Vector[LockedPackage],
     installedDeps: &Vector[InstalledDep]
 ): !void {
-    if visited.contains(dep.name) { return }
-    visited.[String(dep.name.view())] = true
+    if visited.contains(depArg.name) { return }
+    visited.[String(depArg.name.view())] = true
+
+    // Root Cxyfile.yaml dependencies always take precedence over transitive declarations
+    var ov = findRootDepOverride(depArg.name.view(), rootDeps, rootDevDeps, includeDev)
+    var dep = ov.0 >= 0 ? (ov.1 ? &rootDevDeps.[ov.0] : &rootDeps.[ov.0]) : depArg
+    var parentDir = ov.0 >= 0 ? rootDir : parentDirArg
 
     var dest = joinPath(packagesDir, dep.name.view())
     if clean && pathExists(dest.view()) {
@@ -1321,16 +1754,30 @@ func installOneDep(
         }
         lock.source = String(absSrc.view())
         resolvedDir = String(absSrc.view())
+        if pathExists(dest.view()) && !symlinkMatchesTarget(dest.view(), absSrc.view()) {
+            // Replace stale symlink or previously cloned directory with local path symlink
+            if unistd.unlink(dest.str() !: ^const char) != 0 {
+                removeDirRecursive(dest.view())
+            }
+        }
         if !pathExists(dest.view()) {
             if unistd.symlink(absSrc.str() !: ^const char, dest.str() !: ^const char) != 0 {
                 raise PackageError(f"failed to symlink '{dep.name}' -> '{absSrc}'")
             }
         }
-        if !isAiMode() { println("  Linked '", dep.name, "' -> ", absSrc) }
+        if !isAiMode() {
+            var msg = ui.useColor
+                ? f"Linked '\x1b[1m{dep.name}\x1b[0m' \x1b[2m-> {absSrc}\x1b[0m"
+                : f"Linked '{dep.name}' -> {absSrc}"
+            ui.ok(msg.view())
+        }
     } else if !dep.repository.empty() {
         lock.source = String(dep.repository.view())
         if dirExists(dest.view()) {
-            if verbose { println("  Using cached '", dep.name, "' at ", dest) }
+            if verbose && !isAiMode() {
+                var msg = f"· Cached '{dep.name}' at {dest}"
+                ui.dim(msg.view())
+            }
         } else if offline {
             raise PackageError(f"dependency '{dep.name}' not cached and --offline is set")
         } else {
@@ -1348,10 +1795,27 @@ func installOneDep(
             }
             cmd.push(String(dep.repository.view()))
             cmd.push(String(dest.view()))
-            if !isAiMode() { println("  Cloning '", dep.name, "' from ", dep.repository, "...") }
-            var res = captureExec(&cmd)
+            var cloneLabel = f"Cloning '{dep.name}' from {dep.repository}"
+            if !isAiMode() && !ui.showSpinner {
+                if verbose {
+                    var fullClone = formatArgvCommand(&cmd)
+                    var styled = ui.fmtCmd(fullClone.view())
+                    var vMsg = f"Running {styled.view()}"
+                    ui.step(vMsg.view())
+                } else {
+                    ui.step(cloneLabel.view())
+                }
+            }
+            var t0 = nowMillis()
+            var res = runExecWithSpinner(ui, cloneLabel.view(), &cmd)
+            var elapsed = nowMillis() - t0
             if res.rc != 0 {
+                if !isAiMode() { ui.fail(cloneLabel.view(), elapsed, true) }
                 raise PackageError(f"git clone failed for '{dep.name}' (rc={res.rc})")
+            }
+            if !isAiMode() {
+                var doneMsg = f"Cloned '{dep.name}'"
+                ui.ok(doneMsg.view(), elapsed, true)
             }
         }
         // Record HEAD commit hash if git repo
@@ -1377,7 +1841,7 @@ func installOneDep(
     if fileExists(depCxyfile.view()) {
         var depMeta = loadCxyfileFromDir(resolvedDir.view())
         for (const sub, _: depMeta.dependencies) {
-            installOneDep(&sub, resolvedDir.view(), packagesDir, clean, offline, verbose, visited, locked, installedDeps)
+            installOneDep(&sub, resolvedDir.view(), rootDir, rootDeps, rootDevDeps, includeDev, packagesDir, clean, offline, verbose, ui, visited, locked, installedDeps)
         }
     }
 
@@ -1407,6 +1871,13 @@ func writeLockfile(lockPath: strview, locked: &const Vector[LockedPackage]): voi
     bw.flush()
 }
 
+func hasPluginInstallEntry(scripts: &const Vector[PackageInstallScript]): bool {
+    for (const isc, _: scripts) {
+        if isc.isPlugin { return true }
+    }
+    return false
+}
+
 func runInstallScriptsList(
     scripts: &const Vector[PackageInstallScript],
     meta: &const PackageMetadata,
@@ -1414,9 +1885,24 @@ func runInstallScriptsList(
     builtins: &const Vector[EnvVar],
     clean: bool,
     verbose: bool,
+    pluginsOnly: bool,
+    ui: &const PkgUi,
     collectedFlags: &Vector[String]
 ): !void {
+    var totalCount = 0.u64
+    for (const sc, _: scripts) {
+        if pluginsOnly && !sc.isPlugin { continue }
+        totalCount += 1
+    }
+    var curIdx = 0.u64
+    var aiInstall = isAiMode()
+
     for (const isc, _: scripts) {
+        if pluginsOnly && !isc.isPlugin { continue }
+        curIdx += 1
+        var reqTag = isc.required ? "required".s : "optional".s
+        var stepLabel = f"[{curIdx}/{totalCount}] {isc.name} ({reqTag})"
+
         if isc.isPlugin {
             var entrySub = substituteTemplate(isc.pluginEntry.view(), &meta.scriptEnv, builtins)
             if entrySub.view().endswith(".cxy".s) {
@@ -1433,7 +1919,6 @@ func runInstallScriptsList(
                     ? joinPath(packageDir, ".cxy/build/plugins".s)
                     : joinPath(targetBuildDir, "plugins".s)
                 mkdirp(pluginsOutDir.view())
-                var aiInstall = isAiMode()
                 if !clean {
                     var cacheInputs = Vector[String]()
                     cacheInputs.push(String(entrySub.view()))
@@ -1443,8 +1928,11 @@ func runInstallScriptsList(
                     var cacheOutputs = Vector[String]()
                     cacheOutputs.push(joinPath(pluginsOutDir.view(), isc.name.view()))
                     if isScriptCached(packageDir, &cacheInputs, &cacheOutputs) {
-                        if verbose && !aiInstall {
-                            println("  Plugin '", isc.name, "' is up to date.")
+                        if !aiInstall {
+                            var cachedMsg = ui.useColor
+                                ? f"{stepLabel} \x1b[2m(up to date)\x1b[0m"
+                                : f"{stepLabel} (up to date)"
+                            ui.ok(cachedMsg.view())
                         }
                         continue
                     }
@@ -1454,7 +1942,7 @@ func runInstallScriptsList(
                     stdlibDir: resolveStdlibDir("".s),
                     depsDir: pkgsDirVal.empty() ? String(".cxy/packages") : String(pkgsDirVal),
                     pluginsDir: String(pluginsOutDir.view()),
-                    noColor: aiInstall || !isColorSupported(1, false),
+                    noColor: aiInstall || !ui.useColor,
                     noProgress: aiInstall || !verbose,
                     aiMode: aiInstall,
                     dumpStats: aiInstall ? DumpStatsMode.None : DumpStatsMode.Summary
@@ -1466,33 +1954,59 @@ func runInstallScriptsList(
                     }
                     applyFlagList(&resolvedArgs, &pOpts)
                 }
-                if !aiInstall {
+                var t0 = nowMillis()
+                var rc = 0.i32
+                var captured = String("")
+                if aiInstall {
+                    rc = buildCmd(entryPath.view(), isc.name.view(), pluginsOutDir.view(), &pOpts, true, true, true) catch {
+                        if isc.required {
+                            raise PackageError(f"required plugin '{isc.name}' build failed: {ex!.what()}")
+                        }
+                        yield 1
+                    }
+                } else if ui.showSpinner && !verbose {
+                    var res = runBuildWithSpinner(ui, stepLabel.view(), entryPath.view(), isc.name.view(), pluginsOutDir.view(), &pOpts, true, true)
+                    rc = res.0
+                    captured = &&res.1
+                } else {
                     if verbose {
-                        println("  Building plugin '", isc.name, "' (", entryPath, ") -> ", pluginsOutDir, "...")
+                        var fullCmd = formatBuildCommand(entryPath.view(), isc.name.view(), pluginsOutDir.view(), &pOpts, true)
+                        var styled = ui.fmtCmd(fullCmd.view())
+                        var vMsg = f"Building plugin {styled.view()}"
+                        ui.step(vMsg.view())
                     } else {
-                        println("  Building plugin '", isc.name, "'...")
+                        ui.step(stepLabel.view())
+                    }
+                    rc = buildCmd(entryPath.view(), isc.name.view(), pluginsOutDir.view(), &pOpts, !verbose, true, false) catch {
+                        if isc.required {
+                            raise PackageError(f"required plugin '{isc.name}' build failed: {ex!.what()}")
+                        }
+                        var wmsg = f"optional plugin '{isc.name}' build failed: {ex!.what()}"
+                        ui.warn(wmsg.view())
+                        yield 1
                     }
                 }
-                var rc = buildCmd(
-                    entryPath.view(),
-                    isc.name.view(),
-                    pluginsOutDir.view(),
-                    &pOpts,
-                    aiInstall ? true : !verbose,
-                    true,
-                    aiInstall
-                ) catch {
+                var elapsed = nowMillis() - t0
+                if rc != 0 {
+                    if !aiInstall {
+                        ui.fail(stepLabel.view(), elapsed, true)
+                        if !captured.empty() { stderr << captured.view() }
+                    }
                     if isc.required {
-                        raise PackageError(f"required plugin '{isc.name}' build failed: {ex!.what()}")
+                        raise PackageError(f"required plugin '{isc.name}' build failed (rc={rc})")
                     }
-                    stderr << "warning: optional plugin '" << isc.name << "' build failed: " << ex!.what() << "\n"
-                    yield 1
-                }
-                if rc != 0 && isc.required {
-                    raise PackageError(f"required plugin '{isc.name}' build failed (rc={rc})")
+                    if !aiInstall {
+                        var wmsg = f"optional plugin '{isc.name}' build failed (rc={rc})"
+                        ui.warn(wmsg.view())
+                    }
+                } else if !aiInstall {
+                    ui.ok(stepLabel.view(), elapsed, true)
                 }
             } else {
-                if verbose { println("  Skipping C plugin install entry '", isc.name, "'") }
+                if verbose && !aiInstall {
+                    var skipMsg = f"· {stepLabel} (skipping C plugin)"
+                    ui.dim(skipMsg.view())
+                }
             }
             continue
         }
@@ -1511,14 +2025,33 @@ func runInstallScriptsList(
         } else {
             continue
         }
-        if !isAiMode() { println("  Running install script '", isc.name, "'...") }
-        var res = captureShell(cmdStr.view())
+        if !aiInstall && !ui.showSpinner {
+            if verbose {
+                var styled = ui.fmtCmd(cmdStr.view().trim())
+                var vMsg = f"Running {styled.view()}"
+                ui.step(vMsg.view())
+            } else {
+                ui.step(stepLabel.view())
+            }
+        }
+        var t0 = nowMillis()
+        var res = ui.showSpinner && !aiInstall
+            ? runShellWithSpinner(ui, stepLabel.view(), cmdStr.view())
+            : captureShell(cmdStr.view())
+        var elapsed = nowMillis() - t0
         if res.rc != 0 {
+            if !aiInstall { ui.fail(stepLabel.view(), elapsed, true) }
             if isc.required {
                 raise PackageError(f"required install script '{isc.name}' failed (rc={res.rc})")
             }
-            stderr << "warning: optional install script '" << isc.name << "' failed\n"
+            if !aiInstall {
+                var wmsg = f"optional install script '{isc.name}' failed"
+                ui.warn(wmsg.view())
+            }
             continue
+        }
+        if !aiInstall {
+            ui.ok(stepLabel.view(), elapsed, true)
         }
         // Extract compiler flag lines (lines starting with '-')
         var v = res.out.view()
@@ -1580,17 +2113,22 @@ func packageInstallCmd(
     }
 
     var ai = isAiMode()
-    if !ai { println("Installing dependencies for package '", meta.name, "'...") }
+    var ui = PkgUi.create(false, verbose)
+    var installStart = nowMillis()
+    if !ai {
+        var hdr = f"Installing dependencies for package '{meta.name}'..."
+        ui.header(hdr.view())
+    }
     var visited = HashMap[String, bool]()
     var locked = Vector[LockedPackage]()
     var installedDeps = Vector[InstalledDep]()
 
     for (const dep, _: meta.dependencies) {
-        installOneDep(&dep, packageDir.view(), packagesDir.view(), clean, offline, verbose, &visited, &locked, &installedDeps)
+        installOneDep(&dep, packageDir.view(), packageDir.view(), &meta.dependencies, &meta.devDependencies, includeDev, packagesDir.view(), clean, offline, verbose, &ui, &visited, &locked, &installedDeps)
     }
     if includeDev {
         for (const dep, _: meta.devDependencies) {
-            installOneDep(&dep, packageDir.view(), packagesDir.view(), clean, offline, verbose, &visited, &locked, &installedDeps)
+            installOneDep(&dep, packageDir.view(), packageDir.view(), &meta.dependencies, &meta.devDependencies, includeDev, packagesDir.view(), clean, offline, verbose, &ui, &visited, &locked, &installedDeps)
         }
     }
 
@@ -1598,7 +2136,7 @@ func packageInstallCmd(
         writeLockfile(lockPath.view(), &locked)
     }
 
-    // Execute dependency install scripts (non-dev only), then root install / install-dev scripts.
+    // Execute dependency install scripts (plus dev plugins when --dev is set), then root install / install-dev scripts.
     var flags = Vector[String]()
     var ranAnyInstall = false
     var oldPath = pushSelfBinPath()
@@ -1608,10 +2146,14 @@ func packageInstallCmd(
         var depCxyfile = joinPath(idep.dir.view(), "Cxyfile.yaml".s)
         if !fileExists(depCxyfile.view()) { continue }
         var depMeta = loadCxyfileFromDir(idep.dir.view())
-        if depMeta.install.empty() { continue }
+        var hasDepDevPlugins = includeDev && hasPluginInstallEntry(&depMeta.installDev)
+        if depMeta.install.empty() && !hasDepDevPlugins { continue }
 
         ranAnyInstall = true
-        if !ai { println("Running install scripts for '", idep.name, "'...") }
+        if !ai {
+            var hdr = f"Running install scripts for '{idep.name}'..."
+            ui.header(hdr.view())
+        }
         var depsBuildRoot = joinPath(buildDir.view(), "deps".s)
         var depBuildDir = joinPath(depsBuildRoot.view(), idep.name.view())
         var depBuiltins = buildBuiltinEnvVars(
@@ -1621,11 +2163,21 @@ func packageInstallCmd(
         resolveScriptEnv(&depMeta.scriptEnv, &depBuiltins)
         applyScriptEnv(&depMeta.scriptEnv, &depBuiltins)
         unistd.chdir(idep.dir.str() !: ^const char)
-        runInstallScriptsList(&depMeta.install, &depMeta, idep.dir.view(), &depBuiltins, clean, verbose, &flags) catch as ex {
-            unistd.chdir(origDir.str() !: ^const char)
-            clearScriptEnv(&depMeta.scriptEnv, &depBuiltins)
-            popSelfBinPath(&oldPath)
-            raise ex
+        if !depMeta.install.empty() {
+            runInstallScriptsList(&depMeta.install, &depMeta, idep.dir.view(), &depBuiltins, clean, verbose, false, &ui, &flags) catch as ex {
+                unistd.chdir(origDir.str() !: ^const char)
+                clearScriptEnv(&depMeta.scriptEnv, &depBuiltins)
+                popSelfBinPath(&oldPath)
+                raise ex
+            }
+        }
+        if hasDepDevPlugins {
+            runInstallScriptsList(&depMeta.installDev, &depMeta, idep.dir.view(), &depBuiltins, clean, verbose, true, &ui, &flags) catch as ex {
+                unistd.chdir(origDir.str() !: ^const char)
+                clearScriptEnv(&depMeta.scriptEnv, &depBuiltins)
+                popSelfBinPath(&oldPath)
+                raise ex
+            }
         }
         unistd.chdir(origDir.str() !: ^const char)
         clearScriptEnv(&depMeta.scriptEnv, &depBuiltins)
@@ -1633,6 +2185,10 @@ func packageInstallCmd(
 
     if !meta.install.empty() || (includeDev && !meta.installDev.empty()) {
         ranAnyInstall = true
+        if !ai {
+            var hdr = f"Running install scripts for '{meta.name}'..."
+            ui.header(hdr.view())
+        }
         var builtins = buildBuiltinEnvVars(
             &meta, packageDir.view(), packageDir.view(),
             packagesDir.view(), buildDir.view(), buildDir.view(), verbose
@@ -1641,7 +2197,7 @@ func packageInstallCmd(
         applyScriptEnv(&meta.scriptEnv, &builtins)
         unistd.chdir(packageDir.str() !: ^const char)
 
-        runInstallScriptsList(&meta.install, &meta, packageDir.view(), &builtins, clean, verbose, &flags) catch as ex {
+        runInstallScriptsList(&meta.install, &meta, packageDir.view(), &builtins, clean, verbose, false, &ui, &flags) catch as ex {
             unistd.chdir(origDir.str() !: ^const char)
             clearScriptEnv(&meta.scriptEnv, &builtins)
             popSelfBinPath(&oldPath)
@@ -1650,7 +2206,7 @@ func packageInstallCmd(
         var installYaml = joinPath(buildDir.view(), ".install.yaml".s)
         writeInstallYaml(installYaml.view(), &flags)
         if includeDev {
-            runInstallScriptsList(&meta.installDev, &meta, packageDir.view(), &builtins, clean, verbose, &flags) catch as ex {
+            runInstallScriptsList(&meta.installDev, &meta, packageDir.view(), &builtins, clean, verbose, false, &ui, &flags) catch as ex {
                 unistd.chdir(origDir.str() !: ^const char)
                 clearScriptEnv(&meta.scriptEnv, &builtins)
                 popSelfBinPath(&oldPath)
@@ -1674,10 +2230,12 @@ func packageInstallCmd(
     popSelfBinPath(&oldPath)
 
     if !ai {
-        if locked.empty() {
+        var totalMs = nowMillis() - installStart
+        if locked.empty() && !ranAnyInstall {
             println("No dependencies to install.")
         } else {
-            println("Installed ", locked.size(), " dependency(ies).")
+            var doneMsg = f"Install complete — {locked.size()} dependency(ies), {flags.size()} flag(s)"
+            ui.ok(doneMsg.view(), totalMs, true)
         }
     }
     return 0
@@ -1797,10 +2355,11 @@ func packageListCmd(packagesDirFlag: strview, cxyfileFlag: strview): !i32 {
 // ====================================================================== CLI registration
 
 func makePackageDriverOptions(
-    packagesDir: strview,
-    debug: bool,
-    quiet: bool
+    fv: &FlagValues,
+    debug: bool
 ): DriverOptions {
+    var packagesDir = fv.getString("packages-dir".s)
+    var quiet = fv.getBool("quiet".s)
     var ai = isAiMode()
     var noCol = ai || !isColorSupported(1, false)
     var opts = DriverOptions{
@@ -1811,6 +2370,12 @@ func makePackageDriverOptions(
         noProgress: quiet || ai || noCol,
         aiMode: ai,
         dumpStats: ai ? DumpStatsMode.None : DumpStatsMode.Summary
+    }
+    var aliases = fv.getList("plugin-alias".s)
+    if aliases != null {
+        for (const s, _: aliases) {
+            if !s.empty() { opts.pluginAliases.push(String(s)) }
+        }
     }
     return &&opts
 }
@@ -1829,6 +2394,10 @@ pub func registerPackageCommand(root: &Command): void {
     pkg.addPersistentFlag(&&pQuiet) catch discard
     var pVerbose = Flag("verbose", 'v', "Enable verbose output", false)
     pkg.addPersistentFlag(&&pVerbose) catch discard
+    var pPluginAlias = Flag("plugin-alias", "Redirect a plugin name (e.g. --plugin-alias cxyml=cxyml2; repeatable)", "".s)
+    pPluginAlias.defaultValue = Vector[strview]()
+    pPluginAlias.multiple = true
+    pkg.addPersistentFlag(&&pPluginAlias) catch discard
 
     // ---- cxy package build [target]
     var bCmd = Command("build", "Build package target(s) defined in Cxyfile.yaml")
@@ -1846,11 +2415,7 @@ pub func registerPackageCommand(root: &Command): void {
     bCmd.addFlag(&&bDir) catch discard
     bCmd.addArg(PositionalArg("target", "Optional build target name", false)) catch discard
     bCmd.setAction((c: &Command): i32 => {
-        var opts = makePackageDriverOptions(
-            c.flagValues.getString("packages-dir".s),
-            c.flagValues.getBool("debug".s),
-            c.flagValues.getBool("quiet".s)
-        )
+        var opts = makePackageDriverOptions(&c.flagValues, c.flagValues.getBool("debug".s))
         var target = c.args.empty() ? "".s : @copy c.args.[0]
         return packageBuildCmd(
             target,
@@ -1898,11 +2463,7 @@ pub func registerPackageCommand(root: &Command): void {
     tCmd.addFlag(&&tList) catch discard
     tCmd.addArg(PositionalArg("files", "Optional test file(s) or glob patterns", false, true)) catch discard
     tCmd.setAction((c: &Command): i32 => {
-        var opts = makePackageDriverOptions(
-            c.flagValues.getString("packages-dir".s),
-            false,
-            c.flagValues.getBool("quiet".s)
-        )
+        var opts = makePackageDriverOptions(&c.flagValues, false)
         return packageTestCmd(
             &c.args,
             c.flagValues.getString("build-dir".s),
@@ -1931,11 +2492,7 @@ pub func registerPackageCommand(root: &Command): void {
     rCmd.addArg(PositionalArg("script", "Script name (or @dep:script)", false)) catch discard
     rCmd.addArg(PositionalArg("args", "Arguments forwarded to the script", false, true)) catch discard
     rCmd.setAction((c: &Command): i32 => {
-        var opts = makePackageDriverOptions(
-            c.flagValues.getString("packages-dir".s),
-            false,
-            c.flagValues.getBool("quiet".s)
-        )
+        var opts = makePackageDriverOptions(&c.flagValues, false)
         var scriptName = c.args.empty() ? "".s : @copy c.args.[0]
         var extra = Vector[String]()
         var ai = 1.u64

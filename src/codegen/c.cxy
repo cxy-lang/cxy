@@ -6,12 +6,14 @@ module codegen_c
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap, HashSet } from "stdlib/hash.cxy"
-import { readAll, execvp, FileOutputStream, IOError } from "stdlib/os.cxy"
+import { Process, readAll, execvp, FileOutputStream, IOError } from "stdlib/os.cxy"
 import "stdlib.h" as cstdlib
 import { joinPath } from "../engine/vfs.cxy"
 import { Name, Interner, Sym, symName } from "@cxy-core/src/base/interner.cxy"
 import "fcntl.h" as fcntl
 import "unistd.h" as unistd
+import "sys/stat.h" as cstat
+import "dirent.h" as dirent
 import {
     IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory, IrField, IrTypeTable
 } from "../ir/types.cxy"
@@ -231,6 +233,201 @@ pub class BufferedFileWriter : OutputStream {
     }
 }
 
+func fnv1a64Bytes(data: ^const u8, len: u64, seed: u64 = 14695981039346656037.u64): u64 {
+    var h = seed
+    var i = 0.u64
+    while i < len {
+        var b = *(ptroff!(data + i))
+        h = (h ^ <u64>b) * 1099511628211.u64
+        i += 1
+    }
+    return h
+}
+
+func fnv1a64Str(s: strview, seed: u64 = 14695981039346656037.u64): u64 {
+    if s.empty() { return seed }
+    return fnv1a64Bytes(s.data() !: ^const u8, s.size(), seed)
+}
+
+func appendHex64(out: &String, v: u64): void {
+    var hex = "0123456789abcdef".s
+    var shift = 60.i32
+    while shift >= 0 {
+        var nib = (v >> <u64>shift) & 0xF.u64
+        out << hex.[nib]
+        shift -= 4
+    }
+}
+
+func hash128Hex(data: ^const u8, len: u64): String {
+    var h1 = 14695981039346656037.u64 ^ len
+    var h2 = 0x9e3779b97f4a7c15.u64 ^ (len * 0xbf58476d1ce4e5b9.u64)
+    var i = 0.u64
+    while i < len {
+        var b = <u64>(*(ptroff!(data + i)))
+        h1 = (h1 ^ b) * 1099511628211.u64
+        h2 = ((h2 << 5) + h2 + b) ^ (h2 >> 17)
+        i += 1
+    }
+    h1 ^= h1 >> 33
+    h1 *= 0xff51afd7ed558ccd.u64
+    h1 ^= h1 >> 33
+    h2 ^= h2 >> 30
+    h2 *= 0xbf58476d1ce4e5b9.u64
+    h2 ^= h2 >> 27
+    var out = String()
+    appendHex64(&out, h1)
+    appendHex64(&out, h2)
+    return &&out
+}
+
+func hashStr128Hex(s: strview): String {
+    if s.empty() { return hash128Hex(null, 0) }
+    return hash128Hex(s.data() !: ^const u8, s.size())
+}
+
+func readSmallFile(path: strview): String {
+    var owned = String(path)
+    return readAll(owned.str()) catch null
+}
+
+func writeSmallFile(path: strview, content: strview): !void {
+    var owned = String(path)
+    var fd = fcntl.open(owned.str() !: ^const char, O_WRONLY! | O_CREAT! | O_TRUNC!, 0o644)
+    if fd < 0 {
+        raise IOError(f"failed to open {path}")
+    }
+    var off = 0.u64
+    while off < content.size() {
+        var p = ptroff!((content.data() !: ^const u8) + off) !: ^const void
+        var n = unistd.write(fd, p, content.size() - off)
+        if n <= 0 {
+            unistd.close(fd)
+            raise IOError(f"failed to write {path}")
+        }
+        off += <u64>n
+    }
+    unistd.close(fd)
+}
+
+func fileExistsOnDisk(path: strview): bool {
+    var owned = String(path)
+    return unistd.access(owned.str() !: ^const char, 0) == 0
+}
+
+func parsePositiveShardInt(s: strview): i64 {
+    var t = s.trim()
+    if t.empty() { return -1 }
+    var val = 0.i64
+    var i = 0.u64
+    while i < t.size() {
+        var c = t.[i]
+        if c < '0' || c > '9' { return -1 }
+        val = val * 10 + <i64>(c - '0')
+        if val > 1000 { return 1000 }
+        i += 1
+    }
+    return val
+}
+
+pub func resolveShardCount(reachableFuncs: u64): u32 {
+    var envVal = cstdlib.getenv("CXY_C_SHARDS" !: ^const char)
+    if envVal != null {
+        var sv = strview(envVal !: string)
+        if !sv.empty() {
+            var n = parsePositiveShardInt(sv)
+            if n >= 0 {
+                if n <= 1 { return 1.u32 }
+                if n > 64 { return 64.u32 }
+                return <u32>n
+            }
+        }
+    }
+    if reachableFuncs < 400 { return 1.u32 }
+    return 8.u32
+}
+
+class MemBufWriter : OutputStream {
+    _buf: ^u8 = null;
+    _cap: u64 = 262144;
+    _len: u64 = 0;
+
+    func `init`(initialCap: u64 = 262144) {
+        _cap = initialCap >= 4096 ? initialCap : 4096.u64
+        _buf = __alloc_buffer(_cap) !: ^u8
+        _len = 0
+    }
+
+    func reset(): void {
+        _len = 0
+    }
+
+    @inline const func size(): u64 => _len
+
+    @inline const func view(): strview =>
+        (_buf != null && _len > 0) ? strview(_buf !: string, _len) : "".s
+
+    func hashHex(): String => hash128Hex(_buf !: ^const u8, _len)
+
+    func writeToFile(path: strview): !void {
+        var owned = String(path)
+        var fd = fcntl.open(owned.str() !: ^const char, O_WRONLY! | O_CREAT! | O_TRUNC!, 0o644)
+        if fd < 0 {
+            raise IOError(f"failed to open {path}")
+        }
+        var off = 0.u64
+        while off < _len {
+            var p = ptroff!(_buf + off) !: ^const void
+            var n = unistd.write(fd, p, _len - off)
+            if n <= 0 {
+                unistd.close(fd)
+                raise IOError(f"failed to write {path}")
+            }
+            off += <u64>n
+        }
+        unistd.close(fd)
+    }
+
+    @override
+    func append(data: ^const void, size: u64): u64? {
+        if size == 0 { return 0.u64 }
+        var needed = _len + size
+        if needed > _cap {
+            var newCap = _cap
+            while newCap < needed {
+                newCap *= 2
+            }
+            var nextBuf = __realloc_buffer(_buf !: ^void, newCap) !: ^u8
+            if nextBuf == null { return null }
+            _buf = nextBuf
+            _cap = newCap
+        }
+        memcpy(ptroff!(_buf + _len) !: ^void, data, size)
+        _len += size
+        return size
+    }
+
+    func `deinit`() {
+        if _buf != null {
+            __free_buffer(_buf !: ^void)
+            _buf = null
+        }
+        _len = 0
+        _cap = 0
+    }
+}
+
+pub struct ShardedEmitResult {
+    shardDir: String = String("")
+    commonHash: String = String("")
+    rtName: String = String("rt")
+    rtHash: String = String("")
+    rtSize: u64 = 0
+    shardNames: Vector[String] = Vector[String]()
+    shardHashes: Vector[String] = Vector[String]()
+    shardSizes: Vector[u64] = Vector[u64]()
+}
+
 pub struct CCompileOptions {
     optFlag: String = String("-O2")
     targetCpu: String = String("")
@@ -306,6 +503,7 @@ pub class CEmitter {
     _plugins: PluginManager = null;
     _cgDiags: ^Vector[PluginDiagEntry] = null;
     _cgOk: bool = true;
+    _shardedMode: bool = false;
 
     func setPluginCodegen(plugins: PluginManager, diagsOut: ^Vector[PluginDiagEntry]): void {
         _plugins = plugins
@@ -314,6 +512,16 @@ pub class CEmitter {
     }
 
     @inline const func pluginCodegenOk(): bool => _cgOk
+
+    const func reachableFuncCount(): u64 {
+        var n = 0.u64
+        for (const fn, _: _mod.funcs) {
+            if fn.isReachable && !fn.isExtern && (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) == 0 {
+                n += 1
+            }
+        }
+        return n
+    }
 
     func `init`(
         mod: IrModule,
@@ -439,7 +647,7 @@ pub class CEmitter {
     // ---- Pass 2: Preamble, headers, topological type emission
 
     @private
-    func emitPreamble(os: &OutputStream): void {
+    func emitPreamble(os: &OutputStream, sharded: bool = false): void {
         os << "/* Generated by cxy-cxy */\n"
         if _memoryTrace {
             os << "#define ENABLE_MEMORY_TRACE 1\n"
@@ -479,6 +687,65 @@ pub class CEmitter {
                 os << proView << "\n"
             }
             os << embeddedSharedRtHeaderSource() << "\n"
+        } else if sharded {
+            var finiPos = proView.find("#define __CXY_MAX_THREAD_FINIS".s)
+            if finiPos {
+                os << proView.substr(0, <i64>(*finiPos)) << "\n"
+                os << "#ifdef CXY_SHARD_RT\n"
+                os << proView.substr(*finiPos) << "\n"
+                os << "#else\n"
+                os << "extern void __cxy_register_thread_fini(void (*fn)(void));\n"
+                os << "extern void __cxy_run_thread_finis(void);\n"
+                os << "extern void __cxy_register_process_fini(void (*fn)(void));\n"
+                os << "#endif\n"
+            } else {
+                os << proView << "\n"
+            }
+            if !_withoutMm {
+                var shutPos = mmView.find("__attribute__((destructor)) static void __cxy_shutdown(void)".s)
+                if shutPos {
+                    var afterShut = mmView.substr(*shutPos)
+                    var repPos = afterShut.find("__mm_trace_report();".s)
+                    if repPos {
+                        var closeRel = afterShut.substr(*repPos).find("\n}\n".s)
+                        if closeRel {
+                            var shutEnd = *shutPos + *repPos + *closeRel + 3
+                            os << mmView.substr(0, <i64>(*shutPos)) << "\n"
+                            os << "#ifdef CXY_SHARD_RT\n"
+                            os << mmView.substr(*shutPos, <i64>(shutEnd - *shutPos)) << "\n"
+                            os << "#endif\n"
+                            os << mmView.substr(shutEnd) << "\n"
+                        } else {
+                            os << mmView << "\n"
+                        }
+                    } else {
+                        os << mmView << "\n"
+                    }
+                } else {
+                    os << mmView << "\n"
+                }
+                if _memoryTrace {
+                    var refsPos = mmTraceView.find("__attribute__((used)) uint32_t __cxy_mem_header_refs(void *ptr)".s)
+                    if refsPos {
+                        var afterRefs = mmTraceView.substr(*refsPos)
+                        var closeRel2 = afterRefs.find("\n}\n".s)
+                        if closeRel2 {
+                            var refsEnd = *refsPos + *closeRel2 + 3
+                            os << mmTraceView.substr(0, <i64>(*refsPos)) << "\n"
+                            os << "#ifdef CXY_SHARD_RT\n"
+                            os << mmTraceView.substr(*refsPos, <i64>(refsEnd - *refsPos)) << "\n"
+                            os << "#else\n"
+                            os << "extern uint32_t __cxy_mem_header_refs(void *ptr);\n"
+                            os << "#endif\n"
+                            os << mmTraceView.substr(refsEnd) << "\n"
+                        } else {
+                            os << mmTraceView << "\n"
+                        }
+                    } else {
+                        os << mmTraceView << "\n"
+                    }
+                }
+            }
         } else {
             os << proView << "\n"
             if !_withoutMm {
@@ -1061,7 +1328,7 @@ pub class CEmitter {
     }
 
     @private
-    func emitFuncAttrs(os: &OutputStream, fn: &const IrFunction): void {
+    func emitFuncAttrs(os: &OutputStream, fn: &const IrFunction, isDecl: bool = false): void {
         var a = fn.attrs
         var hasSec = !fn.isExtern && fn.section != 0
         var linkStr = fn.linkage != 0 ? _names.lookup(fn.linkage) : "".s
@@ -1069,6 +1336,32 @@ pub class CEmitter {
         var isExternal = !fn.isExtern && linkStr == "External".s
         var isInternal = !fn.isExtern && linkStr == "Internal".s
         var internalCode = isInternalCode(fn)
+        if _shardedMode && isDecl {
+            os << "extern "
+            var firstD = true
+            if !fn.isExtern {
+                if isWeak {
+                    os << (firstD ? "__attribute__((weak" : ", weak")
+                    firstD = false
+                }
+                if isExternal || isWeak {
+                    os << (firstD ? "__attribute__((visibility(\"default\")" : ", visibility(\"default\")")
+                    firstD = false
+                }
+            }
+            if (a & IR_FUNC_ATTR_NORETURN) != 0 {
+                os << (firstD ? "__attribute__((noreturn" : ", noreturn")
+                firstD = false
+            }
+            if (a & IR_FUNC_ATTR_RETURNS_TWICE) != 0 {
+                os << (firstD ? "__attribute__((returns_twice" : ", returns_twice")
+                firstD = false
+            }
+            if !firstD {
+                os << ")) "
+            }
+            return
+        }
         if !fn.isExtern && _debug && internalCode {
             os << "__CXY_ARTIFICIAL "
         }
@@ -1126,7 +1419,9 @@ pub class CEmitter {
         // Under `-g`, keep non-glue user functions externally visible (unless explicitly
         // `@linkage("Internal")`) and avoid `static inline` so debuggers, profilers, and
         // `dladdr`/`backtrace_symbols` preserve full symbols and call frames.
-        if !fn.isExtern && !isExternal && !isWeak && !isDirectMain(fn) {
+        // In sharded mode, all cross-shard reachable functions keep external linkage
+        // (and `-fvisibility=hidden` hides non-exported ones in shared/plugin builds).
+        if !_shardedMode && !fn.isExtern && !isExternal && !isWeak && !isDirectMain(fn) {
             var keepDebugSymbol = _debug && !internalCode && !isInternal
             if !keepDebugSymbol {
                 if (a & IR_FUNC_ATTR_INLINE) != 0 &&
@@ -1141,12 +1436,12 @@ pub class CEmitter {
     }
 
     @private
-    func emitFuncSignature(os: &OutputStream, fn: &const IrFunction): void {
+    func emitFuncSignature(os: &OutputStream, fn: &const IrFunction, isDecl: bool = false): void {
         if isDirectMain(fn) {
             os << "int main(int argc, char **argv)"
             return
         }
-        emitFuncAttrs(os, fn)
+        emitFuncAttrs(os, fn, isDecl)
         emitCType(os, fn.retType, fn.isExtern)
         os << " "
         emitCFuncName(os, fn)
@@ -1665,7 +1960,11 @@ pub class CEmitter {
         var key = SiteKey{file: lf, line: ll, col: e.locCol, fnName: _curFnName}
         var idOpt = _siteIds.[key]
         if idOpt {
-            os << "&__site_" << *idOpt
+            if _shardedMode {
+                os << "&__cxy_site_pool[" << *idOpt << "]"
+            } else {
+                os << "&__site_" << *idOpt
+            }
         } else {
             os << "nullptr"
         }
@@ -1711,7 +2010,11 @@ pub class CEmitter {
         os << tblVis << "const __Site *const __cxy_sites[] = { "
         var si = 0.u64
         while si < _sites.size() {
-            os << "&__site_" << si << ", "
+            if _shardedMode {
+                os << "&__cxy_site_pool[" << si << "], "
+            } else {
+                os << "&__site_" << si << ", "
+            }
             si += 1
         }
         os << "nullptr };\n"
@@ -1902,17 +2205,65 @@ pub class CEmitter {
         }
         if singleLinePrologue { os << "\n" }
 
-        for (const bb, _: fn.blocks) {
-            os << "bb_" << bb.id << "_" << blockLabelStr(bb.label) << ": ;\n"
+        var nBlocks = fn.blocks.size()
+        var needsLabel = Vector[bool](nBlocks < 2 ? 2.u64 : nBlocks)
+        var li = 0.u64
+        while li < nBlocks { needsLabel.push(false); li += 1 }
+        var bi = 0.u64
+        while bi < nBlocks {
+            var bb = &fn.blocks.[<i32>bi]
+            var nextId = (bi + 1 < nBlocks) ? fn.blocks.[<i32>(bi + 1)].id : NO_IR_ID
+            var nStmts = bb.stmts.size()
+            var si = 0.u64
+            while si < nStmts {
+                var st = &bb.stmts.[<i32>si]
+                if st.tag == IrStmtTag.Branch {
+                    var isFallthrough = (si + 1 == nStmts) && (st.target == nextId)
+                    if !isFallthrough && <u64>st.target < nBlocks {
+                        needsLabel.[<i32>st.target] = true
+                    }
+                } else if st.tag == IrStmtTag.BranchIf {
+                    if <u64>st.target < nBlocks { needsLabel.[<i32>st.target] = true }
+                    if <u64>st.falseTarget < nBlocks { needsLabel.[<i32>st.falseTarget] = true }
+                } else if st.tag == IrStmtTag.Switch {
+                    if <u64>st.target < nBlocks { needsLabel.[<i32>st.target] = true }
+                    var ci = 0.u32
+                    while ci < st.casesLen {
+                        var ct = st.cases.[ci].target
+                        if <u64>ct < nBlocks { needsLabel.[<i32>ct] = true }
+                        ci += 1
+                    }
+                }
+                si += 1
+            }
+            bi += 1
+        }
+
+        bi = 0
+        while bi < nBlocks {
+            var bb = &fn.blocks.[<i32>bi]
+            var nextId = (bi + 1 < nBlocks) ? fn.blocks.[<i32>(bi + 1)].id : NO_IR_ID
+            if needsLabel.[<i32>bi] {
+                os << "bb_" << bb.id << "_" << blockLabelStr(bb.label) << ": ;\n"
+            }
             var isExitBB = bb.id == fn.exitBlock
-            for (const st, _: bb.stmts) {
+            var nStmts = bb.stmts.size()
+            var si = 0.u64
+            while si < nStmts {
+                var st = &bb.stmts.[<i32>si]
+                if st.tag == IrStmtTag.Branch && (si + 1 == nStmts) && st.target == nextId {
+                    si += 1
+                    continue
+                }
                 if _debug && !internalCode && isExitBB && fn.srcEndLine != 0 &&
                    (st.tag == IrStmtTag.Drop || st.tag == IrStmtTag.Zeromem || st.tag == IrStmtTag.Return) {
                     _curStmtLine = fn.srcEndLine
                     emitLineDirective(os, fn.srcFile, fn.srcEndLine)
                 }
-                emitStmt(os, fn, &st, isExitBB)
+                emitStmt(os, fn, st, isExitBB)
+                si += 1
             }
+            bi += 1
         }
 
         os << "}\n"
@@ -2908,6 +3259,806 @@ pub class CEmitter {
         }
         os << (_debug ? " }\n" : "\n}\n")
     }
+
+    // ---- Sharded Multi-TU Emission (common.h + rt.c + s0..s{N-1}.c)
+
+    @private
+    func collectTraceMetadata(): void {
+        for (const fn, _: _mod.funcs) {
+            if !fn.isReachable || fn.isExtern || (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 { continue }
+            var fnHasSite = _callSiteFuncs.contains(fn.id)
+            var siteFnNm = fn.displayName != 0 ? fn.displayName : fn.name
+            for (const e, _: fn.exprs) {
+                if e.tag == IrExprTag.Malloc {
+                    if canUseTypeInfo(e.elemType) {
+                        var st = _types.get(e.elemType)
+                        if !_typeInfoSeen.contains(st.name) {
+                            _typeInfoSeen.insert(st.name)
+                            _typeInfoTypes.push(e.elemType)
+                        }
+                    }
+                    if _memoryTrace && !fnHasSite {
+                        var lf = e.locFile != 0 ? e.locFile : fn.srcFile
+                        var ll = e.locFile != 0 ? e.locLine : fn.srcLine
+                        var key = SiteKey{file: lf, line: ll, col: e.locCol, fnName: siteFnNm}
+                        if !_siteIds.[key] {
+                            var idx = <u32>_sites.size()
+                            _sites.push(key)
+                            _siteIds.insert(key, idx)
+                        }
+                    }
+                } else if _memoryTrace && !fnHasSite && e.tag == IrExprTag.Call {
+                    if bufferAllocName(&fn.exprs, &e) != 0 || calleeHasCallSite(&fn.exprs, &e) {
+                        var lf = e.locFile != 0 ? e.locFile : fn.srcFile
+                        var ll = e.locFile != 0 ? e.locLine : fn.srcLine
+                        var key = SiteKey{file: lf, line: ll, col: e.locCol, fnName: siteFnNm}
+                        if !_siteIds.[key] {
+                            var idx = <u32>_sites.size()
+                            _sites.push(key)
+                            _siteIds.insert(key, idx)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @private
+    func emitShardedTraceDeclsInHeader(os: &OutputStream): void {
+        if _withoutMm { return }
+        for (const elemIr, _: _typeInfoTypes) {
+            var st = _types.get(elemIr)
+            os << "extern const __TypeInfo __ti_" << _names.lookup(st.name) << ";\n"
+        }
+        if _memoryTrace {
+            os << "extern const __Site __cxy_site_pool[];\n"
+        }
+    }
+
+    @private
+    func emitShardedTraceDefsInRt(os: &OutputStream): void {
+        if _withoutMm { return }
+        var idx = 0.u32
+        for (const elemIr, _: _typeInfoTypes) {
+            var st = _types.get(elemIr)
+            if _memoryTrace {
+                emitVisitFunction(os, elemIr)
+            }
+            var stNm = _names.lookup(st.name)
+            var dispNm = st.displayName != 0 ? _names.lookup(st.displayName) : stNm
+            os << "const __TypeInfo __ti_" << stNm << " = { .name = "
+            emitEscapedStr(os, dispNm)
+            os << ", .size = sizeof("
+            emitCType(os, elemIr)
+            os << "), .align = _Alignof("
+            emitCType(os, elemIr)
+            var tiIndex = (_memoryTrace && !_pluginMode) ? idx : 0xFFFFFFFF.u32
+            os << "), .index = " << tiIndex << "U, .dropFields = "
+            if st.dtorFunc != NO_IR_ID && <u64>st.dtorFunc < _mod.funcs.size() {
+                os << "(sptr_dctor)" << _names.lookup(_mod.funcs.[<i32>st.dtorFunc].name)
+            } else {
+                os << "nullptr"
+            }
+            if _memoryTrace {
+                os << ", .visit = __visit_" << stNm
+            }
+            os << " };\n"
+            idx += 1
+        }
+        if _memoryTrace {
+            os << "const __Site __cxy_site_pool[] = {\n"
+            if _sites.empty() {
+                os << "    { nullptr, 0U, 0U, nullptr, 0xFFFFFFFFU }\n"
+            } else {
+                var si = 0.u32
+                for (const key, _: _sites) {
+                    var fStr = key.file != 0 ? _names.lookup(key.file) : "".s
+                    var fnStr = key.fnName != 0 ? _names.lookup(key.fnName) : "".s
+                    os << "    { .file = "
+                    emitEscapedStr(os, fStr)
+                    os << ", .line = " << key.line << "U, .column = " << key.col << "U, .function = "
+                    emitEscapedStr(os, fnStr)
+                    var siteIndex = !_pluginMode ? si : 0xFFFFFFFF.u32
+                    os << ", .index = " << siteIndex << "U },\n"
+                    si += 1
+                }
+            }
+            os << "};\n"
+        }
+    }
+
+    @private
+    func emitShardedPluginCode(
+        commonOut: &OutputStream,
+        rtPluginOut: &OutputStream,
+        pluginBlobNames: &HashSet[Name]
+    ): void {
+        if _plugins != null && _plugins.hasCodegenHooks() {
+            var rawPlugin = MemBufWriter(4096)
+            var tmpDiags = Vector[PluginDiagEntry]()
+            var okCg = _plugins.runCodegenHooks(_mod, &rawPlugin, pluginBlobNames, &tmpDiags)
+            if !okCg { _cgOk = false }
+            if _cgDiags != null {
+                for (const d, _: tmpDiags) {
+                    (*_cgDiags).push(PluginDiagEntry{
+                        severity: d.severity,
+                        span: d.span,
+                        message: String(d.message.view())
+                    })
+                }
+            }
+            var pv = rawPlugin.view()
+            var start = 0.u64
+            var i = 0.u64
+            while i <= pv.size() {
+                if i == pv.size() || pv.[i] == '\n' {
+                    var line = pv.substr(start, <i64>(i - start))
+                    var hasNl = i < pv.size()
+                    if line.startswith("static ".s) {
+                        var eqOpt = line.find(" = ".s)
+                        if eqOpt {
+                            var decl = line.substr(7, <i64>(*eqOpt - 7))
+                            commonOut << "extern " << decl << ";\n"
+                            rtPluginOut << line.substr(7)
+                            if hasNl { rtPluginOut << "\n" }
+                        } else {
+                            rtPluginOut << line
+                            if hasNl { rtPluginOut << "\n" }
+                        }
+                    } else if line.startswith("const ".s) {
+                        var eqOpt = line.find(" = ".s)
+                        if eqOpt {
+                            var decl = line.substr(0, <i64>(*eqOpt))
+                            commonOut << "extern " << decl << ";\n"
+                        }
+                        rtPluginOut << line
+                        if hasNl { rtPluginOut << "\n" }
+                    } else {
+                        rtPluginOut << line
+                        if hasNl { rtPluginOut << "\n" }
+                    }
+                    start = i + 1
+                }
+                i += 1
+            }
+        }
+        for (const pb, _: _mod.pluginBlobs) {
+            var pNm = _names.intern(pb.symbol.view())
+            pluginBlobNames.insert(pNm)
+            if pb.isText {
+                commonOut << "extern const char *const " << pb.symbol.view() << ";\n"
+                rtPluginOut << "const char *const " << pb.symbol.view() << " = "
+                emitEscapedStr(rtPluginOut, pb.text.view())
+                rtPluginOut << ";\n"
+            } else {
+                commonOut << "extern const uint64_t " << pb.symbol.view() << "_len;\n"
+                commonOut << "extern const char *const " << pb.symbol.view() << ";\n"
+                rtPluginOut << "static const uint8_t " << pb.symbol.view() << "_bytes[] = {"
+                var bi = 0.u64
+                while bi < pb.bytes.size() {
+                    if bi > 0 { rtPluginOut << "," }
+                    if (bi % 16) == 0 { rtPluginOut << "\n    " }
+                    rtPluginOut << <u32>pb.bytes.[<i32>bi]
+                    bi += 1
+                }
+                if pb.bytes.empty() { rtPluginOut << "0" }
+                rtPluginOut << "\n};\n"
+                rtPluginOut << "const uint64_t " << pb.symbol.view() << "_len = " << pb.bytes.size() << "ULL;\n"
+                rtPluginOut << "const char *const " << pb.symbol.view() << " = (const char *)" << pb.symbol.view() << "_bytes;\n"
+            }
+        }
+    }
+
+    @private
+    func emitShardedFuncAndGlobalDecls(os: &OutputStream, pluginBlobNames: &const HashSet[Name]): void {
+        _unshadowedVars.clear()
+        var emittedExternFns = HashSet[Name]()
+        for (const fn, _: _mod.funcs) {
+            if !fn.isReachable || (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 { continue }
+            if isDirectMain(&fn) { continue }
+            if fn.isExtern {
+                if fn.isHint || PROLOGUE_EXTERNS.contains(_names.lookup(fn.name)) { continue }
+                if emittedExternFns.contains(fn.name) { continue }
+                emittedExternFns.insert(fn.name)
+            }
+            emitFuncSignature(os, &fn, true)
+            os << ";\n"
+        }
+
+        var emittedExternGlobals = HashSet[Name]()
+        for (const g, _: _mod.globals) {
+            if !g.isReachable || pluginBlobNames.contains(g.name) { continue }
+            if g.isExtern {
+                if emittedExternGlobals.contains(g.name) { continue }
+                emittedExternGlobals.insert(g.name)
+            }
+            var gLink = g.linkage != 0 ? _names.lookup(g.linkage) : "".s
+            var isExtG = gLink == "External".s || gLink == "Weak".s
+            os << "extern "
+            if g.isThreadLocal { os << "_Thread_local " }
+            if !g.isExtern && gLink == "Weak".s { os << "__attribute__((weak)) " }
+            if !g.isExtern && isExtG { os << "__attribute__((visibility(\"default\"))) " }
+            if g.align > 0 { os << "__attribute__((aligned(" << g.align << "))) " }
+            if g.isConst && (g.isExtern || g.initExpr != NO_IR_ID) { os << "const " }
+            emitFieldDecl(os, g.typeId, g.name, g.isExtern, true)
+            os << ";\n"
+        }
+    }
+
+    @private
+    func emitShardedGlobalDefs(os: &OutputStream, pluginBlobNames: &const HashSet[Name]): void {
+        for (const g, _: _mod.globals) {
+            if !g.isReachable || g.isExtern || pluginBlobNames.contains(g.name) { continue }
+            var gLink = g.linkage != 0 ? _names.lookup(g.linkage) : "".s
+            var isExtG = gLink == "External".s || gLink == "Weak".s
+            if g.isThreadLocal { os << "_Thread_local " }
+            if g.isUsed { os << "__attribute__((used)) " }
+            if g.isUnused { os << "__attribute__((unused)) " }
+            if gLink == "Weak".s { os << "__attribute__((weak)) " }
+            if isExtG { os << "__attribute__((visibility(\"default\"))) " }
+            if g.section != 0 {
+                os << "__attribute__((section(\"" << _names.lookup(g.section) << "\"))) "
+            }
+            if g.align > 0 { os << "__attribute__((aligned(" << g.align << "))) " }
+            if g.isConst && g.initExpr != NO_IR_ID { os << "const " }
+            emitFieldDecl(os, g.typeId, g.name, g.isExtern, true)
+            if g.initExpr != NO_IR_ID {
+                os << " = "
+                var emptyVars = Vector[IrVar]()
+                var ge = &_mod.globalExprs.[<i32>g.initExpr]
+                if ge.tag == IrExprTag.StructConst {
+                    os << "{"
+                    if ge.argsLen == 0 {
+                        os << "0"
+                    } else {
+                        var gi = 0.u32
+                        while gi < ge.argsLen {
+                            if gi > 0 { os << ", " }
+                            emitExpr(os, &_mod.globalExprs, &emptyVars, ge.args.[gi])
+                            gi += 1
+                        }
+                    }
+                    os << "}"
+                } else {
+                    emitExpr(os, &_mod.globalExprs, &emptyVars, g.initExpr)
+                }
+            }
+            os << ";\n"
+        }
+    }
+
+    @private
+    func writeBufIfChanged(path: strview, hashPath: strview, buf: &MemBufWriter): !String {
+        var newHash = buf.hashHex()
+        var oldHash = readSmallFile(hashPath)
+        if oldHash != null && oldHash.view() == newHash.view() && fileExistsOnDisk(path) {
+            return &&newHash
+        }
+        buf.writeToFile(path)
+        writeSmallFile(hashPath, newHash.view())
+        return &&newHash
+    }
+
+    @private
+    func shardIndexForFunc(fn: &const IrFunction, shardCount: u32): u32 {
+        if !isInternalCode(fn) && fn.srcFile != 0 {
+            return <u32>(fnv1a64Str(_names.lookup(fn.srcFile)) % <u64>shardCount)
+        }
+        return <u32>(fnv1a64Str(_names.lookup(fn.name)) % <u64>shardCount)
+    }
+
+    func emitSharded(shardDir: strview, shardCount: u32): !ShardedEmitResult {
+        var dirOwned = String(shardDir)
+        cstat.mkdir(dirOwned.str() !: ^const char, 0o755)
+        var nShards = shardCount < 2 ? 2.u32 : (shardCount > 64 ? 64.u32 : shardCount)
+        _shardedMode = true
+
+        collectReachableTypes()
+        if _debug {
+            collectModReservedNames()
+            collectDebugTypeAliases()
+        }
+        if _memoryTrace && !_withoutMm {
+            collectCallSiteFuncs()
+        }
+        if !_withoutMm {
+            collectTraceMetadata()
+        }
+
+        var buf = MemBufWriter(262144)
+        var rtPluginBuf = MemBufWriter(4096)
+        var pluginBlobNames = HashSet[Name]()
+
+        // 1. Emit common.h
+        emitPreamble(&buf, true)
+        emitTypes(&buf)
+        emitShardedPluginCode(&buf, &rtPluginBuf, &pluginBlobNames)
+        emitShardedFuncAndGlobalDecls(&buf, &pluginBlobNames)
+        emitShardedTraceDeclsInHeader(&buf)
+        var commonPath = f"{shardDir}/common.h"
+        var commonHashPath = f"{shardDir}/common.h.hash"
+        var commonHash = writeBufIfChanged(commonPath.view(), commonHashPath.view(), &buf)
+
+        // 2. Partition reachable functions across rt.c vs s0..s{nShards-1}.c
+        var initName = symName(Sym.CxyInitGlobals)
+        var finiName = symName(Sym.CxyFiniGlobals)
+        var threadFiniName = symName(Sym.CxyFiniThreadGlobals)
+        var nFuncs = _mod.funcs.size()
+        var funcShard = Vector[u32](nFuncs < 2 ? 2.u64 : nFuncs)
+        var shardCounts = Vector[u32](<u64>nShards)
+        var si0 = 0.u32
+        while si0 < nShards { shardCounts.push(0.u32); si0 += 1 }
+        var RT_INIT_BUCKET = 0xFFFFFFFE.u32
+        var RT_SPECIAL_BUCKET = 0xFFFFFFFD.u32
+        var SKIP_BUCKET = 0xFFFFFFFF.u32
+        var fi = 0.u64
+        while fi < nFuncs {
+            var fn = &_mod.funcs.[<i32>fi]
+            if !fn.isReachable || fn.isExtern || (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 {
+                funcShard.push(SKIP_BUCKET)
+            } else if fn.name == initName || fn.name == finiName || fn.name == threadFiniName {
+                funcShard.push(RT_INIT_BUCKET)
+            } else if (fn.attrs & (IR_FUNC_ATTR_MODULE_INIT | IR_FUNC_ATTR_MODULE_FINI | IR_FUNC_ATTR_THREAD_FINI)) != 0 || isDirectMain(fn) {
+                funcShard.push(RT_SPECIAL_BUCKET)
+            } else {
+                var sid = shardIndexForFunc(fn, nShards)
+                funcShard.push(sid)
+                shardCounts.[<i32>sid] = shardCounts.[<i32>sid] + 1
+            }
+            fi += 1
+        }
+
+        // 3. Emit rt.c
+        buf.reset()
+        buf << "#define CXY_SHARD_RT 1\n"
+        buf << "#include \"common.h\"\n"
+        if rtPluginBuf.size() > 0 {
+            buf << rtPluginBuf.view() << "\n"
+        }
+        emitShardedGlobalDefs(&buf, &pluginBlobNames)
+        emitShardedTraceDefsInRt(&buf)
+        _lastLineFile = 0
+        fi = 0
+        while fi < nFuncs {
+            if funcShard.[<i32>fi] == RT_INIT_BUCKET {
+                emitFunction(&buf, &_mod.funcs.[<i32>fi])
+            }
+            fi += 1
+        }
+        fi = 0
+        while fi < nFuncs {
+            if funcShard.[<i32>fi] == RT_SPECIAL_BUCKET && isInternalCode(&_mod.funcs.[<i32>fi]) {
+                emitFunction(&buf, &_mod.funcs.[<i32>fi])
+            }
+            fi += 1
+        }
+        fi = 0
+        while fi < nFuncs {
+            if funcShard.[<i32>fi] == RT_SPECIAL_BUCKET && !isInternalCode(&_mod.funcs.[<i32>fi]) {
+                emitFunction(&buf, &_mod.funcs.[<i32>fi])
+            }
+            fi += 1
+        }
+        emitEntryWrapper(&buf)
+        if _debug {
+            emitDebugSymtab(&buf)
+        }
+        if _memoryTrace && !_withoutMm {
+            emitTraceTables(&buf)
+        }
+        emitEpilogue(&buf)
+        var rtPath = f"{shardDir}/rt.c"
+        var rtHashPath = f"{shardDir}/rt.c.hash"
+        var rtSize = buf.size()
+        var rtHash = writeBufIfChanged(rtPath.view(), rtHashPath.view(), &buf)
+
+        var res = ShardedEmitResult{
+            shardDir: String(shardDir),
+            commonHash: &&commonHash,
+            rtName: String("rt"),
+            rtHash: &&rtHash,
+            rtSize: rtSize
+        }
+
+        // 4. Emit non-empty function shards s0..s{nShards-1}.c
+        var si = 0.u32
+        while si < nShards {
+            if shardCounts.[<i32>si] == 0 {
+                si += 1
+                continue
+            }
+            buf.reset()
+            buf << "#include \"common.h\"\n"
+            _lastLineFile = 0
+            fi = 0
+            while fi < nFuncs {
+                if funcShard.[<i32>fi] == si && isInternalCode(&_mod.funcs.[<i32>fi]) {
+                    emitFunction(&buf, &_mod.funcs.[<i32>fi])
+                }
+                fi += 1
+            }
+            fi = 0
+            while fi < nFuncs {
+                if funcShard.[<i32>fi] == si && !isInternalCode(&_mod.funcs.[<i32>fi]) {
+                    emitFunction(&buf, &_mod.funcs.[<i32>fi])
+                }
+                fi += 1
+            }
+            emitEpilogue(&buf)
+            var sName = f"s{si}"
+            var sPath = f"{shardDir}/{sName.view()}.c"
+            var sHashPath = f"{shardDir}/{sName.view()}.c.hash"
+            var sSize = buf.size()
+            var sHash = writeBufIfChanged(sPath.view(), sHashPath.view(), &buf)
+            res.shardNames.push(&&sName)
+            res.shardHashes.push(&&sHash)
+            res.shardSizes.push(sSize)
+            si += 1
+        }
+
+        _shardedMode = false
+        return &&res
+    }
+}
+
+struct ShardCompileJob {
+    srcPath: String
+    objPath: String
+    hashPath: String
+    expectedKey: String
+    srcSize: u64 = 0
+    isNative: bool = false
+    isObjC: bool = false
+}
+
+func computeCompileFlagsHash(cc: strview, cOpts: &const CCompileOptions): String {
+    var acc = String()
+    acc << "cxy-shard-v1\x01"
+    acc << cc << "\x01"
+    var optArg = cOpts.optFlag.empty() ? "-O2".s : cOpts.optFlag.view()
+    acc << optArg << "\x01"
+    acc << cOpts.targetCpu.view() << "\x01"
+    acc << (cOpts.debug ? "1" : "0")
+    acc << (cOpts.memoryTrace ? "1" : "0")
+    acc << (cOpts.withoutMm ? "1" : "0")
+    acc << (cOpts.shared ? "1" : "0")
+    acc << (cOpts.sharedRt ? "1" : "0")
+    acc << (cOpts.noPie ? "1" : "0")
+    acc << "\x01"
+    var cxyOs = cstdlib.getenv("CXY_OS" !: ^const char)
+    if cxyOs != null {
+        acc << strview(cxyOs !: string)
+    }
+    acc << "\x01"
+    for (const hd, _: cOpts.cHeaderDirs) { acc << "I:" << hd.view() << "\x01" }
+    for (const cd, _: cOpts.cDefines) { acc << "D:" << cd.view() << "\x01" }
+    for (const cf, _: cOpts.cflags) { acc << "F:" << cf.view() << "\x01" }
+    return hashStr128Hex(acc.view())
+}
+
+func cleanupStaleShardFiles(shardDir: strview, keepFiles: &const HashSet[String]): void {
+    var dirOwned = String(shardDir)
+    var dp = dirent.opendir(dirOwned.str() !: ^const char)
+    if dp == null { return }
+    while true {
+        var ent = dirent.readdir(dp)
+        if ent == null { break }
+        var nm = strview(ent.d_name !: string)
+        if nm == ".".s || nm == "..".s { continue }
+        var nmStr = String(nm)
+        if !keepFiles.contains(nmStr) {
+            var full = f"{shardDir}/{nm}"
+            unistd.unlink(full.str() !: ^const char)
+        }
+    }
+    dirent.closedir(dp)
+}
+
+func spawnShardCompileJob(
+    job: &const ShardCompileJob,
+    shardDir: strview,
+    cc: strview,
+    cOpts: &const CCompileOptions
+): !NatProc {
+    var optArg = cOpts.optFlag.empty() ? "-O2".s : cOpts.optFlag.view()
+    var cCmd = Vector[String]()
+    cCmd.push(String(cc))
+    cCmd.push(String("-c"))
+    if job.isNative && job.isObjC {
+        cCmd.push(String("-fobjc-arc"))
+    } else {
+        cCmd.push(String("-std=gnu11"))
+    }
+    cCmd.push(String(optArg))
+    if !cOpts.targetCpu.empty() {
+        #if (defined __aarch64__) {
+            cCmd.push(f"-mcpu={cOpts.targetCpu.view()}")
+        } else {
+            cCmd.push(f"-march={cOpts.targetCpu.view()}")
+        }
+    }
+    if cOpts.debug { cCmd.push(String("-g")) }
+    if cOpts.shared {
+        cCmd.push(String("-fPIC"))
+        cCmd.push(String("-fvisibility=hidden"))
+    } else if !job.isNative && cOpts.noPie {
+        cCmd.push(String("-fno-pie"))
+    }
+    cCmd.push(String("-w"))
+    if job.isNative {
+        #if (defined MACOS) {
+            cCmd.push(String("-D_DARWIN_C_SOURCE"))
+        }
+    } else {
+        cCmd.push(String("-I."))
+        cCmd.push(f"-I{shardDir}")
+    }
+    var cxyOs = cstdlib.getenv("CXY_OS" !: ^const char)
+    if cxyOs != null {
+        var osDef = strview(cxyOs !: string)
+        if !osDef.empty() { cCmd.push(f"-D{osDef}") }
+    }
+    if job.isNative {
+        cCmd.push(String("-include"))
+        cCmd.push(String("stddef.h"))
+    }
+    for (const hd, _: cOpts.cHeaderDirs) { cCmd.push(f"-I{hd.view()}") }
+    for (const cd, _: cOpts.cDefines) { cCmd.push(f"-D{cd.view()}") }
+    for (const cf, _: cOpts.cflags) { cCmd.push(String(cf.view())) }
+    cCmd.push(String(job.srcPath.view()))
+    cCmd.push(String("-o"))
+    cCmd.push(String(job.objPath.view()))
+    var cArgv = Vector[string]()
+    for (const s, _: cCmd) { cArgv.push(s.str()) }
+    cArgv.push(null)
+    var cProc = execvp(cCmd.[0].str(), slice!(cArgv.data(), cArgv.size()))
+    return NatProc(&&cProc)
+}
+
+pub func compileShardedCToBinary(
+    emitRes: &const ShardedEmitResult,
+    binPath: strview,
+    linkLibs: &const Vector[strview] = &Vector[strview](),
+    nativeSources: &const Vector[strview] = &Vector[strview](),
+    cc: strview = "cc".s,
+    cOpts: &const CCompileOptions = &CCompileOptions{}
+): !void {
+    var shardDir = emitRes.shardDir.view()
+    var flagsHash = computeCompileFlagsHash(cc, cOpts)
+    var keepFiles = HashSet[String]()
+    keepFiles.insert(String("common.h"))
+    keepFiles.insert(String("common.h.hash"))
+
+    var allObjPaths = Vector[String]()
+    var dirtyJobs = Vector[ShardCompileJob]()
+
+    // 1. Register rt shard first (guarantees constructor init order!)
+    {
+        var base = emitRes.rtName.view()
+        keepFiles.insert(f"{base}.c")
+        keepFiles.insert(f"{base}.c.hash")
+        keepFiles.insert(f"{base}.o")
+        keepFiles.insert(f"{base}.o.hash")
+        var srcPath = f"{shardDir}/{base}.c"
+        var objPath = f"{shardDir}/{base}.o"
+        var hashPath = f"{shardDir}/{base}.o.hash"
+        var objKey = f"{flagsHash.view()}:{emitRes.commonHash.view()}:{emitRes.rtHash.view()}"
+        allObjPaths.push(String(objPath.view()))
+        var cachedKey = readSmallFile(hashPath.view())
+        if !(cachedKey != null && cachedKey.view() == objKey.view() && fileExistsOnDisk(objPath.view())) {
+            dirtyJobs.push(ShardCompileJob{
+                srcPath: &&srcPath,
+                objPath: &&objPath,
+                hashPath: &&hashPath,
+                expectedKey: &&objKey,
+                srcSize: emitRes.rtSize,
+                isNative: false,
+                isObjC: false
+            })
+        }
+    }
+
+    // 2. Register active function shards
+    var si = 0.u64
+    while si < emitRes.shardNames.size() {
+        var base = emitRes.shardNames.[<i32>si].view()
+        keepFiles.insert(f"{base}.c")
+        keepFiles.insert(f"{base}.c.hash")
+        keepFiles.insert(f"{base}.o")
+        keepFiles.insert(f"{base}.o.hash")
+        var srcPath = f"{shardDir}/{base}.c"
+        var objPath = f"{shardDir}/{base}.o"
+        var hashPath = f"{shardDir}/{base}.o.hash"
+        var objKey = f"{flagsHash.view()}:{emitRes.commonHash.view()}:{emitRes.shardHashes.[<i32>si].view()}"
+        allObjPaths.push(String(objPath.view()))
+        var cachedKey = readSmallFile(hashPath.view())
+        if !(cachedKey != null && cachedKey.view() == objKey.view() && fileExistsOnDisk(objPath.view())) {
+            dirtyJobs.push(ShardCompileJob{
+                srcPath: &&srcPath,
+                objPath: &&objPath,
+                hashPath: &&hashPath,
+                expectedKey: &&objKey,
+                srcSize: emitRes.shardSizes.[<i32>si],
+                isNative: false,
+                isObjC: false
+            })
+        }
+        si += 1
+    }
+
+    // 3. Register nativeSources (cached by flags + path + content hash)
+    var ni = 0.u64
+    for (const src, _: nativeSources) {
+        var base = f"nat_{ni}"
+        keepFiles.insert(f"{base.view()}.o")
+        keepFiles.insert(f"{base.view()}.o.hash")
+        var objPath = f"{shardDir}/{base.view()}.o"
+        var hashPath = f"{shardDir}/{base.view()}.o.hash"
+        allObjPaths.push(String(objPath.view()))
+        var natContent = readSmallFile(@copy src)
+        var natSize = natContent != null ? natContent.size() : 0.u64
+        var natHash = natContent != null ? hashStr128Hex(natContent.view()) : String("uncached")
+        var natKey = f"{flagsHash.view()}:nat:{src}:{natHash.view()}"
+        var cachedKey = readSmallFile(hashPath.view())
+        if natContent == null || !(cachedKey != null && cachedKey.view() == natKey.view() && fileExistsOnDisk(objPath.view())) {
+            dirtyJobs.push(ShardCompileJob{
+                srcPath: String(@copy src),
+                objPath: &&objPath,
+                hashPath: &&hashPath,
+                expectedKey: &&natKey,
+                srcSize: natSize,
+                isNative: true,
+                isObjC: src.endswith(".m".s)
+            })
+        }
+        ni += 1
+    }
+
+    // 4. Remove stale shard/object files if shard count or nativeSources shrunk
+    cleanupStaleShardFiles(shardDir, &keepFiles)
+
+    // 5. Sort dirty jobs largest-first (index order) so biggest shards start immediately
+    var jobOrder = Vector[u64](dirtyJobs.size() < 2 ? 2.u64 : dirtyJobs.size())
+    var ji = 0.u64
+    while ji < dirtyJobs.size() { jobOrder.push(ji); ji += 1 }
+    var aIdx = 1.u64
+    while aIdx < jobOrder.size() {
+        var cur = jobOrder.[<i32>aIdx]
+        var curSz = dirtyJobs.[<i32>cur].srcSize
+        var bIdx = aIdx
+        while bIdx > 0 && dirtyJobs.[<i32>jobOrder.[<i32>(bIdx - 1)]].srcSize < curSz {
+            jobOrder.[<i32>bIdx] = jobOrder.[<i32>(bIdx - 1)]
+            bIdx -= 1
+        }
+        jobOrder.[<i32>bIdx] = cur
+        aIdx += 1
+    }
+
+    // 6. Compile dirty jobs in parallel waves (bounded concurrency = 12)
+    var maxJobs = 12.u64
+    var pos = 0.u64
+    while pos < jobOrder.size() {
+        var end = pos + maxJobs
+        if end > jobOrder.size() { end = jobOrder.size() }
+        var waveProcs = Vector[NatProc]()
+        var waveJobs = Vector[u64]((end - pos) < 2 ? 2.u64 : (end - pos))
+        var wi = pos
+        while wi < end {
+            var jIdx = jobOrder.[<i32>wi]
+            var p = spawnShardCompileJob(&dirtyJobs.[<i32>jIdx], shardDir, cc, cOpts)
+            waveProcs.push(&&p)
+            waveJobs.push(jIdx)
+            wi += 1
+        }
+        var failCode = 0.i32
+        var failErr = String("")
+        var pi = 0.u64
+        while pi < waveProcs.size() {
+            var cErr = waveProcs.[<i32>pi].proc.stderr().readAsync() catch String("")
+            var cCode = waveProcs.[<i32>pi].proc.wait()
+            var job = &dirtyJobs.[<i32>waveJobs.[<i32>pi]]
+            if cCode == 0 {
+                writeSmallFile(job.hashPath.view(), job.expectedKey.view()) catch discard
+            } else {
+                unistd.unlink(job.objPath.str() !: ^const char)
+                unistd.unlink(job.hashPath.str() !: ^const char)
+                if failCode == 0 {
+                    failCode = cCode
+                    failErr = &&cErr
+                }
+            }
+            pi += 1
+        }
+        if failCode != 0 {
+            raise IOError(f"cc failed ({failCode}): {failErr}")
+        }
+        pos = end
+    }
+
+    // 7. Link all object files into final binary
+    var optArg = cOpts.optFlag.empty() ? "-O2".s : cOpts.optFlag.view()
+    var owned = Vector[String]()
+    owned.push(String(cc))
+    owned.push(String(optArg))
+    if cOpts.debug { owned.push(String("-g")) }
+    if cOpts.shared {
+        owned.push(String("-shared"))
+        owned.push(String("-fPIC"))
+        owned.push(String("-fvisibility=hidden"))
+        #if (defined MACOS) {
+            owned.push(String("-Wl,-undefined,dynamic_lookup"))
+        }
+    } else if cOpts.noPie {
+        owned.push(String("-fno-pie"))
+    }
+    owned.push(String("-w"))
+    for (const cf, _: cOpts.cflags) { owned.push(String(cf.view())) }
+    for (const op, _: allObjPaths) {
+        owned.push(String(op.view()))
+    }
+    owned.push(String("-o"))
+    owned.push(String(binPath))
+    for (const ld, _: cOpts.cLibDirs) { owned.push(f"-L{ld.view()}") }
+    if cOpts.sharedRt && !cOpts.shared && !cOpts.withoutMm {
+        if !cOpts.sharedRtDir.empty() {
+            owned.push(f"-L{cOpts.sharedRtDir.view()}")
+        }
+        #if (defined MACOS) {
+            owned.push(String("-Wl,-rpath,@executable_path"))
+            owned.push(String("-Wl,-rpath,@executable_path/../lib"))
+            if !cOpts.sharedRtDir.empty() {
+                owned.push(f"-Wl,-rpath,{cOpts.sharedRtDir.view()}")
+            }
+        } else {
+            owned.push(String("-rdynamic"))
+            owned.push(String("-Wl,-rpath,$ORIGIN"))
+            owned.push(String("-Wl,-rpath,$ORIGIN/../lib"))
+            if !cOpts.sharedRtDir.empty() {
+                owned.push(f"-Wl,-rpath,{cOpts.sharedRtDir.view()}")
+            }
+        }
+        owned.push(String(cOpts.memoryTrace ? "-lcxy-rt-trace" : "-lcxy-rt"))
+    }
+    #if (defined MACOS) {
+        if !linkLibs.empty() || !cOpts.cLibs.empty() {
+            owned.push(String("-L/opt/homebrew/lib"))
+            owned.push(String("-L/usr/local/lib"))
+        }
+    }
+    for (const lib, _: linkLibs) {
+        if lib.startswith("framework:".s) {
+            owned.push(String("-framework"))
+            owned.push(String(lib.substr(10)))
+        } else {
+            owned.push(f"-l{lib}")
+        }
+    }
+    for (const lib, _: cOpts.cLibs) {
+        var lv = lib.view()
+        if lv.startswith("framework:".s) {
+            owned.push(String("-framework"))
+            owned.push(String(lv.substr(10)))
+        } else {
+            owned.push(f"-l{lv}")
+        }
+    }
+    var argv = Vector[string]()
+    for (const s, _: owned) { argv.push(s.str()) }
+    argv.push(null)
+    var argSlice = slice!(argv.data(), argv.size())
+    var proc = execvp(owned.[0].str(), argSlice)
+    var errText = proc.stderr().readAsync() catch String("")
+    var code = proc.wait()
+    if code != 0 {
+        raise IOError(f"cc failed ({code}): {errText}")
+    }
+}
+
+class NatProc {
+    proc: Process;
+    func `init`(p: Process) {
+        proc = &&p
+    }
 }
 
 pub func compileCFileToBinary(
@@ -2920,6 +4071,7 @@ pub func compileCFileToBinary(
 ): !void {
     var optArg = cOpts.optFlag.empty() ? "-O2".s : cOpts.optFlag.view()
     var objPaths = Vector[String]()
+    var natProcs = Vector[NatProc]()
     var ni = 0.u64
     for (const src, _: nativeSources) {
         var objPath = f"{binPath}.nat_{ni}.o"
@@ -2966,13 +4118,24 @@ pub func compileCFileToBinary(
         for (const s, _: cCmd) { cArgv.push(s.str()) }
         cArgv.push(null)
         var cProc = execvp(cCmd.[0].str(), slice!(cArgv.data(), cArgv.size()))
-        var cErr = cProc.stderr().readAsync() catch String("")
-        var cCode = cProc.wait()
-        if cCode != 0 {
-            for (const op, _: objPaths) { unistd.unlink(op.str() !: ^const char) }
-            raise IOError(f"cc failed ({cCode}): {cErr}")
-        }
+        natProcs.push(NatProc(&&cProc))
         objPaths.push(&&objPath)
+    }
+    var natFailCode = 0.i32
+    var natFailErr = String("")
+    var pi = 0.u64
+    while pi < natProcs.size() {
+        var cErr = natProcs.[<i32>pi].proc.stderr().readAsync() catch String("")
+        var cCode = natProcs.[<i32>pi].proc.wait()
+        if cCode != 0 && natFailCode == 0 {
+            natFailCode = cCode
+            natFailErr = &&cErr
+        }
+        pi += 1
+    }
+    if natFailCode != 0 {
+        for (const op, _: objPaths) { unistd.unlink(op.str() !: ^const char) }
+        raise IOError(f"cc failed ({natFailCode}): {natFailErr}")
     }
 
     var owned = Vector[String]()

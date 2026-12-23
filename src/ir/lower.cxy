@@ -6,6 +6,9 @@ module ir_lower
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
+import { getenv } from "stdlib/os.cxy"
+import { selfMemory, SelfMemory } from "stdlib/sysinfo.cxy"
+import "stdlib/coro.cxy"
 import { TextRange } from "@cxy-core/src/base/text.cxy"
 import { Name, Sym, Interner, symName } from "@cxy-core/src/base/interner.cxy"
 import { SyntaxKind, mangleOpName, demangleOpName, isCompoundAssignOpName } from "@cxy-core/src/syntax/kinds.cxy"
@@ -101,6 +104,13 @@ import {
     ensureEnumStrFn, lowerBlockStmt, lowerBlockExpr, lowerStmt, enumOptionIndex,
     resolveImplicitEnumIndex, lowerIfExpr, lowerSwitchExpr, lowerMatchExpr, lowerExprArmBody
 } from "./lower-stmt.cxy"
+
+var PROF_LOWER_ENABLED = false
+var PROF_BODY_INST_MS = 0.i64
+var PROF_BODY_PLAIN_MS = 0.i64
+var PROF_LOWER_IR_MS = 0.i64
+var PROF_BODY_INST_CALLS = 0.u64
+var PROF_BODY_PLAIN_CALLS = 0.u64
 
 pub class IrLowerer : LowerCtx {
     func `init`(db: CompilerDb) {
@@ -373,9 +383,48 @@ pub class IrLowerer : LowerCtx {
             }
         }
 
+        var profEnv = getenv("CXY_PROFILE_LOWER", "") catch "".s
+        var prof = !profEnv.empty() && profEnv != "0".s
+        PROF_LOWER_ENABLED = prof
+        PROF_BODY_INST_MS = 0
+        PROF_BODY_PLAIN_MS = 0
+        PROF_LOWER_IR_MS = 0
+        PROF_BODY_INST_CALLS = 0
+        PROF_BODY_PLAIN_CALLS = 0
+        var t0 = prof ? timestamp() : 0.i64
+        var m0 = prof ? (selfMemory() catch SelfMemory{}).rss : 0.u64
+        var bi0 = prof ? db.bodyInstanceCount() : 0.u64
+
         drainWorklist()
+        var t1 = prof ? timestamp() : 0.i64
+        var m1 = prof ? (selfMemory() catch SelfMemory{}).rss : 0.u64
+        var bi1 = prof ? db.bodyInstanceCount() : 0.u64
+        var funcsBefore = mod.funcs.size()
+
         runMemoryMgmt(mod)
+        var t2 = prof ? timestamp() : 0.i64
+        var m2 = prof ? (selfMemory() catch SelfMemory{}).rss : 0.u64
+
         runReachability(mod)
+        var t3 = prof ? timestamp() : 0.i64
+        var m3 = prof ? (selfMemory() catch SelfMemory{}).rss : 0.u64
+        if prof {
+            var reachCount = 0.u64
+            var totalExprs = 0.u64
+            var totalStmts = 0.u64
+            var totalBlocks = 0.u64
+            for (const f, _: mod.funcs) {
+                if f.isReachable { reachCount += 1 }
+                totalExprs += f.exprs.size()
+                totalBlocks += f.blocks.size()
+                for (const bb, _: f.blocks) { totalStmts += bb.stmts.size() }
+            }
+            stderr << "[profile-lower] drainWorklist: " << (t1 - t0) << " ms (+" << ((<i64>m1 - <i64>m0) / 1048576) << " MB, funcs=" << funcsBefore << ", bodyInst=" << (bi1 - bi0) << ")\n"
+            stderr << "[profile-lower]   bodyInstance: " << PROF_BODY_INST_MS << " ms (" << PROF_BODY_INST_CALLS << " calls) | bodyPlain: " << PROF_BODY_PLAIN_MS << " ms (" << PROF_BODY_PLAIN_CALLS << " calls) | lowerIR: " << PROF_LOWER_IR_MS << " ms\n"
+            stderr << "[profile-lower]   IR stats: exprs=" << totalExprs << " stmts=" << totalStmts << " blocks=" << totalBlocks << "\n"
+            stderr << "[profile-lower] runMemoryMgmt: " << (t2 - t1) << " ms (+" << ((<i64>m2 - <i64>m1) / 1048576) << " MB)\n"
+            stderr << "[profile-lower] runReachability: " << (t3 - t2) << " ms (+" << ((<i64>m3 - <i64>m2) / 1048576) << " MB, reachable=" << reachCount << "/" << mod.funcs.size() << ")\n"
+        }
         return mod
     }
 
@@ -706,8 +755,8 @@ pub class IrLowerer : LowerCtx {
     @private
     func lowerType(ty: TypeId): IrTypeId {
         if ty == NO_TYPE { return mod.types.tVoid }
-        var cached = typeCache.[ty]
-        if cached { return *cached }
+        var cached = lookupTypeCache(ty)
+        if cached != NO_IR_TYPE { return cached }
 
         var d = db.types.get(ty)
         var res = mod.types.tVoid
@@ -919,7 +968,7 @@ pub class IrLowerer : LowerCtx {
                 mod.types.getMut(dispTarget).displayName = db.names.intern(disp.view())
             }
         }
-        typeCache.insert(ty, res)
+        insertTypeCache(ty, res)
         return res
     }
 
@@ -973,7 +1022,7 @@ pub class IrLowerer : LowerCtx {
                 var aggId = mod.types.declareAggregate(
                     IrTypeTag.Struct, IrTypeCategory.Union, cNameId, false, false, false, 0, true
                 )
-                typeCache.insert(ty, aggId)
+                insertTypeCache(ty, aggId)
                 var tagIr = lowerType(es.baseType)
                 var ufs = Vector[IrField]()
                 // Slot 0 reserved for tag 0 = moved-from / zero-initialized (no dtor/copy!)
@@ -1037,7 +1086,7 @@ pub class IrLowerer : LowerCtx {
             mod.types.getMut(aggId).displayName = db.names.intern(disp.view())
         }
         var outTy = isClass ? mod.types.pointer(aggId, IrTypeCategory.Class) : aggId
-        typeCache.insert(ty, outTy)
+        insertTypeCache(ty, outTy)
 
         var effArgs = isExtern ? Vector[TypeId]() : fillDefaultTypeArgs(defId, typeArgs)
         var userDtorDef = NO_DEF
@@ -3012,9 +3061,21 @@ pub class IrLowerer : LowerCtx {
                 sc = db.mergedPluginScope(file, pm.extraScopeFile)
             }
         }
-        var body = (!curTypeArgs.empty() || !curFuncTypeArgs.empty() || !variadicTypes.empty())
-            ? db.bodyInstance(defId, &curTypeArgs, &curFuncTypeArgs, variadicTypes)
-            : db.body(defId)
+        var isInst = !curTypeArgs.empty() || !curFuncTypeArgs.empty() || !variadicTypes.empty()
+        var tb0 = PROF_LOWER_ENABLED ? timestamp() : 0.i64
+        var body = isInst
+            ? db.bodyInstanceForLower(defId, file, tree, it, spans, sc, sigs, &curTypeArgs, &curFuncTypeArgs, variadicTypes)
+            : db.bodyForLower(defId, file, tree, it, spans, sc, sigs)
+        var tb1 = PROF_LOWER_ENABLED ? timestamp() : 0.i64
+        if PROF_LOWER_ENABLED {
+            if isInst {
+                PROF_BODY_INST_MS += (tb1 - tb0)
+                PROF_BODY_INST_CALLS += 1
+            } else {
+                PROF_BODY_PLAIN_MS += (tb1 - tb0)
+                PROF_BODY_PLAIN_CALLS += 1
+            }
+        }
         var baseRet = substType(fs.retType)
         if baseRet == db.types.tAuto || baseRet == NO_TYPE {
             if body.inferredRet != NO_TYPE && body.inferredRet != db.types.tAuto {
