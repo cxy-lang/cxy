@@ -1,0 +1,351 @@
+/// Pure, non-blocking newline-delimited stream framing and NDJSON parser (`NdStream`).
+///
+/// Decoupled from I/O so callers own their transport (`poll`, async coroutines, sockets, pipes,
+/// or files) and push chunks into `feed(...)`. Works for NDJSON (`cxy test --reporter=ndjson`),
+/// TAP 14, SSE, and line-based IPC protocols.
+///
+/// Example:
+///   import { NdStream } from "stdlib/ndstream.cxy"
+///   var stream = NdStream()
+///   stream.feed(chunk)
+///   while true {
+///       var ev = stream.nextValue()
+///       if !ev { break }
+///       // handle *ev
+///   }
+module ndstream
+
+import { parse as parseJson, toJSON } from "./json.cxy"
+import { Value } from "./value.cxy"
+
+/// Default maximum line length (1 MiB) enforced by `NdStream` unless overridden.
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 1048576
+
+/// Error raised when a buffered line exceeds `maxLineBytes`.
+pub exception NdStreamError(msg: String) => msg != null ? msg.str() : "newline-delimited stream error"
+
+/// Push/chunked newline-delimited stream buffer (pure state machine, no I/O).
+///
+/// Tracks an advancing read/scan cursor so every byte is scanned at most once (`O(N)` total across
+/// arbitrary chunk splits), compacts in-place while retaining capacity, and checks `maxLineBytes`
+/// in `O(1)` unless buffered unconsumed bytes exceed the limit.
+pub class NdStream {
+    - _buf = String();
+    - _pos: u64 = 0;
+    - _scanPos: u64 = 0;
+    - _maxLineBytes: u64 = DEFAULT_MAX_LINE_BYTES;
+    - _skipEmpty: bool = true;
+
+    /// Constructs a new stream buffer. Set `maxLineBytes = 0` to disable line-length limits,
+    /// and `skipEmpty = false` to preserve blank lines (e.g. SSE or raw text streams).
+    func `init`(maxLineBytes: u64 = DEFAULT_MAX_LINE_BYTES, skipEmpty: bool = true) {
+        _maxLineBytes = maxLineBytes
+        _skipEmpty = skipEmpty
+    }
+
+    /// Number of unconsumed bytes currently buffered.
+    @inline
+    const func bufferedBytes(): u64 => _buf.size() - _pos
+
+    /// Resets logical buffer contents while retaining allocated capacity for reuse.
+    func reset(): void {
+        if _buf.size() > 0 { _buf.resize(0) }
+        _pos = 0
+        _scanPos = 0
+    }
+
+    /// Frees the internal buffer and resets all cursors.
+    func clear(): void {
+        _buf.clear()
+        _pos = 0
+        _scanPos = 0
+    }
+
+    - func compactIfNeeded(): void {
+        if _pos == 0 { return }
+        if _pos >= _buf.size() {
+            if _buf.size() > 0 { _buf.resize(0) }
+            _pos = 0
+            _scanPos = 0
+            return
+        }
+        if _pos >= 4096 && _pos * 2 >= _buf.size() {
+            var rem = _buf.size() - _pos
+            var base = _buf.data()
+            memmove(base, ptroff!(base + _pos), rem)
+            _buf.resize(rem)
+            _scanPos = _scanPos > _pos ? (_scanPos - _pos) : 0
+            _pos = 0
+        }
+    }
+
+    - func findNewlineFrom(start: u64, limit: u64): u64? {
+        if start >= limit { return null }
+        var rel = _buf.view().substr(start, <i64>(limit - start)).indexOf('\n')
+        if !rel { return null }
+        return start + *rel
+    }
+
+    - func checkPendingLimit(): !void {
+        if _maxLineBytes == 0 { return }
+        var avail = _buf.size() - _pos
+        if avail <= _maxLineBytes { return }
+        // A line of `_maxLineBytes` bytes followed by `\r\n` has `\n` at `_pos + _maxLineBytes + 1`.
+        var searchEnd = _pos + _maxLineBytes + 2
+        if searchEnd > _buf.size() { searchEnd = _buf.size() }
+        if _scanPos < _pos { _scanPos = _pos }
+        var nlOpt = findNewlineFrom(_scanPos, searchEnd)
+        if nlOpt {
+            var nl = *nlOpt
+            var v = _buf.view()
+            var end = (nl > _pos && v.[nl - 1] == '\r') ? (nl - 1) : nl
+            if end - _pos <= _maxLineBytes { return }
+        }
+        _scanPos = searchEnd
+        raise NdStreamError(f"line exceeds maximum length of {_maxLineBytes} bytes")
+    }
+
+    /// Appends raw bytes from `chunk` into the stream buffer.
+    /// Raises `NdStreamError` if the current incomplete line exceeds `maxLineBytes`.
+    func feed(chunk: strview): !void {
+        if chunk.empty() { return }
+        compactIfNeeded()
+        _buf << chunk
+        checkPendingLimit()
+    }
+
+    /// Returns a zero-copy `strview` of the next complete line (stripping trailing `\r\n`),
+    /// or `null` if no newline-terminated line is buffered yet.
+    /// Note: the returned view is invalidated by the next `feed`, `nextLine`, `reset`, or `clear` call.
+    func nextLineView(): !strview? {
+        while true {
+            var sz = _buf.size()
+            if _scanPos < _pos { _scanPos = _pos }
+            var nlOpt = findNewlineFrom(_scanPos, sz)
+            if !nlOpt {
+                _scanPos = sz
+                compactIfNeeded()
+                return null
+            }
+            var nl = *nlOpt
+            var v = _buf.view()
+            var end = nl
+            if end > _pos && v.[end - 1] == '\r' {
+                end -= 1
+            }
+            var lineLen = end - _pos
+            var start = _pos
+            _pos = nl + 1
+            _scanPos = _pos
+            if _maxLineBytes > 0 && lineLen > _maxLineBytes {
+                compactIfNeeded()
+                raise NdStreamError(f"line exceeds maximum length of {_maxLineBytes} bytes")
+            }
+            if _skipEmpty && lineLen == 0 {
+                continue
+            }
+            return v.substr(start, <i64>lineLen)
+        }
+        return null
+    }
+
+    /// Returns an owned `String` for the next complete line (stripping trailing `\r\n`),
+    /// or `null` if more bytes are needed.
+    func nextLine(): !String? {
+        var viewOpt = nextLineView()
+        if !viewOpt { return null }
+        var out = String(*viewOpt)
+        compactIfNeeded()
+        return &&out
+    }
+
+    /// Flushes any trailing unterminated line at EOF as a zero-copy `strview`, or `null` if empty.
+    func finishLineView(): !strview? {
+        var sz = _buf.size()
+        if _pos >= sz {
+            reset()
+            return null
+        }
+        var v = _buf.view()
+        var end = sz
+        if end > _pos && v.[end - 1] == '\r' {
+            end -= 1
+        }
+        var lineLen = end - _pos
+        if _maxLineBytes > 0 && lineLen > _maxLineBytes {
+            reset()
+            raise NdStreamError(f"line exceeds maximum length of {_maxLineBytes} bytes")
+        }
+        var start = _pos
+        _pos = sz
+        _scanPos = sz
+        if _skipEmpty && lineLen == 0 {
+            reset()
+            return null
+        }
+        return v.substr(start, <i64>lineLen)
+    }
+
+    /// Flushes any trailing unterminated line at EOF as an owned `String`, or `null` if empty.
+    func finishLine(): !String? {
+        var viewOpt = finishLineView()
+        if !viewOpt { return null }
+        var out = String(*viewOpt)
+        reset()
+        return &&out
+    }
+
+    /// Parses the next complete buffered line as JSON of type `T`, returning `null` if incomplete.
+    func nextJson[T](): !T? {
+        var lineOpt = nextLineView()
+        if !lineOpt { return null }
+        var parsed = parseJson[T](*lineOpt)
+        compactIfNeeded()
+        return &&parsed
+    }
+
+    /// Parses the next complete buffered line as a dynamic `Value`, returning `null` if incomplete.
+    func nextValue(): !Value? => nextJson[Value]()
+
+    /// Parses any trailing unterminated line at EOF as JSON of type `T`, or `null` if empty.
+    func finishJson[T](): !T? {
+        var lineOpt = finishLineView()
+        if !lineOpt { return null }
+        var parsed = parseJson[T](*lineOpt)
+        reset()
+        return &&parsed
+    }
+
+    /// Parses any trailing unterminated line at EOF as a dynamic `Value`, or `null` if empty.
+    func finishValue(): !Value? => finishJson[Value]()
+}
+
+/// Writes a single newline-delimited line (`line + "\n"`) to `os`.
+pub func writeLine(os: &OutputStream, line: strview): void {
+    os << line << "\n"
+}
+
+/// Serializes `val` as compact single-line JSON followed by `\n` to `os`.
+pub func writeJson[T](os: &OutputStream, val: &const T): void {
+    toJSON[T](os, val)
+    os << "\n"
+}
+
+// ====================================================================== tests
+
+test {
+    @json
+    struct TestEvent {
+        event: String = String("")
+        index: i64 = 0
+        passed: bool = false
+    }
+}
+
+test "NdStream handles chunked splits, CRLF, blank lines, and EOF remainder" {
+    var st = NdStream()
+    st.feed("alpha\r".s)
+    ok!(!st.nextLine())
+
+    st.feed("\n\n  \nbeta\ngam".s)
+    var l1 = st.nextLine()
+    ok!(!!l1 && (*l1).view() == "alpha".s)
+    var l2 = st.nextLine()
+    ok!(!!l2 && (*l2).view() == "  ".s)
+    var l3 = st.nextLine()
+    ok!(!!l3 && (*l3).view() == "beta".s)
+    ok!(!st.nextLine())
+
+    st.feed("ma".s)
+    var tail = st.finishLine()
+    ok!(!!tail && (*tail).view() == "gamma".s)
+    ok!(!st.finishLine())
+    ok!(st.bufferedBytes() == 0)
+}
+
+test "NdStream preserves blank lines when skipEmpty is false" {
+    var st = NdStream(DEFAULT_MAX_LINE_BYTES, false)
+    st.feed("a\n\nb\r\n\r\n".s)
+    var l1 = st.nextLine()
+    var l2 = st.nextLine()
+    var l3 = st.nextLine()
+    var l4 = st.nextLine()
+    ok!(!!l1 && (*l1).view() == "a".s)
+    ok!(!!l2 && (*l2).view() == "".s)
+    ok!(!!l3 && (*l3).view() == "b".s)
+    ok!(!!l4 && (*l4).view() == "".s)
+    ok!(!st.nextLine())
+}
+
+test "NdStream typed JSON and dynamic Value round-trip" {
+    var wire = String()
+    var e1 = TestEvent{ event: String("case_start"), index: 1, passed: false }
+    var e2 = TestEvent{ event: String("case_pass"), index: 1, passed: true }
+    writeJson(&wire, &e1)
+    writeJson(&wire, &e2)
+    wire << "{\"event\":\"suite_end\",\"passed\":1,\"failed\":0}"
+
+    var st = NdStream()
+    var v = wire.view()
+    var pos = 0.u64
+    var parsedTyped = 0.u64
+    while pos < v.size() {
+        var end = pos + 5
+        if end > v.size() { end = v.size() }
+        st.feed(v.substr(pos, <i64>(end - pos)))
+        pos = end
+        while parsedTyped < 2 {
+            var ev = st.nextJson[TestEvent]()
+            if !ev { break }
+            if parsedTyped == 0 {
+                ok!((*ev).event.view() == "case_start".s)
+                ok!((*ev).index == 1)
+                ok!(!(*ev).passed)
+            } else {
+                ok!((*ev).event.view() == "case_pass".s)
+                ok!((*ev).index == 1)
+                ok!((*ev).passed)
+            }
+            parsedTyped += 1
+        }
+    }
+    ok!(parsedTyped == 2)
+
+    var lastVal = st.finishValue()
+    ok!(!!lastVal)
+    var evField = (*lastVal).["event"]
+    var pField = (*lastVal).["passed"]
+    var fField = (*lastVal).["failed"]
+    ok!(!!evField && (*(*evField).getString()).s() == "suite_end".s)
+    ok!(!!pField && *(*pField).getInt() == 1)
+    ok!(!!fField && *(*fField).getInt() == 0)
+}
+
+test "NdStream enforces maxLineBytes and handles exact CRLF boundary" {
+    var exact = NdStream(16)
+    exact.feed("0123456789abcdef\r\n".s)
+    var got = exact.nextLineView()
+    ok!(!!got && *got == "0123456789abcdef".s)
+
+    var st = NdStream(16)
+    var threw = false
+    st.feed("01234567890123456789".s) catch {
+        threw = true
+    }
+    ok!(threw)
+}
+
+test "NdStream compacts in-place across >4KB without losing trailing partial line" {
+    var st = NdStream()
+    var pad = String()
+    var i = 0
+    while i < 5000 { pad << "a"; i += 1 }
+    pad << "\ntail-part1"
+    st.feed(pad.view())
+    var big = st.nextLineView()
+    ok!(!!big && (*big).size() == 5000)
+    st.feed("-part2\n".s)
+    var tail = st.nextLineView()
+    ok!(!!tail && *tail == "tail-part1-part2".s)
+    ok!(!st.nextLineView())
+}

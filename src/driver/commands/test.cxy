@@ -19,6 +19,648 @@ import { DriverOptions, OptLevel, DumpStatsMode, extractDriverOptions, isAiMode 
 import { currentExePath } from "../../plugin/host.cxy"
 import { buildCmd } from "./build.cxy"
 
+pub struct SuiteRunResult {
+    file: String = String("")
+    rc: i32 = 0
+    stdoutText: String = String("")
+    stderrText: String = String("")
+}
+
+pub func validateTestReporter(opts: &const DriverOptions): bool {
+    var r = opts.testReporter.view()
+    if r.empty() || r == "default".s || r == "tap".s || r == "ndjson".s || r == "jsonl".s || r == "json".s || r == "junit".s {
+        return true
+    }
+    if !opts.testRunner.empty() {
+        return true
+    }
+    stderr << "error: unknown test reporter '" << r << "' (expected default, tap, ndjson, json, or junit)\n"
+    return false
+}
+
+pub func isLiveReporter(reporter: strview): bool {
+    return reporter == "tap".s || reporter == "ndjson".s || reporter == "jsonl".s
+}
+
+pub func isNdjsonReporter(reporter: strview): bool {
+    return reporter == "ndjson".s || reporter == "jsonl".s
+}
+
+func hexChar(n: u8): char {
+    return n < 10 ? <char>(<u8>'0' + n) : <char>(<u8>'a' + (n - 10))
+}
+
+func writeTapDesc(os: &OutputStream, s: strview): void {
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c == '\\' {
+            os << "\\\\"
+        } else if c == '#' {
+            os << "\\#"
+        } else if c == '\n' {
+            os << "\\n"
+        } else if c == '\r' {
+            os << "\\r"
+        } else {
+            os << c
+        }
+        i += 1
+    }
+}
+
+func writeQuotedStr(os: &OutputStream, s: strview): void {
+    os << '"'
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        var b = <u8>c
+        if c == '"' {
+            os << "\\\""
+        } else if c == '\\' {
+            os << "\\\\"
+        } else if c == '\n' {
+            os << "\\n"
+        } else if c == '\r' {
+            os << "\\r"
+        } else if c == '\t' {
+            os << "\\t"
+        } else if b == 0x08 {
+            os << "\\b"
+        } else if b == 0x0c {
+            os << "\\f"
+        } else if b < 0x20 {
+            os << "\\u00" << hexChar((b >> 4) & 0x0f) << hexChar(b & 0x0f)
+        } else {
+            os << c
+        }
+        i += 1
+    }
+    os << '"'
+}
+
+func writeXmlEsc(os: &OutputStream, s: strview): void {
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c == '&' {
+            os << "&amp;"
+        } else if c == '<' {
+            os << "&lt;"
+        } else if c == '>' {
+            os << "&gt;"
+        } else if c == '"' {
+            os << "&quot;"
+        } else if c == '\'' {
+            os << "&apos;"
+        } else {
+            os << c
+        }
+        i += 1
+    }
+}
+
+func firstNonEmptyLine(text: strview, fallback: strview): strview {
+    var start = 0.u64
+    var i = 0.u64
+    while i <= text.size() {
+        if i == text.size() || text.[i] == '\n' {
+            var line = text.substr(start, <i64>(i - start)).trim()
+            if !line.empty() { return line }
+            start = i + 1
+        }
+        i += 1
+    }
+    return fallback
+}
+
+func parseUnsignedPrefix(s: strview): u64? {
+    var i = 0.u64
+    while i < s.size() && (s.[i] == ' ' || s.[i] == '\t') { i += 1 }
+    if i >= s.size() || s.[i] < '0' || s.[i] > '9' { return null }
+    var val = 0.u64
+    while i < s.size() && s.[i] >= '0' && s.[i] <= '9' {
+        val = val * 10 + <u64>(s.[i] - '0')
+        i += 1
+    }
+    return val
+}
+
+func extractJsonU64Field(json: strview, key: strview): u64? {
+    var needle = f"\"{key}\":"
+    var posOpt = json.find(needle.view())
+    if !posOpt { return null }
+    var rest = json.substr(*posOpt + needle.size())
+    return parseUnsignedPrefix(rest)
+}
+
+func extractXmlAttrU64(xml: strview, attr: strview): u64? {
+    var gtOpt = xml.indexOf('>')
+    var header = gtOpt ? xml.substr(0, <i64>(*gtOpt)) : xml
+    var needle = f"{attr}=\""
+    var posOpt = header.find(needle.view())
+    if !posOpt { return null }
+    var rest = header.substr(*posOpt + needle.size())
+    return parseUnsignedPrefix(rest)
+}
+
+pub func readChildPipes(outFd: i32, errFd: i32): (String, String) {
+    var outBuf = String("")
+    var errBuf = String("")
+    var outOpen = outFd >= 0
+    var errOpen = errFd >= 0
+    while outOpen || errOpen {
+        var pfds = Vector[cpoll.pollfd]()
+        var kind = Vector[i32]()
+        if outOpen {
+            pfds.push(cpoll.pollfd{fd: outFd, events: <i16>POLLIN!, revents: 0})
+            kind.push(0)
+        }
+        if errOpen {
+            pfds.push(cpoll.pollfd{fd: errFd, events: <i16>POLLIN!, revents: 0})
+            kind.push(1)
+        }
+        var ready = cpoll.poll(pfds.data(), <u32>pfds.size(), -1)
+        if ready < 0 {
+            if (errno! == EINTR!) { continue }
+            break
+        }
+        var k = 0.u64
+        while k < pfds.size() {
+            var ki = <i32>k
+            if pfds.[ki].revents != 0 {
+                var chunk: [char, 4096] = []
+                var fd = pfds.[ki].fd
+                var n = unistd.read(fd, ptrof chunk.[0] !: ^void, 4096)
+                if n > 0 {
+                    if kind.[ki] == 0 {
+                        outBuf.append(ptrof chunk.[0] !: ^const char, <u64>n)
+                    } else {
+                        errBuf.append(ptrof chunk.[0] !: ^const char, <u64>n)
+                    }
+                } else if (n == 0 || (n < 0 && errno! != EINTR! && errno! != EAGAIN!)) {
+                    unistd.close(fd)
+                    if kind.[ki] == 0 { outOpen = false } else { errOpen = false }
+                }
+            }
+            k += 1
+        }
+    }
+    if outOpen { unistd.close(outFd) }
+    if errOpen { unistd.close(errFd) }
+    return (&&outBuf, &&errBuf)
+}
+
+func emitAggregatedTap(results: &const Vector[SuiteRunResult]): void {
+    stdout << "TAP version 14\n"
+    if results.empty() {
+        stdout << "1..0 # no tests\n"
+        return
+    }
+    var i = 0.u64
+    while i < results.size() {
+        var r = &results.[<i32>i]
+        stdout << "# Subtest: "
+        writeTapDesc(&stdout, r.file.view())
+        stdout << "\n"
+
+        var outV = r.stdoutText.view()
+        var pos = 0.u64
+        var firstLine = true
+        var hasSubtestLines = false
+        while pos < outV.size() {
+            var end = pos
+            while end < outV.size() && outV.[end] != '\n' { end += 1 }
+            var line = outV.substr(pos, <i64>(end - pos))
+            if line.size() > 0 && line.[line.size() - 1] == '\r' {
+                line = line.substr(0, <i64>(line.size() - 1))
+            }
+            pos = end < outV.size() ? end + 1 : end
+            if firstLine {
+                firstLine = false
+                if line == "TAP version 14".s || line == "TAP version 13".s {
+                    continue
+                }
+            }
+            stdout << "    " << line << "\n"
+            hasSubtestLines = true
+        }
+
+        var idx = i + 1
+        if r.rc == 0 {
+            stdout << "ok " << idx << " - "
+            writeTapDesc(&stdout, r.file.view())
+            stdout << "\n"
+        } else {
+            stdout << "not ok " << idx << " - "
+            writeTapDesc(&stdout, r.file.view())
+            stdout << "\n"
+            if !hasSubtestLines {
+                var diagMsg = firstNonEmptyLine(r.stderrText.view(), "compilation failed".s)
+                stdout << "  ---\n"
+                stdout << "  file: "
+                writeQuotedStr(&stdout, r.file.view())
+                stdout << "\n"
+                stdout << "  error: \"CompileError\"\n"
+                stdout << "  message: "
+                writeQuotedStr(&stdout, diagMsg)
+                stdout << "\n"
+                stdout << "  ...\n"
+            }
+        }
+        i += 1
+    }
+    stdout << "1.." << results.size() << "\n"
+}
+
+func emitAggregatedJson(results: &const Vector[SuiteRunResult]): void {
+    var suites = Vector[String]()
+    var totalPassed = 0.u64
+    var totalFailed = 0.u64
+    var totalCases = 0.u64
+
+    var i = 0.u64
+    while i < results.size() {
+        var r = &results.[<i32>i]
+        var body = r.stdoutText.view().trim()
+        if !body.empty() && body.[0] == '{' && body.[body.size() - 1] == '}' {
+            var pOpt = extractJsonU64Field(body, "passed".s)
+            var fOpt = extractJsonU64Field(body, "failed".s)
+            var tOpt = extractJsonU64Field(body, "total".s)
+            var p = pOpt ? *pOpt : 0.u64
+            var f = fOpt ? *fOpt : (r.rc == 0 ? 0.u64 : 1.u64)
+            var t = tOpt ? *tOpt : (p + f)
+            totalPassed += p
+            totalFailed += f
+            totalCases += t
+            suites.push(String(body))
+        } else {
+            var diagMsg = firstNonEmptyLine(r.stderrText.view(), "compilation failed".s)
+            var syn = String("{\"file\":")
+            writeQuotedStr(&syn, r.file.view())
+            syn << ",\"passed\":0,\"failed\":1,\"total\":1,\"duration_ms\":0,\"cases\":[{\"index\":1,\"name\":\"compile\",\"status\":\"fail\",\"duration_ms\":0,\"error\":\"CompileError\",\"message\":"
+            writeQuotedStr(&syn, diagMsg)
+            syn << "}]}"
+            totalFailed += 1
+            totalCases += 1
+            suites.push(&&syn)
+        }
+        i += 1
+    }
+
+    stdout << "{\"passed\":" << totalPassed
+           << ",\"failed\":" << totalFailed
+           << ",\"total\":" << totalCases
+           << ",\"suites\":["
+    var si = 0.u64
+    while si < suites.size() {
+        if si > 0 { stdout << "," }
+        stdout << suites.[<i32>si].view()
+        si += 1
+    }
+    stdout << "]}\n"
+}
+
+func emitAggregatedJunit(results: &const Vector[SuiteRunResult]): void {
+    var suites = Vector[String]()
+    var totalTests = 0.u64
+    var totalFailures = 0.u64
+
+    var i = 0.u64
+    while i < results.size() {
+        var r = &results.[<i32>i]
+        var body = r.stdoutText.view().trim()
+        if body.startswith("<testsuite".s) {
+            var tOpt = extractXmlAttrU64(body, "tests".s)
+            var fOpt = extractXmlAttrU64(body, "failures".s)
+            totalTests += tOpt ? *tOpt : 0.u64
+            totalFailures += fOpt ? *fOpt : (r.rc == 0 ? 0.u64 : 1.u64)
+            suites.push(String(body))
+        } else {
+            var diagLine = firstNonEmptyLine(r.stderrText.view(), "compilation failed".s)
+            var diagFull = r.stderrText.view().trim()
+            if diagFull.empty() { diagFull = diagLine }
+            var syn = String("<testsuite name=\"")
+            writeXmlEsc(&syn, r.file.view())
+            syn << "\" tests=\"1\" failures=\"1\" time=\"0.000\">\n"
+            syn << "  <testcase classname=\""
+            writeXmlEsc(&syn, r.file.view())
+            syn << "\" name=\"compile\" time=\"0.000\">\n"
+            syn << "    <failure type=\"CompileError\" message=\""
+            writeXmlEsc(&syn, diagLine)
+            syn << "\">"
+            writeXmlEsc(&syn, diagFull)
+            syn << "</failure>\n"
+            syn << "  </testcase>\n"
+            syn << "</testsuite>"
+            totalTests += 1
+            totalFailures += 1
+            suites.push(&&syn)
+        }
+        i += 1
+    }
+
+    stdout << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    stdout << "<testsuites tests=\"" << totalTests
+           << "\" failures=\"" << totalFailures << "\">\n"
+    var si = 0.u64
+    while si < suites.size() {
+        stdout << suites.[<i32>si].view() << "\n"
+        si += 1
+    }
+    stdout << "</testsuites>\n"
+}
+
+pub func emitLiveRunStart(reporter: strview, totalFiles: u64): void {
+    if reporter == "tap".s {
+        stdout << "TAP version 14\n"
+        if totalFiles == 0 {
+            stdout << "1..0 # no tests\n"
+        }
+        cstdio.fflush(null)
+    } else if isNdjsonReporter(reporter) {
+        stdout << "{\"event\":\"run_start\",\"total_files\":" << totalFiles << "}\n"
+        cstdio.fflush(null)
+    }
+}
+
+pub func emitLiveRunEnd(reporter: strview, passedFiles: u64, failedFiles: u64, totalFiles: u64): void {
+    if reporter == "tap".s {
+        if totalFiles > 0 {
+            stdout << "1.." << totalFiles << "\n"
+            cstdio.fflush(null)
+        }
+    } else if isNdjsonReporter(reporter) {
+        stdout << "{\"event\":\"run_end\",\"passed_files\":" << passedFiles
+               << ",\"failed_files\":" << failedFiles
+               << ",\"total_files\":" << totalFiles << "}\n"
+        cstdio.fflush(null)
+    }
+}
+
+pub func emitLiveTapSubtestFooter(
+    index: u64,
+    file: strview,
+    rc: i32,
+    hasSubtestLines: bool,
+    stderrText: strview
+): void {
+    if rc == 0 {
+        stdout << "ok " << index << " - "
+        writeTapDesc(&stdout, file)
+        stdout << "\n"
+    } else {
+        stdout << "not ok " << index << " - "
+        writeTapDesc(&stdout, file)
+        stdout << "\n"
+        if !hasSubtestLines {
+            var diagMsg = firstNonEmptyLine(stderrText, "compilation failed".s)
+            stdout << "  ---\n"
+            stdout << "  file: "
+            writeQuotedStr(&stdout, file)
+            stdout << "\n"
+            stdout << "  error: \"CompileError\"\n"
+            stdout << "  message: "
+            writeQuotedStr(&stdout, diagMsg)
+            stdout << "\n"
+            stdout << "  ...\n"
+        }
+    }
+    cstdio.fflush(null)
+}
+
+pub func emitLiveTapSubtest(index: u64, r: &const SuiteRunResult): void {
+    stdout << "# Subtest: "
+    writeTapDesc(&stdout, r.file.view())
+    stdout << "\n"
+
+    var outV = r.stdoutText.view()
+    var pos = 0.u64
+    var firstLine = true
+    var hasSubtestLines = false
+    while pos < outV.size() {
+        var end = pos
+        while end < outV.size() && outV.[end] != '\n' { end += 1 }
+        var line = outV.substr(pos, <i64>(end - pos))
+        if line.size() > 0 && line.[line.size() - 1] == '\r' {
+            line = line.substr(0, <i64>(line.size() - 1))
+        }
+        pos = end < outV.size() ? end + 1 : end
+        if firstLine {
+            firstLine = false
+            if line == "TAP version 14".s || line == "TAP version 13".s {
+                continue
+            }
+        }
+        stdout << "    " << line << "\n"
+        hasSubtestLines = true
+    }
+
+    emitLiveTapSubtestFooter(index, r.file.view(), r.rc, hasSubtestLines, r.stderrText.view())
+}
+
+pub func flushLiveNdjsonLines(buf: &String): bool {
+    var v = buf.view()
+    var pos = 0.u64
+    var consumed = 0.u64
+    var flushed = false
+    while pos < v.size() {
+        var nl = pos
+        while nl < v.size() && v.[nl] != '\n' { nl += 1 }
+        if nl >= v.size() { break }
+        var line = v.substr(pos, <i64>(nl - pos))
+        if line.size() > 0 && line.[line.size() - 1] == '\r' {
+            line = line.substr(0, <i64>(line.size() - 1))
+        }
+        if !line.empty() {
+            stdout << line << "\n"
+            flushed = true
+        }
+        pos = nl + 1
+        consumed = pos
+    }
+    if consumed > 0 {
+        var rem = String(v.substr(consumed))
+        buf.clear()
+        buf << rem.view()
+    }
+    if flushed {
+        cstdio.fflush(null)
+    }
+    return flushed
+}
+
+pub func flushLiveNdjsonRemainder(buf: &String): bool {
+    var rem = buf.view().trim()
+    var emitted = false
+    if !rem.empty() {
+        stdout << rem << "\n"
+        emitted = true
+        cstdio.fflush(null)
+    }
+    buf.clear()
+    return emitted
+}
+
+pub func emitLiveNdjsonCompileError(file: strview, stderrText: strview): void {
+    var diagMsg = firstNonEmptyLine(stderrText, "compilation failed".s)
+    stdout << "{\"event\":\"compile_error\",\"file\":"
+    writeQuotedStr(&stdout, file)
+    stdout << ",\"message\":"
+    writeQuotedStr(&stdout, diagMsg)
+    stdout << "}\n"
+    cstdio.fflush(null)
+}
+
+func flushLiveTapChildLines(
+    buf: &String,
+    firstLine: ^bool
+): bool {
+    var v = buf.view()
+    var pos = 0.u64
+    var consumed = 0.u64
+    var flushed = false
+    while pos < v.size() {
+        var nl = pos
+        while nl < v.size() && v.[nl] != '\n' { nl += 1 }
+        if nl >= v.size() { break }
+        var line = v.substr(pos, <i64>(nl - pos))
+        if line.size() > 0 && line.[line.size() - 1] == '\r' {
+            line = line.substr(0, <i64>(line.size() - 1))
+        }
+        pos = nl + 1
+        consumed = pos
+        if (*firstLine) {
+            (*firstLine) = false
+            if line == "TAP version 14".s || line == "TAP version 13".s {
+                continue
+            }
+        }
+        stdout << "    " << line << "\n"
+        flushed = true
+    }
+    if consumed > 0 {
+        var rem = String(v.substr(consumed))
+        buf.clear()
+        buf << rem.view()
+    }
+    if flushed {
+        cstdio.fflush(null)
+    }
+    return flushed
+}
+
+// Streams a sequential child's stdout live to parent stdout (for TAP subtests or NDJSON events)
+// while collecting stderr for compile-error diagnostics. Returns `(emittedAny, stderrText)`.
+pub func streamChildPipesLive(
+    outFd: i32,
+    errFd: i32,
+    reporter: strview,
+    file: strview
+): (bool, String) {
+    var isTap = reporter == "tap".s
+    if isTap {
+        stdout << "# Subtest: "
+        writeTapDesc(&stdout, file)
+        stdout << "\n"
+        cstdio.fflush(null)
+    }
+
+    var outBuf = String("")
+    var errBuf = String("")
+    var outOpen = outFd >= 0
+    var errOpen = errFd >= 0
+    var firstLine = true
+    var emittedAny = false
+
+    while outOpen || errOpen {
+        var pfds = Vector[cpoll.pollfd]()
+        var kind = Vector[i32]()
+        if outOpen {
+            pfds.push(cpoll.pollfd{fd: outFd, events: <i16>POLLIN!, revents: 0})
+            kind.push(0)
+        }
+        if errOpen {
+            pfds.push(cpoll.pollfd{fd: errFd, events: <i16>POLLIN!, revents: 0})
+            kind.push(1)
+        }
+        var ready = cpoll.poll(pfds.data(), <u32>pfds.size(), -1)
+        if ready < 0 {
+            if (errno! == EINTR!) { continue }
+            break
+        }
+        var k = 0.u64
+        while k < pfds.size() {
+            var ki = <i32>k
+            if pfds.[ki].revents != 0 {
+                var chunk: [char, 4096] = []
+                var fd = pfds.[ki].fd
+                var n = unistd.read(fd, ptrof chunk.[0] !: ^void, 4096)
+                if n > 0 {
+                    if kind.[ki] == 0 {
+                        outBuf.append(ptrof chunk.[0] !: ^const char, <u64>n)
+                        if isTap {
+                            if flushLiveTapChildLines(&outBuf, ptrof firstLine) { emittedAny = true }
+                        } else {
+                            if flushLiveNdjsonLines(&outBuf) { emittedAny = true }
+                        }
+                    } else {
+                        errBuf.append(ptrof chunk.[0] !: ^const char, <u64>n)
+                    }
+                } else if (n == 0 || (n < 0 && errno! != EINTR! && errno! != EAGAIN!)) {
+                    unistd.close(fd)
+                    if kind.[ki] == 0 { outOpen = false } else { errOpen = false }
+                }
+            }
+            k += 1
+        }
+    }
+    if outOpen { unistd.close(outFd) }
+    if errOpen { unistd.close(errFd) }
+
+    if isTap {
+        var rem = outBuf.view().trim()
+        if !rem.empty() && !(firstLine && (rem == "TAP version 14".s || rem == "TAP version 13".s)) {
+            stdout << "    " << rem << "\n"
+            emittedAny = true
+            cstdio.fflush(null)
+        }
+    } else {
+        if flushLiveNdjsonRemainder(&outBuf) { emittedAny = true }
+    }
+    return (emittedAny, &&errBuf)
+}
+
+pub func emitAggregatedReport(reporter: strview, results: &const Vector[SuiteRunResult]): void {
+    if reporter == "tap".s {
+        emitAggregatedTap(results)
+    } else if isNdjsonReporter(reporter) {
+        emitLiveRunStart(reporter, results.size())
+        var pFiles = 0.u64
+        var fFiles = 0.u64
+        var i = 0.u64
+        while i < results.size() {
+            var r = &results.[<i32>i]
+            var tmp = String(r.stdoutText.view())
+            var any = false
+            if flushLiveNdjsonLines(&tmp) { any = true }
+            if flushLiveNdjsonRemainder(&tmp) { any = true }
+            if r.rc == 0 {
+                pFiles += 1
+            } else {
+                fFiles += 1
+                if !any { emitLiveNdjsonCompileError(r.file.view(), r.stderrText.view()) }
+            }
+            i += 1
+        }
+        emitLiveRunEnd(reporter, pFiles, fFiles, results.size())
+    } else if reporter == "json".s {
+        emitAggregatedJson(results)
+    } else if reporter == "junit".s {
+        emitAggregatedJunit(results)
+    }
+}
+
 pub func resolveParallelJobs(requested: i64): u64 {
     var ncpu = unistd.sysconf(_SC_NPROCESSORS_ONLN!)
     var maxJobs = ncpu >= 2 ? <u64>(ncpu / 2) : 1.u64
@@ -158,6 +800,14 @@ pub func execTestChild(
             argv.push(String("--target-cpu"))
             argv.push(String(opts.targetCpu.view()))
         }
+        if !opts.testRunner.empty() {
+            argv.push(String("--runner"))
+            argv.push(String(opts.testRunner.view()))
+        }
+        if !opts.testReporter.empty() {
+            argv.push(String("--reporter"))
+            argv.push(String(opts.testReporter.view()))
+        }
         argv.push(String("--dump-stats"))
         argv.push(String(dumpStatsArgStr(opts.dumpStats)))
         for (const d, _: opts.defines) {
@@ -212,12 +862,14 @@ pub func testCmd(
     keepBin: bool,
     opts: &DriverOptions
 ): !i32 {
+    if !validateTestReporter(opts) { return 1 }
     opts.testMode = true
+    var structured = opts.isStructuredReporter()
     var pid = unistd.getpid()
     var binName = buildDir.empty()
         ? f"/tmp/cxy_test_{pid}"
         : f"cxy_test_{pid}"
-    var rc = buildCmd(path, binName.view(), buildDir, opts, false, false, opts.aiMode)
+    var rc = buildCmd(path, binName.view(), buildDir, opts, structured, false, opts.aiMode || structured)
     if rc != 0 { return rc }
 
     var execPath = buildDir.empty()
@@ -225,8 +877,14 @@ pub func testCmd(
         : f"{buildDir}/{binName.view()}"
     var cPath = f"{execPath.view()}.c"
 
-    var emptyEnv: [(string, string)] = []
-    var exitCode = execute(execPath.str(), emptyEnv)
+    var exitCode = 0.i32
+    if !opts.testReporter.empty() {
+        var env: [(string, string)] = [("CXY_TEST_REPORTER", opts.testReporter.str())]
+        exitCode = execute(execPath.str(), env)
+    } else {
+        var emptyEnv: [(string, string)] = []
+        exitCode = execute(execPath.str(), emptyEnv)
+    }
 
     if !keepBin {
         unistd.unlink(execPath.str() !: ^const char)
@@ -238,8 +896,13 @@ pub func testCmd(
 struct TestWorkerSlot {
     pid: i32 = -1
     fd: i32 = -1
+    errFd: i32 = -1
+    outOpen: bool = false
+    errOpen: bool = false
     fileIdx: u64 = 0
     buf: String = String("")
+    errBuf: String = String("")
+    emittedAny: bool = false
     active: bool = false
 }
 
@@ -259,9 +922,28 @@ func runTestFilesParallel(
         si += 1
     }
 
-    var ai = opts.aiMode || isAiMode()
+    var structured = opts.isStructuredReporter()
+    var repView = opts.testReporter.view()
+    var live = structured && isLiveReporter(repView)
+    var liveNdjson = structured && isNdjsonReporter(repView)
+    var ai = !structured && (opts.aiMode || isAiMode())
+    var results = Vector[SuiteRunResult]()
+    if structured && !live {
+        var ri = 0.u64
+        while ri < total {
+            results.push(SuiteRunResult{file: String(@copy files.[<i32>ri]), rc: 1})
+            ri += 1
+        }
+    }
+    if live {
+        emitLiveRunStart(repView, total)
+    }
+
     var nextIdx = 0.u64
     var activeCount = 0.u64
+    var completedLiveIdx = 0.u64
+    var passedFiles = 0.u64
+    var failedFiles = 0.u64
     var allOk = true
     var totalPassed = 0.u64
     var totalFailed = 0.u64
@@ -274,7 +956,17 @@ func runTestFilesParallel(
             }
 
             var pfd: [i32, 2] = [-1, -1]
+            var epfd: [i32, 2] = [-1, -1]
             if unistd.pipe(ptrof pfd.[0]) != 0 {
+                stderr << "error: pipe() failed for parallel test worker\n"
+                allOk = false
+                totalFailed += 1
+                nextIdx += 1
+                continue
+            }
+            if structured && unistd.pipe(ptrof epfd.[0]) != 0 {
+                unistd.close(pfd.[0])
+                unistd.close(pfd.[1])
                 stderr << "error: pipe() failed for parallel test worker\n"
                 allOk = false
                 totalFailed += 1
@@ -290,6 +982,10 @@ func runTestFilesParallel(
             if pid < 0 {
                 unistd.close(pfd.[0])
                 unistd.close(pfd.[1])
+                if structured {
+                    unistd.close(epfd.[0])
+                    unistd.close(epfd.[1])
+                }
                 stderr << "error: fork() failed for parallel test worker\n"
                 allOk = false
                 totalFailed += 1
@@ -299,18 +995,30 @@ func runTestFilesParallel(
             if pid == 0 {
                 unistd.close(pfd.[0])
                 unistd.dup2(pfd.[1], 1)
-                unistd.dup2(pfd.[1], 2)
+                if structured {
+                    unistd.close(epfd.[0])
+                    unistd.dup2(epfd.[1], 2)
+                    unistd.close(epfd.[1])
+                } else {
+                    unistd.dup2(pfd.[1], 2)
+                }
                 unistd.close(pfd.[1])
                 opts.noProgress = true
                 execTestChild(path, buildDir, keepBin, opts)
             }
 
             unistd.close(pfd.[1])
+            if structured { unistd.close(epfd.[1]) }
             var sIdx = <i32>slot
             workers.[sIdx].pid = pid
             workers.[sIdx].fd = pfd.[0]
+            workers.[sIdx].errFd = structured ? epfd.[0] : -1
+            workers.[sIdx].outOpen = true
+            workers.[sIdx].errOpen = structured
             workers.[sIdx].fileIdx = idx
             workers.[sIdx].buf = String("")
+            workers.[sIdx].errBuf = String("")
+            workers.[sIdx].emittedAny = false
             workers.[sIdx].active = true
             activeCount += 1
         }
@@ -319,12 +1027,21 @@ func runTestFilesParallel(
 
         var pfds = Vector[cpoll.pollfd]()
         var slotMap = Vector[i32]()
+        var isErrMap = Vector[bool]()
         var s = 0.u64
         while s < slotsCount {
             var si2 = <i32>s
             if workers.[si2].active {
-                pfds.push(cpoll.pollfd{fd: workers.[si2].fd, events: <i16>POLLIN!, revents: 0})
-                slotMap.push(si2)
+                if workers.[si2].outOpen {
+                    pfds.push(cpoll.pollfd{fd: workers.[si2].fd, events: <i16>POLLIN!, revents: 0})
+                    slotMap.push(si2)
+                    isErrMap.push(false)
+                }
+                if workers.[si2].errOpen {
+                    pfds.push(cpoll.pollfd{fd: workers.[si2].errFd, events: <i16>POLLIN!, revents: 0})
+                    slotMap.push(si2)
+                    isErrMap.push(true)
+                }
             }
             s += 1
         }
@@ -344,30 +1061,78 @@ func runTestFilesParallel(
                 continue
             }
             var w = &workers.[slotMap.[ki]]
+            var isErr = isErrMap.[ki]
+            var fd = isErr ? w.errFd : w.fd
             var chunk: [char, 4096] = []
-            var n = unistd.read(w.fd, ptrof chunk.[0] !: ^void, 4096)
+            var n = unistd.read(fd, ptrof chunk.[0] !: ^void, 4096)
             if n > 0 {
-                w.buf.append(ptrof chunk.[0] !: ^const char, <u64>n)
-            } else if (n == 0 || (n < 0 && errno! != EINTR! && errno! != EAGAIN!)) {
-                unistd.close(w.fd)
-                var rc = waitChildExitCode(w.pid)
-                if rc != 0 { allOk = false }
-                if ai {
-                    var counts = emitAiTestOutput(w.buf.view(), rc)
-                    totalPassed += counts.0
-                    totalFailed += counts.1
-                } else if !w.buf.empty() {
-                    stdout << w.buf.view()
+                if isErr {
+                    w.errBuf.append(ptrof chunk.[0] !: ^const char, <u64>n)
+                } else {
+                    w.buf.append(ptrof chunk.[0] !: ^const char, <u64>n)
+                    if liveNdjson {
+                        if flushLiveNdjsonLines(&w.buf) { w.emittedAny = true }
+                    }
                 }
-                w.buf = String("")
-                w.active = false
-                activeCount -= 1
+            } else if (n == 0 || (n < 0 && errno! != EINTR! && errno! != EAGAIN!)) {
+                unistd.close(fd)
+                if isErr {
+                    w.errFd = -1
+                    w.errOpen = false
+                } else {
+                    w.fd = -1
+                    w.outOpen = false
+                }
+                if !w.outOpen && !w.errOpen {
+                    var rc = waitChildExitCode(w.pid)
+                    if rc != 0 {
+                        allOk = false
+                        failedFiles += 1
+                    } else {
+                        passedFiles += 1
+                    }
+                    if liveNdjson {
+                        if flushLiveNdjsonRemainder(&w.buf) { w.emittedAny = true }
+                        if rc != 0 && !w.emittedAny {
+                            emitLiveNdjsonCompileError(@copy files.[<i32>w.fileIdx], w.errBuf.view())
+                        }
+                    } else if live {
+                        completedLiveIdx += 1
+                        var doneRes = SuiteRunResult{
+                            file: String(@copy files.[<i32>w.fileIdx]),
+                            rc: rc,
+                            stdoutText: &&w.buf,
+                            stderrText: &&w.errBuf
+                        }
+                        emitLiveTapSubtest(completedLiveIdx, &doneRes)
+                    } else if structured {
+                        var fi = <i32>w.fileIdx
+                        results.[fi].rc = rc
+                        results.[fi].stdoutText = &&w.buf
+                        results.[fi].stderrText = &&w.errBuf
+                    } else if ai {
+                        var counts = emitAiTestOutput(w.buf.view(), rc)
+                        totalPassed += counts.0
+                        totalFailed += counts.1
+                    } else if !w.buf.empty() {
+                        stdout << w.buf.view()
+                    }
+                    w.buf = String("")
+                    w.errBuf = String("")
+                    w.emittedAny = false
+                    w.active = false
+                    activeCount -= 1
+                }
             }
             k += 1
         }
     }
 
-    if ai {
+    if live {
+        emitLiveRunEnd(repView, passedFiles, failedFiles, total)
+    } else if structured {
+        emitAggregatedReport(repView, &results)
+    } else if ai {
         stdout << "tests: " << totalPassed << " passed, " << totalFailed << " failed\n"
     }
     return allOk ? 0 : 1
@@ -380,6 +1145,7 @@ pub func testFilesCmd(
     parallel: i64,
     opts: &DriverOptions
 ): !i32 {
+    if !validateTestReporter(opts) { return 1 }
     if files.size() == 1 {
         return testCmd(@copy files.[0], buildDir, keepBin, opts)
     }
@@ -390,12 +1156,97 @@ pub func testFilesCmd(
     }
 
     // Sequential multi-file execution
-    var ai = opts.aiMode || isAiMode()
+    var structured = opts.isStructuredReporter()
+    var repView = opts.testReporter.view()
+    var live = structured && isLiveReporter(repView)
+    var liveNdjson = structured && isNdjsonReporter(repView)
+    var ai = !structured && (opts.aiMode || isAiMode())
     var allOk = true
     var totalPassed = 0.u64
     var totalFailed = 0.u64
+    var passedFiles = 0.u64
+    var failedFiles = 0.u64
+    var seqIdx = 0.u64
+    var results = Vector[SuiteRunResult]()
+    if live {
+        emitLiveRunStart(repView, files.size())
+    }
     for (const f, _: files) {
-        if ai {
+        seqIdx += 1
+        if structured {
+            var pfd: [i32, 2] = [-1, -1]
+            var epfd: [i32, 2] = [-1, -1]
+            if unistd.pipe(ptrof pfd.[0]) != 0 || unistd.pipe(ptrof epfd.[0]) != 0 {
+                if pfd.[0] >= 0 { unistd.close(pfd.[0]); unistd.close(pfd.[1]) }
+                allOk = false
+                failedFiles += 1
+                if liveNdjson {
+                    emitLiveNdjsonCompileError(@copy f, "pipe() failed".s)
+                } else if live {
+                    var errRes = SuiteRunResult{file: String(@copy f), rc: 1, stderrText: String("pipe() failed")}
+                    emitLiveTapSubtest(seqIdx, &errRes)
+                } else {
+                    results.push(SuiteRunResult{file: String(@copy f), rc: 1, stderrText: String("pipe() failed")})
+                }
+                continue
+            }
+            cstdio.fflush(null)
+            var pid = unistd.fork()
+            if pid == 0 {
+                unistd.close(pfd.[0])
+                unistd.close(epfd.[0])
+                unistd.dup2(pfd.[1], 1)
+                unistd.dup2(epfd.[1], 2)
+                unistd.close(pfd.[1])
+                unistd.close(epfd.[1])
+                execTestChild(@copy f, buildDir, keepBin, opts)
+            } else if pid > 0 {
+                unistd.close(pfd.[1])
+                unistd.close(epfd.[1])
+                if live {
+                    var streamed = streamChildPipesLive(pfd.[0], epfd.[0], repView, @copy f)
+                    var rc = waitChildExitCode(pid)
+                    if rc != 0 {
+                        allOk = false
+                        failedFiles += 1
+                    } else {
+                        passedFiles += 1
+                    }
+                    if liveNdjson {
+                        if rc != 0 && !streamed.0 {
+                            emitLiveNdjsonCompileError(@copy f, streamed.1.view())
+                        }
+                    } else {
+                        emitLiveTapSubtestFooter(seqIdx, @copy f, rc, streamed.0, streamed.1.view())
+                    }
+                } else {
+                    var io = readChildPipes(pfd.[0], epfd.[0])
+                    var rc = waitChildExitCode(pid)
+                    if rc != 0 { allOk = false }
+                    results.push(SuiteRunResult{
+                        file: String(@copy f),
+                        rc: rc,
+                        stdoutText: &&io.0,
+                        stderrText: &&io.1
+                    })
+                }
+            } else {
+                unistd.close(pfd.[0])
+                unistd.close(pfd.[1])
+                unistd.close(epfd.[0])
+                unistd.close(epfd.[1])
+                allOk = false
+                failedFiles += 1
+                if liveNdjson {
+                    emitLiveNdjsonCompileError(@copy f, "fork() failed".s)
+                } else if live {
+                    var errRes = SuiteRunResult{file: String(@copy f), rc: 1, stderrText: String("fork() failed")}
+                    emitLiveTapSubtest(seqIdx, &errRes)
+                } else {
+                    results.push(SuiteRunResult{file: String(@copy f), rc: 1, stderrText: String("fork() failed")})
+                }
+            }
+        } else if ai {
             var pfd: [i32, 2] = [-1, -1]
             if unistd.pipe(ptrof pfd.[0]) != 0 {
                 allOk = false
@@ -436,7 +1287,11 @@ pub func testFilesCmd(
             if rc != 0 { allOk = false }
         }
     }
-    if ai {
+    if live {
+        emitLiveRunEnd(repView, passedFiles, failedFiles, files.size())
+    } else if structured {
+        emitAggregatedReport(repView, &results)
+    } else if ai {
         stdout << "tests: " << totalPassed << " passed, " << totalFailed << " failed\n"
     }
     return allOk ? 0 : 1
@@ -455,16 +1310,22 @@ pub func registerTestCommand(root: &Command): void {
         1.i64
     )
     cmd.addFlag(&&parFlag) catch discard
+    var repFlag = Flag("reporter", "Test output reporter (default|tap|ndjson|json|junit)", "".s)
+    cmd.addFlag(&&repFlag) catch discard
+    var runnerFlag = Flag("runner", "Custom test runner Cxy file exporting pub func runTests", "".s)
+    cmd.addFlag(&&runnerFlag) catch discard
     cmd.addArg(PositionalArg("files", "Input Cxy source file(s) containing tests", true, true)) catch discard
     cmd.setAction((c: &Command): i32 => {
         var opts = extractDriverOptions(&c.flagValues)
+        opts.testReporter = String(c.flagValues.getString("reporter".s))
+        opts.testRunner = String(c.flagValues.getString("runner".s))
         return testFilesCmd(
             &c.args,
             c.flagValues.getString("build-dir".s),
             c.flagValues.getBool("keep".s),
             c.flagValues.getInt("parallel".s),
             &opts
-        ) catch { println("error: ", ex!.what()); yield 1 }
+        ) catch { stderr << "error: " << ex!.what() << "\n"; yield 1 }
     })
     root.addCommand(&&cmd) catch discard
 }
