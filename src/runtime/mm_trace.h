@@ -58,7 +58,8 @@ static inline void __mm_trace_alloc(void *base, uint64_t size, const __Site *sit
 // The object is destroyed. Its entry stays until the block is freed, see below.
 static inline void __mm_trace_destroy(__ObjHeader *h)
 {
-    if (!(h->weakFlags & __MM_F_LEGACY) && h->type != nullptr)
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (!(wf & __MM_F_LEGACY) && h->type != nullptr && h->type->index != 0xFFFFFFFFU)
         __cxy_mem_trace_type_free(h->type->index);
 }
 
@@ -86,7 +87,7 @@ static inline void __mm_trace_report(void)
 // Lets the trace library read refcounts without knowing the header layout
 __attribute__((used)) uint32_t __cxy_mem_header_refs(void *ptr)
 {
-    return ptr ? __MM_HEADER(ptr)->strong : 0;
+    return ptr ? __atomic_load_n(&__MM_HEADER(ptr)->strong, __ATOMIC_RELAXED) : 0;
 }
 
 /* ------------------------------------------------------------ edge visitors */
@@ -159,27 +160,28 @@ static inline void *__buffer_register(void *base, uint64_t bytes, const __Site *
     if (base == nullptr)
         return nullptr;
     __TraceHeader *th = (__TraceHeader *)base;
+    memset(th, 0, sizeof(__TraceHeader));
     th->site = site;
     th->size = bytes;
     th->kind = __MM_KIND_BUFFER;
-    th->prev = nullptr;
-    th->next = nullptr;
-    th->list = nullptr;
-    th->stackId = 0;
     __cxy_mem_trace_register(th);
-    if (site != nullptr)
+    if (site != nullptr && site->index != 0xFFFFFFFFU)
         __cxy_mem_trace_count(0xFFFFFFFFU, site->index, bytes);
     return (char *)base + sizeof(__TraceHeader);
 }
 
 static inline void *__alloc_buffer_trace(uint64_t bytes, const __Site *site)
 {
-    return __buffer_register(malloc(sizeof(__TraceHeader) + bytes), bytes, site);
+    if (bytes > (uint64_t)(~(unsigned long)0) - (uint64_t)sizeof(__TraceHeader))
+        return nullptr;
+    return __buffer_register(malloc((unsigned long)(sizeof(__TraceHeader) + bytes)), bytes, site);
 }
 
 static inline void *__calloc_buffer_trace(uint64_t bytes, const __Site *site)
 {
-    return __buffer_register(calloc(1, sizeof(__TraceHeader) + bytes), bytes, site);
+    if (bytes > (uint64_t)(~(unsigned long)0) - (uint64_t)sizeof(__TraceHeader))
+        return nullptr;
+    return __buffer_register(calloc(1, (unsigned long)(sizeof(__TraceHeader) + bytes)), bytes, site);
 }
 
 // The grown block is charged to the call that grew it
@@ -187,11 +189,15 @@ static inline void *__realloc_buffer_trace(void *old, uint64_t bytes, const __Si
 {
     if (old == nullptr)
         return __alloc_buffer_trace(bytes, site);
+    if (bytes > (uint64_t)(~(unsigned long)0) - (uint64_t)sizeof(__TraceHeader))
+        return nullptr;
     __TraceHeader *th = __MM_TRACE(old);
+    uint64_t savedBirthTick = th->birthTick;
     __cxy_mem_trace_unregister(th);
-    void *grown = realloc(th, sizeof(__TraceHeader) + bytes);
+    void *grown = realloc(th, (unsigned long)(sizeof(__TraceHeader) + bytes));
     if (grown == nullptr) {
         __cxy_mem_trace_register(th);
+        __atomic_store_n(&th->birthTick, savedBirthTick, __ATOMIC_RELEASE);
         return nullptr;
     }
     return __buffer_register(grown, bytes, site);
@@ -219,6 +225,8 @@ extern void TRACE_MEMORY(sptr ptr, const char *op, const char *path, uint64_t li
 static inline sptr __smart_ptr_alloc_trace(uint64_t size, sptr_dctor dctor, const char *path, uint64_t line)
 {
     sptr ptr = __smart_ptr_alloc(size, dctor);
+    if (ptr == nullptr)
+        return nullptr;
     CXY_MEMORY_TRACE(ptr, "alloc", path, line);
     return ptr;
 }
@@ -226,8 +234,11 @@ static inline sptr __smart_ptr_alloc_trace(uint64_t size, sptr_dctor dctor, cons
 static inline sptr __mm_alloc_trace(const __TypeInfo *type, const __Site *site)
 {
     sptr ptr = __mm_alloc(type, site);
-    __cxy_mem_trace_count(type->index, site->index, type->size);
-    CXY_MEMORY_TRACE(ptr, "alloc", site->file, site->line);
+    if (ptr == nullptr)
+        return nullptr;
+    uint32_t sIdx = site ? site->index : 0xFFFFFFFFU;
+    __cxy_mem_trace_count(type->index, sIdx, type->size);
+    CXY_MEMORY_TRACE(ptr, "alloc", site ? site->file : nullptr, site ? site->line : 0);
     return ptr;
 }
 
@@ -236,7 +247,8 @@ static inline sptr __smart_ptr_get_trace(sptr ptr, const char *path, uint64_t li
     if (ptr == nullptr)
         return nullptr;
 #ifndef NDEBUG
-    if (unlikely((__MM_HEADER(ptr)->weakFlags & __MM_CANARY_MASK) != __MM_CANARY)) {
+    uint32_t wf = __atomic_load_n(&__MM_HEADER(ptr)->weakFlags, __ATOMIC_RELAXED);
+    if (unlikely((wf & __MM_CANARY_MASK) != __MM_CANARY)) {
         __cxy_panic_mem(ptr, path, line, "invalid pointer retain");
     }
 #endif
@@ -250,7 +262,8 @@ static inline bool __smart_ptr_drop_trace(sptr ptr, const char *path, uint64_t l
     if (ptr == nullptr)
         return false;
 #ifndef NDEBUG
-    if (unlikely((__MM_HEADER(ptr)->weakFlags & __MM_CANARY_MASK) != __MM_CANARY)) {
+    uint32_t wf = __atomic_load_n(&__MM_HEADER(ptr)->weakFlags, __ATOMIC_RELAXED);
+    if (unlikely((wf & __MM_CANARY_MASK) != __MM_CANARY)) {
         __cxy_panic_mem(ptr, path, line, "invalid smart pointer drop");
     }
 #endif

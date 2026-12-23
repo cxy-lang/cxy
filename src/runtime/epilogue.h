@@ -1,8 +1,7 @@
-
-#if defined(__GNUC__)
-#pragma GCC diagnostic pop
-#elif defined(__clang__)
+#if defined(__clang__)
 #pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
 #else
-#error \"Unsupported compiler\"
+#error "Unsupported compiler"
 #endif

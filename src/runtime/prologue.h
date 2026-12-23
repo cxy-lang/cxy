@@ -40,7 +40,7 @@ extern void free(void *ptr);
 extern void abort(void);
 extern void exit(int status);
 extern int printf(const char *format, ...);
-extern int64_t write(int32_t __fd, void * __buf, uint64_t __nbyte);
+extern int64_t write(int32_t __fd, const void * __buf, uint64_t __nbyte);
 extern long long strtoll(const char *nptr, char **endptr, int base);
 extern double strtod(const char *nptr, char **endptr);
 extern int toupper(int c);
@@ -65,14 +65,13 @@ extern int64_t sysconf(int name);
 #error "Unsupported compiler"
 #endif
 
-#if __has_attribute(__builtin_unreachable)
-#define unreachable(...)
-do {
-    assert(!"Unreachable code reached");
-    __builtin_unreachable();
-} while (0)
-#else
-#define unreachable(...) abort();
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_unreachable)
+#define unreachable(...) do { abort(); __builtin_unreachable(); } while (0)
+#endif
+#endif
+#ifndef unreachable
+#define unreachable(...) do { abort(); } while (0)
 #endif
 
 #define likely(x) __builtin_expect(!!(x), 1)
@@ -200,41 +199,57 @@ static inline HashCode hash_fnv1a_bytes(HashCode h, const void *ptr, uint64_t si
 
 static inline uint64_t sputu128(uint128_t value, char *buf, uint64_t size)
 {
-    (void)size;
+    if (buf == nullptr || size == 0)
+        return 0;
+
+    char tmp[48];
     const uint64_t D19 = 10000000000000000000ULL;
     const uint128_t D38 = (uint128_t)D19 * (uint128_t)D19;
-    uint64_t pos = 0;
+    int len = 0;
 
     if (value < D19) {
-        pos = (uint64_t)sprintf(buf, "%llu", (unsigned long long)(uint64_t)value);
+        len = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)(uint64_t)value);
     }
     else if (value < D38) {
         uint64_t high = (uint64_t)(value / D19);
         uint64_t low = (uint64_t)(value % D19);
-        pos += (uint64_t)sprintf(buf + pos, "%llu", (unsigned long long)high);
-        pos += (uint64_t)sprintf(buf + pos, "%019llu", (unsigned long long)low);
+        len = snprintf(tmp, sizeof(tmp), "%llu%019llu",
+                       (unsigned long long)high, (unsigned long long)low);
     }
     else {
         uint64_t high = (uint64_t)(value / D38);
         uint128_t remaining = value % D38;
         uint64_t mid = (uint64_t)(remaining / D19);
         uint64_t low = (uint64_t)(remaining % D19);
-
-        pos += (uint64_t)sprintf(buf + pos, "%llu", (unsigned long long)high);
-        pos += (uint64_t)sprintf(buf + pos, "%019llu", (unsigned long long)mid);
-        pos += (uint64_t)sprintf(buf + pos, "%019llu", (unsigned long long)low);
+        len = snprintf(tmp, sizeof(tmp), "%llu%019llu%019llu",
+                       (unsigned long long)high, (unsigned long long)mid, (unsigned long long)low);
     }
-    return pos;
+
+    if (len <= 0) {
+        buf[0] = '\0';
+        return 0;
+    }
+    uint64_t n = (uint64_t)len;
+    if (n >= sizeof(tmp))
+        n = sizeof(tmp) - 1;
+    uint64_t to_copy = n < (size - 1) ? n : (size - 1);
+    if (to_copy > 0)
+        memcpy(buf, tmp, (unsigned long)to_copy);
+    buf[to_copy] = '\0';
+    return to_copy;
 }
 
 static inline uint64_t sputi128(int128_t value, char *buf, uint64_t size)
 {
-    if (value < 0) {
-        if (size > 1) {
-            buf[0] = '-';
-            return 1 + sputu128((uint128_t)0 - (uint128_t)value, buf + 1, size - 1);
-        }
+    if (buf == nullptr || size == 0)
         return 0;
+    if (value < 0) {
+        if (size == 1) {
+            buf[0] = '\0';
+            return 0;
+        }
+        buf[0] = '-';
+        return 1 + sputu128((uint128_t)0 - (uint128_t)value, buf + 1, size - 1);
     }
     else {
         return sputu128((uint128_t)value, buf, size);
@@ -243,11 +258,16 @@ static inline uint64_t sputi128(int128_t value, char *buf, uint64_t size)
 
 static inline void __cxy_assert_abort(const char *file, uint64_t line, uint64_t column)
 {
+    const char *safeFile = file ? file : "<unknown>";
     char buf[64];
     write(2, "assertion failed: ", 18);
-    write(2, file, strlen(file));
-    int len = sprintf(buf, ":%llu:%llu\n", (unsigned long long)line, (unsigned long long)column);
-    write(2, buf, len);
+    write(2, safeFile, strlen(safeFile));
+    int len = snprintf(buf, sizeof(buf), ":%llu:%llu\n",
+                       (unsigned long long)line, (unsigned long long)column);
+    if (len > 0) {
+        uint64_t n = (uint64_t)len < sizeof(buf) ? (uint64_t)len : (uint64_t)(sizeof(buf) - 1);
+        write(2, buf, n);
+    }
     abort();
 }
 
@@ -260,13 +280,19 @@ static inline void __cxy_assert(bool cond, const char *file, uint64_t line, uint
 
 static inline void __cxy_panic(const char *file, uint64_t line, uint64_t column, const char *msg)
 {
+    const char *safeMsg = msg ? msg : "<null>";
+    const char *safeFile = file ? file : "<unknown>";
     char buf[64];
     write(2, "panic: ", 7);
-    write(2, msg, strlen(msg));
+    write(2, safeMsg, strlen(safeMsg));
     write(2, "\n  @", 4);
-    write(2, file, strlen(file));
-    int len = sprintf(buf, ":%llu:%llu\n", (unsigned long long)line, (unsigned long long)column);
-    write(2, buf, len);
+    write(2, safeFile, strlen(safeFile));
+    int len = snprintf(buf, sizeof(buf), ":%llu:%llu\n",
+                       (unsigned long long)line, (unsigned long long)column);
+    if (len > 0) {
+        uint64_t n = (uint64_t)len < sizeof(buf) ? (uint64_t)len : (uint64_t)(sizeof(buf) - 1);
+        write(2, buf, n);
+    }
     abort();
 }
 
@@ -308,11 +334,23 @@ static inline void __cxy_stack_trace_push(__cxy_stack_trace *st,
     if (!st)
         return;
     if (st->size >= st->capacity) {
-        st->capacity = st->capacity == 0 ? 8 : st->capacity * 2;
-        st->calls = (__cxy_call_trace *)realloc(st->calls, sizeof(__cxy_call_trace) * st->capacity);
+        uint64_t newCap;
+        if (st->capacity == 0) {
+            newCap = 8;
+        }
+        else {
+            if (st->capacity > (uint64_t)(~(unsigned long)0) / (2 * sizeof(__cxy_call_trace)))
+                return;
+            newCap = st->capacity * 2;
+        }
+        __cxy_call_trace *grown =
+            (__cxy_call_trace *)realloc(st->calls, (unsigned long)(sizeof(__cxy_call_trace) * newCap));
+        if (grown == nullptr)
+            return;
+        st->calls = grown;
+        st->capacity = newCap;
     }
-    if (st->calls)
-        st->calls[st->size++] = (__cxy_call_trace){mod, cls, fun, path, line};
+    st->calls[st->size++] = (__cxy_call_trace){mod, cls, fun, path, line};
 }
 
 static inline void __cxy_stack_trace_destroy(__cxy_stack_trace *st)
@@ -327,7 +365,7 @@ static inline void __cxy_stack_trace_destroy(__cxy_stack_trace *st)
 static inline bool __cxy_call_trace_has(void *st_ptr, int64_t i)
 {
     __cxy_stack_trace *st = (__cxy_stack_trace *)st_ptr;
-    return st && i >= 0 && (uint64_t)i < st->size;
+    return st && st->calls != nullptr && i >= 0 && (uint64_t)i < st->size;
 }
 
 static inline bool __cxy_call_trace_get(void *st_ptr,
@@ -376,7 +414,10 @@ static inline void __cxy_dump_unhandled_exception(const char *name,
                                c->fun ? c->fun : (c->mod ? c->mod : "<unknown>"),
                                c->path ? c->path : "<unknown>",
                                (unsigned long long)c->line);
-            write(2, buf, len);
+            if (len > 0) {
+                uint64_t n = (uint64_t)len < sizeof(buf) ? (uint64_t)len : (uint64_t)(sizeof(buf) - 1);
+                write(2, buf, n);
+            }
         }
     }
 }
@@ -384,31 +425,64 @@ static inline void __cxy_dump_unhandled_exception(const char *name,
 #define __CXY_MAX_THREAD_FINIS 256
 static void (*__cxy_thread_finis[__CXY_MAX_THREAD_FINIS])(void);
 static unsigned __cxy_thread_fini_count;
+static int __cxy_thread_fini_lock;
+
+static inline void __cxy_fini_lock(int *lock)
+{
+    while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+        __asm__ volatile("yield");
+#endif
+    }
+}
+
+static inline void __cxy_fini_unlock(int *lock)
+{
+    __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
+}
 
 __attribute__((used)) void __cxy_register_thread_fini(void (*fn)(void))
 {
-    if (__cxy_thread_fini_count >= __CXY_MAX_THREAD_FINIS) {
+    if (fn == nullptr)
+        return;
+    __cxy_fini_lock(&__cxy_thread_fini_lock);
+    unsigned idx = __atomic_load_n(&__cxy_thread_fini_count, __ATOMIC_RELAXED);
+    if (idx >= __CXY_MAX_THREAD_FINIS) {
+        __cxy_fini_unlock(&__cxy_thread_fini_lock);
         write(2, "cxy: too many thread finalizers\n", 32);
         abort();
     }
-    __cxy_thread_finis[__cxy_thread_fini_count++] = fn;
+    __cxy_thread_finis[idx] = fn;
+    __atomic_store_n(&__cxy_thread_fini_count, idx + 1, __ATOMIC_RELEASE);
+    __cxy_fini_unlock(&__cxy_thread_fini_lock);
 }
 
 // Runs the calling thread's module finalizers in reverse registration order
 __attribute__((used)) void __cxy_run_thread_finis(void)
 {
-    for (unsigned i = __cxy_thread_fini_count; i > 0; i--)
+    unsigned count = __atomic_load_n(&__cxy_thread_fini_count, __ATOMIC_ACQUIRE);
+    for (unsigned i = count; i > 0; i--)
         __cxy_thread_finis[i - 1]();
 }
 
 static void (*__cxy_process_finis[__CXY_MAX_THREAD_FINIS])(void);
 static unsigned __cxy_process_fini_count;
+static int __cxy_process_fini_lock;
 
 __attribute__((used)) void __cxy_register_process_fini(void (*fn)(void))
 {
-    if (__cxy_process_fini_count >= __CXY_MAX_THREAD_FINIS) {
+    if (fn == nullptr)
+        return;
+    __cxy_fini_lock(&__cxy_process_fini_lock);
+    unsigned idx = __atomic_load_n(&__cxy_process_fini_count, __ATOMIC_RELAXED);
+    if (idx >= __CXY_MAX_THREAD_FINIS) {
+        __cxy_fini_unlock(&__cxy_process_fini_lock);
         write(2, "cxy: too many module finalizers\n", 32);
         abort();
     }
-    __cxy_process_finis[__cxy_process_fini_count++] = fn;
+    __cxy_process_finis[idx] = fn;
+    __atomic_store_n(&__cxy_process_fini_count, idx + 1, __ATOMIC_RELEASE);
+    __cxy_fini_unlock(&__cxy_process_fini_lock);
 }

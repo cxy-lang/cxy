@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
 
 /* Match prologue.h's `typedef int bool;` ABI exactly */
 typedef int cxy_bool;
@@ -89,7 +90,9 @@ typedef struct __attribute__((aligned(16))) __ObjHeader {
 #define __MM_WEAK_SHIFT 8
 #define __MM_WEAK_ONE (1U << __MM_WEAK_SHIFT)
 #define __MM_WEAK_MAX 0xFFFFFFU
-#define __MM_WEAK_LIMIT 0x800000U
+#define __MM_WEAK_LIMIT 0x400000U
+#define __MM_WEAK_SATURATED 0xC00000U
+#define __MM_FLAG_MASK 0xFFU
 
 _Static_assert(sizeof(__ObjHeader) == 16, "object header must stay 16 bytes");
 _Static_assert(__builtin_offsetof(__ObjHeader, strong) == 0, "strong offset");
@@ -147,7 +150,8 @@ static inline void rt_trace_alloc(void *base, uint64_t size, const __Site *site)
 
 static inline void rt_trace_destroy(__ObjHeader *h)
 {
-    if (!(h->weakFlags & __MM_F_LEGACY) && h->type != NULL && h->type->index != 0xFFFFFFFFU)
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (!(wf & __MM_F_LEGACY) && h->type != NULL && h->type->index != 0xFFFFFFFFU)
         __cxy_mem_trace_type_free(h->type->index);
 }
 
@@ -208,12 +212,13 @@ CXY_RT_EXPORT void __cxy_start_runtime(void)
 
 CXY_RT_EXPORT uint32_t __cxy_mem_header_refs(void *ptr)
 {
-    return ptr ? __MM_HEADER(ptr)->strong : 0;
+    return ptr ? __atomic_load_n(&__MM_HEADER(ptr)->strong, __ATOMIC_RELAXED) : 0;
 }
 
 /* ----------------------------------------------------- finalizer registry */
 
 #define __CXY_MAX_FINIS 1024
+static pthread_mutex_t __cxy_fini_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void (*__cxy_thread_finis[__CXY_MAX_FINIS])(void);
 static unsigned __cxy_thread_fini_count = 0;
 
@@ -228,33 +233,57 @@ static void rt_write_stderr(const char *s, size_t n)
 
 CXY_RT_EXPORT void __cxy_register_thread_fini(void (*fn)(void))
 {
+    if (fn == NULL)
+        return;
+    pthread_mutex_lock(&__cxy_fini_mutex);
     if (__cxy_thread_fini_count >= __CXY_MAX_FINIS) {
+        pthread_mutex_unlock(&__cxy_fini_mutex);
         rt_write_stderr("cxy: too many thread finalizers\n", 32);
         abort();
     }
     __cxy_thread_finis[__cxy_thread_fini_count++] = fn;
+    pthread_mutex_unlock(&__cxy_fini_mutex);
 }
 
 CXY_RT_EXPORT void __cxy_run_thread_finis(void)
 {
-    for (unsigned i = __cxy_thread_fini_count; i > 0; i--)
-        __cxy_thread_finis[i - 1]();
+    void (*snapshot[__CXY_MAX_FINIS])(void);
+    unsigned count;
+    pthread_mutex_lock(&__cxy_fini_mutex);
+    count = __cxy_thread_fini_count;
+    if (count > 0)
+        memcpy(snapshot, __cxy_thread_finis, count * sizeof(snapshot[0]));
+    pthread_mutex_unlock(&__cxy_fini_mutex);
+    for (unsigned i = count; i > 0; i--)
+        snapshot[i - 1]();
 }
 
 CXY_RT_EXPORT void __cxy_register_process_fini(void (*fn)(void))
 {
+    if (fn == NULL)
+        return;
+    pthread_mutex_lock(&__cxy_fini_mutex);
     if (__cxy_process_fini_count >= __CXY_MAX_FINIS) {
+        pthread_mutex_unlock(&__cxy_fini_mutex);
         rt_write_stderr("cxy: too many module finalizers\n", 32);
         abort();
     }
     __cxy_process_finis[__cxy_process_fini_count++] = fn;
+    pthread_mutex_unlock(&__cxy_fini_mutex);
 }
 
 __attribute__((destructor)) static void __cxy_shutdown(void)
 {
     __cxy_run_thread_finis();
-    for (unsigned i = __cxy_process_fini_count; i > 0; i--)
-        __cxy_process_finis[i - 1]();
+    void (*snapshot[__CXY_MAX_FINIS])(void);
+    unsigned count;
+    pthread_mutex_lock(&__cxy_fini_mutex);
+    count = __cxy_process_fini_count;
+    if (count > 0)
+        memcpy(snapshot, __cxy_process_finis, count * sizeof(snapshot[0]));
+    pthread_mutex_unlock(&__cxy_fini_mutex);
+    for (unsigned i = count; i > 0; i--)
+        snapshot[i - 1]();
     rt_trace_report();
 }
 
@@ -268,28 +297,44 @@ CXY_RT_EXPORT void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, co
         reason = "Null Pointer Dereference";
     } else if (((unsigned long)ptr & 0x0F) != 0) {
         reason = "Misaligned / Interior Pointer (Offset into object)";
-    } else if (mem != NULL && mem->weakFlags == __MM_DEAD) {
+    } else if (mem != NULL && __atomic_load_n(&mem->weakFlags, __ATOMIC_RELAXED) == __MM_DEAD) {
         reason = "USE-AFTER-FREE / DOUBLE-DROP (Object already destroyed and freed)";
     }
 
+    const char *safeMsg = msg ? msg : "<null>";
     char buf[256];
     rt_write_stderr("panic: ", 7);
-    rt_write_stderr(msg, strlen(msg));
+    rt_write_stderr(safeMsg, strlen(safeMsg));
     int len = snprintf(buf, sizeof(buf), " [%s] ptr=%p\n  @ %s:%llu:0\n",
                        reason,
                        ptr,
                        file ? file : "<unknown>",
                        (unsigned long long)line);
-    if (len > 0)
-        rt_write_stderr(buf, (size_t)len);
+    if (len > 0) {
+        size_t n = (size_t)len < sizeof(buf) ? (size_t)len : sizeof(buf) - 1;
+        rt_write_stderr(buf, n);
+    }
     rt_trace_dump(ptr);
     abort();
+}
+
+static inline void rt_saturate_weak(__ObjHeader *h)
+{
+    uint32_t cur = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    for (;;) {
+        uint32_t next = (cur & __MM_FLAG_MASK) | (__MM_WEAK_SATURATED << __MM_WEAK_SHIFT);
+        if (cur == next)
+            return;
+        if (__atomic_compare_exchange_n(
+                &h->weakFlags, &cur, next, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return;
+    }
 }
 
 __attribute__((noinline, cold)) static void rt_mm_fault(__ObjHeader *h, int kind)
 {
     if (kind == __MM_FAULT_WEAK_OVERFLOW || kind == __MM_FAULT_WEAK_UNDERFLOW)
-        __atomic_fetch_or(&h->weakFlags, __MM_WEAK_MAX << __MM_WEAK_SHIFT, __ATOMIC_RELAXED);
+        rt_saturate_weak(h);
     else if (kind != __MM_FAULT_RETAIN_DYING)
         __atomic_store_n(&h->strong, __MM_RC_SATURATED, __ATOMIC_RELAXED);
 
@@ -353,7 +398,7 @@ static void rt_mm_free_block(__ObjHeader *h)
     void *base = (char *)h - __MM_PREFIX;
 #if !defined(NDEBUG)
     rt_poison_payload(h);
-    h->weakFlags = __MM_DEAD;
+    __atomic_store_n(&h->weakFlags, __MM_DEAD, __ATOMIC_RELAXED);
 #if !defined(__MM_ASAN)
     unsigned slot = __atomic_fetch_add(&__mm_quarantine_pos, 1, __ATOMIC_RELAXED) %
                     __MM_QUARANTINE_SLOTS;
@@ -367,8 +412,8 @@ static void rt_mm_free_block(__ObjHeader *h)
 
 static void rt_mm_destroy(__ObjHeader *h, void *obj)
 {
-    __atomic_fetch_or(&h->weakFlags, __MM_F_DYING, __ATOMIC_RELAXED);
-    if (h->weakFlags & __MM_F_LEGACY) {
+    uint32_t wf = __atomic_fetch_or(&h->weakFlags, __MM_F_DYING, __ATOMIC_RELEASE);
+    if (wf & __MM_F_LEGACY) {
         if (h->legacyDtor != NULL)
             h->legacyDtor(obj);
     } else if (h->type != NULL) {
@@ -384,45 +429,67 @@ static void rt_mm_destroy(__ObjHeader *h, void *obj)
     if ((__atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED) >> __MM_WEAK_SHIFT) > 1)
         rt_trace_zombie(h);
     uint32_t old = __atomic_fetch_sub(&h->weakFlags, __MM_WEAK_ONE, __ATOMIC_ACQ_REL);
-    if ((old >> __MM_WEAK_SHIFT) == 1)
+    uint32_t oldCount = old >> __MM_WEAK_SHIFT;
+    if (oldCount == 1)
         rt_mm_free_block(h);
+    else if (CXY_UNLIKELY(oldCount > __MM_WEAK_LIMIT))
+        rt_saturate_weak(h);
 }
 
 /* ----------------------------------------------------- allocation & RC */
 
-CXY_RT_EXPORT void *__mm_alloc_block(uint64_t size, uint32_t flags, const __Site *site)
+static inline void *rt_alloc_block_raw(uint64_t size, uint32_t flags)
 {
-    char *base = (char *)malloc(__MM_PREFIX + sizeof(__ObjHeader) + size);
+    const size_t overhead = (size_t)__MM_PREFIX + sizeof(__ObjHeader);
+    if (size > (uint64_t)(SIZE_MAX - overhead))
+        return NULL;
+    char *base = (char *)malloc(overhead + (size_t)size);
     if (base == NULL)
         return NULL;
     __ObjHeader *h = (__ObjHeader *)(base + __MM_PREFIX);
-    h->weakFlags = __MM_CANARY | flags | __MM_WEAK_ONE;
+    __atomic_store_n(&h->weakFlags, __MM_CANARY | flags | __MM_WEAK_ONE, __ATOMIC_RELAXED);
     __atomic_store_n(&h->strong, 1, __ATOMIC_RELAXED);
     h->type = NULL;
-    rt_trace_alloc(base, size, site);
     return (char *)h + sizeof(__ObjHeader);
+}
+
+CXY_RT_EXPORT void *__mm_alloc_block(uint64_t size, uint32_t flags, const __Site *site)
+{
+    void *obj = rt_alloc_block_raw(size, flags);
+    if (obj == NULL)
+        return NULL;
+    rt_trace_alloc((char *)__MM_HEADER(obj) - __MM_PREFIX, size, site);
+    return obj;
 }
 
 CXY_RT_EXPORT void *__mm_alloc(const __TypeInfo *type, const __Site *site)
 {
-    void *obj = __mm_alloc_block(type->size, 0, site);
+    if (type == NULL)
+        return NULL;
+    void *obj = rt_alloc_block_raw(type->size, 0);
     if (obj == NULL)
         return NULL;
-    memset(obj, 0, type->size);
-    __MM_HEADER(obj)->type = type;
+    if (type->size > 0)
+        memset(obj, 0, (size_t)type->size);
+    __atomic_store_n(&__MM_HEADER(obj)->type, type, __ATOMIC_RELEASE);
+    rt_trace_alloc((char *)__MM_HEADER(obj) - __MM_PREFIX, type->size, site);
     return obj;
 }
 
 CXY_RT_EXPORT sptr __mm_alloc_trace(const __TypeInfo *type, const __Site *site)
 {
     sptr ptr = __mm_alloc(type, site);
+    if (ptr == NULL)
+        return NULL;
 #if defined(ENABLE_MEMORY_TRACE)
-    uint32_t tIdx = type ? type->index : 0xFFFFFFFFU;
+    uint32_t tIdx = type->index;
     uint32_t sIdx = site ? site->index : 0xFFFFFFFFU;
-    __cxy_mem_trace_count(tIdx, sIdx, type ? type->size : 0);
+    __cxy_mem_trace_count(tIdx, sIdx, type->size);
     __cxy_mem_trace_event(ptr, "alloc", __cxy_mem_header_refs(ptr),
                           site ? site->file : NULL,
                           site ? site->line : 0);
+#else
+    (void)site;
 #endif
     return ptr;
 }
@@ -433,9 +500,10 @@ CXY_RT_EXPORT void *__mm_retain(void *obj)
         return NULL;
     __ObjHeader *h = __MM_HEADER(obj);
 #ifndef NDEBUG
-    if (CXY_UNLIKELY((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (CXY_UNLIKELY((wf & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(obj, __FILE__, __LINE__, "invalid pointer retain");
-    if (CXY_UNLIKELY(h->weakFlags & __MM_F_DYING))
+    if (CXY_UNLIKELY(wf & __MM_F_DYING))
         rt_mm_fault(h, __MM_FAULT_RETAIN_DYING);
 #endif
     uint32_t old = __atomic_fetch_add(&h->strong, 1, __ATOMIC_RELAXED);
@@ -450,7 +518,8 @@ CXY_RT_EXPORT cxy_bool __mm_release(void *obj)
         return cxy_false;
     __ObjHeader *h = __MM_HEADER(obj);
 #ifndef NDEBUG
-    if (CXY_UNLIKELY((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (CXY_UNLIKELY((wf & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(obj, __FILE__, __LINE__, "invalid smart pointer drop");
 #endif
     uint32_t old = __atomic_fetch_sub(&h->strong, 1, __ATOMIC_RELEASE);
@@ -472,7 +541,8 @@ CXY_RT_EXPORT void *__mm_weak_retain(void *obj)
         return NULL;
     __ObjHeader *h = __MM_HEADER(obj);
 #ifndef NDEBUG
-    if (CXY_UNLIKELY((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (CXY_UNLIKELY((wf & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(obj, __FILE__, __LINE__, "invalid pointer weak retain");
 #endif
     uint32_t old = __atomic_fetch_add(&h->weakFlags, __MM_WEAK_ONE, __ATOMIC_RELAXED);
@@ -486,23 +556,36 @@ CXY_RT_EXPORT void __mm_weak_release(void *obj)
     if (obj == NULL)
         return;
     __ObjHeader *h = __MM_HEADER(obj);
+    uint32_t cur = __atomic_load_n(&h->weakFlags, __ATOMIC_ACQUIRE);
 #ifndef NDEBUG
-    if (CXY_UNLIKELY((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    if (CXY_UNLIKELY((cur & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(obj, __FILE__, __LINE__, "invalid pointer weak release");
 #endif
-    uint32_t old = __atomic_fetch_sub(&h->weakFlags, __MM_WEAK_ONE, __ATOMIC_ACQ_REL);
-    uint32_t count = old >> __MM_WEAK_SHIFT;
-    if (CXY_UNLIKELY(count <= 1 && (h->strong != 0 || count == 0))) {
-        __atomic_fetch_add(&h->weakFlags, __MM_WEAK_ONE, __ATOMIC_RELAXED);
-        rt_mm_fault(h, __MM_FAULT_WEAK_UNDERFLOW);
-        return;
+    for (;;) {
+        uint32_t count = cur >> __MM_WEAK_SHIFT;
+        if (CXY_UNLIKELY(count > __MM_WEAK_LIMIT)) {
+            rt_saturate_weak(h);
+            return;
+        }
+        if (CXY_UNLIKELY(count == 0)) {
+            rt_mm_fault(h, __MM_FAULT_WEAK_UNDERFLOW);
+            return;
+        }
+        if (count == 1) {
+            if (CXY_UNLIKELY(__atomic_load_n(&h->strong, __ATOMIC_ACQUIRE) != 0 ||
+                             !(cur & __MM_F_DYING))) {
+                rt_mm_fault(h, __MM_FAULT_WEAK_UNDERFLOW);
+                return;
+            }
+        }
+        uint32_t next = cur - __MM_WEAK_ONE;
+        if (__atomic_compare_exchange_n(
+                &h->weakFlags, &cur, next, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (count == 1)
+                rt_mm_free_block(h);
+            return;
+        }
     }
-    if (CXY_UNLIKELY(count >= __MM_WEAK_LIMIT)) {
-        __atomic_fetch_or(&h->weakFlags, __MM_WEAK_MAX << __MM_WEAK_SHIFT, __ATOMIC_RELAXED);
-        return;
-    }
-    if (count == 1)
-        rt_mm_free_block(h);
 }
 
 CXY_RT_EXPORT void *__mm_upgrade(void *obj)
@@ -511,12 +594,14 @@ CXY_RT_EXPORT void *__mm_upgrade(void *obj)
         return NULL;
     __ObjHeader *h = __MM_HEADER(obj);
 #ifndef NDEBUG
-    if (CXY_UNLIKELY((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (CXY_UNLIKELY((wf & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(obj, __FILE__, __LINE__, "invalid pointer upgrade");
 #endif
     uint32_t strong = __atomic_load_n(&h->strong, __ATOMIC_RELAXED);
     while (strong != 0) {
         if (CXY_UNLIKELY(strong >= __MM_RC_LIMIT)) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
             rt_mm_fault(h, __MM_FAULT_OVERFLOW);
             return obj;
         }
@@ -532,7 +617,8 @@ CXY_RT_EXPORT void *__mm_check_live(void *obj, const char *file, uint64_t line)
     if (obj == NULL)
         return obj;
     __ObjHeader *h = __MM_HEADER(obj);
-    if (CXY_UNLIKELY((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (CXY_UNLIKELY((wf & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(obj, file, line, "borrowed reference used after its owner was destroyed");
     return obj;
 }
@@ -545,13 +631,10 @@ static void *rt_buffer_register(void *base, uint64_t bytes, const __Site *site)
     if (base == NULL)
         return NULL;
     __TraceHeader *th = (__TraceHeader *)base;
+    memset(th, 0, sizeof(__TraceHeader));
     th->site = site;
     th->size = bytes;
     th->kind = __MM_KIND_BUFFER;
-    th->prev = NULL;
-    th->next = NULL;
-    th->list = NULL;
-    th->stackId = 0;
     __cxy_mem_trace_register(th);
     if (site != NULL && site->index != 0xFFFFFFFFU)
         __cxy_mem_trace_count(0xFFFFFFFFU, site->index, bytes);
@@ -560,23 +643,31 @@ static void *rt_buffer_register(void *base, uint64_t bytes, const __Site *site)
 
 CXY_RT_EXPORT void *__alloc_buffer_trace(uint64_t bytes, const __Site *site)
 {
-    return rt_buffer_register(malloc(sizeof(__TraceHeader) + bytes), bytes, site);
+    if (bytes > (uint64_t)(SIZE_MAX - sizeof(__TraceHeader)))
+        return NULL;
+    return rt_buffer_register(malloc(sizeof(__TraceHeader) + (size_t)bytes), bytes, site);
 }
 
 CXY_RT_EXPORT void *__calloc_buffer_trace(uint64_t bytes, const __Site *site)
 {
-    return rt_buffer_register(calloc(1, sizeof(__TraceHeader) + bytes), bytes, site);
+    if (bytes > (uint64_t)(SIZE_MAX - sizeof(__TraceHeader)))
+        return NULL;
+    return rt_buffer_register(calloc(1, sizeof(__TraceHeader) + (size_t)bytes), bytes, site);
 }
 
 CXY_RT_EXPORT void *__realloc_buffer_trace(void *old, uint64_t bytes, const __Site *site)
 {
     if (old == NULL)
         return __alloc_buffer_trace(bytes, site);
+    if (bytes > (uint64_t)(SIZE_MAX - sizeof(__TraceHeader)))
+        return NULL;
     __TraceHeader *th = __MM_TRACE(old);
+    uint64_t savedBirthTick = th->birthTick;
     __cxy_mem_trace_unregister(th);
-    void *grown = realloc(th, sizeof(__TraceHeader) + bytes);
+    void *grown = realloc(th, sizeof(__TraceHeader) + (size_t)bytes);
     if (grown == NULL) {
         __cxy_mem_trace_register(th);
+        __atomic_store_n(&th->birthTick, savedBirthTick, __ATOMIC_RELEASE);
         return NULL;
     }
     return rt_buffer_register(grown, bytes, site);
@@ -649,9 +740,11 @@ CXY_RT_EXPORT void __free_buffer(void *ptr)
 
 CXY_RT_EXPORT sptr __smart_ptr_alloc(uint64_t size, sptr_dctor dctor)
 {
-    void *obj = __mm_alloc_block(size, __MM_F_LEGACY, NULL);
-    if (obj != NULL)
-        __MM_HEADER(obj)->legacyDtor = dctor;
+    void *obj = rt_alloc_block_raw(size, __MM_F_LEGACY);
+    if (obj == NULL)
+        return NULL;
+    __MM_HEADER(obj)->legacyDtor = dctor;
+    rt_trace_alloc((char *)__MM_HEADER(obj) - __MM_PREFIX, size, NULL);
     return obj;
 }
 
@@ -668,6 +761,8 @@ CXY_RT_EXPORT cxy_bool __smart_ptr_drop(sptr ptr)
 CXY_RT_EXPORT sptr __smart_ptr_alloc_trace(uint64_t size, sptr_dctor dctor, const char *path, uint64_t line)
 {
     sptr ptr = __smart_ptr_alloc(size, dctor);
+    if (ptr == NULL)
+        return NULL;
 #if defined(ENABLE_MEMORY_TRACE)
     __cxy_mem_trace_event(ptr, "alloc", __cxy_mem_header_refs(ptr), path, line);
 #else
@@ -682,7 +777,8 @@ CXY_RT_EXPORT sptr __smart_ptr_get_trace(sptr ptr, const char *path, uint64_t li
     if (ptr == NULL)
         return NULL;
 #ifndef NDEBUG
-    if (CXY_UNLIKELY((__MM_HEADER(ptr)->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    uint32_t wf = __atomic_load_n(&__MM_HEADER(ptr)->weakFlags, __ATOMIC_RELAXED);
+    if (CXY_UNLIKELY((wf & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(ptr, path, line, "invalid pointer retain");
 #endif
     sptr res = __smart_ptr_get(ptr);
@@ -700,7 +796,8 @@ CXY_RT_EXPORT cxy_bool __smart_ptr_drop_trace(sptr ptr, const char *path, uint64
     if (ptr == NULL)
         return cxy_false;
 #ifndef NDEBUG
-    if (CXY_UNLIKELY((__MM_HEADER(ptr)->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    uint32_t wf = __atomic_load_n(&__MM_HEADER(ptr)->weakFlags, __ATOMIC_RELAXED);
+    if (CXY_UNLIKELY((wf & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(ptr, path, line, "invalid smart pointer drop");
 #endif
 #if defined(ENABLE_MEMORY_TRACE)

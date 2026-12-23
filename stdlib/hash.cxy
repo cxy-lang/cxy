@@ -9,16 +9,10 @@ module hash
 
 import { Vector } from "stdlib/vector.cxy"
 
-/// Number of precomputed prime table sizes used by `HashMap`.
-macro HMAP_PRIMES_COUNT = 24`u64
-/// Maximum load factor (0.9) before `HashMap` rehashes to the next prime capacity.
-macro HMAP_LOAD_FACTOR = 0.9
-
-const HMAP_RIMES: [u64, HMAP_PRIMES_COUNT!] = [
-    0`u64,     1,      5,      11,     23,      53,      101,     197,
-    389,   683,    1259,   2417,   4733,    9371,    18617,   37097,
-    74093, 148073, 296099, 592019, 1100009, 2200013, 4400021, 8800019
-];
+/// Minimum non-zero power-of-2 bucket capacity allocated by `HashMap`.
+macro HMAP_MIN_CAPACITY = 8`u64
+/// Maximum power-of-2 bucket capacity supported by `HashMap`.
+macro HMAP_MAX_CAPACITY = (1`u64 << 62)
 
 struct HashMapNode[K] {
     hash: u64 = 0;
@@ -53,85 +47,160 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
     - _capacity: u64 = 0;
     - _size: u64 = 0;
 
-    - const func idealSize(size: u64) {
-        size = <u64>(<f64>(size + 1) / HMAP_LOAD_FACTOR!)
-        for (const i: 0..HMAP_PRIMES_COUNT!) {
-            if (HMAP_RIMES.[i] >= size)
-                return HMAP_RIMES.[i]
+    /// Maximum entry count before growing for power-of-2 capacity `cap` (7/8 = 87.5% load factor).
+    @inline
+    - const func maxLoad(cap: u64): u64 {
+        return cap - (cap >> 3)
+    }
+
+    - const func idealSize(size: u64): u64 {
+        if (size == 0)
+            return 0`u64
+        assert!(size < maxLoad(HMAP_MAX_CAPACITY!))
+        var cap = HMAP_MIN_CAPACITY!
+        while (maxLoad(cap) <= size) {
+            cap <<= 1
         }
-
-        var last = HMAP_RIMES.[HMAP_PRIMES_COUNT! - 1]
-        while (last < size)
-            last <<= 1
-        return last
+        return cap
     }
 
-    - const func probe(i: u64, h: u64) {
-        var v = i - (h - 1)
-        if (v < 0)
-            v = _capacity + v
-        return v
+    @inline
+    - const func hashKey(key: &const K): u64 {
+        const h = <u64>(Hasher{}(key))
+        return h == 0 ? 1`u64 : h
     }
 
-    @[inline, static]
-    - func sizeRound(s: u64) => ((s + sizeof!(#^void)) / sizeof!(#^void)) * sizeof!(#^void)
+    @inline
+    - const func probe(i: u64, h: u64): u64 {
+        const mask = _capacity - 1
+        return (i - h) & mask
+    }
+
+    @memtrace(callsite)
+    - func allocNodes(cap: u64): ^HashMapNode[K] {
+        const elemSz = sizeof!(#HashMapNode[K])
+        assert!(elemSz == 0 || cap <= (~0`u64) / elemSz)
+        var ptr = __calloc_buffer(elemSz * cap) !: ^HashMapNode[K]
+        assert!(ptr != null)
+        return ptr
+    }
+
+    #if (#V != #void) {
+        @memtrace(callsite)
+        - func allocValues(cap: u64): ^V {
+            const elemSz = sizeof!(#V)
+            assert!(elemSz == 0 || cap <= (~0`u64) / elemSz)
+            var ptr = __calloc_buffer(elemSz * cap) !: ^V
+            assert!(ptr != null)
+            return ptr
+        }
+    }
 
     @memtrace(callsite)
     - func rehash(newCapacity: u64) {
         var oldNodes = _nodes
-        var oldCapacity = _capacity;
-
-        _capacity = newCapacity
-        _size = 0
-        _nodes = __calloc_buffer(sizeof!(#HashMapNode[K]) * newCapacity) !: ^HashMapNode[K]
+        var oldCapacity = _capacity
+        var newNodes = allocNodes(newCapacity)
 
         #if (#V != #void) {
             var oldValues = this._values
-            this._values = __calloc_buffer(sizeof!(#V) * newCapacity) !: ^V
+            var newValues = allocValues(newCapacity)
+            _nodes = newNodes
+            this._values = newValues
+            _capacity = newCapacity
+            const mask = newCapacity - 1
 
-            for (const i: 0..oldCapacity) {
-                if (oldNodes.[i].hash != 0) {
-                    this.insertInternalWithValue(&&oldNodes.[i], &&oldValues.[i], true)
+            for (const idx: 0..oldCapacity) {
+                if (oldNodes.[idx].hash != 0) {
+                    var item = &&oldNodes.[idx]
+                    var value = &&oldValues.[idx]
+                    var i = item.hash & mask
+                    var j = 0`u64
+                    while {
+                        const h = _nodes.[i].hash
+                        if (h == 0) {
+                            _nodes.[i] = &&item
+                            this._values.[i] = &&value
+                            break
+                        }
+                        const p = probe(i, h)
+                        if (j > p) {
+                            var sspace = &&_nodes.[i]
+                            var vspace = &&this._values.[i]
+                            _nodes.[i] = &&item
+                            this._values.[i] = &&value
+                            item = &&sspace
+                            value = &&vspace
+                            j = p
+                        }
+                        i = (i + 1) & mask
+                        j++
+                    }
                 }
             }
-            __free_buffer(oldNodes !: ^void)
-            __free_buffer(oldValues !: ^void)
+            if (oldNodes != null) __free_buffer(oldNodes !: ^void)
+            if (oldValues != null) __free_buffer(oldValues !: ^void)
         } else {
-            for (const i: 0..oldCapacity) {
-                if (oldNodes.[i].hash != 0) {
-                    insertInternal(&&oldNodes.[i], true)
+            _nodes = newNodes
+            _capacity = newCapacity
+            const mask = newCapacity - 1
+
+            for (const idx: 0..oldCapacity) {
+                if (oldNodes.[idx].hash != 0) {
+                    var item = &&oldNodes.[idx]
+                    var i = item.hash & mask
+                    var j = 0`u64
+                    while {
+                        const h = _nodes.[i].hash
+                        if (h == 0) {
+                            _nodes.[i] = &&item
+                            break
+                        }
+                        const p = probe(i, h)
+                        if (j > p) {
+                            var sspace = &&_nodes.[i]
+                            _nodes.[i] = &&item
+                            item = &&sspace
+                            j = p
+                        }
+                        i = (i + 1) & mask
+                        j++
+                    }
                 }
             }
-            __free_buffer(oldNodes !: ^void)
+            if (oldNodes != null) __free_buffer(oldNodes !: ^void)
         }
     }
 
     @[inline, memtrace(callsite)]
     - func resizeMore() {
-        const newSize = idealSize(_size)
-        if (newSize > _capacity)
-            rehash(newSize)
+        if (_size >= maxLoad(_capacity)) {
+            assert!(_capacity < HMAP_MAX_CAPACITY!)
+            rehash(_capacity << 1)
+        }
     }
 
     @[inline, memtrace(callsite)]
     - func resizeLess() {
-        var newSize = idealSize(_size)
-        if (newSize < _capacity)
-            rehash(newSize)
+        if (_capacity > HMAP_MIN_CAPACITY! && _size <= (_capacity >> 2)) {
+            var newCap = _capacity >> 1
+            if (newCap < HMAP_MIN_CAPACITY!)
+                newCap = HMAP_MIN_CAPACITY!
+            rehash(newCap)
+        }
     }
 
     @memtrace(callsite)
     - func insertInternal(item: HashMapNode[K], replace: bool): bool {
         if (_capacity == 0) {
-            _capacity = idealSize(1)
-            if (_capacity > 0) {
-                _nodes = __calloc_buffer(sizeof!(#HashMapNode[K]) * _capacity) !: ^HashMapNode[K]
-            }
+            _capacity = HMAP_MIN_CAPACITY!
+            _nodes = allocNodes(_capacity)
         }
 
-        var i = Hasher{}(&item.key) % _capacity
-        var j = 0`u64;
-        item.hash = i + 1
+        const mask = _capacity - 1
+        item.hash = hashKey(&item.key)
+        var i = item.hash & mask
+        var j = 0`u64
         while {
             const h = _nodes.[i].hash
             if (h == 0) {
@@ -140,9 +209,11 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
                 return true
             }
 
-            if (Cmp{}(&_nodes.[i].key, &item.key)) {
-                if (replace)
+            if (h == item.hash && Cmp{}(&_nodes.[i].key, &item.key)) {
+                if (replace) {
+                    delete _nodes.[i]
                     _nodes.[i] = &&item
+                }
                 return false
             }
 
@@ -153,7 +224,7 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
                 item = &&sspace
                 j = p
             }
-            i = (i + 1) % _capacity
+            i = (i + 1) & mask
             j++
         }
     }
@@ -162,16 +233,15 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
         @memtrace(callsite)
         - func insertInternalWithValue(item: HashMapNode[K], value: V, replace: bool): bool {
             if (_capacity == 0) {
-                _capacity = idealSize(1)
-                if (_capacity > 0) {
-                    _nodes = __calloc_buffer(sizeof!(#HashMapNode[K]) * _capacity) !: ^HashMapNode[K]
-                    this._values = __calloc_buffer(sizeof!(#V) * _capacity) !: ^V
-                }
+                _capacity = HMAP_MIN_CAPACITY!
+                _nodes = allocNodes(_capacity)
+                this._values = allocValues(_capacity)
             }
 
-            var i = Hasher{}(&item.key) % _capacity
-            var j = 0`u64;
-            item.hash = i + 1
+            const mask = _capacity - 1
+            item.hash = hashKey(&item.key)
+            var i = item.hash & mask
+            var j = 0`u64
             while {
                 const h = _nodes.[i].hash
                 if (h == 0) {
@@ -181,7 +251,7 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
                     return true
                 }
 
-                if (Cmp{}(&_nodes.[i].key, &item.key)) {
+                if (h == item.hash && Cmp{}(&_nodes.[i].key, &item.key)) {
                     if (replace) {
                         delete this._values.[i]
                         this._values.[i] = &&value
@@ -199,29 +269,9 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
                     value = &&vspace
                     j = p
                 }
-                i = (i + 1) % _capacity
+                i = (i + 1) & mask
                 j++
             }
-        }
-    }
-
-    - func getInternal(key: K): u64? {
-        if (this == null || _size == 0)
-            return null
-
-        var i = Hasher{}(&key) % _capacity
-        var j = 0 as u64
-
-        while {
-            var h = _nodes.[i].hash
-            if (h == 0 || j > probe(i, h))
-                return null
-
-            if (Cmp{}(&_nodes.[i].key, &key))
-                return i
-
-            i = (i + 1) % _capacity
-            j++
         }
     }
 
@@ -229,30 +279,32 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
         if (this == null || _size == 0)
             return null
 
-        var i = Hasher{}(key) % _capacity
-        var j = 0 as u64
+        const mask = _capacity - 1
+        const targetHash = hashKey(key)
+        var i = targetHash & mask
+        var j = 0`u64
 
         while {
-            var h = _nodes.[i].hash
+            const h = _nodes.[i].hash
             if (h == 0 || j > probe(i, h))
                 return null
 
-            if (Cmp{}(&_nodes.[i].key, key))
+            if (h == targetHash && Cmp{}(&_nodes.[i].key, key))
                 return i
 
-            i = (i + 1) % _capacity
+            i = (i + 1) & mask
             j++
         }
     }
 
-    /// Constructs an empty `HashMap`, pre-allocating prime-sized hash slots for `initialCapacity` entries at `0.9` load factor (allocates `1` slot when `initialCapacity == 0`).
+    /// Constructs an empty `HashMap`, pre-allocating power-of-2 hash slots for `initialCapacity` entries (lazy allocation when `initialCapacity == 0`).
     @memtrace(callsite)
     func `init`(initialCapacity: u64 = 0) {
         _capacity = idealSize(initialCapacity)
         if (_capacity > 0) {
-            _nodes = __calloc_buffer(sizeof!(#HashMapNode[K]) * _capacity) !: ^HashMapNode[K]
+            _nodes = allocNodes(_capacity)
             #if (#V != #void) {
-                this._values = __calloc_buffer(sizeof!(#V) * _capacity) !: ^V
+                this._values = allocValues(_capacity)
             }
         }
     }
@@ -284,20 +336,21 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
         }
     }
 
-    /// Removes the entry matching `key` if present (no-op if absent) and shrinks capacity when appropriate.
-    @memtrace(callsite)
-    func remove(key: K) {
-        if (_size == 0)
+    /// Removes the entry matching `key` if present (no-op if absent) and shrinks capacity with hysteresis.
+    func remove(key: &const K) {
+        if (this == null || _size == 0)
             return
 
-        var i = Hasher{}(&key) % _capacity
-        var j = 0
+        const mask = _capacity - 1
+        const targetHash = hashKey(key)
+        var i = targetHash & mask
+        var j = 0`u64
         while {
-            const h =  _nodes.[i].hash
+            const h = _nodes.[i].hash
             if (h == 0 || j > probe(i, h))
                 return
 
-            if (Cmp{}(&_nodes.[i].key, &key)) {
+            if (h == targetHash && Cmp{}(&_nodes.[i].key, key)) {
                 delete _nodes.[i]
                 zero!(ptrof _nodes.[i])
                 #if (#V != #void) {
@@ -306,8 +359,8 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
                 }
 
                 while {
-                    const ni = (i + 1) %_capacity
-                    const nh = &_nodes.[ni].hash
+                    const ni = (i + 1) & mask
+                    const nh = _nodes.[ni].hash
                     if (nh != 0 && probe(ni, nh) > 0) {
                         _nodes.[i] = &&_nodes.[ni]
                         zero!(ptrof _nodes.[ni])
@@ -327,14 +380,10 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
                 return
             }
 
-            i = (i + 1) % _capacity
+            i = (i + 1) & mask
             j++
         }
     }
-
-    /// Returns `true` if `key` is present in the map (returns `false` when `this` is `null` or empty).
-    @inline
-    const func contains(key: K) => !!getInternal(&key)
 
     /// Returns `true` if `key` is present in the map without taking ownership of `key`.
     @inline
@@ -348,9 +397,9 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
     @inline
     const func capacity() => this != null ? _capacity : 0
 
-    /// Returns `true` if `this` is non-null and has zero entries (note: returns `false` if `this` is `null`).
+    /// Returns `true` if `this` is `null` or has zero entries.
     @inline
-    const func empty() => this != null && _size == 0
+    const func empty() => this == null || _size == 0
 
     /// Returns `true` if `this` is non-null and contains at least one entry (`size() != 0`).
     @inline
@@ -370,30 +419,30 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
 
         /// Looks up `key` and returns a mutable optional reference `&V?` to its value, or `null` if not found.
         /// Returned reference is invalidated by subsequent insertions or removals that rehash the map.
-        func get(key: K) : &V? {
-            const idx = getInternal(&key)
+        func get(key: &const K) : &V? {
+            const idx = getInternal(key)
             if (idx) {
                 return &this._values.[*idx]
             }
             return null
         }
 
-        /// Looks up `key` on a const map and returns a borrowed `&V?` (invalidated by rehash), or `null` if not found.
-        const func get(key: K) : &V? {
-            const idx = getInternal(&key)
+        /// Looks up `key` on a const map and returns a borrowed `&const V?` (invalidated by rehash), or `null` if not found.
+        const func get(key: &const K) : &const V? {
+            const idx = getInternal(key)
             if (idx) {
                 return &this._values.[*idx]
             }
             return null
         }
 
-        /// Looks up `key` (taking ownership via `&&`) and returns a borrowed mutable optional reference `&V?` (invalidated by rehash), or `null` if absent.
+        /// Looks up `key` and returns a borrowed mutable optional reference `&V?` (invalidated by rehash), or `null` if absent.
         @inline
-        func `[]`(key: K) => get(&&key)
+        func `[]`(key: &const K) => get(key)
 
-        /// Looks up `key` (taking ownership via `&&`) on a const map and returns a borrowed `&V?` (invalidated by rehash), or `null` if absent.
+        /// Looks up `key` on a const map and returns a borrowed `&const V?` (invalidated by rehash), or `null` if absent.
         @inline
-        const func `[]`(key: K) => get(&&key)
+        const func `[]`(key: &const K) => get(key)
 
         /// Inserts or overwrites `(key, value)` taking ownership (`&&`) of both; returns `true` if `key` was newly inserted or `false` if replaced.
         @[inline, memtrace(callsite)]
@@ -451,7 +500,7 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
 
         /// Invokes `fun(key, value)` for every entry in arbitrary hash order (non-const).
         func each(fun: func(key: K, value: V) -> void) {
-            var i = 0
+            var i = 0`u64
             while (i < _capacity) {
                 if (_nodes.[i].hash != 0)
                     fun(_nodes.[i].key, this._values.[i])
@@ -459,14 +508,15 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
             }
         }
 
-        /// Transforms every `(key, value)` entry into a `Vector[U]`; warning: loop currently omits `i++` and hangs when non-empty, iterate with `for (const k, v: map)` instead.
+        /// Transforms every `(key, value)` entry into a `Vector[U]`.
         @memtrace(callsite)
         func map[U](transform: func(key: &const K, value: &const V) -> U) {
             var output = Vector[U]();
-            var i = 0
+            var i = 0`u64
             while (i < _capacity) {
                 if (_nodes.[i].hash != 0)
                     output.push(transform(&_nodes.[i].key, &this._values.[i]))
+                i++
             }
             return output
         }
@@ -533,7 +583,7 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
 
         /// Invokes `fun(item)` for every element in arbitrary hash order (non-const).
         func each(fun: func(item: K) -> void) {
-            var i = 0;
+            var i = 0`u64;
             while (i < _capacity) {
                 if (_nodes.[i].hash != 0)
                     fun(_nodes.[i].key)
@@ -541,14 +591,14 @@ pub class HashMap[K, V, Hasher = Hash[K], Cmp = Equals[K]] {
             }
         }
 
-        /// Transforms every set element into a `Vector[U]`; warning: loop currently omits `i++` and hangs when non-empty, iterate with `for (const x: set)` instead.
-        @memtrace(callsite)
+        /// Transforms every set element into a `Vector[U]`.
         func map[U](transform: func(item: &const K) -> U) {
             var output = Vector[U]();
-            var i = 0
+            var i = 0`u64
             while (i < _capacity) {
                 if (_nodes.[i].hash != 0)
                     output.push(transform(&_nodes.[i].key))
+                i++
             }
             return output
         }
@@ -562,10 +612,19 @@ pub class HashSet[V, Hasher = Hash[V], Cmp = Equals[V]]: HashMap[V, void, Hasher
     /// Element type `V` stored in this set.
     type ValueType = V
 
-    /// Constructs an empty `HashSet`, forwarding `initialCapacity` to `HashMap` to pre-allocate prime-sized slots.
+    /// Constructs an empty `HashSet`, forwarding `initialCapacity` to `HashMap` to pre-allocate power-of-2 slots.
     @memtrace(callsite)
     func `init`(initialCapacity: u64 = 0) {
         super(initialCapacity)
+    }
+
+    /// Transforms every set element into a `Vector[U]`.
+    func map[U](transform: func(item: &const V) -> U) {
+        var output = Vector[U]();
+        for (const item: this) {
+            output.push(transform(&item))
+        }
+        return output
     }
 }
 
@@ -579,6 +638,7 @@ test "Test hash set" {
 
     set.remove("Hello")
     ok!(!set.contains("Hello"))
+    ok!(set.contains("World"))
 }
 
 test "Test hash map" {
@@ -596,4 +656,141 @@ test "Test hash map" {
 
     map.remove("World")
     ok!(!map.["World"])
+}
+
+/// Custom hasher that forces all keys to hash to the last bucket (mod power-of-2), exercising wraparound probing.
+struct TailCollideHasher {
+    const func `()`(val: &const i32): u64 => 7`u64
+}
+
+test "HashMap Robin Hood wraparound probe (BLT-027)" {
+    var map = HashMap[i32, i32, TailCollideHasher]()
+    // All keys have home bucket 7 (mod 8), so keys 2..6 wrap around to indices 0, 1, 2, 3, 4!
+    for (const k: 1..7) {
+        ok!(map.insert(<i32>k, <i32>(k * 10)))
+    }
+    ok!(map.size() == 6)
+    for (const k: 1..7) {
+        var v = map.[<i32>k]
+        ok!(!!v && *v == <i32>(k * 10))
+    }
+
+    // Remove a middle wrapped key and verify subsequent wrapped keys remain reachable
+    map.remove(2)
+    ok!(!map.contains(2))
+    for (const k: 1..7) {
+        if (k != 2) {
+            var v = map.[<i32>k]
+            ok!(!!v && *v == <i32>(k * 10))
+        }
+    }
+
+    // Insert more keys to trigger rehash across power-of-2 growth
+    for (const k: 10..40) {
+        ok!(map.insert(<i32>k, <i32>(k * 100)))
+    }
+    for (const k: 10..40) {
+        var v = map.[<i32>k]
+        ok!(!!v && *v == <i32>(k * 100))
+    }
+}
+
+test "HashMap and HashSet map[U] terminates (BLT-028)" {
+    var emptyMap = HashMap[String, i32]()
+    var emptyRes = emptyMap.map[i32]((k: &const String, v: &const i32): i32 => v + 0)
+    ok!(emptyRes.size() == 0)
+
+    var map = HashMap[String, i32]()
+    map.["a"] = 1
+    map.["b"] = 2
+    map.["c"] = 3
+    var vals = map.map[i32]((k: &const String, v: &const i32): i32 => v * 10)
+    ok!(vals.size() == 3)
+    var sum: i32 = 0
+    for (const v, _: vals) {
+        sum += v
+    }
+    ok!(sum == 60)
+
+    var set = HashSet[i32]()
+    set.insert(2)
+    set.insert(4)
+    set.insert(6)
+    var doubled = set.map[i32]((item: &const i32): i32 => item * 2)
+    ok!(doubled.size() == 3)
+    var setSum: i32 = 0
+    for (const x, _: doubled) {
+        setSum += x
+    }
+    ok!(setSum == 24)
+}
+
+struct TrackedHashKey {
+    id: i32 = 0
+    drops: ^i32 = null
+
+    const func `==`(other: &const TrackedHashKey): bool => this.id == other.id
+    const func `hash`(): HashCode => <HashCode>this.id
+
+    func `deinit`() {
+        if (drops != null) {
+            *drops = *drops + 1
+            drops = null
+        }
+    }
+}
+
+test "HashSet duplicate insert destroys overwritten key (BLT-029)" {
+    var drops: i32 = 0
+    {
+        var set = HashSet[TrackedHashKey]()
+        set.insert(TrackedHashKey{id: 1, drops: ptrof drops})
+        ok!(set.size() == 1)
+        ok!(drops == 0)
+
+        // Duplicate insert with replace=true must destroy the overwritten key
+        set.insert(TrackedHashKey{id: 1, drops: ptrof drops}, true)
+        ok!(set.size() == 1)
+        ok!(drops == 1)
+
+        // Duplicate insert with replace=false must destroy the discarded incoming key
+        set.insert(TrackedHashKey{id: 1, drops: ptrof drops}, false)
+        ok!(set.size() == 1)
+        ok!(drops == 2)
+    }
+    ok!(drops == 3)
+}
+
+test "HashMap resize hysteresis and empty on null (BLT-031, BLT-033)" {
+    var nullMap: HashMap[String, i32] = null
+    ok!(nullMap.empty())
+    ok!(nullMap.size() == 0)
+    ok!(nullMap.capacity() == 0)
+
+    var map = HashMap[i32, i32]()
+    // Grow to capacity 16 (at 7 entries)
+    for (const i: 0..7) {
+        map.insert(<i32>i, <i32>i)
+    }
+    ok!(map.capacity() == 16)
+
+    // Remove and re-insert around the boundary should NOT thrash capacity
+    map.remove(6)
+    ok!(map.capacity() == 16)
+    map.insert(6, 6)
+    ok!(map.capacity() == 16)
+
+    // Removing down to <= 4 (16 / 4) shrinks back to 8
+    map.remove(6)
+    map.remove(5)
+    map.remove(4)
+    ok!(map.size() == 4)
+    ok!(map.capacity() == 8)
+
+    // Const get returns &const V?
+    var cmap: &const HashMap[i32, i32] = &map
+    var found = cmap.get(1)
+    ok!(!!found && *found == 1)
+    var foundIdx = cmap.[2]
+    ok!(!!foundIdx && *foundIdx == 2)
 }

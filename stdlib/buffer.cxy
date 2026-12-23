@@ -7,7 +7,7 @@
 module circular
 
 /// Fixed-capacity FIFO circular queue (ring buffer) storing elements of type `T`.
-/// Does not overwrite on overflow; pass a positive `capacity` (note: default `0` allocates 0 bytes despite setting capacity to 1).
+/// Does not overwrite on overflow; defaults to capacity `16` and clamps non-positive capacities to `1`.
 pub class CircularBuffer[T] {
     _buffer: ^T
     _capacity: i32
@@ -15,20 +15,34 @@ pub class CircularBuffer[T] {
     _tail: i32 = 0
     _size: i32 = 0
 
-    /// Allocates a fixed-capacity ring buffer for `capacity` elements of `T` (pass `capacity > 0`; default `0` sets `_capacity = 1` while allocating 0 bytes).
-    @memtrace(callsite)
-    func `init`(capacity: i32 = 0) {
-        this._capacity = capacity ?: 1
-        _buffer = __calloc_buffer(capacity * sizeof!(T)) as ^T
+    @inline
+    - func elemSize(): u64 {
+        #if (T.isClass)
+            return sizeof!(#^void)
+        else
+            return sizeof!(#T)
     }
 
-    /// Appends `value` to the back of the buffer; raises `OutOfRangeException` if the buffer is full.
+    /// Allocates a fixed-capacity ring buffer for `capacity` elements of `T` (default `16`; non-positive values are clamped to `1`).
+    @memtrace(callsite)
+    func `init`(capacity: i32 = 16) {
+        this._capacity = capacity > 0 ? capacity : 1
+        const es = elemSize()
+        const cap = <u64>this._capacity
+        assert!(es == 0 || cap <= (~0`u64) / es)
+        _buffer = __calloc_buffer(cap * es) !: ^T
+        if (es > 0) {
+            assert!(_buffer != null)
+        }
+    }
+
+    /// Appends `value` to the back of the buffer by move; raises `OutOfRangeException` if the buffer is full.
     func push(value: T): !void {
         if _size == _capacity {
             raise OutOfRangeException("Out of memory")
         }
 
-        _buffer.[_tail] = value
+        _buffer.[_tail] = &&value
         _tail = (_tail + 1) % _capacity
         _size += 1
     }
@@ -39,6 +53,7 @@ pub class CircularBuffer[T] {
             raise OutOfRangeException("Out of memory")
         }
         var value = &&_buffer.[_head];
+        zero!(ptrof _buffer.[_head])
         _head = (_head + 1) % _capacity
         _size -= 1
         return &&value
@@ -55,21 +70,22 @@ pub class CircularBuffer[T] {
 
     /// Returns `true` if the buffer has reached its fixed capacity and cannot accept another `push`.
     @inline
-    func full() => _size == _capacity
+    const func full() => _size == _capacity
 
     /// Returns `true` if the buffer contains no elements.
     @inline
-    func empty() => _size == 0
+    const func empty() => _size == 0
 
     func `deinit`() {
-        if _buffer {
+        if _buffer != null {
             #if T.isDestructible {
-                while _head != _tail {
+                while _size > 0 {
                     delete _buffer.[_head]
                     _head = (_head + 1) % _capacity
+                    _size -= 1
                 }
             }
-            __free_buffer(_buffer)
+            __free_buffer(_buffer !: ^void)
             _buffer = null
         }
     }
@@ -103,4 +119,102 @@ test "CircularBuffer.peek" {
     ok!(*_buffer.peek() == 3)
     ok!(_buffer.pop() == 3)
     ok!(!_buffer.peek())
+}
+
+test "CircularBuffer default and non-positive capacity (BLT-037)" {
+    var defBuf = CircularBuffer[i32]()
+    ok!(defBuf._capacity == 16)
+    for (const i: 0..16) {
+        defBuf.push(<i32>i)
+    }
+    ok!(defBuf.full())
+    for (const i: 0..16) {
+        ok!(defBuf.pop() == <i32>i)
+    }
+    ok!(defBuf.empty())
+
+    var zeroBuf = CircularBuffer[i32](0)
+    ok!(zeroBuf._capacity == 1)
+    zeroBuf.push(77)
+    ok!(zeroBuf.full())
+    ok!(zeroBuf.pop() == 77)
+
+    var negBuf = CircularBuffer[i32](-5)
+    ok!(negBuf._capacity == 1)
+    negBuf.push(88)
+    ok!(negBuf.full())
+    ok!(negBuf.pop() == 88)
+}
+
+struct TrackedBufItem {
+    id: i32 = 0
+    drops: ^i32 = null
+
+    func `deinit`() {
+        if (drops != null) {
+            *drops = *drops + 1
+            drops = null
+        }
+    }
+}
+
+@nocopy
+struct NoCopyBufItem {
+    id: i32 = 0
+    drops: ^i32 = null
+
+    func `deinit`() {
+        if (drops != null) {
+            *drops = *drops + 1
+            drops = null
+        }
+    }
+}
+
+test "CircularBuffer deinit while full destroys all elements (BLT-038)" {
+    var drops: i32 = 0
+    {
+        var buf = CircularBuffer[TrackedBufItem](3)
+        buf.push(TrackedBufItem{id: 1, drops: ptrof drops})
+        buf.push(TrackedBufItem{id: 2, drops: ptrof drops})
+        buf.push(TrackedBufItem{id: 3, drops: ptrof drops})
+        ok!(buf.full())
+        ok!(drops == 0)
+    }
+    ok!(drops == 3)
+
+    // Also test full buffer after wraparound (_head == _tail != 0)
+    var drops2: i32 = 0
+    {
+        var buf = CircularBuffer[TrackedBufItem](3)
+        buf.push(TrackedBufItem{id: 1, drops: ptrof drops2})
+        buf.push(TrackedBufItem{id: 2, drops: ptrof drops2})
+        {
+            var popped = buf.pop()
+            ok!(popped.id == 1)
+        }
+        ok!(drops2 == 1)
+        buf.push(TrackedBufItem{id: 3, drops: ptrof drops2})
+        buf.push(TrackedBufItem{id: 4, drops: ptrof drops2})
+        ok!(buf.full())
+        ok!(buf._head == buf._tail && buf._head == 1)
+    }
+    ok!(drops2 == 4)
+}
+
+test "CircularBuffer push/pop with @nocopy type (BLT-039)" {
+    var drops: i32 = 0
+    {
+        var buf = CircularBuffer[NoCopyBufItem](2)
+        buf.push(NoCopyBufItem{id: 10, drops: ptrof drops})
+        buf.push(NoCopyBufItem{id: 20, drops: ptrof drops})
+        ok!(drops == 0);
+        {
+            var a = buf.pop()
+            ok!(a.id == 10)
+        }
+        ok!(drops == 1)
+    }
+    // Second item destroyed in deinit, first slot was zeroed on pop (no double-drop)
+    ok!(drops == 2)
 }

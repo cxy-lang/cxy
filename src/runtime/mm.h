@@ -59,7 +59,8 @@ typedef struct __attribute__((aligned(16))) __ObjHeader {
 #define __MM_WEAK_SHIFT 8
 #define __MM_WEAK_ONE (1U << __MM_WEAK_SHIFT)
 #define __MM_WEAK_MAX 0xFFFFFFU
-#define __MM_WEAK_LIMIT 0x800000U
+#define __MM_WEAK_LIMIT 0x400000U
+#define __MM_WEAK_SATURATED 0xC00000U
 #define __MM_FLAG_MASK 0xFFU
 
 // Layout checks: the trace library and generated code assume these offsets
@@ -115,7 +116,8 @@ static inline void __mm_trace_report(void) {}
 __attribute__((destructor)) static void __cxy_shutdown(void)
 {
     __cxy_run_thread_finis();
-    for (unsigned i = __cxy_process_fini_count; i > 0; i--)
+    unsigned count = __atomic_load_n(&__cxy_process_fini_count, __ATOMIC_ACQUIRE);
+    for (unsigned i = count; i > 0; i--)
         __cxy_process_finis[i - 1]();
     __mm_trace_report();
 }
@@ -130,19 +132,23 @@ static inline void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, co
     else if (((unsigned long)ptr & 0x0F) != 0) {
         reason = "Misaligned / Interior Pointer (Offset into object)";
     }
-    else if (mem != nullptr && mem->weakFlags == __MM_DEAD) {
+    else if (mem != nullptr && __atomic_load_n(&mem->weakFlags, __ATOMIC_RELAXED) == __MM_DEAD) {
         reason = "USE-AFTER-FREE / DOUBLE-DROP (Object already destroyed and freed)";
     }
 
+    const char *safeMsg = msg ? msg : "<null>";
     char buf[256];
     write(2, "panic: ", 7);
-    write(2, msg, strlen(msg));
-    int len = sprintf(buf, " [%s] ptr=%p\n  @ %s:%llu:0\n",
-                      reason,
-                      ptr,
-                      file ? file : "<unknown>",
-                      (unsigned long long)line);
-    write(2, buf, len);
+    write(2, safeMsg, strlen(safeMsg));
+    int len = snprintf(buf, sizeof(buf), " [%s] ptr=%p\n  @ %s:%llu:0\n",
+                       reason,
+                       ptr,
+                       file ? file : "<unknown>",
+                       (unsigned long long)line);
+    if (len > 0) {
+        uint64_t n = (uint64_t)len < sizeof(buf) ? (uint64_t)len : (uint64_t)(sizeof(buf) - 1);
+        write(2, buf, n);
+    }
     __mm_trace_dump(ptr);
     abort();
 }
@@ -152,13 +158,27 @@ static inline void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, co
 static void (*__mm_fault_hook)(int kind, void *obj);
 #endif
 
+// Clamps the 24-bit weak count to __MM_WEAK_SATURATED while preserving flags
+static inline void __mm_saturate_weak(__ObjHeader *h)
+{
+    uint32_t cur = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    for (;;) {
+        uint32_t next = (cur & __MM_FLAG_MASK) | (__MM_WEAK_SATURATED << __MM_WEAK_SHIFT);
+        if (cur == next)
+            return;
+        if (__atomic_compare_exchange_n(
+                &h->weakFlags, &cur, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
 // Slow path of a count fault. The count is saturated first so that nothing can
 // free the object afterwards. Overflow aborts only in strict mode, underflow and
 // retaining a dying object abort in debug builds.
 __attribute__((noinline, cold)) static void __mm_fault(__ObjHeader *h, int kind)
 {
     if (kind == __MM_FAULT_WEAK_OVERFLOW || kind == __MM_FAULT_WEAK_UNDERFLOW)
-        __atomic_fetch_or(&h->weakFlags, __MM_WEAK_MAX << __MM_WEAK_SHIFT, __ATOMIC_RELAXED);
+        __mm_saturate_weak(h);
     else if (kind != __MM_FAULT_RETAIN_DYING)
         __atomic_store_n(&h->strong, __MM_RC_SATURATED, __ATOMIC_RELAXED);
 #if defined(CXY_RUNTIME_TEST)
@@ -233,7 +253,7 @@ static inline void __mm_free_block(__ObjHeader *h)
     void *base = (char *)h - __MM_PREFIX;
 #if !defined(NDEBUG)
     __mm_poison_payload(h);
-    h->weakFlags = __MM_DEAD;
+    __atomic_store_n(&h->weakFlags, __MM_DEAD, __ATOMIC_RELAXED);
 #if !defined(__MM_ASAN)
     unsigned slot = __atomic_fetch_add(&__mm_quarantine_pos, 1, __ATOMIC_RELAXED) %
                     __MM_QUARANTINE_SLOTS;
@@ -247,8 +267,8 @@ static inline void __mm_free_block(__ObjHeader *h)
 
 static inline void __mm_destroy(__ObjHeader *h, void *obj)
 {
-    __atomic_fetch_or(&h->weakFlags, __MM_F_DYING, __ATOMIC_RELAXED);
-    if (h->weakFlags & __MM_F_LEGACY) {
+    uint32_t wf = __atomic_fetch_or(&h->weakFlags, __MM_F_DYING, __ATOMIC_RELEASE);
+    if (wf & __MM_F_LEGACY) {
         if (h->legacyDtor != nullptr)
             h->legacyDtor(obj);
     }
@@ -270,35 +290,53 @@ static inline void __mm_destroy(__ObjHeader *h, void *obj)
     if ((__atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED) >> __MM_WEAK_SHIFT) > 1)
         __mm_trace_zombie(h);
     uint32_t old = __atomic_fetch_sub(&h->weakFlags, __MM_WEAK_ONE, __ATOMIC_ACQ_REL);
-    if ((old >> __MM_WEAK_SHIFT) == 1)
+    uint32_t oldCount = old >> __MM_WEAK_SHIFT;
+    if (oldCount == 1)
         __mm_free_block(h);
+    else if (unlikely(oldCount > __MM_WEAK_LIMIT))
+        __mm_saturate_weak(h);
 }
 
 /* ------------------------------------------------------------- allocation */
+
+static inline void *__mm_alloc_block_raw(uint64_t size, uint32_t flags)
+{
+    const uint64_t overhead = (uint64_t)__MM_PREFIX + (uint64_t)sizeof(__ObjHeader);
+    if (size > (uint64_t)(~(unsigned long)0) - overhead)
+        return nullptr;
+    char *base = (char *)malloc((unsigned long)(overhead + size));
+    if (base == nullptr)
+        return nullptr;
+    __ObjHeader *h = (__ObjHeader *)(base + __MM_PREFIX);
+    __atomic_store_n(&h->weakFlags, __MM_CANARY | flags | __MM_WEAK_ONE, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->strong, 1, __ATOMIC_RELAXED);
+    h->type = nullptr;
+    return (char *)h + sizeof(__ObjHeader);
+}
 
 // Block with a live header, strong = 1. The payload is not initialized. Trace
 // builds register it, `site` may be null.
 static inline void *__mm_alloc_block(uint64_t size, uint32_t flags, const __Site *site)
 {
-    char *base = (char *)malloc(__MM_PREFIX + sizeof(__ObjHeader) + size);
-    if (base == nullptr)
+    void *obj = __mm_alloc_block_raw(size, flags);
+    if (obj == nullptr)
         return nullptr;
-    __ObjHeader *h = (__ObjHeader *)(base + __MM_PREFIX);
-    h->weakFlags = __MM_CANARY | flags | __MM_WEAK_ONE;
-    __atomic_store_n(&h->strong, 1, __ATOMIC_RELAXED);
-    h->type = nullptr;
-    __mm_trace_alloc(base, size, site);
-    return (char *)h + sizeof(__ObjHeader);
+    __mm_trace_alloc((char *)__MM_HEADER(obj) - __MM_PREFIX, size, site);
+    return obj;
 }
 
 // Typed allocation: strong = 1, payload zeroed. `site` is used by trace builds.
 static inline void *__mm_alloc(const __TypeInfo *type, const __Site *site)
 {
-    void *obj = __mm_alloc_block(type->size, 0, site);
+    if (type == nullptr)
+        return nullptr;
+    void *obj = __mm_alloc_block_raw(type->size, 0);
     if (obj == nullptr)
         return nullptr;
-    memset(obj, 0, type->size);
-    __MM_HEADER(obj)->type = type;
+    if (type->size > 0)
+        memset(obj, 0, (unsigned long)type->size);
+    __atomic_store_n(&__MM_HEADER(obj)->type, type, __ATOMIC_RELEASE);
+    __mm_trace_alloc((char *)__MM_HEADER(obj) - __MM_PREFIX, type->size, site);
     return obj;
 }
 
@@ -308,10 +346,11 @@ static inline void *__mm_retain(void *obj)
         return nullptr;
     __ObjHeader *h = __MM_HEADER(obj);
 #ifndef NDEBUG
-    if (unlikely((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY)) {
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (unlikely((wf & __MM_CANARY_MASK) != __MM_CANARY)) {
         __cxy_panic_mem(obj, __FILE__, __LINE__, "invalid pointer retain");
     }
-    if (unlikely(h->weakFlags & __MM_F_DYING))
+    if (unlikely(wf & __MM_F_DYING))
         __mm_fault(h, __MM_FAULT_RETAIN_DYING);
 #endif
     uint32_t old = __atomic_fetch_add(&h->strong, 1, __ATOMIC_RELAXED);
@@ -327,7 +366,8 @@ static inline bool __mm_release(void *obj)
         return false;
     __ObjHeader *h = __MM_HEADER(obj);
 #ifndef NDEBUG
-    if (unlikely((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY)) {
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (unlikely((wf & __MM_CANARY_MASK) != __MM_CANARY)) {
         __cxy_panic_mem(obj, __FILE__, __LINE__, "invalid smart pointer drop");
     }
 #endif
@@ -353,7 +393,8 @@ static inline void *__mm_weak_retain(void *obj)
         return nullptr;
     __ObjHeader *h = __MM_HEADER(obj);
 #ifndef NDEBUG
-    if (unlikely((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (unlikely((wf & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(obj, __FILE__, __LINE__, "invalid pointer weak retain");
 #endif
     uint32_t old = __atomic_fetch_add(&h->weakFlags, __MM_WEAK_ONE, __ATOMIC_RELAXED);
@@ -367,24 +408,37 @@ static inline void __mm_weak_release(void *obj)
     if (obj == nullptr)
         return;
     __ObjHeader *h = __MM_HEADER(obj);
+    uint32_t cur = __atomic_load_n(&h->weakFlags, __ATOMIC_ACQUIRE);
 #ifndef NDEBUG
-    if (unlikely((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    if (unlikely((cur & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(obj, __FILE__, __LINE__, "invalid pointer weak release");
 #endif
-    uint32_t old = __atomic_fetch_sub(&h->weakFlags, __MM_WEAK_ONE, __ATOMIC_ACQ_REL);
-    uint32_t count = old >> __MM_WEAK_SHIFT;
-    // the count never gets below the one the owners hold, a release past it is a bug
-    if (unlikely(count <= 1 && (h->strong != 0 || count == 0))) {
-        __atomic_fetch_add(&h->weakFlags, __MM_WEAK_ONE, __ATOMIC_RELAXED);
-        __mm_fault(h, __MM_FAULT_WEAK_UNDERFLOW);
-        return;
+    for (;;) {
+        uint32_t count = cur >> __MM_WEAK_SHIFT;
+        if (unlikely(count > __MM_WEAK_LIMIT)) {
+            __mm_saturate_weak(h);
+            return;
+        }
+        if (unlikely(count == 0)) {
+            __mm_fault(h, __MM_FAULT_WEAK_UNDERFLOW);
+            return;
+        }
+        // the count never gets below the one the owners hold, a release past it is a bug
+        if (count == 1) {
+            if (unlikely(__atomic_load_n(&h->strong, __ATOMIC_ACQUIRE) != 0 ||
+                         !(cur & __MM_F_DYING))) {
+                __mm_fault(h, __MM_FAULT_WEAK_UNDERFLOW);
+                return;
+            }
+        }
+        uint32_t next = cur - __MM_WEAK_ONE;
+        if (__atomic_compare_exchange_n(
+                &h->weakFlags, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (count == 1)
+                __mm_free_block(h);
+            return;
+        }
     }
-    if (unlikely(count >= __MM_WEAK_LIMIT)) {
-        __atomic_fetch_or(&h->weakFlags, __MM_WEAK_MAX << __MM_WEAK_SHIFT, __ATOMIC_RELAXED);
-        return;
-    }
-    if (count == 1)
-        __mm_free_block(h);
 }
 
 // A new owner if the object is still alive, null otherwise. The count only goes up
@@ -395,12 +449,14 @@ static inline void *__mm_upgrade(void *obj)
         return nullptr;
     __ObjHeader *h = __MM_HEADER(obj);
 #ifndef NDEBUG
-    if (unlikely((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (unlikely((wf & __MM_CANARY_MASK) != __MM_CANARY))
         __cxy_panic_mem(obj, __FILE__, __LINE__, "invalid pointer upgrade");
 #endif
     uint32_t strong = __atomic_load_n(&h->strong, __ATOMIC_RELAXED);
     while (strong != 0) {
         if (unlikely(strong >= __MM_RC_LIMIT)) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
             __mm_fault(h, __MM_FAULT_OVERFLOW);
             return obj;
         }
@@ -432,7 +488,8 @@ static inline void *__mm_check_live(void *obj, const char *file, uint64_t line)
     if (obj == nullptr)
         return obj;
     __ObjHeader *h = __MM_HEADER(obj);
-    if (unlikely((h->weakFlags & __MM_CANARY_MASK) != __MM_CANARY))
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    if (unlikely((wf & __MM_CANARY_MASK) != __MM_CANARY))
         __mm_dangling(obj, file, line);
     return obj;
 }
@@ -472,9 +529,11 @@ static inline void __free_buffer(void *ptr)
 
 static inline sptr __smart_ptr_alloc(uint64_t size, sptr_dctor dctor)
 {
-    void *obj = __mm_alloc_block(size, __MM_F_LEGACY, nullptr);
-    if (obj != nullptr)
-        __MM_HEADER(obj)->legacyDtor = dctor;
+    void *obj = __mm_alloc_block_raw(size, __MM_F_LEGACY);
+    if (obj == nullptr)
+        return nullptr;
+    __MM_HEADER(obj)->legacyDtor = dctor;
+    __mm_trace_alloc((char *)__MM_HEADER(obj) - __MM_PREFIX, size, nullptr);
     return obj;
 }
 

@@ -12,7 +12,6 @@ macro DEFAULT_VECTOR_CAPACITY <u64>16
 
 /// Heap-allocated, growable dynamic array (list) of elements of type `T`.
 /// Iterate with `for (const elem, idx: vec)`; mutating methods like `push` and `insertAt` take ownership (`&&`) of items.
-/// Note: avoid `initialSize < 2` because `grow()` adds `_capacity / 2` (which is `0` when capacity is `0` or `1`).
 pub class Vector[T] {
     `noComparator = true;
     `isVector = true;
@@ -34,21 +33,37 @@ pub class Vector[T] {
     @memtrace(callsite)
     - func grow() {
         if (_size >= _capacity) {
-            _capacity += (_capacity / 2)
-            _data = <^T> __realloc_buffer(_data !: ^void, elemSize() * _capacity)
-           #if (T.isDestructible) {
-               memset(ptroff!(_data + _size), 0, elemSize() * (_capacity - _size))
-           }
+            var newCap = _capacity < 2 ? 4`u64 : _capacity + (_capacity / 2)
+            assert!(newCap > _capacity)
+            const es = elemSize()
+            assert!(es == 0 || newCap <= (~0`u64) / es)
+            var newData = <^T> __realloc_buffer(_data !: ^void, es * newCap)
+            if (es > 0) {
+                assert!(newData != null)
+            }
+            _data = newData
+            _capacity = newCap
+            #if (T.isDestructible) {
+                memset(ptroff!(_data + _size), 0, es * (_capacity - _size))
+            }
         }
     }
 
     /// Constructs an empty `Vector[T]` with zero-initialized storage for `initialSize` elements (default `16`).
-    /// Note: pass `initialSize >= 2` if the vector will grow, since `grow()` adds `_capacity / 2`.
     @memtrace(callsite)
     func `init`(initialSize: u64 = DEFAULT_VECTOR_CAPACITY!) {
         _size = 0
         _capacity = initialSize
-        _data = <^T>__calloc_buffer(elemSize() * _capacity)
+        if (_capacity > 0) {
+            const es = elemSize()
+            assert!(es == 0 || _capacity <= (~0`u64) / es)
+            _data = <^T>__calloc_buffer(es * _capacity)
+            if (es > 0) {
+                assert!(_data != null)
+            }
+        } else {
+            _data = null
+        }
     }
 
     /// Destroys all elements and resets `size()` to `0`, retaining the allocated buffer capacity.
@@ -65,7 +80,10 @@ pub class Vector[T] {
     @inline
     func `deinit`() {
         clear()
-        __free_buffer(_data !: ^void)
+        if (_data != null) {
+            __free_buffer(_data !: ^void)
+            _data = null
+        }
     }
 
     /// Appends `item` to the end of the vector, growing capacity by 1.5x if full; takes ownership of `item`.
@@ -86,7 +104,11 @@ pub class Vector[T] {
     func pop() {
         assert!(_size > 0)
         _size--
-        return &&_data.[_size]
+        var item = &&_data.[_size]
+        #if (T.isDestructible) {
+            zero!(ptrof _data.[_size])
+        }
+        return &&item
     }
 
     /// Removes and returns the first element in O(n) time by shifting remaining elements left; asserts `size() > 0`.
@@ -95,57 +117,95 @@ pub class Vector[T] {
         var item = &&_data.[0];
         var tmp = _data;
         _size--
-        memmove(tmp, ptroff!(tmp + 1), elemSize() * _size)
-        return item
+        if (_size > 0) {
+            memmove(tmp, ptroff!(tmp + 1), elemSize() * _size)
+        }
+        #if (T.isDestructible) {
+            zero!(ptrof _data.[_size])
+        }
+        return &&item
     }
 
     /// Reallocates backing storage to `newSize` elements; destroys excess elements if `newSize < size()`, but does not increase `size()` when growing.
     @memtrace(callsite)
     func resize(newSize: u64) {
+        if (newSize == 0) {
+            clear()
+            if (_data != null) {
+                __free_buffer(_data !: ^void)
+                _data = null
+            }
+            _capacity = 0
+            return
+        }
+        if (newSize == _capacity) {
+            return
+        }
+        const es = elemSize()
+        assert!(es == 0 || newSize <= (~0`u64) / es)
         if (newSize < _size) {
-            for (const i: newSize.._size) {
-                delete _data.[i]
+            #if (T.isDestructible) {
+                for (const i: newSize.._size) {
+                    delete _data.[i]
+                }
             }
             _size = newSize
         }
-        _data = <^T> __realloc_buffer(_data !: ^void, elemSize() * newSize)
-       _capacity = newSize;
+        var newData = <^T> __realloc_buffer(_data !: ^void, es * newSize)
+        if (es > 0) {
+            assert!(newData != null)
+        }
+        _data = newData
+        if (newSize > _capacity) {
+            #if (T.isDestructible) {
+                memset(ptroff!(_data + _size), 0, es * (newSize - _size))
+            }
+        }
+        _capacity = newSize
     }
 
-    /// Shrinks the allocated capacity down to `size()` (warning: shrinking an empty or 1-element vector prevents subsequent `grow()`).
+    /// Shrinks the allocated capacity down to `size()`.
     @[inline, memtrace(callsite)]
     func shrink() {
         resize(_size)
     }
 
-    /// Returns a borrowed mutable reference `&T` to the element at `index` (invalidated on reallocation); asserts `index < size()`.
+    /// Returns a borrowed mutable reference `&T` to the element at `index` (invalidated on reallocation); asserts `0 <= index < size()`.
+    /// Uses `i32` index parameter for API compatibility across compiler and stdlib callers.
     func `[]`(index: i32) {
-        assert!(index < _size)
+        assert!(index >= 0 && <u64>index < _size)
         return &_data.[index]
     }
 
-    /// Moves and returns the element at `index` without removing the slot or changing `size()`; asserts `index < size()`.
-    /// Note: leaves a moved-from value at `index`; overwrite or avoid reading that slot again.
+    /// Moves and returns the element at `index`, zeroing the vacated slot without changing `size()`; asserts `0 <= index < size()`.
+    /// Note: leaves a zeroed slot at `index`; overwrite or avoid reading that slot again.
     func move(index: i32) {
-        assert!(index < _size)
-        return &&_data.[index];
+        assert!(index >= 0 && <u64>index < _size)
+        var item = &&_data.[index];
+        zero!(ptrof _data.[index])
+        return &&item
     }
 
-    /// Returns a borrowed read-only reference to the element at `index` on a const vector (invalidated on reallocation); asserts `index < size()`.
+    /// Returns a borrowed read-only reference to the element at `index` on a const vector (invalidated on reallocation); asserts `0 <= index < size()`.
     const func `[]`(index: i32) {
-        assert!(index < _size)
+        assert!(index >= 0 && <u64>index < _size)
         return &_data.[index]
     }
 
-    /// Replaces the element at `index` by taking ownership (`&&`) of `value`; asserts `index < size()`.
+    /// Replaces the element at `index` by destroying the previous element and taking ownership (`&&`) of `value`; asserts `0 <= index < size()`.
     func `[]=`(index: i32, value: T) {
-        assert!(index < _size)
-        _data.[index] = &&value
+        assert!(index >= 0 && <u64>index < _size)
+        #if (T.isDestructible) {
+            var old = &&_data.[index]
+            _data.[index] = &&value
+        } else {
+            _data.[index] = &&value
+        }
     }
 
-    /// Swaps the elements at indices `a` and `b` in place; asserts both indices are `< size()`.
+    /// Swaps the elements at indices `a` and `b` in place; asserts both indices are in `[0, size())`.
     func swap(a: i32, b: i32) {
-        assert!(a < _size && b < _size)
+        assert!(a >= 0 && b >= 0 && <u64>a < _size && <u64>b < _size)
         var tmp = &&_data.[a];
         _data.[a] = &&_data.[b];
         _data.[b] = &&tmp;
@@ -172,12 +232,17 @@ pub class Vector[T] {
         return &_data.[0]
     }
 
-    /// Destroys the element at `index` and shifts subsequent elements left in O(n) time; asserts `index < size()`.
+    /// Destroys the element at `index` and shifts subsequent elements left in O(n) time; asserts `0 <= index < size()`.
     func removeAt(index: i32) {
-        assert!(index < _size)
-        delete _data.[index]
+        assert!(index >= 0 && <u64>index < _size)
+        #if (T.isDestructible) {
+            delete _data.[index]
+        }
         var tmp = ptroff!(_data + index);
-        memmove(tmp, ptroff!(tmp + 1), elemSize() * (_size - index - 1))
+        const tailCount = _size - <u64>index - 1
+        if (tailCount > 0) {
+            memmove(tmp, ptroff!(tmp + 1), elemSize() * tailCount)
+        }
         _size--
         zero!(ptrof _data.[_size])
     }
@@ -185,15 +250,15 @@ pub class Vector[T] {
     /// Inserts `value` at `index` (`0..=size()`), shifting later elements right in O(n) time; takes ownership of `value`.
     @memtrace(callsite)
     func insertAt(index: i32, value: T) {
-        assert!(index <= _size)
+        assert!(index >= 0 && <u64>index <= _size)
         grow()
-        if (index == _size) {
+        if (<u64>index == _size) {
             _data.[_size] = &&value
             _size++
         }
         else {
             var tmp = ptroff!(_data + index);
-            memmove(ptroff!(tmp + 1), tmp, elemSize() * (_size - index))
+            memmove(ptroff!(tmp + 1), tmp, elemSize() * (_size - <u64>index))
             // We use unmanaged because the data was unsafely moved, we don't want
             // the compiler to try an managed the moved memory
             unmanaged!(_data.[index]) = &&value
@@ -300,7 +365,7 @@ pub class Vector[T] {
         }
     }
 
-    /// Returns a shallow copy of this vector with capacity equal to `size()` (note: cloning an empty or 1-element vector yields capacity `0` or `1`, which cannot grow).
+    /// Returns a shallow copy of this vector with capacity equal to `size()`.
     @memtrace(callsite)
     const func clone() {
         var vec = This(_size);
@@ -378,4 +443,111 @@ test "Vector[String] const ref iteration with OutputStream" {
         out << "- " << item << "\n"
     }
     ok!(out == "- Hello\n- World\n")
+}
+
+test "Vector[T]::grow from capacity 0 and 1 (BLT-022)" {
+    var v0 = Vector[i32](0)
+    ok!(v0.capacity() == 0)
+    for (const i: 0..10) {
+        v0.push(<i32>i)
+    }
+    ok!(v0.size() == 10)
+    ok!(v0.capacity() >= 10)
+    for (const i: 0..10) {
+        ok!(v0.[<i32>i] == <i32>i)
+    }
+
+    var v1 = Vector[i32](1)
+    ok!(v1.capacity() == 1)
+    v1.push(10)
+    v1.push(20)
+    v1.push(30)
+    v1.push(40)
+    v1.push(50)
+    ok!(v1.size() == 5)
+    ok!(v1.[0] == 10 && v1.[4] == 50)
+
+    // shrink to 1 then grow again
+    v1.resize(1)
+    ok!(v1.size() == 1 && v1.capacity() == 1)
+    v1.push(99)
+    ok!(v1.size() == 2 && v1.[0] == 10 && v1.[1] == 99)
+
+    // clone of 1-element vector then grow
+    var vSingle = Vector[i32]()
+    vSingle.push(7)
+    var cloned = vSingle.clone()
+    ok!(cloned.size() == 1 && cloned.capacity() == 1)
+    cloned.push(8)
+    ok!(cloned.size() == 2 && cloned.[0] == 7 && cloned.[1] == 8)
+
+    // resize(0) then grow (BLT-025)
+    v1.resize(0)
+    ok!(v1.size() == 0 && v1.capacity() == 0 && v1.data() == null)
+    v1.push(42)
+    ok!(v1.size() == 1 && v1.[0] == 42)
+}
+
+struct TrackedVecElem {
+    id: i32 = 0
+    drops: ^i32 = null
+
+    func `deinit`() {
+        if (drops != null) {
+            *drops = *drops + 1
+            drops = null
+        }
+    }
+}
+
+test "Vector[T]::move zeroes moved-from slot (BLT-023)" {
+    var drops: i32 = 0
+    {
+        var vec = Vector[TrackedVecElem]()
+        vec.push(TrackedVecElem{id: 1, drops: ptrof drops})
+        vec.push(TrackedVecElem{id: 2, drops: ptrof drops})
+        {
+            var moved = vec.move(0)
+            ok!(moved.id == 1)
+            ok!(drops == 0)
+        }
+        // moved dropped once; slot 0 is zeroed so clear()/deinit() won't double-drop
+        ok!(drops == 1)
+        vec.clear()
+        ok!(drops == 2)
+    }
+    ok!(drops == 2)
+
+    // Also test with String (RC class)
+    var svec = Vector[String]()
+    svec.push("alpha")
+    svec.push("beta")
+    var s0 = svec.move(0)
+    ok!(s0 == "alpha")
+    svec.clear()
+    ok!(s0 == "alpha")
+}
+
+test "Vector[T]::[]= destroys overwritten element (BLT-024)" {
+    var drops: i32 = 0
+    {
+        var vec = Vector[TrackedVecElem]()
+        vec.push(TrackedVecElem{id: 1, drops: ptrof drops})
+        vec.push(TrackedVecElem{id: 2, drops: ptrof drops})
+        ok!(drops == 0)
+
+        vec.[0] = TrackedVecElem{id: 10, drops: ptrof drops}
+        ok!(drops == 1)
+        ok!(vec.[0].id == 10)
+
+        vec.[1] = TrackedVecElem{id: 20, drops: ptrof drops}
+        ok!(drops == 2)
+        ok!(vec.[1].id == 20)
+    }
+    ok!(drops == 4)
+
+    var svec = Vector[String]()
+    svec.push("first")
+    svec.[0] = "second"
+    ok!(svec.[0] == "second")
 }
