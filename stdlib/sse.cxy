@@ -17,8 +17,93 @@ import "./log.cxy"
 
 const LOG_TAG = "sse"
 
+/// Default maximum length (in bytes) of a single SSE line before the client closes the stream (`64 KiB`).
+pub const DEFAULT_MAX_LINE_SIZE = 65536`u64
+/// Default maximum accumulated size (in bytes) of a single SSE event before the client closes the stream (`1 MiB`).
+pub const DEFAULT_MAX_EVENT_SIZE = 1048576`u64
+/// Default socket receive timeout in milliseconds for `SseStream.listen()` (`60000` ms).
+pub const DEFAULT_READ_TIMEOUT = 60000`u64
+
 /// Error raised when an SSE connection fails or writing an event to the socket fails.
 pub exception SseError(msg: String) => msg == null ? "" : msg.str()
+
+func hasLineBreakOrNul(s: strview): bool {
+    var p = s.data() !: ^const u8
+    for (const i: 0..s.size()) {
+        const c = p.[i]
+        if (c == 13`u8 || c == 10`u8 || c == 0`u8)
+            return true
+    }
+    return false
+}
+
+func writeSanitizedSingleLine(os: &OutputStream, text: strview) {
+    var p = text.data() !: ^const u8
+    var start = 0`u64
+    var len = text.size()
+    for (var i: 0`u64..len) {
+        const c = p.[i]
+        if (c == 13`u8 || c == 10`u8 || c == 0`u8) {
+            if (i > start)
+                os << text.substr(start, <i64>(i - start))
+            start = i + 1
+        }
+    }
+    if (start < len)
+        os << text.substr(start, <i64>(len - start))
+}
+
+func writePrefixedLines(os: &OutputStream, prefix: strview, text: strview) {
+    var len = text.size()
+    if (len == 0) {
+        os << prefix << "\n"
+        return
+    }
+    var start = 0`u64
+    var i = 0`u64
+    while (i < len) {
+        var c = text.[i]
+        if (c == '\r'`char || c == '\n'`char) {
+            os << prefix << text.substr(start, <i64>(i - start)) << "\n"
+            if (c == '\r'`char && i + 1 < len && text.[i + 1] == '\n'`char) {
+                i += 2
+            } else {
+                i += 1
+            }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    os << prefix << text.substr(start, <i64>(len - start)) << "\n"
+}
+
+func splitSseUrl(rawUrl: strview): (String, String) {
+    var url = rawUrl
+    if (var hashIdx = url.indexOf('#'`char)) {
+        url = url.substr(0, <i64>*hashIdx)
+    }
+
+    var idx = url.find("://")
+    var stemOffset = 0`u64
+    var stem = url
+    if (idx) {
+        stemOffset = *idx + 3
+        stem = url.substr(stemOffset)
+    }
+
+    var slashIdx = stem.indexOf('/'`char)
+    var qIdx = stem.indexOf('?'`char)
+    if (slashIdx && (!qIdx || *slashIdx < *qIdx)) {
+        return (String(url.substr(0, <i64>(stemOffset + *slashIdx))), String(stem.substr(*slashIdx)))
+    }
+    if (qIdx) {
+        var path = String("/")
+        path << stem.substr(*qIdx)
+        return (String(url.substr(0, <i64>(stemOffset + *qIdx))), &&path)
+    }
+    return (String(url), String("/"))
+}
 
 /// Server-Sent Event payload formatted per the SSE text wire protocol (`event`, `id`, `retry`, `data`).
 /// `retry` is the client reconnection delay in milliseconds (`0` omits the field); `init` moves `data`, `event`, and `id` (`&&`).
@@ -38,33 +123,25 @@ pub struct SseEvent {
     }
 
     /// Formats this event in SSE wire format (`event:`, `id:`, `retry:`, per-line `data:`, terminated by a blank line) to `os`.
+    /// Strips CR, LF, and NUL from `event`/`id` and prefixes every `\r\n`/`\r`/`\n`-delimited line of `data` with `data: `.
     const func `str`(os: &OutputStream) {
         if (event != null && !event.empty()) {
-            os << "event: " << event << "\n"
+            os << "event: "
+            writeSanitizedSingleLine(os, event.s())
+            os << "\n"
         }
         if (id != null && !id.empty()) {
-            os << "id: " << id << "\n"
+            os << "id: "
+            writeSanitizedSingleLine(os, id.s())
+            os << "\n"
         }
         if (retry > 0) {
             os << "retry: " << retry << "\n"
         }
         if (data != null) {
-            var s = data.s()
-            var start = 0.u64
-            var len = s.size()
-            for (var i: 0.u64..len) {
-                if (s.[i] == '\n'.char) {
-                    os << "data: " << s.substr(start, (i - start) as i64) << "\n"
-                    start = i + 1
-                }
-            }
-            if (start < len) {
-                os << "data: " << s.substr(start) << "\n"
-            }
-            os << "\n"
-        } else {
-            os << "\n"
+            writePrefixedLines(os, "data: ".s, data.s())
         }
+        os << "\n"
     }
 }
 
@@ -98,7 +175,7 @@ pub class SseConnection[Context] {
         return !_sock.isConnected()
     }
 
-    /// Sends a single `data: <data>\n\n` SSE frame (does not split embedded newlines; use `sendEvent()` for multi-line data).
+    /// Sends a `data:` SSE frame, prefixing every `\r\n`/`\r`/`\n`-delimited line with `data: ` to prevent frame injection.
     /// No-ops if already closed; closes the connection and raises `SseError` on partial or failed write.
     func send(data: strview): !void {
         if isClosed() {
@@ -106,7 +183,8 @@ pub class SseConnection[Context] {
         }
 
         var buf = String()
-        buf << "data: " << data << "\n\n"
+        writePrefixedLines(&buf, "data: ".s, data)
+        buf << "\n"
         var sent = _sock.sendBuffer(buf.data() !: ^const void, buf.size())
         if !sent || *sent != buf.size() {
             close()
@@ -114,24 +192,33 @@ pub class SseConnection[Context] {
         }
     }
 
-    /// Sends a single `data: <data>\n\n` SSE frame from a `String`.
+    /// Sends a `data:` SSE frame from a `String` (splitting embedded line breaks safely).
     /// No-ops if already closed; closes the connection and raises `SseError` on write failure.
     func send(data: String): !void {
         send(data.s())
     }
 
-    /// Sends a named SSE event (`event:`, optional `id:`, and single-line `data:` followed by `\n\n`).
-    /// No-ops if already closed; closes the connection and raises `SseError` on write failure.
+    /// Sends a named SSE event (`event:`, optional `id:`, and multi-line safe `data:` lines followed by `\n`).
+    /// Raises `SseError` if `event` or `id` contains CR, LF, or NUL, or on write failure; no-ops if already closed.
     func emit(event: strview, data: strview, id: strview = "".s): !void {
+        if hasLineBreakOrNul(event) {
+            raise SseError(String("SSE event name cannot contain CR, LF, or NUL"))
+        }
+        if hasLineBreakOrNul(id) {
+            raise SseError(String("SSE event id cannot contain CR, LF, or NUL"))
+        }
         if isClosed() {
             return
         }
         var buf = String()
-        buf << "event: " << event << "\n"
+        if !event.empty() {
+            buf << "event: " << event << "\n"
+        }
         if !id.empty() {
             buf << "id: " << id << "\n"
         }
-        buf << "data: " << data << "\n\n"
+        writePrefixedLines(&buf, "data: ".s, data)
+        buf << "\n"
         var sent = _sock.sendBuffer(buf.data() !: ^const void, buf.size())
         if !sent || *sent != buf.size() {
             close()
@@ -140,8 +227,14 @@ pub class SseConnection[Context] {
     }
 
     /// Serializes `ev` via `SseEvent.str` (supporting multi-line `data` and `retry`) and writes it to the socket.
-    /// No-ops if already closed; closes the connection and raises `SseError` on write failure.
+    /// Raises `SseError` if `ev.event` or `ev.id` contains CR, LF, or NUL, or on write failure; no-ops if already closed.
     func sendEvent(ev: &const SseEvent): !void {
+        if ev.event != null && hasLineBreakOrNul(ev.event.s()) {
+            raise SseError(String("SSE event name cannot contain CR, LF, or NUL"))
+        }
+        if ev.id != null && hasLineBreakOrNul(ev.id.s()) {
+            raise SseError(String("SSE event id cannot contain CR, LF, or NUL"))
+        }
         if isClosed() {
             return
         }
@@ -154,14 +247,15 @@ pub class SseConnection[Context] {
         }
     }
 
-    /// Sends an SSE comment frame (`: <text>\n\n`), typically used as a keep-alive heartbeat.
+    /// Sends an SSE comment frame (`: <line>\n...\n`), prefixing every embedded line break with `: `.
     /// No-ops if already closed; closes the connection on write failure without raising.
     func comment(text: strview): !void {
         if isClosed() {
             return
         }
         var buf = String()
-        buf << ": " << text << "\n\n"
+        writePrefixedLines(&buf, ": ".s, text)
+        buf << "\n"
         var sent = _sock.sendBuffer(buf.data() !: ^const void, buf.size())
         if !sent || *sent != buf.size() {
             close()
@@ -235,6 +329,7 @@ pub class SseClient {
     _sock: Socket = null
     _closed: bool = false
     _lastEventId: String = null
+    _retryMs: u32 = 0
 
     /// Constructs an `SseClient` taking ownership of the connected stream `sock` (`&&`).
     func `init`(sock: Socket) {
@@ -253,6 +348,10 @@ pub class SseClient {
     @[prop, inline]
     func lastEventId() => _lastEventId
 
+    /// Returns the most recent `retry:` delay in milliseconds received from the stream (`0` if none received).
+    @[prop, inline]
+    func retryMs() => _retryMs
+
     /// Closes and releases the underlying socket (idempotent).
     func close(): void {
         if (_closed) { return }
@@ -265,14 +364,21 @@ pub class SseClient {
 }
 
 /// Client-side Server-Sent Events consumer that connects over HTTP/HTTPS and dispatches parsed events to `Application` callbacks.
-/// Optional `Application` hooks: `headers()`, `onOpen(&SseClient) -> bool`, `onEvent(&SseClient, event, data, id)`, `onMessage(&SseClient, data)`, `onComment(&SseClient, text)`, `onClose(&SseClient)`.
+/// Optional `Application` hooks: `headers()`, `onOpen(&SseClient) -> bool`, `onEvent(&SseClient, event, data, id)`, `onMessage(&SseClient, data)`, `onComment(&SseClient, text)`, `onRetry(&SseClient, retryMs)`, `onClose(&SseClient)`.
 pub class SseStream[Application] {
     _app: Application
     _client: SseClient = null
     _lineBuf = String()
     _curEvent = String()
     _curData = String()
-    _curId = String()
+    _hasData = false
+    _lastEventId = String()
+    _retryMs: u32 = 0
+    _lastWasCr = false
+    _maxLineSize = DEFAULT_MAX_LINE_SIZE
+    _maxEventSize = DEFAULT_MAX_EVENT_SIZE
+    _readTimeout = DEFAULT_READ_TIMEOUT
+    _overflowed = false
     // Events that arrived in the same read as the response headers
     _pending: String = null
 
@@ -281,26 +387,47 @@ pub class SseStream[Application] {
         _app = &&app
     }
 
+    /// Sets the maximum line length in bytes (`0` = unlimited; default `64 KiB`).
+    @inline
+    func maxLineSize(limit: u64): void { _maxLineSize = limit }
+
+    /// Sets the maximum event data size in bytes (`0` = unlimited; default `1 MiB`).
+    @inline
+    func maxEventSize(limit: u64): void { _maxEventSize = limit }
+
+    /// Sets the socket receive timeout in milliseconds (`0` = wait indefinitely; default `60000`).
+    @inline
+    func readTimeout(timeoutMs: u64): void { _readTimeout = timeoutMs }
+
+    /// Returns `true` if the stream was closed because a line or event exceeded its configured size limit.
+    @[prop, inline]
+    const func overflowed() => _overflowed
+
     /// Opens an SSE `GET` connection to `url` (sending `Accept: text/event-stream` and optional `app.headers()`), moving `app` (`&&`).
-    /// Raises `SseError` on non-200 HTTP status (or propagates underlying `Session` HTTP/network errors); invokes `app.onOpen` if defined (closing the client if it returns `false`). Call `listen()` to consume events.
+    /// Raises `SseError` on non-200 HTTP status or non-`text/event-stream` response (or propagates underlying `Session` HTTP/network errors); invokes `app.onOpen` if defined (closing the client if it returns `false`). Call `listen()` to consume events.
     @static
-    func connect(url: strview, app: Application): !This {
+    func connect(
+        url: strview,
+        app: Application,
+        readTimeout: u64 = DEFAULT_READ_TIMEOUT,
+        maxLineSize: u64 = DEFAULT_MAX_LINE_SIZE,
+        maxEventSize: u64 = DEFAULT_MAX_EVENT_SIZE
+    ): !This {
         var engine = This(&&app)
+        engine._readTimeout = readTimeout
+        engine._maxLineSize = maxLineSize
+        engine._maxEventSize = maxEventSize
         engine._connect(url)
         return &&engine
     }
 
     func _connect(url: strview): !void {
-        var sess = Session.create(url)
-        var path = "/".s
-        var idx = url.find("://")
-        if (idx) {
-            var hostAndPath = url.substr(*idx + 3)
-            var slashIdx = hostAndPath.find("/".s)
-            if (slashIdx) {
-                path = hostAndPath.substr(*slashIdx)
-            }
-        }
+        var parts = splitSseUrl(url)
+        var baseUrl = &&parts.0
+        var path = &&parts.1
+
+        var sess = Session.create(baseUrl.s())
+        sess.autoDecompress(false)
 
         // Extra request headers from the application, if it provides any
         #if (has_member!(#Application, "headers", #func() -> &HashMap[String, String])) {
@@ -313,9 +440,13 @@ pub class SseStream[Application] {
         sess.header("Cache-Control".S, "no-cache".S)
         sess.header("Connection".S, "keep-alive".S)
 
-        var resp = sess.perform(Method.Get, path)
+        var resp = sess.perform(Method.Get, path.s())
         if (resp.status() != .Ok) {
             raise SseError(f"SSE connection failed: {resp.statusCode()}")
+        }
+        if (!resp.isEventStream()) {
+            sess.resetConnection()
+            raise SseError("SSE connection failed: response Content-Type is not text/event-stream")
         }
 
         var taken = sess.takeSocketAndPending()
@@ -330,56 +461,173 @@ pub class SseStream[Application] {
         }
     }
 
-    func _processChunk(chunk: strview): void {
-        for i in 0.u64..chunk.size() {
-            var ch = chunk.[i]
-            if ch == '\r'.char {
-                continue
+    - func _abortOverflow(): void {
+        _overflowed = true
+        _lineBuf.clear()
+        _curData.clear()
+        _curEvent.clear()
+        _hasData = false
+        if (_client != null) {
+            _client.close()
+        }
+    }
+
+    - func _parseRetry(val: strview): u32? {
+        if (val.empty())
+            return null
+        for (const i: 0..val.size()) {
+            const c = val.[i]
+            if (c < '0'`char || c > '9'`char)
+                return null
+        }
+        var parsed = val.toInteger[u32](10) catch {
+            return null
+        }
+        return parsed
+    }
+
+    - func _processLine(): void {
+        var line = _lineBuf.s()
+        if (line.empty()) {
+            if (_hasData) {
+                #if (has_member!(#Application, "onEvent", #func(_: &SseClient, _: strview, _: strview, _: strview) -> void)) {
+                    _app.onEvent(&_client, _curEvent.s(), _curData.s(), _lastEventId.s())
+                }
+                #if (has_member!(#Application, "onMessage", #func(_: &SseClient, _: strview) -> void)) {
+                    _app.onMessage(&_client, _curData.s())
+                }
             }
-            if ch == '\n'.char {
-                var line = _lineBuf.s()
-                if line.empty() {
-                    if !_curData.empty() || !_curEvent.empty() {
-                        #if (has_member!(#Application, "onEvent", #func(_: &SseClient, _: strview, _: strview, _: strview) -> void)) {
-                            _app.onEvent(&_client, _curEvent.s(), _curData.s(), _curId.s())
-                        }
-                        #if (has_member!(#Application, "onMessage", #func(_: &SseClient, _: strview) -> void)) {
-                            _app.onMessage(&_client, _curData.s())
-                        }
-                        _curEvent.clear()
-                        _curData.clear()
-                        _curId.clear()
-                    }
-                }
-                else if line.startswith("data: ".s) {
-                    if (!_curData.empty()) {
-                        _curData << "\n"
-                    }
-                    _curData << line.substr(6)
-                }
-                else if line.startswith("event: ".s) {
-                    _curEvent.clear()
-                    _curEvent << line.substr(7)
-                }
-                else if line.startswith("id: ".s) {
-                    _curId.clear()
-                    _curId << line.substr(4)
-                    _client._lastEventId = _curId.clone()
-                }
-                else if line.startswith(":".s) {
-                    #if (has_member!(#Application, "onComment", #func(_: &SseClient, _: strview) -> void)) {
-                        _app.onComment(&_client, line.substr(1))
-                    }
-                }
-                _lineBuf.clear()
+            _curEvent.clear()
+            _curData.clear()
+            _hasData = false
+            return
+        }
+
+        if (line.[0] == ':'`char) {
+            #if (has_member!(#Application, "onComment", #func(_: &SseClient, _: strview) -> void)) {
+                _app.onComment(&_client, line.substr(1))
             }
-            else {
-                _lineBuf.append(ptrof ch, 1)
+            return
+        }
+
+        var field = line
+        var value = "".s
+        if (var colonIdx = line.indexOf(':'`char)) {
+            field = line.substr(0, <i64>*colonIdx)
+            value = line.substr(*colonIdx + 1)
+            if (!value.empty() && value.[0] == ' '`char) {
+                value = value.substr(1)
+            }
+        }
+
+        if (field == "data".s) {
+            var addLen = value.size() + (_hasData ? 1`u64 : 0`u64)
+            if (_maxEventSize > 0 && (addLen > _maxEventSize || _curData.size() > _maxEventSize - addLen)) {
+                _abortOverflow()
+                return
+            }
+            if (_hasData) {
+                _curData << "\n"
+            }
+            _curData << value
+            _hasData = true
+        }
+        else if (field == "event".s) {
+            if (_maxEventSize > 0 && value.size() > _maxEventSize) {
+                _abortOverflow()
+                return
+            }
+            _curEvent.clear()
+            _curEvent << value
+        }
+        else if (field == "id".s) {
+            // WHATWG SSE §9.2.6: ignore id field if value contains U+0000 NULL
+            var hasNul = false
+            for (const i: 0..value.size()) {
+                if (value.[i] == '\0'`char) {
+                    hasNul = true
+                    break
+                }
+            }
+            if (!hasNul) {
+                if (_maxEventSize > 0 && value.size() > _maxEventSize) {
+                    _abortOverflow()
+                    return
+                }
+                _lastEventId.clear()
+                _lastEventId << value
+                if (_client != null) {
+                    _client._lastEventId = _lastEventId.clone()
+                }
+            }
+        }
+        else if (field == "retry".s) {
+            if (var ms = _parseRetry(value)) {
+                _retryMs = *ms
+                if (_client != null) {
+                    _client._retryMs = *ms
+                }
+                #if (has_member!(#Application, "onRetry", #func(_: &SseClient, _: u32) -> void)) {
+                    _app.onRetry(&_client, *ms)
+                }
             }
         }
     }
 
-    /// Reads SSE frames in a loop until EOF or `client.close()`, dispatching `onEvent`/`onMessage`/`onComment` and finally `onClose`.
+    func _processChunk(chunk: strview): void {
+        if (_overflowed || chunk.empty())
+            return
+
+        var len = chunk.size()
+        var pos = 0`u64
+
+        if (_lastWasCr) {
+            _lastWasCr = false
+            if (chunk.[0] == '\n'`char) {
+                pos = 1
+            }
+        }
+
+        while (pos < len) {
+            var end = pos
+            while (end < len && chunk.[end] != '\n'`char && chunk.[end] != '\r'`char) {
+                end++
+            }
+
+            var segLen = end - pos
+            if (segLen > 0) {
+                if (_maxLineSize > 0 && (segLen > _maxLineSize || _lineBuf.size() > _maxLineSize - segLen)) {
+                    _abortOverflow()
+                    return
+                }
+                _lineBuf.append(ptroff!(chunk.data() + pos), segLen)
+            }
+
+            if (end >= len) {
+                break
+            }
+
+            var term = chunk.[end]
+            _processLine()
+            _lineBuf.clear()
+            if (_overflowed || (_client != null && _client.isClosed())) {
+                return
+            }
+
+            if (term == '\r'`char) {
+                if (end + 1 < len) {
+                    pos = (chunk.[end + 1] == '\n'`char) ? (end + 2) : (end + 1)
+                } else {
+                    _lastWasCr = true
+                    pos = end + 1
+                }
+            } else {
+                pos = end + 1
+            }
+        }
+    }
+
+    /// Reads SSE frames in a loop until EOF, timeout, size overflow, or `client.close()`, dispatching `onEvent`/`onMessage`/`onComment`/`onRetry` and finally `onClose`.
     /// `strview` arguments passed to callbacks borrow from internal buffers and are only valid during the callback; returns immediately if already closed.
     func listen(): void {
         if _client == null || _client.isClosed() {
@@ -394,8 +642,8 @@ pub class SseStream[Application] {
             _processChunk(early.s())
         }
 
-        while !_client.isClosed() {
-            var n = _client.socket().receive(rawBuf !: string, 4096)
+        while !_client.isClosed() && !_overflowed {
+            var n = _client.socket().receive(rawBuf !: string, 4096, _readTimeout)
             if !n || *n == 0 {
                 break
             }
@@ -407,4 +655,164 @@ pub class SseStream[Application] {
         }
         _client.close()
     }
+}
+
+test {
+    import { Address } from "./net.cxy"
+
+    class MockSseSocket : Socket {
+        incoming = String()
+        readOff = 0`u64
+        closed = false
+
+        func `init`(data: strview = "".s) {
+            super(999`i32, Address())
+            if (!data.empty())
+                incoming.append(data.data(), data.size())
+        }
+
+        func receive(buffer: ^void, size: u64, timeout: u64 = 0): u64? {
+            if (closed || readOff >= incoming.size())
+                return 0`u64
+            var avail = incoming.size() - readOff
+            var take = avail < size ? avail : size
+            memcpy(buffer, ptroff!(incoming.data() + readOff) !: ^const void, take)
+            readOff += take
+            return take
+        }
+
+        func sendBuffer(buffer: ^const void, size: u64, timeout: u64 = 0): u64? => size
+        func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64? => count
+        func close(): void {
+            closed = true
+            super._fd = -1`i32
+        }
+
+        func `deinit`() {
+            super._fd = -1`i32
+        }
+    }
+
+    class RecordingSseApp {
+        events = String()
+        comments = String()
+        eventCount = 0`u64
+        lastRetry = 0`u32
+        closed = false
+
+        func `init`() {}
+
+        func onEvent(c: &SseClient, ev: strview, data: strview, id: strview) {
+            eventCount++
+            events << "[" << ev << "|" << id << "|" << data << "]"
+        }
+
+        func onComment(c: &SseClient, text: strview) {
+            comments << "(" << text << ")"
+        }
+
+        func onRetry(c: &SseClient, ms: u32) {
+            lastRetry = ms
+        }
+
+        func onClose(c: &SseClient) {
+            closed = true
+        }
+    }
+}
+
+test "WEB-033: SseEvent and line helpers prevent SSE frame injection and preserve multi-line/empty data" {
+    // 1. Multi-line data with \r\n, \r, \n and trailing \n
+    var ev1 = SseEvent(String("line1\r\nline2\rline3\n"), String("update\r\ninjected: bad"), String("id1\nid2"))
+    var out1 = String()
+    out1 << ev1
+    ok!(out1.s() == "event: updateinjected: bad\nid: id1id2\ndata: line1\ndata: line2\ndata: line3\ndata: \n\n")
+
+    // 2. Empty data emits a data: line so empty-data events are not dropped
+    var evEmpty = SseEvent(String(""))
+    var outEmpty = String()
+    outEmpty << evEmpty
+    ok!(outEmpty.s() == "data: \n\n")
+
+    // 3. writePrefixedLines on comments prevents newline injection
+    var cmt = String()
+    writePrefixedLines(&cmt, ": ".s, "ping\r\ndata: forged".s)
+    ok!(cmt.s() == ": ping\n: data: forged\n")
+
+    // 4. SseConnection.emit and sendEvent reject CR/LF/NUL in event/id
+    var dummyCtx = 0`i32
+    var conn = SseConnection[i32](TcpSocket(-1`i32, Address()), &dummyCtx)
+    var raised = false
+    conn.emit("bad\nevent".s, "hello".s) catch { raised = true }
+    ok!(raised, "emit must reject LF in event")
+    raised = false
+    conn.emit("ok".s, "hello".s, "bad\rid".s) catch { raised = true }
+    ok!(raised, "emit must reject CR in id")
+    var badEv = SseEvent(String("hi"), String("bad\r\nev"))
+    raised = false
+    conn.sendEvent(&badEv) catch { raised = true }
+    ok!(raised, "sendEvent must reject CRLF in event")
+    conn._closed = true
+}
+
+test "WEB-034: splitSseUrl separates authority from path and query without :port" {
+    var p1 = splitSseUrl("https://api.example.com/events?t=12:00#top")
+    ok!(p1.0 == "https://api.example.com")
+    ok!(p1.1 == "/events?t=12:00")
+
+    var p2 = splitSseUrl("http://127.0.0.1?stream=1")
+    ok!(p2.0 == "http://127.0.0.1")
+    ok!(p2.1 == "/?stream=1")
+
+    var p3 = splitSseUrl("https://[::1]:8443/sse")
+    ok!(p3.0 == "https://[::1]:8443")
+    ok!(p3.1 == "/sse")
+}
+
+test "WEB-035: SseStream enforces maxLineSize and maxEventSize caps" {
+    // 1. Line buffer cap
+    var s1 = SseStream[RecordingSseApp](RecordingSseApp())
+    s1._client = SseClient(MockSseSocket())
+    s1.maxLineSize(16)
+    s1._processChunk("data: 01234567890123456789".s)
+    ok!(s1.overflowed())
+    ok!(s1._client.isClosed())
+
+    // 2. Event data buffer cap across multiple lines
+    var s2 = SseStream[RecordingSseApp](RecordingSseApp())
+    s2._client = SseClient(MockSseSocket())
+    s2.maxEventSize(10)
+    s2._processChunk("data: 123456\ndata: 789012\n\n".s)
+    ok!(s2.overflowed())
+    ok!(s2._client.isClosed())
+}
+
+test "WEB-036 & WEB-037: WHATWG SSE parser handles optional space, bare CR, split CRLF, empty data, retry, and persistent lastEventId" {
+    var stream = SseStream[RecordingSseApp](RecordingSseApp())
+    var raw = String()
+    raw << "event:ping\nid:42\nretry:2500\ndata:hello\n\n"
+    raw << "data:\n\n"
+    raw << "data:line1\rdata:line2\r\r"
+    raw << "id:bad"
+    raw.appendChar('\0'`char)
+    raw << "id\ndata:after-nul-id\n\n"
+    raw << ":keepalive\n"
+    var sock = MockSseSocket(raw.s())
+    stream._client = SseClient(&&sock)
+    stream.listen()
+
+    ok!(!stream.overflowed())
+    ok!(stream._app.eventCount == 4)
+    ok!(stream._app.events.s() == "[ping|42|hello][|42|][|42|line1\nline2][|42|after-nul-id]".s)
+    ok!(stream._app.comments.s() == "(keepalive)".s)
+    ok!(stream._app.lastRetry == 2500)
+    ok!(stream._app.closed)
+
+    // Split \r\n across chunk boundaries
+    var stream2 = SseStream[RecordingSseApp](RecordingSseApp())
+    stream2._client = SseClient(MockSseSocket())
+    stream2._processChunk("data:part1\r".s)
+    stream2._processChunk("\ndata:part2\r\n\r\n".s)
+    ok!(stream2._app.eventCount == 1)
+    ok!(stream2._app.events.s() == "[||part1\npart2]".s)
 }

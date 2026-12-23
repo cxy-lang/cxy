@@ -20,7 +20,7 @@ import { HashMap } from "./hash.cxy"
 import { Time } from "./time.cxy"
 import {
     HeaderMap, Method, SendFile, Status, HttpError, methodFromString,
-    ACCEPT_ENCODING_S, CONTENT_ENCODING_S, RANGE_S
+    ACCEPT_ENCODING_S, CONTENT_ENCODING_S, CONTENT_LENGTH_S, DATE_S, RANGE_S
 } from "./http.cxy"
 import { Format, LEVEL_DEFAULT, DEFAULT_MAX_SIZE, Decompressor, compress } from "./compress.cxy"
 
@@ -32,6 +32,120 @@ import "native/http/llhttp.h" as parser
 
 /// HTTP CRLF line terminator (`"\r\n"`).
 macro CRLF =    "\r\n"
+
+/// Default maximum total size (in bytes) of incoming HTTP response headers (`64 KiB`).
+pub const DEFAULT_MAX_HEADER_BYTES = 65536`u64
+/// Default maximum buffered HTTP response body size in bytes (`64 MiB`).
+pub const DEFAULT_MAX_BODY_SIZE = DEFAULT_MAX_SIZE
+
+func hasCrLfOrNul(s: strview): bool {
+    var p = s.data() !: ^const u8
+    for (const i: 0..s.size()) {
+        const c = p.[i]
+        if (c == 13`u8 || c == 10`u8 || c == 0`u8)
+            return true
+    }
+    return false
+}
+
+func isValidHeaderName(name: strview): bool {
+    if (name.empty())
+        return false
+    var p = name.data() !: ^const u8
+    for (const i: 0..name.size()) {
+        const c = p.[i]
+        // RFC 9110 tchar: !#$%&'*+-.^_`|~ DIGIT ALPHA
+        var ok = (c >= 'a'`u8 && c <= 'z'`u8)
+            || (c >= 'A'`u8 && c <= 'Z'`u8)
+            || (c >= '0'`u8 && c <= '9'`u8)
+            || c == '!'`u8 || c == '#'`u8 || c == '$'`u8 || c == '%'`u8
+            || c == '&'`u8 || c == '\''`u8 || c == '*'`u8 || c == '+'`u8
+            || c == '-'`u8 || c == '.'`u8 || c == '^'`u8 || c == '_'`u8
+            || c == '`'`u8 || c == '|'`u8 || c == '~'`u8
+        if (!ok)
+            return false
+    }
+    return true
+}
+
+func isValidHeaderValue(val: strview): bool {
+    return !hasCrLfOrNul(val)
+}
+
+func isValidRequestTarget(target: strview): bool {
+    var p = target.data() !: ^const u8
+    for (const i: 0..target.size()) {
+        const c = p.[i]
+        if (c <= 0x20`u8 || c == 0x7F`u8)
+            return false
+    }
+    return true
+}
+
+func isValidBoundary(b: strview): bool {
+    if (b.empty() || b.size() > 70)
+        return false
+    var p = b.data() !: ^const u8
+    for (const i: 0..b.size()) {
+        const c = p.[i]
+        if (c <= 0x20`u8 || c >= 0x7F`u8 || c == '"'`u8 || c == ';'`u8 || c == '\\'`u8)
+            return false
+    }
+    return true
+}
+
+class CheckedSocketOutputStream : BufferedOutputStream {
+    - _sock: &Socket;
+    - _timeout: u64;
+    - _failed: bool = false;
+    - _errCode: i32 = 0;
+
+    func `init`(sock: &Socket, timeout: u64 = 0) {
+        super()
+        _sock = sock
+        _timeout = timeout
+    }
+
+    @inline
+    const func failed(): bool => _failed
+
+    @inline
+    const func errCode(): i32 => _errCode
+
+    func flush(data: ^const void, size: u64) {
+        if (_failed || size == 0)
+            return
+        var sent = _sock.sendBuffer(data, size, _timeout)
+        if (!sent || *sent != size) {
+            _failed = true
+            _errCode = errno!
+        }
+    }
+
+    func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64? {
+        this.sync()
+        if (_failed)
+            return null
+        var t = timeout == 0 ? _timeout : timeout
+        var sent = _sock.sendFile(fd, offset, count, t)
+        if (!sent || *sent != count) {
+            _failed = true
+            _errCode = errno!
+            return null
+        }
+        return sent
+    }
+}
+
+class PreparedUpload {
+    fd: os.FileDescriptor
+    size: u64
+
+    func `init`(fd: os.FileDescriptor, size: u64) {
+        this.fd = &&fd
+        this.size = size
+    }
+}
 
 enum Encoding {
     UrlEncode, MultipartForm, MultipartOther
@@ -126,9 +240,9 @@ struct TextPart {
 }
 
 // A name or a filename sits between double quotes in a part header. As browsers do
-// (the HTML form data rules), a quote, CR and LF in it are written %22, %0D and %0A,
-// so no name can end its quotes or start a header of its own.
-func partEscape(os: &OutputStream, text: strview) {
+// (the HTML form data rules), a quote, CR, LF, and NUL in it are written %22, %0D, %0A,
+// and %00 so no name can end its quotes or start a header of its own.
+func partEscape[S](os: &S, text: strview) {
     var p = text.data() !: ^const u8
     for (const i: 0..text.size()) {
         const c = p.[i]
@@ -138,6 +252,8 @@ func partEscape(os: &OutputStream, text: strview) {
             os << "%0D"
         else if (c == 10`u8)
             os << "%0A"
+        else if (c == 0`u8)
+            os << "%00"
         else
             os << <char>c
     }
@@ -149,7 +265,7 @@ func partEscapedSize(text: strview): u64 {
     var size = text.size();
     for (const i: 0..text.size()) {
         const c = p.[i]
-        if (c == '"'`u8 || c == 13`u8 || c == 10`u8)
+        if (c == '"'`u8 || c == 13`u8 || c == 10`u8 || c == 0`u8)
             size += 2
     }
     return size
@@ -226,7 +342,35 @@ pub class Form {
         }
     }
 
-    - const func multipartEncode(os: &BufferedSocketOutputStream): !void {
+    - const func validateMultipart(): !void {
+        if (_boundary == null || !isValidBoundary(_boundary.s()))
+            raise HttpError("Invalid multipart form boundary")
+        for (const item, _: _typed) {
+            if (hasCrLfOrNul(item._contentType.s()))
+                raise HttpError("Invalid Content-Type in multipart text part")
+        }
+        for (const item, _: _uploads) {
+            if (hasCrLfOrNul(item.contentType()))
+                raise HttpError("Invalid Content-Type in multipart file upload part")
+        }
+        for (const item, _: _blobs) {
+            if (hasCrLfOrNul(item._contentType.s()))
+                raise HttpError("Invalid Content-Type in multipart blob part")
+        }
+    }
+
+    - const func openUploads(): !Vector[PreparedUpload] {
+        var opened = Vector[PreparedUpload]()
+        for (const item, _: _uploads) {
+            var fd = item.open()
+            var sz = fd.size()
+            opened.push(PreparedUpload(&&fd, sz))
+        }
+        return &&opened
+    }
+
+    - const func multipartEncodeWithUploads[S](os: &S, opened: &Vector[PreparedUpload]): !void {
+        validateMultipart()
         for (const item: _data) {
             os << "--" << _boundary << CRLF!
                << CONTENT_DISPOSITION
@@ -244,7 +388,7 @@ pub class Form {
                << CRLF! << item._value << CRLF!
         }
 
-        for (const item, _: _uploads) {
+        for (const item, idx: _uploads) {
             var itemName = item.name()
             os << "--" << _boundary << CRLF!
                << CONTENT_DISPOSITION
@@ -257,9 +401,9 @@ pub class Form {
                 os << CONTENT_TYPE << item.contentType() << CRLF!
             os << CRLF!
 
-            var fd = item.open()
-            var sent =  os.sendFile(fd.fd, 0, fd.size())
-            if (!sent)
+            var expectedSize = opened.[idx].size
+            var sent = os.sendFile(opened.[idx].fd.fd, 0, expectedSize)
+            if (!sent || *sent != expectedSize)
                 raise HttpError(f"uploading file '{item.path()}' failed: {strerr()}")
             os << CRLF!
         }
@@ -278,6 +422,11 @@ pub class Form {
         }
 
         os << "--" << _boundary << "--"
+    }
+
+    - const func multipartEncode(os: &BufferedSocketOutputStream): !void {
+        var opened = openUploads()
+        multipartEncodeWithUploads(os, &opened)
     }
 
     /// Serializes all form parts to `os` using either URL-encoding or `multipart/form-data`.
@@ -301,6 +450,75 @@ pub class Form {
             )
         }
 
+        return size
+    }
+
+    - const func multipartEncodeSizeWithUploads(opened: &const Vector[PreparedUpload]): u64 {
+        var size = 0`u64
+        for (const item: _data) {
+            size += (
+                2 /*--*/
+              + _boundary.size()
+              + 8 /* 4 * CRLF */
+              + CONTENT_DISPOSITION.size()
+              + 1 /* +1 for the last '"' */
+              + partEscapedSize(item.0.s())
+              + item.1.size()
+            )
+        }
+
+        for (const item, _: _typed) {
+            size += (
+                2 /*--*/
+              + _boundary.size()
+              + 8 /* 4 * CRLF */
+              + CONTENT_DISPOSITION.size()
+              + 1 /* +1 for the last '"' */
+              + partEscapedSize(item._name.s())
+              + CONTENT_TYPE.size() + item._contentType.size() + 2 /* CRLF */
+              + item._value.size()
+            )
+        }
+
+        for (const item, idx: _uploads) {
+            var itemName = item.name()
+            size += (
+                  2 /* -- */
+                + _boundary.size()
+                + 4 /* 2 * CRLF */
+                + CONTENT_DISPOSITION.size()
+                + partEscapedSize(itemName.s())
+                + CONTENT_DISPOSITION_FILENAME.size()
+                + partEscapedSize(item.path().name())
+                + 1 /* '"' */
+            )
+
+            if (!item.contentType().empty())
+                size += (CONTENT_TYPE.size() + item.contentType().size() + 2 /* CRLF */ )
+            size += 2 /* CRLF */
+            size += (opened.[idx].size + 2 /* CRLF */ )
+        }
+
+        for (const item, _: _blobs) {
+            size += (
+                  2 /* -- */
+                + _boundary.size()
+                + 4 /* 2 * CRLF */
+                + CONTENT_DISPOSITION.size()
+                + partEscapedSize(item._name.s())
+                + CONTENT_DISPOSITION_FILENAME.size()
+                + partEscapedSize(item._filename.s())
+                + 1 /* '"' */
+                + CONTENT_TYPE.size() + item._contentType.size() + 2 /* CRLF */
+                + 2 /* CRLF */
+                + item._data.size() + 2 /* CRLF */
+            )
+        }
+
+        size +=  (
+              4 /* 2 * -- */
+            + _boundary.size()
+        )
         return size
     }
 
@@ -475,6 +693,7 @@ pub class Request {
             setContentType("application/x-www-form-urlencoded")
         }
         else {
+            fm.validateMultipart()
             var contentType = "multipart/form-data; boundary=".S;
             contentType << fm._boundary
             setContentType(&&contentType)
@@ -562,17 +781,23 @@ pub class Request {
     }
 
     /// Writes all request headers as `Name: Value\r\n` lines to `os`.
-    const func encodeHeaders(os: &BufferedSocketOutputStream) {
+    const func encodeHeaders(os: &OutputStream) {
         for (const hdr: _headers) {
             os << hdr.0 << ": " << hdr.1 << CRLF!
         }
     }
 
-    /// Appends percent-encoded `?key=value&...` query parameters to `os` (no-op if no args were added).
-    const func encodeArgs(os: &BufferedSocketOutputStream) {
+    /// Appends percent-encoded `?key=value&...` (or `&key=value&...` when `_resource` already contains `?`) query parameters to `os` (no-op if no args were added).
+    const func encodeArgs(os: &OutputStream) {
         if (_args.empty())
             return;
-        os << '?'
+        if (_resource.indexOf('?'`char)) {
+            if (!_resource.empty() && _resource.[_resource.size() - 1] != '?'`char && _resource.[_resource.size() - 1] != '&'`char)
+                os << '&'
+        }
+        else {
+            os << '?'
+        }
         var first = true
         for (const arg: _args) {
             if (!first)
@@ -587,7 +812,40 @@ pub class Request {
     /// Serializes and sends the HTTP/1.1 request line, headers, `Content-Length` (if non-empty or POST/PUT/PATCH), `Date`, and body over `sock`.
     /// `timeout` is in milliseconds (`0` for no timeout); raises `HttpError` or `IOError` on failure.
     func submit(sock: &Socket, timeout: u64 = 0): !void {
-        var sos = BufferedSocketOutputStream(sock, timeout);
+        if (_method == Method.Unknown)
+            raise HttpError("Invalid HTTP request method")
+        if (!_resource.empty() && !isValidRequestTarget(_resource))
+            raise HttpError("Invalid HTTP request target (contains control characters or whitespace)")
+        for (const hdr: _headers) {
+            if (!isValidHeaderName(hdr.0.s()))
+                raise HttpError(f"Invalid HTTP header name '{hdr.0}'")
+            if (!isValidHeaderValue(hdr.1.s()))
+                raise HttpError(f"Invalid HTTP header value for '{hdr.0}'")
+        }
+
+        var hasMultipartForm = !!_form && _form&._encoding != .UrlEncode && _form&.hasParts()
+        var openedUploads: Vector[PreparedUpload]? = null
+        var size = 0`u64
+        if (hasMultipartForm) {
+            _form&.validateMultipart()
+            openedUploads = _form&.openUploads()
+            size = _form&.multipartEncodeSizeWithUploads(&(*openedUploads))
+        }
+        else {
+            size = contentLength()
+        }
+
+        var hasUserContentLength = false
+        if (var userCl = _headers.[CONTENT_LENGTH_S]) {
+            var parsedCl = userCl&.s().toInteger[u64](10) catch {
+                raise HttpError("Invalid user-supplied Content-Length header")
+            }
+            if (parsedCl != size)
+                raise HttpError(f"User-supplied Content-Length ({parsedCl}) does not match body size ({size})")
+            hasUserContentLength = true
+        }
+
+        var sos = CheckedSocketOutputStream(sock, timeout);
         sos << _method << " "
         if (_resource.empty())
             sos << "/"
@@ -596,26 +854,37 @@ pub class Request {
         encodeArgs(&sos)
         sos << " HTTP/1.1" << CRLF!
         encodeHeaders(&sos)
-        var size = contentLength();
-        if (size > 0 || takesBody(_method))
+        if (!hasUserContentLength && (size > 0 || takesBody(_method)))
             sos << "Content-Length: " << size << CRLF!
-        sos << "Date: " << Time() << CRLF!
+        if (!_headers.contains(&DATE_S))
+            sos << "Date: " << Time() << CRLF!
         sos << CRLF!
 
-        if (size == 0)
-            return
-
-        if (_body != null) {
-            // Send body as it is
-            sos << _body
+        if (size > 0) {
+            if (_body != null) {
+                // Send body as it is
+                sos << _body
+            }
+            else if (_sendFile) {
+                // Send the file
+                var sent = sos.sendFile(_sendFile&.raw(), _sendFile&.offset, _sendFile&.count, timeout)
+                if (!sent || *sent != _sendFile&.count)
+                    raise HttpError(f"Sending request file failed: {strerr()}")
+            }
+            else if (hasMultipartForm) {
+                // Encode multipart form using the already-opened FDs and snapshotted sizes
+                _form&.multipartEncodeWithUploads(&sos, &(*openedUploads))
+            }
+            else if (_form) {
+                // Encode URL-encoded form
+                _form&.urlEncode(&sos)
+            }
         }
-        else if (_sendFile) {
-            // Send the file
-            sos.sendFile(_sendFile&.raw(), _sendFile&.offset, _sendFile&.count)
-        }
-        else if (_form) {
-            // Encode the form
-            _form&.encode(&sos)
+        sos.sync()
+        if (sos.failed()) {
+            if (sos.errCode() != 0)
+                errno! = sos.errCode()
+            raise HttpError(f"Sending HTTP request failed: {strerr()}")
         }
         // Nothing follows the body: Content-Length ends the message, and a byte more
         // would start the next request on this connection (RFC 9112)
@@ -662,17 +931,22 @@ pub class Response {
     - _s2: String = null;
     - _isComplete = false;
     - _headersComplete = false;
+    - _keepAlive = false;
     // Bytes that followed the headers of an event stream or upgrade, they belong
     // to the stream and are not parsed as a body
     - _rest: String = null;
     - _autoDecompress = false;
     - _isHead = false;
     - _maxDecompressedSize = DEFAULT_MAX_SIZE;
+    - _maxHeaderBytes = DEFAULT_MAX_HEADER_BYTES;
+    - _maxBodySize = DEFAULT_MAX_BODY_SIZE;
+    - _headerBytes = 0`u64;
     - _decompressor: Decompressor = null;
     - _writerSink: FetchWriterSink = null;
     - _wasDecompressed = false;
     - _deflateTryRawFallback = false;
     - _decompressErr: String = null;
+    - _limitErr: String = null;
 
     /// Allocates an `llhttp` HTTP response parser borrowing `settings` that buffers the response body in memory.
     @inline
@@ -688,13 +962,30 @@ pub class Response {
         @escaping fn: WriterFn,
         autoDecompress: bool = false,
         maxDecompressedSize: u64 = DEFAULT_MAX_SIZE,
-        isHead: bool = false
+        isHead: bool = false,
+        maxHeaderBytes: u64 = DEFAULT_MAX_HEADER_BYTES,
+        maxBodySize: u64 = DEFAULT_MAX_BODY_SIZE
     ) {
         this.op__init(settings)
         _writer = &&fn
         _autoDecompress = autoDecompress
         _maxDecompressedSize = maxDecompressedSize
         _isHead = isHead
+        _maxHeaderBytes = maxHeaderBytes
+        _maxBodySize = maxBodySize
+    }
+
+    /// Sets the maximum allowed response header bytes (`0` = unlimited).
+    @inline
+    func maxHeaderBytes(limit: u64): void { _maxHeaderBytes = limit }
+
+    /// Sets the maximum allowed buffered/decompressed response body bytes (`0` = unlimited).
+    @inline
+    func maxBodySize(limit: u64): void { _maxBodySize = limit }
+
+    /// Returns `true` if the server response allows keeping the connection alive for subsequent requests.
+    const func shouldKeepAlive(): bool {
+        return _keepAlive
     }
 
     func `deinit`() {
@@ -776,11 +1067,12 @@ pub class Response {
             if !w && _deflateTryRawFallback {
                 // Legacy server sent raw RFC 1951 deflate under `Content-Encoding: deflate`
                 _deflateTryRawFallback = false
+                var decLimit = effectiveDecompressLimit()
                 if _writerSink != null {
-                    _decompressor = Decompressor(_writerSink, Format.Raw, _maxDecompressedSize)
+                    _decompressor = Decompressor(_writerSink, Format.Raw, decLimit)
                 } else {
                     _body = String()
-                    _decompressor = Decompressor(_body, Format.Raw, _maxDecompressedSize)
+                    _decompressor = Decompressor(_body, Format.Raw, decLimit)
                 }
                 w = _decompressor.append(buf !: ^const void, len)
             }
@@ -800,13 +1092,25 @@ pub class Response {
             // Write the body to the writer
             return _writer(buf, len)? (-1`i32) : 0
         }
-        else if (_body == null) {
+        var curSize = _body == null ? 0`u64 : _body.size()
+        if (_maxBodySize > 0 && (len > _maxBodySize || curSize > _maxBodySize - len)) {
+            _limitErr = f"Response body exceeds maximum allowed size ({_maxBodySize} bytes)"
+            return -1`i32
+        }
+        if (_body == null) {
             _body = String(buf, len)
         }
         else {
             _body << strview(buf !: string, len)
         }
         return 0
+    }
+
+    - const func effectiveDecompressLimit(): u64 {
+        var lim = _maxDecompressedSize
+        if (_maxBodySize > 0 && (lim == 0 || _maxBodySize < lim))
+            lim = _maxBodySize
+        return lim
     }
 
     /// Parser callback invoked after headers complete; initializes streaming decompression if negotiated and notifies any streaming writer.
@@ -833,14 +1137,15 @@ pub class Response {
                 }
                 if matched {
                     _wasDecompressed = true
+                    var decLimit = effectiveDecompressLimit()
                     if _writer != null {
                         if !_writer(null, 0) { return -1`i32 }
                         _writerSink = FetchWriterSink(&&_writer)
-                        _decompressor = Decompressor(_writerSink, fmt, _maxDecompressedSize)
+                        _decompressor = Decompressor(_writerSink, fmt, decLimit)
                         return 0
                     } else {
                         _body = String()
-                        _decompressor = Decompressor(_body, fmt, _maxDecompressedSize)
+                        _decompressor = Decompressor(_body, fmt, decLimit)
                         return 0
                     }
                 }
@@ -895,19 +1200,37 @@ pub class Response {
         return true
     }
 
+    /// Signals EOF to the `llhttp` parser to finalize EOF-terminated responses (e.g. HTTP/1.0 or `Connection: close` without `Content-Length`).
+    func finishEof(): bool {
+        const ret = parser.llhttp_finish(_parser)
+        return ret == parser.llhttp_errno.HPE_OK && _isComplete
+    }
+
     /// Reads response bytes from `sock` in 8 KiB chunks until complete (or paused for SSE/upgrade).
-    /// `timeout` is in milliseconds; raises `HttpError` on socket failure, premature EOF, or parse error.
+    /// `timeout` is in milliseconds; raises `HttpError` on socket failure, premature EOF, size limit overflow, decompression error, or parse error.
     func receive(sock: &Socket, timeout: u64): !void {
         var buffer: [char, 8192] = []
         while (!_isComplete) {
+            errno! = 0
             var count = sock.receive(buffer, sizeof!(buffer), timeout);
-            if (!count)
-                raise HttpError(f"Receiving fetch response failed: {strerr()}")
-            if (*count == 0) {
+            var isCleanEof = (!!count && *count == 0) || (!count && errno! == 0 && !sock)
+            if (isCleanEof) {
+                if (finishEof()) {
+                    return
+                }
+                if (_limitErr != null)
+                    raise HttpError(f"Fetch response exceeded limit: {_limitErr.view()}")
+                if (_decompressErr != null)
+                    raise HttpError(f"Decompressing fetch response failed: {_decompressErr.view()}")
                 raise HttpError("Connection closed by server before response was complete")
             }
+            if (!count)
+                raise HttpError(f"Receiving fetch response failed: {strerr()}")
             if (!feed(buffer, *count)) {
-                if _decompressErr != null {
+                if (_limitErr != null) {
+                    raise HttpError(f"Fetch response exceeded limit: {_limitErr.view()}")
+                }
+                if (_decompressErr != null) {
                     raise HttpError(f"Decompressing fetch response failed: {_decompressErr.view()}")
                 }
                 const err = parser.llhttp_get_error_reason(_parser) !: string
@@ -919,13 +1242,11 @@ pub class Response {
 
 func responseParserOnHeaderField(p: ^parser.llhttp_t, at: ^const char, len: u64) {
     var resp = &(p.data !: Response)
-    if (resp._s2 != null) {
-        // We have seen a new header
-        assert!(resp._s1 != null)
-        resp._headers.[&&resp._s1] = &&resp._s2
-        resp._s1 = null
-        resp._s2 = null
+    if (resp._maxHeaderBytes > 0 && (len > resp._maxHeaderBytes || resp._headerBytes > resp._maxHeaderBytes - len)) {
+        resp._limitErr = f"Response headers exceed maximum allowed size ({resp._maxHeaderBytes} bytes)"
+        return -1`i32
     }
+    resp._headerBytes += len
     if (resp._s1 == null) {
         resp._s1 = String(at, len)
     }
@@ -938,6 +1259,11 @@ func responseParserOnHeaderField(p: ^parser.llhttp_t, at: ^const char, len: u64)
 func responseParserOnHeaderValue(p: ^parser.llhttp_t, at: ^const char, len: u64) {
     var resp = &(p.data !: Response);
     assert!(resp._s1 != null)
+    if (resp._maxHeaderBytes > 0 && (len > resp._maxHeaderBytes || resp._headerBytes > resp._maxHeaderBytes - len)) {
+        resp._limitErr = f"Response headers exceed maximum allowed size ({resp._maxHeaderBytes} bytes)"
+        return -1`i32
+    }
+    resp._headerBytes += len
     if (resp._s2 == null) {
         resp._s2 = String(at, len)
     }
@@ -947,15 +1273,32 @@ func responseParserOnHeaderValue(p: ^parser.llhttp_t, at: ^const char, len: u64)
     return 0`i32
 }
 
+func responseParserOnHeaderValueComplete(p: ^parser.llhttp_t): i32 {
+    var resp = &(p.data !: Response);
+    if (resp._s1 != null) {
+        if (resp._maxHeaderBytes > 0 && (4`u64 > resp._maxHeaderBytes || resp._headerBytes > resp._maxHeaderBytes - 4`u64)) {
+            resp._limitErr = f"Response headers exceed maximum allowed size ({resp._maxHeaderBytes} bytes)"
+            return -1`i32
+        }
+        resp._headerBytes += 4`u64
+        var val = resp._s2 != null ? &&resp._s2 : String()
+        resp._headers.[&&resp._s1] = &&val
+        resp._s1 = null
+        resp._s2 = null
+    }
+    return 0`i32
+}
+
 func responseParserOnHeadersComplete(p: ^parser.llhttp_t): i32 {
     var resp = &(p.data !: Response);
     if (resp._s1 != null) {
-        assert!(resp._s1 != null)
-        resp._headers.[&&resp._s1] = &&resp._s2
+        var val = resp._s2 != null ? &&resp._s2 : String()
+        resp._headers.[&&resp._s1] = &&val
         resp._s1 = null
         resp._s2 = null
     }
     resp._headersComplete = true
+    resp._keepAlive = parser.llhttp_should_keep_alive(p) != 0
     if (resp.isEventStream()) {
         resp._isComplete = true
         return 2
@@ -970,13 +1313,18 @@ func responseParserOnBody(p: ^parser.llhttp_t, at: ^const char, len: u64) {
 
 func responseParserOnMessageComplete(p: ^parser.llhttp_t) {
     var resp = &(p.data !: Response);
+    resp._keepAlive = parser.llhttp_should_keep_alive(p) != 0
+    var rc = resp.onMessageComplete()
+    if (rc != 0)
+        return rc
     resp._isComplete = true;
-    return 0
+    return 0`i32
 }
 
 const HTTP_PARSER_SETTINGS = parser.llhttp_settings_t{
     on_header_field: responseParserOnHeaderField,
     on_header_value: responseParserOnHeaderValue,
+    on_header_value_complete: responseParserOnHeaderValueComplete,
     on_headers_complete: responseParserOnHeadersComplete,
     on_body: responseParserOnBody,
     on_message_complete: responseParserOnMessageComplete
@@ -1003,6 +1351,8 @@ pub class Session {
     - _pending: String = null;
     - _autoDecompress = true;
     - _maxDecompressedSize = DEFAULT_MAX_SIZE;
+    - _maxHeaderBytes = DEFAULT_MAX_HEADER_BYTES;
+    - _maxBodySize = DEFAULT_MAX_BODY_SIZE;
 
     /// Initializes a `Session` for `proto` (`"https"` enables TLS), moving `host` and `addr` (`&&`), with `timeout` in milliseconds (default `20000`) and a default `Host` header.
     func `init`(proto: strview, host: String, port: u16, addr: Address, timeout: u64 = 20000`u64) {
@@ -1011,7 +1361,19 @@ pub class Session {
         _addr = &&addr
         _hostname = &&host
         _timeout = timeout
-        header("Host", _hostname)
+        var isIpv6 = _hostname != null && !!_hostname.s().indexOf(':'`char)
+        var nonDefaultPort = (_https && _port != 443`u16) || (!_https && _port != 80`u16)
+        var hostHeader = String()
+        if (isIpv6) {
+            hostHeader << '[' << _hostname << ']'
+        }
+        else {
+            hostHeader << _hostname
+        }
+        if (nonDefaultPort) {
+            hostHeader << ':' << _port
+        }
+        header("Host", &&hostHeader)
     }
 
     /// Returns `true` if this session connects over HTTPS/TLS; non-`const`.
@@ -1044,6 +1406,14 @@ pub class Session {
     @inline
     func maxDecompressedSize(limit: u64): void { _maxDecompressedSize = limit }
 
+    /// Sets the maximum allowed response header bytes (`0` = unlimited; default `64 KiB`).
+    @inline
+    func maxHeaderBytes(limit: u64): void { _maxHeaderBytes = limit }
+
+    /// Sets the maximum allowed response body size in bytes (`0` = unlimited; default `64 MiB`).
+    @inline
+    func maxBodySize(limit: u64): void { _maxBodySize = limit }
+
     /// Sends an HTTP request for `resource` with `method`, lazily opening the connection if needed, and returns the parsed `Response`.
     /// Applies session headers before calling `builder`; optional `writer` streams body chunks instead of buffering. Raises `HttpError`, `TcpError`, `UnixError`, `SslError`, `IOError`, or any exception raised by `builder`.
     func perform(
@@ -1067,6 +1437,7 @@ pub class Session {
 
         var useDecompress = _autoDecompress && !_req.isRawBody() && method != Method.Head
         var maxDec = _req.effectiveMaxDecompressedSize(_maxDecompressedSize)
+        var maxBody = _req._maxDecompressedSize ? *_req._maxDecompressedSize : _maxBodySize
         if useDecompress && !_req.hasHeader(&ACCEPT_ENCODING_S) && !_req.hasHeader(&RANGE_S) {
             _req.header(@copy ACCEPT_ENCODING_S, "gzip, deflate".S)
         }
@@ -1079,18 +1450,46 @@ pub class Session {
             else {
                 var fd = tcpConnect(_addr, _timeout)
                 if (isHttps() && _sslCtx != null)
-                    _sock = SslSocket.create(fd, _addr, _hostname.str(), _sslCtx.raw())
+                    _sock = SslSocket.create(fd, _addr, _hostname.str(), _sslCtx.raw(), false, _timeout)
                 else if (isHttps())
-                    _sock = SslSocket.create(fd, _addr, _hostname.str())
+                    _sock = SslSocket.create(fd, _addr, _hostname.str(), null, false, _timeout)
                 else
                     _sock = TcpSocket(fd, _addr)
             }
         }
+
+        var succeeded = false
+        defer {
+            if (!succeeded)
+                resetConnection()
+        }
+
         // Submit request
         _req.submit(&_sock, _timeout)
-        var resp: Response = Response(ptrof HTTP_PARSER_SETTINGS, &&writer, useDecompress, maxDec, method == Method.Head);
+        var resp: Response = Response(
+            ptrof HTTP_PARSER_SETTINGS,
+            &&writer,
+            useDecompress,
+            maxDec,
+            method == Method.Head,
+            _maxHeaderBytes,
+            maxBody
+        );
         resp.receive(&_sock, _timeout)
         _pending = resp.takeRest()
+        succeeded = true
+
+        // Close connection if server disabled keep-alive (unless stream/upgrade/tunnel keeps the socket)
+        if (!resp.isEventStream()
+            && resp.status() != Status.SwitchingProtocols
+            && !(method == Method.Connect && resp.ok())
+            && !resp.shouldKeepAlive())
+        {
+            if (_sock != null) {
+                _sock.close()
+                _sock = null
+            }
+        }
         return &&resp
     }
 
@@ -1120,12 +1519,14 @@ pub class Session {
         connect(&hdrs)
     }
 
-    /// Sends an HTTP `HEAD` request for `resource` with extra headers `hdrs` and returns the parsed `Response`.
+    /// Sends an HTTP `HEAD` request for `resource` with extra headers `hdrs` (may be `null`) and returns the parsed `Response`.
     /// Raises `HttpError`, `TcpError`, `UnixError`, `SslError`, or `IOError` on failure.
     func head(resource: strview, hdrs: &const HeaderMap): !Response {
         return perform(Method.Head, &&resource, (req: &Request): !void => {
-            for (const hdr: hdrs) {
-                req.header(hdr.0, hdr.1)
+            if (hdrs != null) {
+                for (const hdr: hdrs) {
+                    req.header(hdr.0, hdr.1)
+                }
             }
         })
     }
@@ -1134,8 +1535,7 @@ pub class Session {
     /// Raises `HttpError`, `TcpError`, `UnixError`, `SslError`, or `IOError` on failure.
     @inline
     func head(resource: strview): !Response {
-        var hdrs: HeaderMap = null;
-        return head(&&resource, &hdrs)
+        return perform(Method.Head, &&resource)
     }
 
     /// Creates a session on the Unix domain socket at `path` (e.g. Docker daemon) with `Host: localhost` and no TLS.
@@ -1151,10 +1551,13 @@ pub class Session {
         return This("http".s, String("localhost"), 80`u16, &&addr, timeout)
     }
 
-    /// Creates a session from a base URL (`http://`, `https://`, `host[:port]`, or `http+unix://<percent-encoded-path>`) without a resource path.
-    /// `timeout` is in milliseconds (default `20000`); in `http+unix://` encode `/` as `%2F` and `+` as `%2B` (e.g. `http+unix://%2Ftmp%2Fa.sock`). Raises `HttpError` on `https+unix://` or invalid Unix URL.
+    /// Creates a session from a base URL (`http://`, `https://`, `host[:port]`, or `http+unix://<percent-encoded-path>` when `allowUnix` is `true`) without a resource path.
+    /// `timeout` is in milliseconds (default `20000`); in `http+unix://` encode `/` as `%2F` and `+` as `%2B` (e.g. `http+unix://%2Ftmp%2Fa.sock`). Raises `HttpError` on invalid scheme, port, host, or disallowed Unix URL.
     @static
-    func create(url: strview, timeout: u64 = 20000.u64): !Session {
+    func create(url: strview, timeout: u64 = 20000.u64, allowUnix: bool = false): !Session {
+        if (url.empty())
+            raise HttpError("Invalid url, it is empty")
+
         var idx = url.find("://")
         var host = url;
         var proto = "http".s
@@ -1168,23 +1571,70 @@ pub class Session {
         if (proto == "https+unix".s)
             raise HttpError("TLS is not supported over a unix socket")
         if (proto == "http+unix".s) {
+            if (!allowUnix)
+                raise HttpError("Unix domain socket URLs require allowUnix: true or Session.createUnix()")
             if (host.empty())
                 raise HttpError("Invalid url, the unix socket path is missing")
             var path = String();
             base64.percentDecode(&path, &host)
             return createUnix(path.s(), timeout)
         }
+        if (proto != "http".s && proto != "https".s)
+            raise HttpError(f"Unsupported URL scheme '{proto}'")
 
-        idx = host.rIndexOf(':'`char)
-        if (idx) {
-            port = host.substr(*idx + 1).toi[u16]()
-            host = host.substr(0, <i64>*idx)
+        if (proto == "https".s)
+            port = 443`u16
+
+        if (host.empty())
+            raise HttpError(f"Invalid url '{url}', host is empty")
+
+        // Reject path, query, fragment, whitespace, or control chars in base URL authority
+        for (const i: 0..host.size()) {
+            const c = <u8>host.[i]
+            if (c <= 0x20`u8 || c == 0x7F`u8 || c == '/'`u8 || c == '?'`u8 || c == '#'`u8)
+                raise HttpError(f"Invalid host in url '{url}'")
         }
-        else if(proto == "https".s) {
-            port = 443
+
+        if (host.[0] == '['`char) {
+            var closeIdx = host.indexOf(']'`char)
+            if (!closeIdx || *closeIdx <= 1)
+                raise HttpError(f"Invalid IPv6 host in url '{url}'")
+            var ipv6 = host.substr(1, <i64>(*closeIdx - 1))
+            var rem = host.substr(*closeIdx + 1)
+            if (!rem.empty()) {
+                if (rem.[0] != ':'`char || rem.size() < 2)
+                    raise HttpError(f"Invalid port in url '{url}'")
+                var portStr = rem.substr(1)
+                port = portStr.toInteger[u16](10) catch {
+                    raise HttpError(f"Invalid port '{portStr}' in url '{url}'")
+                }
+                if (port == 0)
+                    raise HttpError(f"Invalid port 0 in url '{url}'")
+            }
+            host = ipv6
         }
+        else {
+            idx = host.rIndexOf(':'`char)
+            if (idx) {
+                var hostPart = host.substr(0, <i64>*idx)
+                if (hostPart.indexOf(':'`char))
+                    raise HttpError(f"Unbracketed IPv6 address in url '{url}'; use '[...]'")
+                var portStr = host.substr(*idx + 1)
+                port = portStr.toInteger[u16](10) catch {
+                    raise HttpError(f"Invalid port '{portStr}' in url '{url}'")
+                }
+                if (port == 0)
+                    raise HttpError(f"Invalid port 0 in url '{url}'")
+                host = hostPart
+            }
+            if (host.empty())
+                raise HttpError(f"Invalid url '{url}', host is empty")
+        }
+
         var hostStr = String(host)
         var addr = getRemoteAddress(hostStr.str(), port);
+        if (!addr)
+            raise HttpError(f"Failed to resolve host '{hostStr}'")
         TRC1!(f"Connected to host: '{proto}://{host}:{port}'")
         return This(proto, hostStr, port, &&addr, timeout)
     }
@@ -1218,41 +1668,66 @@ pub class Session {
     }
 }
 
-/// Performs a one-shot HTTP/HTTPS (or `http+unix://`) request to `url` and returns the parsed `Response` (does not follow redirects).
+func splitRequestUrl(rawUrl: strview): (strview, String) {
+    var url = rawUrl
+    if (var hashIdx = url.indexOf('#'`char)) {
+        url = url.substr(0, <i64>*hashIdx)
+    }
+
+    var idx = url.find("://")
+    var stemOffset = 0`u64
+    var stem = url
+    if (idx) {
+        stemOffset = *idx + 3
+        stem = url.substr(stemOffset)
+    }
+
+    var slashIdx = stem.indexOf('/'`char)
+    var qIdx = stem.indexOf('?'`char)
+    if (slashIdx && (!qIdx || *slashIdx < *qIdx)) {
+        return (url.substr(0, <i64>(stemOffset + *slashIdx)), String(stem.substr(*slashIdx)))
+    }
+    if (qIdx) {
+        var res = String("/")
+        res << stem.substr(*qIdx)
+        return (url.substr(0, <i64>(stemOffset + *qIdx)), &&res)
+    }
+    return (url, String("/"))
+}
+
+/// Performs a one-shot HTTP/HTTPS (or `http+unix://` when `allowUnix` is `true`) request to `url` and returns the parsed `Response` (does not follow redirects).
 /// Defaults to `GET`; prefix `url` with `@METHOD ` (e.g. `"@POST https://example.com/items"`) for another method. Optional `tls` configures CA/mTLS (otherwise verifies against system roots); raises `HttpError`, `TcpError`, `UnixError`, `SslError`, or `IOError`.
-pub func fetch(url: strview, builder: RequestBuilder = null, tls: SslContext = null): !Response {
+pub func fetch(url: strview, builder: RequestBuilder = null, tls: SslContext = null, allowUnix: bool = false): !Response {
     var method = Method.Get
     if (!url.empty() && url.[0] == '@'`char) {
         var methodName = url.substr(1)
+        if (methodName.size() < 3)
+            raise HttpError(f"Invalid fetch url '{url}', @METHOD in url is invalid")
         var ret = methodFromString(methodName)
         if (ret.0 == .Unknown)
             raise HttpError(f"Invalid fetch url '{url}', @METHOD in url is unknown")
         var i = <i64>ret.1
-        while {
-            if (!isSpace!(methodName.[i]))
-                break
+        var mlen = <i64>methodName.size()
+        if (i >= mlen || !isSpace!(methodName.[i]))
+            raise HttpError(f"Invalid fetch url '{url}', missing URL after @METHOD")
+        while (i < mlen && isSpace!(methodName.[i])) {
             i++
         }
         url = methodName.substr(i)
+        if (url.empty())
+            raise HttpError("Invalid fetch url, missing URL after @METHOD")
         method = ret.0
     }
 
-    var idx = url.find("://")
-    var resource = "/".s
-    if (idx) {
-        var stem = url.substr(*idx + 3)
-        var idx2 = stem.indexOf('/'`char)
-        if (idx2) {
-            resource = stem.substr(*idx2)
-            url = url.substr(0, <i64>(3 + *idx + *idx2))
-        }
-    }
+    var parts = splitRequestUrl(url)
+    var baseUrl = parts.0
+    var resource = &&parts.1
 
-    var session = Session.create(url);
+    var session = Session.create(baseUrl, 20000`u64, allowUnix);
     if (tls != null)
         session.tls(&&tls)
     session.userAgent("Cxy/0.0.1")
-    return session.perform(method, resource, &&builder)
+    return session.perform(method, resource.s(), &&builder)
 }
 
 test "Form URL encoding with simple values" {
@@ -1468,7 +1943,7 @@ test "fetch: a http+unix url names the socket with a percent-encoded path" {
     ok!(server.listener.listen())
     var task = @async server.serve()
 
-    var resp = fetch("http+unix://%2Ftmp%2Fcxy-fetch-url.sock/api/v1/ping") catch {
+    var resp = fetch("http+unix://%2Ftmp%2Fcxy-fetch-url.sock/api/v1/ping", null, null, true) catch {
         ok!(false, "fetch failed")
         return
     }
@@ -1995,4 +2470,402 @@ test "Session: TLS is not available over a unix socket" {
         raised = true
     }
     ok!(raised)
+}
+
+class ReplaySocket: Socket {
+    sentSink: &String = null
+    incoming = String()
+    readOffset = 0`u64
+    closed = false
+    failSend = false
+
+    func `init`(responseBytes: strview = "".s, sink: &String = null) {
+        super(999`i32, Address())
+        sentSink = sink
+        if (!responseBytes.empty())
+            incoming.append(responseBytes.data(), responseBytes.size())
+    }
+
+    func receive(buffer: ^void, size: u64, timeout: u64 = 0): u64? {
+        if (closed)
+            return null
+        if (readOffset >= incoming.size())
+            return 0`u64
+        var avail = incoming.size() - readOffset
+        var take = avail < size ? avail : size
+        memcpy(buffer, ptroff!(incoming.data() + readOffset) !: ^const void, take)
+        readOffset += take
+        return take
+    }
+
+    func sendBuffer(buffer: ^const void, size: u64, timeout: u64 = 0): u64? {
+        if (failSend) {
+            errno! = 32`i32
+            return null
+        }
+        if (sentSink != null)
+            sentSink.append(buffer !: ^const char, size)
+        return size
+    }
+
+    func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64? {
+        if (failSend) {
+            errno! = 32`i32
+            return null
+        }
+        return count
+    }
+
+    func close(): void {
+        closed = true
+        super._fd = -1`i32
+    }
+
+    func `deinit`() {
+        super._fd = -1`i32
+    }
+}
+
+test "WEB-016: Response.onMessageComplete finalizes gzip decompression and detects truncation/bad CRC" {
+    var plain = "hello compressed world with enough text to test gzip CRC32 trailer validation!"
+    var gz = compress(strview(plain), LEVEL_DEFAULT, Format.Gzip) catch {
+        ok!(false, "compress failed")
+        return
+    }
+
+    // 1. Valid gzip response succeeds
+    var rawGood = String()
+    rawGood << "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " << gz.size() << "\r\n\r\n"
+    rawGood.append(gz.data(), gz.size())
+    var sockGood = ReplaySocket(rawGood.s())
+    var respGood = Response(ptrof HTTP_PARSER_SETTINGS, null, true)
+    respGood.receive(&sockGood, 1000) catch {
+        ok!(false, "valid gzip response should succeed")
+        return
+    }
+    ok!(respGood.wasDecompressed())
+    ok!(respGood.body() == plain)
+
+    // 2. Truncated gzip response (missing 8-byte CRC32+ISIZE trailer) MUST fail
+    var truncLen = gz.size() - 8
+    var rawTrunc = String()
+    rawTrunc << "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " << truncLen << "\r\n\r\n"
+    rawTrunc.append(gz.data(), truncLen)
+    var sockTrunc = ReplaySocket(rawTrunc.s())
+    var respTrunc = Response(ptrof HTTP_PARSER_SETTINGS, null, true)
+    var truncRaised = false
+    respTrunc.receive(&sockTrunc, 1000) catch {
+        truncRaised = true
+    }
+    ok!(truncRaised, "truncated gzip response must raise HttpError")
+
+    // 3. Corrupted CRC32 trailer byte MUST fail
+    var badGz = gz.clone()
+    var lastIdx = badGz.size() - 5
+    var badPtr = badGz.data() !: ^u8
+    badPtr.[lastIdx] = badPtr.[lastIdx] ^ 0xFF`u8
+    var rawBadCrc = String()
+    rawBadCrc << "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " << badGz.size() << "\r\n\r\n"
+    rawBadCrc.append(badGz.data(), badGz.size())
+    var sockBad = ReplaySocket(rawBadCrc.s())
+    var respBad = Response(ptrof HTTP_PARSER_SETTINGS, null, true)
+    var badCrcRaised = false
+    respBad.receive(&sockBad, 1000) catch {
+        badCrcRaised = true
+    }
+    ok!(badCrcRaised, "corrupted gzip CRC must raise HttpError")
+
+    // 4. Streaming writer receives init, body chunks, and EOF (null, 0)
+    var initCalled = false
+    var eofCalled = false
+    var chunks = String()
+    var rawStream = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".s
+    var sockStream = ReplaySocket(rawStream)
+    var respStream = Response(
+        ptrof HTTP_PARSER_SETTINGS,
+        |&initCalled, &eofCalled, &chunks|(buf: ^const char, len: u64): bool => {
+            if (buf == null) {
+                if (!initCalled) {
+                    initCalled = true
+                    return true
+                }
+                eofCalled = (len == 0)
+                return false
+            }
+            chunks.append(buf, len)
+            return false
+        },
+        false
+    )
+    respStream.receive(&sockStream, 1000) catch {
+        ok!(false, "streaming receive raised")
+        return
+    }
+    ok!(initCalled)
+    ok!(eofCalled, "streaming writer must receive (null, 0) EOF notification")
+    ok!(chunks == "hello")
+}
+
+test "WEB-017: Request.submit and Form reject CRLF injection in target, headers, boundary, and part content-types" {
+    var sock = CaptureSocket()
+
+    // CRLF in resource
+    var req1 = Request()
+    req1.reset(Method.Get, "/ok HTTP/1.1\r\nX-Injected: 1", true)
+    var raised = false
+    req1.submit(&sock) catch { raised = true }
+    ok!(raised, "CRLF in resource must be rejected")
+
+    // Space in resource
+    var req2 = Request()
+    req2.reset(Method.Get, "/bad path", true)
+    raised = false
+    req2.submit(&sock) catch { raised = true }
+    ok!(raised, "space in resource must be rejected")
+
+    // CRLF in header value
+    var req3 = Request()
+    req3.reset(Method.Get, "/ok", true)
+    req3.header("X-Test", "val\r\nX-Evil: yes")
+    raised = false
+    req3.submit(&sock) catch { raised = true }
+    ok!(raised, "CRLF in header value must be rejected")
+
+    // Invalid header name
+    var req4 = Request()
+    req4.reset(Method.Get, "/ok", true)
+    req4.header("Bad Header", "val")
+    raised = false
+    req4.submit(&sock) catch { raised = true }
+    ok!(raised, "space in header name must be rejected")
+
+    // CRLF in multipart boundary
+    var formBadB = Form(String("abc\r\nX-Evil: 1"))
+    formBadB.add(String("meta"), String("{}"), "application/json".s)
+    var req5 = Request()
+    req5.reset(Method.Post, "/up", true)
+    raised = false
+    req5.setForm(&&formBadB) catch { raised = true }
+    ok!(raised, "CRLF in multipart boundary must be rejected")
+
+    // CRLF in multipart part content-type
+    var formBadCt = Form(String("safe-boundary"))
+    formBadCt.add(String("meta"), String("{}"), "application/json\r\nX-Evil: 1".s)
+    var req6 = Request()
+    req6.reset(Method.Post, "/up", true)
+    raised = false
+    req6.setForm(&&formBadCt) catch { raised = true }
+    ok!(raised, "CRLF in part content-type must be rejected")
+}
+
+test "WEB-018: Session.head(resource) works without NULL pointer dereference" {
+    var sent = String()
+    var sess = Session("http".s, String("example.com"), 80`u16, Address("127.0.0.1", 80))
+    sess._sock = ReplaySocket("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n".s, &sent)
+    var resp = sess.head("/ping") catch {
+        ok!(false, "head raised")
+        return
+    }
+    ok!(resp.ok())
+    ok!(sent.s().contains("HEAD /ping HTTP/1.1"))
+    ok!(sent.s().contains("Host: example.com\r\n"))
+}
+
+test "WEB-019: Response enforces maxHeaderBytes and maxBodySize on uncompressed and compressed bodies" {
+    // 1. Header limit
+    var rawHdr = "HTTP/1.1 200 OK\r\nX-Big: 012345678901234567890123456789\r\nContent-Length: 2\r\n\r\nok".s
+    var sock1 = ReplaySocket(rawHdr)
+    var resp1 = Response(ptrof HTTP_PARSER_SETTINGS, null, false, DEFAULT_MAX_SIZE, false, 24`u64, DEFAULT_MAX_BODY_SIZE)
+    var raised = false
+    resp1.receive(&sock1, 1000) catch { raised = true }
+    ok!(raised, "oversized response headers must raise HttpError")
+
+    // 2. Uncompressed body limit
+    var rawBody = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n01234567890123456789".s
+    var sock2 = ReplaySocket(rawBody)
+    var resp2 = Response(ptrof HTTP_PARSER_SETTINGS, null, false, DEFAULT_MAX_SIZE, false, DEFAULT_MAX_HEADER_BYTES, 10`u64)
+    raised = false
+    resp2.receive(&sock2, 1000) catch { raised = true }
+    ok!(raised, "oversized uncompressed body must raise HttpError")
+
+    // 3. Compressed body capped by maxBodySize
+    var big = String()
+    for (_: 0..200) big << 'A'
+    var gz = compress(big.s(), LEVEL_DEFAULT, Format.Gzip) catch {
+        ok!(false, "compress failed")
+        return
+    }
+    var rawGz = String()
+    rawGz << "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " << gz.size() << "\r\n\r\n"
+    rawGz.append(gz.data(), gz.size())
+    var sock3 = ReplaySocket(rawGz.s())
+    var resp3 = Response(ptrof HTTP_PARSER_SETTINGS, null, true, DEFAULT_MAX_SIZE, false, DEFAULT_MAX_HEADER_BYTES, 64`u64)
+    raised = false
+    resp3.receive(&sock3, 1000) catch { raised = true }
+    ok!(raised, "decompressed body exceeding maxBodySize must raise HttpError")
+}
+
+test "WEB-020: EOF-framed HTTP/1.0, Connection: close cleanup, error socket reset, and send error propagation" {
+    // 1. Valid EOF-terminated HTTP/1.0 response without Content-Length
+    var sess1 = Session("http".s, String("example.com"), 80`u16, Address("127.0.0.1", 80))
+    sess1._sock = ReplaySocket("HTTP/1.0 200 OK\r\n\r\neof-body".s)
+    var r1 = sess1.perform(Method.Get, "/old") catch {
+        ok!(false, "EOF-framed HTTP/1.0 response should succeed")
+        return
+    }
+    ok!(r1.ok())
+    ok!(r1.body() == "eof-body")
+    ok!(sess1._sock == null, "HTTP/1.0 non-keep-alive connection must be closed after response")
+
+    // 2. HTTP/1.1 Connection: close must close _sock; keep-alive retains _sock
+    var sess2 = Session("http".s, String("example.com"), 80`u16, Address("127.0.0.1", 80))
+    sess2._sock = ReplaySocket("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok".s)
+    var r2 = sess2.perform(Method.Get, "/close") catch {
+        ok!(false, "Connection: close response failed")
+        return
+    }
+    ok!(r2.ok())
+    ok!(sess2._sock == null, "Connection: close must reset _sock")
+
+    var sess3 = Session("http".s, String("example.com"), 80`u16, Address("127.0.0.1", 80))
+    sess3._sock = ReplaySocket("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".s)
+    var r3 = sess3.perform(Method.Get, "/ka") catch {
+        ok!(false, "keep-alive response failed")
+        return
+    }
+    ok!(r3.ok())
+    ok!(sess3._sock != null, "keep-alive response should retain _sock")
+
+    // 3. Error during receive resets _sock
+    var sess4 = Session("http".s, String("example.com"), 80`u16, Address("127.0.0.1", 80))
+    sess4._sock = ReplaySocket("NOT HTTP GARBAGE\r\n\r\n".s)
+    var raised = false
+    sess4.perform(Method.Get, "/bad") catch { raised = true }
+    ok!(raised)
+    ok!(sess4._sock == null, "parse error must reset _sock")
+
+    // 4. Write error propagates from Request.submit
+    var sockFail = ReplaySocket()
+    sockFail.failSend = true
+    var req = Request()
+    req.reset(Method.Get, "/fail", true)
+    raised = false
+    req.submit(&sockFail) catch { raised = true }
+    ok!(raised, "socket write failure must raise HttpError")
+}
+
+test "WEB-021, WEB-022, WEB-023: URL parsing, @METHOD bounds, IPv6, Host port, unix opt-in, args & duplicate CL/Date" {
+    // WEB-021: @METHOD without URL / trailing spaces / single char must not OOB read
+    var badUrls: [strview, 5] = ["@".s, "@P".s, "@GET".s, "@GET   ".s, "@GEThttp://127.0.0.1".s]
+    for (const u, _: badUrls) {
+        var raised = false
+        fetch(u) catch { raised = true }
+        ok!(raised, "malformed @METHOD URL must raise HttpError")
+    }
+
+    // WEB-022: IPv6 + Host header port + scheme/port validation + ?query without /
+    var s6 = Session.create("http://[::1]:8080") catch {
+        ok!(false, "IPv6 with port failed")
+        return
+    }
+    var h6 = s6._headers.["Host"]
+    ok!(!!h6 && h6&.s() == "[::1]:8080")
+
+    var s6def = Session.create("https://[::1]") catch {
+        ok!(false, "IPv6 default port failed")
+        return
+    }
+    var h6def = s6def._headers.["Host"]
+    ok!(!!h6def && h6def&.s() == "[::1]")
+    ok!(s6def.isHttps())
+
+    var s4 = Session.create("http://127.0.0.1:8080") catch {
+        ok!(false, "IPv4 with non-default port failed")
+        return
+    }
+    var h4 = s4._headers.["Host"]
+    ok!(!!h4 && h4&.s() == "127.0.0.1:8080")
+
+    var s4def = Session.create("http://127.0.0.1:80") catch {
+        ok!(false, "IPv4 with default port failed")
+        return
+    }
+    var h4def = s4def._headers.["Host"]
+    ok!(!!h4def && h4def&.s() == "127.0.0.1")
+
+    var badSessUrls: [strview, 6] = [
+        "ftp://127.0.0.1".s,
+        "http://127.0.0.1:0".s,
+        "http://127.0.0.1:70000".s,
+        "http://127.0.0.1:abc".s,
+        "http://::1".s,
+        "http://127.0.0.1/extra".s
+    ]
+    for (const u, _: badSessUrls) {
+        var raised = false
+        Session.create(u) catch { raised = true }
+        ok!(raised, "invalid session URL must raise HttpError")
+    }
+
+    var sp1 = splitRequestUrl("https://example.com?a=1&b=2#sec")
+    ok!(sp1.0 == "https://example.com".s && sp1.1 == "/?a=1&b=2")
+    var sp2 = splitRequestUrl("http://[::1]:8080/api?k=v#frag")
+    ok!(sp2.0 == "http://[::1]:8080".s && sp2.1 == "/api?k=v")
+
+    // encodeArgs when resource already contains '?'
+    var reqQ = Request()
+    reqQ.reset(Method.Get, "/search?q=1", true)
+    reqQ.arg("p", "2")
+    var capQ = CaptureSocket()
+    reqQ.submit(&capQ) catch {
+        ok!(false, "submit with existing query failed")
+        return
+    }
+    ok!(capQ.captured.s().contains("GET /search?q=1&p=2 HTTP/1.1"))
+
+    // Mismatched user Content-Length rejected; matching user Content-Length not duplicated
+    var reqBadCl = Request()
+    reqBadCl.reset(Method.Post, "/x", true)
+    reqBadCl.body("hello")
+    reqBadCl.header("Content-Length", "999")
+    var capCl = CaptureSocket()
+    var raisedCl = false
+    reqBadCl.submit(&capCl) catch { raisedCl = true }
+    ok!(raisedCl, "mismatched Content-Length must be rejected")
+
+    var reqGoodCl = Request()
+    reqGoodCl.reset(Method.Post, "/x", true)
+    reqGoodCl.body("hello")
+    reqGoodCl.header("Content-Length", "5")
+    reqGoodCl.header("Date", "Wed, 21 Oct 2015 07:28:00 GMT")
+    reqGoodCl.submit(&capCl) catch {
+        ok!(false, "matching Content-Length should succeed")
+        return
+    }
+    var clFirst = capCl.captured.s().find("Content-Length:")
+    ok!(!!clFirst)
+    ok!(!capCl.captured.s().substr(*clFirst + 15).contains("Content-Length:"))
+
+    // WEB-023: http+unix:// refused by default in Session.create and fetch
+    var unixRefused = false
+    Session.create("http+unix://%2Ftmp%2Ftest.sock") catch { unixRefused = true }
+    ok!(unixRefused, "http+unix:// must be refused without allowUnix: true")
+    unixRefused = false
+    fetch("http+unix://%2Ftmp%2Ftest.sock/ping") catch { unixRefused = true }
+    ok!(unixRefused, "fetch http+unix:// must be refused without allowUnix: true")
+}
+
+test "WEB-024: empty response header value does not concatenate with next header name" {
+    var raw = "HTTP/1.1 200 OK\r\nX-Empty:\r\nX-Next: value\r\nContent-Length: 2\r\n\r\nok".s
+    var sock = ReplaySocket(raw)
+    var resp = Response(ptrof HTTP_PARSER_SETTINGS)
+    resp.receive(&sock, 1000) catch {
+        ok!(false, "receive raised")
+        return
+    }
+    var emptyHdr = resp.header("X-Empty")
+    var nextHdr = resp.header("X-Next")
+    ok!(!!emptyHdr && emptyHdr&.s() == "".s)
+    ok!(!!nextHdr && nextHdr&.s() == "value".s)
+    ok!(resp.body() == "ok")
 }

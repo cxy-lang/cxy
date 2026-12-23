@@ -17,12 +17,27 @@ import { Method } from "./http.cxy"
 import { SHA1, SHA1Digest } from "./crypto.cxy"
 import { encodeBuffer } from "./base64.cxy"
 import { htons, ntohs, htonll, ntohll } from "./endian.cxy"
+import { List } from "./list.cxy"
+import { Coroutine, running, suspend, resume } from "./coro.cxy"
+##if (defined __CXY_THREADS_ENABLED__) {
+    import { Mutex } from "./coro.cxy"
+}
 
 import "openssl/rand.h" as OpenSSLRand
 import "./log.cxy"
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 const LOG_TAG = "wss"
+
+/// Default maximum single WebSocket frame payload size in bytes (`16 MiB`).
+pub const DEFAULT_MAX_FRAME_SIZE = 16777216`u64
+/// Default maximum reassembled WebSocket message size in bytes (`16 MiB`).
+pub const DEFAULT_MAX_MESSAGE_SIZE = 16777216`u64
+/// Default socket read/write timeout in milliseconds (`30000` ms).
+pub const DEFAULT_IO_TIMEOUT = 30000`u64
+const MAX_CONTROL_PAYLOAD = 125`u64
+const MAX_CLOSE_REASON = 123`u64
+const SEND_CHUNK_SIZE = 16384`u64
 
 /// Error raised on WebSocket handshake or frame transmission failures.
 pub exception WebSocketError(msg: String) => msg == null ? "" : msg.str()
@@ -43,6 +58,141 @@ pub enum Opcode : u8 {
     Pong         = 0xA
 }
 
+class WsWriteLock {
+    #if (defined __CXY_THREADS_ENABLED__) {
+        _mtx: Mutex = null
+    }
+    else {
+        _locked = false
+        _waiters = List[Coroutine]{}
+    }
+
+    func `init`() {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            _mtx = Mutex()
+        }
+    }
+
+    func lock() {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            _mtx.lock()
+        }
+        else {
+            if (!_locked) {
+                _locked = true
+                return
+            }
+            _waiters.push(running())
+            suspend()
+        }
+    }
+
+    func unlock() {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            _mtx.unlock()
+        }
+        else {
+            var waiter = _waiters.pop()
+            if (waiter == null) {
+                _locked = false
+                return
+            }
+            resume(waiter, 0)
+        }
+    }
+}
+
+func isValidOpcode(rawOp: u8): bool {
+    return rawOp == 0x0`u8 || rawOp == 0x1`u8 || rawOp == 0x2`u8
+        || rawOp == 0x8`u8 || rawOp == 0x9`u8 || rawOp == 0xA`u8
+}
+
+func isControlOpcode(rawOp: u8): bool {
+    return (rawOp & 0x08`u8) != 0
+}
+
+func headerContainsToken(headerVal: strview, token: strview): bool {
+    var rest = headerVal
+    while (!rest.empty()) {
+        var comma = rest.indexOf(','`char)
+        var part = comma ? rest.substr(0, <i64>*comma) : rest
+        rest = comma ? rest.substr(*comma + 1) : "".s
+        if (part.trim().iequals(token))
+            return true
+    }
+    return false
+}
+
+func isValidWebSocketKey(key: strview): bool {
+    var trimmed = key.trim()
+    // Base64 encoding of 16 random bytes is always 24 chars ending with "=="
+    if (trimmed.size() != 24)
+        return false
+    if (trimmed.[22] != '='`char || trimmed.[23] != '='`char)
+        return false
+    for (const i: 0..22) {
+        const c = <u8>trimmed.[i]
+        var ok = (c >= 'A'`u8 && c <= 'Z'`u8)
+            || (c >= 'a'`u8 && c <= 'z'`u8)
+            || (c >= '0'`u8 && c <= '9'`u8)
+            || c == '+'`u8 || c == '/'`u8
+        if (!ok)
+            return false
+    }
+    return true
+}
+
+func splitWsUrl(rawUrl: strview): !(String, String) {
+    var url = rawUrl
+    if (var hashIdx = url.indexOf('#'`char)) {
+        url = url.substr(0, <i64>*hashIdx)
+    }
+
+    var sessPrefix = "".s
+    var rest = url
+    if (url.startswith("ws://".s)) {
+        sessPrefix = "http://".s
+        rest = url.substr(5)
+    }
+    else if (url.startswith("wss://".s)) {
+        sessPrefix = "https://".s
+        rest = url.substr(6)
+    }
+    else if (url.startswith("http://".s)) {
+        sessPrefix = "http://".s
+        rest = url.substr(7)
+    }
+    else if (url.startswith("https://".s)) {
+        sessPrefix = "https://".s
+        rest = url.substr(8)
+    }
+    else {
+        raise WebSocketError(f"Unsupported WebSocket URL scheme in '{rawUrl}'")
+    }
+
+    if (rest.empty())
+        raise WebSocketError(f"Missing host in WebSocket URL '{rawUrl}'")
+
+    var slashIdx = rest.indexOf('/'`char)
+    var qIdx = rest.indexOf('?'`char)
+    var baseUrl = String(sessPrefix)
+    var path = String()
+
+    if (slashIdx && (!qIdx || *slashIdx < *qIdx)) {
+        baseUrl << rest.substr(0, <i64>*slashIdx)
+        path << rest.substr(*slashIdx)
+    }
+    else if (qIdx) {
+        baseUrl << rest.substr(0, <i64>*qIdx)
+        path << '/' << rest.substr(*qIdx)
+    }
+    else {
+        baseUrl << rest
+        path << '/'
+    }
+    return (&&baseUrl, &&path)
+}
+
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` header value (`Base64(SHA1(key + GUID))`) from a client `Sec-WebSocket-Key`.
 pub func computeAcceptHeader(key: strview): String {
     var raw = String(key)
@@ -52,9 +202,20 @@ pub func computeAcceptHeader(key: strview): String {
     return digest.b64()
 }
 
-func sendFrame(sock: &Socket, opcode: Opcode, data: ^const void, size: u64, mask: bool = false): !void {
-    var header: [u8, 14] = []
+func sendFrame(
+    sock: &Socket,
+    opcode: Opcode,
+    data: ^const void,
+    size: u64,
+    mask: bool = false,
+    timeout: u64 = DEFAULT_IO_TIMEOUT
+): !void {
     var op = <u8>opcode
+    if (isControlOpcode(op) && size > MAX_CONTROL_PAYLOAD) {
+        raise WebSocketError("WebSocket control frame payload cannot exceed 125 bytes")
+    }
+
+    var header: [u8, 14] = []
     header.[0] = 0x80.u8 | (op & 0x0F.u8)
     var headerLen = 2.u64
     var maskBit = mask ? 0x80.u8 : 0x00.u8
@@ -75,49 +236,108 @@ func sendFrame(sock: &Socket, opcode: Opcode, data: ^const void, size: u64, mask
         headerLen = 10
     }
 
+    var maskKey: [u8, 4] = []
     if mask {
-        var maskKey: [u8, 4] = []
-        OpenSSLRand.RAND_bytes(ptrof maskKey.[0], 4)
+        if (OpenSSLRand.RAND_bytes(ptrof maskKey.[0], 4) != 1) {
+            raise WebSocketError(String("Failed to generate WebSocket masking key"))
+        }
         memcpy(ptrof header.[headerLen], ptrof maskKey.[0], 4)
         headerLen += 4
+    }
 
-        var sent = sock.sendBuffer(ptrof header.[0], headerLen)
+    // Coalesce header + payload (or first chunk) in a fixed stack buffer to avoid heap allocation
+    // and keep small/medium frames atomic in a single sendBuffer() call.
+    var chunkBuf: [u8, 16384] = []
+    memcpy(ptrof chunkBuf.[0], ptrof header.[0], headerLen)
+
+    if (size == 0 || data == null) {
+        var sent = sock.sendBuffer(ptrof chunkBuf.[0], headerLen, timeout)
         if !sent || *sent != headerLen {
             raise WebSocketError(String("Failed to send frame header"))
         }
+        return
+    }
 
-        if size > 0 && data != null {
-            var maskedBuf: ^u8 = malloc(size) !: ^u8
-            defer free(maskedBuf !: ^void)
-            var src = data !: ^const u8
-            for (var i: 0.u64..size) {
-                maskedBuf.[i] = src.[i] ^ maskKey.[i % 4]
-            }
-            sent = sock.sendBuffer(maskedBuf !: ^const void, size)
-            if !sent || *sent != size {
-                raise WebSocketError(String("Failed to send frame payload"))
-            }
+    var src = data !: ^const u8
+    var firstRoom = SEND_CHUNK_SIZE - headerLen
+    var firstLen = size < firstRoom ? size : firstRoom
+
+    if mask {
+        for (var i: 0.u64..firstLen) {
+            chunkBuf.[headerLen + i] = src.[i] ^ maskKey.[i & 3`u64]
         }
     }
     else {
-        var sent = sock.sendBuffer(ptrof header.[0], headerLen)
-        if !sent || *sent != headerLen {
-            raise WebSocketError(String("Failed to send frame header"))
-        }
-        if size > 0 && data != null {
-            sent = sock.sendBuffer(data, size)
-            if !sent || *sent != size {
+        memcpy(ptrof chunkBuf.[headerLen], src !: ^const void, firstLen)
+    }
+
+    var totalFirst = headerLen + firstLen
+    var sent = sock.sendBuffer(ptrof chunkBuf.[0], totalFirst, timeout)
+    if !sent || *sent != totalFirst {
+        raise WebSocketError(String("Failed to send frame"))
+    }
+
+    var offset = firstLen
+    if mask {
+        while (offset < size) {
+            var rem = size - offset
+            var chunk = rem > SEND_CHUNK_SIZE ? SEND_CHUNK_SIZE : rem
+            for (var i: 0.u64..chunk) {
+                chunkBuf.[i] = src.[offset + i] ^ maskKey.[(offset + i) & 3`u64]
+            }
+            sent = sock.sendBuffer(ptrof chunkBuf.[0], chunk, timeout)
+            if !sent || *sent != chunk {
                 raise WebSocketError(String("Failed to send frame payload"))
             }
+            offset += chunk
+        }
+    }
+    else if (offset < size) {
+        var rem = size - offset
+        sent = sock.sendBuffer(ptroff!(src + offset) !: ^const void, rem, timeout)
+        if !sent || *sent != rem {
+            raise WebSocketError(String("Failed to send frame payload"))
         }
     }
 }
 
-func readExact(sock: &Socket, buf: ^void, size: u64): bool {
+func readExact(sock: &Socket, buf: ^void, size: u64, timeout: u64 = DEFAULT_IO_TIMEOUT): bool {
     var ptr = buf !: ^char
     var total = 0.u64
     while total < size {
-        var n = sock.receive(ptrof ptr.[total], size - total)
+        var n = sock.receive(ptrof ptr.[total], size - total, timeout)
+        if !n || *n == 0 {
+            return false
+        }
+        total += *n
+    }
+    return true
+}
+
+func readExactBuffered(
+    sock: &Socket,
+    pending: &String,
+    pendingOff: ^u64,
+    buf: ^void,
+    size: u64,
+    timeout: u64 = DEFAULT_IO_TIMEOUT
+): bool {
+    var ptr = buf !: ^char
+    var total = 0.u64
+    if (pending != null && *pendingOff < pending.size()) {
+        var off: u64 = *pendingOff
+        var avail = pending.size() - off
+        var take = avail < size ? avail : size
+        memcpy(ptr !: ^void, ptroff!(pending.data() + off) !: ^const void, take);
+        *pendingOff = off + take;
+        total += take;
+        if (*pendingOff >= pending.size()) {
+            pending.clear();
+            *pendingOff = 0;
+        }
+    }
+    while total < size {
+        var n = sock.receive(ptrof ptr.[total], size - total, timeout)
         if !n || *n == 0 {
             return false
         }
@@ -127,12 +347,17 @@ func readExact(sock: &Socket, buf: ^void, size: u64): bool {
 }
 
 /// Server-side (or generic) WebSocket connection handle paired with a per-connection `Context`.
-/// Takes ownership of `sock` (`&&`) and borrows `context`; masks outgoing frames only when `isClient` is `true`. Send methods no-op once closed.
+/// Takes ownership of `sock` (`&&`) and borrows `context`; masks outgoing frames only when `isClient` is `true`. Send methods no-op once closed and serialize concurrent writes.
 pub class WebSocket[Context] {
     _sock: Socket
     _context: &Context
     _closed: bool = false
     _isClient: bool = false
+    _writeLock = WsWriteLock()
+    _writeTimeout: u64 = DEFAULT_IO_TIMEOUT
+    _readTimeout: u64 = DEFAULT_IO_TIMEOUT
+    _maxFrameSize: u64 = DEFAULT_MAX_FRAME_SIZE
+    _maxMessageSize: u64 = DEFAULT_MAX_MESSAGE_SIZE
 
     /// Constructs a `WebSocket` taking ownership of `sock` (`&&`) and borrowing `context`; outgoing frames are masked when `isClient` is `true`.
     func `init`(sock: Socket, context: &Context, isClient: bool = false) {
@@ -153,56 +378,81 @@ pub class WebSocket[Context] {
     @[prop, inline]
     func isClosed() => _closed
 
+    /// Sets the maximum accepted incoming frame size in bytes (default `16 MiB`).
+    @inline
+    func maxFrameSize(limit: u64): void { _maxFrameSize = limit }
+
+    /// Sets the maximum accepted reassembled incoming message size in bytes (default `16 MiB`).
+    @inline
+    func maxMessageSize(limit: u64): void { _maxMessageSize = limit }
+
+    /// Sets the incoming frame read timeout in milliseconds (`0` = wait indefinitely; default `30000`).
+    @inline
+    func readTimeout(timeoutMs: u64): void { _readTimeout = timeoutMs }
+
+    /// Sets the outgoing frame write timeout in milliseconds (`0` = wait indefinitely; default `30000`).
+    @inline
+    func writeTimeout(timeoutMs: u64): void { _writeTimeout = timeoutMs }
+
+    - func sendLocked(opcode: Opcode, data: ^const void, size: u64): !void {
+        _writeLock.lock()
+        defer _writeLock.unlock()
+        if _closed { return }
+        sendFrame(&_sock, opcode, data, size, _isClient, _writeTimeout)
+    }
+
     /// Sends a single-frame UTF-8 text message from `msg`; no-ops if closed, raises `WebSocketError` on write failure.
     func send(msg: strview): !void {
         if _closed { return }
-        sendFrame(&_sock, Opcode.Text, msg.data(), msg.size(), _isClient)
+        sendLocked(Opcode.Text, msg.data(), msg.size())
     }
 
     /// Sends a single-frame UTF-8 text message from `msg`; no-ops if closed, raises `WebSocketError` on write failure.
     func send(msg: String): !void {
         if _closed { return }
-        sendFrame(&_sock, Opcode.Text, msg.data(), msg.size(), _isClient)
+        sendLocked(Opcode.Text, msg.data(), msg.size())
     }
 
     /// Sends a single-frame UTF-8 text message from C string `msg`; no-ops if closed, raises `WebSocketError` on write failure.
     func send(msg: string): !void {
         if _closed { return }
-        sendFrame(&_sock, Opcode.Text, msg !: ^const void, len!(msg), _isClient)
+        sendLocked(Opcode.Text, msg !: ^const void, len!(msg))
     }
 
     /// Sends a single-frame binary message of `size` bytes from `data`; no-ops if closed, raises `WebSocketError` on write failure.
     func sendBinary(data: ^const void, size: u64): !void {
         if _closed { return }
-        sendFrame(&_sock, Opcode.Binary, data, size, _isClient)
+        sendLocked(Opcode.Binary, data, size)
     }
 
-    /// Sends a WebSocket Ping control frame with optional payload `data`; no-ops if closed, raises `WebSocketError` on write failure.
+    /// Sends a WebSocket Ping control frame with optional payload `data` (max 125 bytes); no-ops if closed, raises `WebSocketError` on write failure.
     func ping(data: strview = "".s): !void {
         if _closed { return }
-        sendFrame(&_sock, Opcode.Ping, data.data(), data.size(), _isClient)
+        sendLocked(Opcode.Ping, data.data(), data.size())
     }
 
-    /// Sends a WebSocket Pong control frame with optional payload `data`; no-ops if closed, raises `WebSocketError` on write failure.
+    /// Sends a WebSocket Pong control frame with optional payload `data` (max 125 bytes); no-ops if closed, raises `WebSocketError` on write failure.
     func pong(data: strview = "".s): !void {
         if _closed { return }
-        sendFrame(&_sock, Opcode.Pong, data.data(), data.size(), _isClient)
+        sendLocked(Opcode.Pong, data.data(), data.size())
     }
 
-    /// Sends a Close frame with status `code` (default 1000) and `reason` (truncated at 125 bytes) and closes the socket (idempotent).
+    /// Sends a Close frame with status `code` (default 1000) and `reason` (truncated at 123 bytes so total payload <= 125 bytes) and closes the socket (idempotent).
     /// Discards any send failure when transmitting the close frame rather than raising.
     func close(code: u16 = 1000, reason: string = ""): !void {
+        _writeLock.lock()
+        defer _writeLock.unlock()
         if _closed { return }
         _closed = true
-        var payload: [u8, 128] = []
+        var payload: [u8, 125] = []
         var len16 = htons(code)
         memcpy(ptrof payload.[0], ptrof len16, 2)
-        var reasonLen = len!(reason)
-        if reasonLen > 125 { reasonLen = 125 }
+        var reasonLen = reason != null ? len!(reason) : 0`u64
+        if reasonLen > MAX_CLOSE_REASON { reasonLen = MAX_CLOSE_REASON }
         if reasonLen > 0 {
             memcpy(ptrof payload.[2], reason !: ^const void, reasonLen)
         }
-        sendFrame(&_sock, Opcode.Close, ptrof payload.[0], 2 + reasonLen, _isClient) catch discard
+        sendFrame(&_sock, Opcode.Close, ptrof payload.[0], 2 + reasonLen, _isClient, _writeTimeout) catch discard
         _sock.close()
     }
 }
@@ -237,93 +487,169 @@ class WebSocketConnection[Application, Context]: Upgrade {
         readLoop(&client)
     }
 
+    - func failClose(client: &WebSocket[Context], code: u16, reason: string): void {
+        #if (has_member!(#Application, "onClose", #func(_: &WebSocket[Context], _: u16, _: strview) -> void)) {
+            _app.onClose(client, code, strview(reason))
+        }
+        client.close(code, reason) catch {
+            ERR!("Failed to close WebSocket: " << ex!.what())
+        }
+    }
+
     - func readLoop(client: &WebSocket[Context]): void {
         var msgBuf = String()
         var curOpcode = Opcode.Continuation
 
         while !client.isClosed() && !!client.socket() {
             var hdr: [u8, 2] = []
-            if !readExact(client.socket(), ptrof hdr.[0], 2) {
+            if !readExact(client.socket(), ptrof hdr.[0], 2, client._readTimeout) {
                 break
             }
 
             var fin = (hdr.[0] & 0x80.u8) != 0
-            var op = <Opcode>(hdr.[0] & 0x0F.u8)
+            var rsv = hdr.[0] & 0x70.u8
+            var rawOp = hdr.[0] & 0x0F.u8
             var masked = (hdr.[1] & 0x80.u8) != 0
             var payloadLen = <u64>(hdr.[1] & 0x7F`u8)
 
+            // RFC 6455: RSV must be 0, opcode must be valid, client->server frames MUST be masked
+            if (rsv != 0 || !isValidOpcode(rawOp) || !masked) {
+                failClose(client, 1002`u16, "Protocol Error")
+                return
+            }
+
+            var op = <Opcode>rawOp
+
             if payloadLen == 126 {
                 var lenBuf: [u8, 2] = []
-                if !readExact(client.socket(), ptrof lenBuf.[0], 2) {
+                if !readExact(client.socket(), ptrof lenBuf.[0], 2, client._readTimeout) {
                     break
                 }
-                payloadLen = <u64>ntohs(*(ptrof lenBuf.[0] !: ^u16))
+                var raw16: u16 = 0
+                memcpy(ptrof raw16, ptrof lenBuf.[0], 2)
+                payloadLen = <u64>ntohs(raw16)
             }
             else if payloadLen == 127 {
                 var lenBuf: [u8, 8] = []
-                if !readExact(client.socket(), ptrof lenBuf.[0], 8) {
+                if !readExact(client.socket(), ptrof lenBuf.[0], 8, client._readTimeout) {
                     break
                 }
-                payloadLen = ntohll(*(ptrof lenBuf.[0] !: ^u64))
+                var raw64: u64 = 0
+                memcpy(ptrof raw64, ptrof lenBuf.[0], 8)
+                payloadLen = ntohll(raw64)
+                // RFC 6455 §5.2: most significant bit MUST be 0
+                if ((payloadLen & (1`u64 << 63)) != 0) {
+                    failClose(client, 1002`u16, "Protocol Error")
+                    return
+                }
             }
 
             var mask: [u8, 4] = []
-            if masked {
-                if !readExact(client.socket(), ptrof mask.[0], 4) {
-                    break
-                }
+            if !readExact(client.socket(), ptrof mask.[0], 4, client._readTimeout) {
+                break
             }
 
-            var payload: ^char = null
-            if payloadLen > 0 {
-                msgBuf.reserve(payloadLen)
-                payload = msgBuf.data() as ^char
-                if !readExact(client.socket(), payload !: ^void, payloadLen) {
-                    break
-                }
-
-                if masked {
-                    var p = payload !: ^u8
-                    for (var i: 0..payloadLen) {
-                        p.[i] = p.[i] ^ mask.[i % 4]
-                    }
-                }
-            }
-
-            switch op {
-                case Opcode.Ping => {
-                    sendFrame(client.socket(), Opcode.Pong, payload !: ^const void, payloadLen, false) catch discard
-                }
-                case Opcode.Pong => {}
-                case Opcode.Close => {
-                    var code = 1000`u16
-                    @unused var reason = "".s
-                    if payloadLen >= 2 {
-                        code = ntohs(*(payload !: ^u16))
-                        if payloadLen > 2 {
-                            reason = strview(ptroff!(payload + 2) !: string, payloadLen - 2)
-                        }
-                    }
-                    #if (has_member!(#Application, "onClose", #func(_: &WebSocket[Context], _: u16, _: strview) -> void)) {
-                        _app.onClose(client, code, reason)
-                    }
-                    client.close(code) catch {
-                        ERR!("Failed to close WebSocket: " << ex!.what())
-                    }
+            // Control frames: must not be fragmented, max 125 bytes, read into separate stack buffer
+            if (isControlOpcode(rawOp)) {
+                if (!fin || payloadLen > MAX_CONTROL_PAYLOAD) {
+                    failClose(client, 1002`u16, "Protocol Error")
                     return
                 }
-                case Opcode.Text, Opcode.Binary => {
-                    curOpcode = op
-                    if payloadLen > 0 {
-                        msgBuf.resize(payloadLen)
+                var ctrlBuf: [u8, 125] = []
+                if (payloadLen > 0) {
+                    if !readExact(client.socket(), ptrof ctrlBuf.[0], payloadLen, client._readTimeout) {
+                        break
+                    }
+                    for (var i: 0`u64..payloadLen) {
+                        ctrlBuf.[i] = ctrlBuf.[i] ^ mask.[i & 3`u64]
                     }
                 }
-                case Opcode.Continuation => {
-                    if payloadLen > 0 {
-                        msgBuf.resize(msgBuf.size() + payloadLen)
+
+                switch op {
+                    case Opcode.Ping => {
+                        var pingData = payloadLen > 0 ? strview(ptrof ctrlBuf.[0] !: string, payloadLen) : "".s
+                        client.pong(pingData) catch discard
                     }
+                    case Opcode.Pong => {}
+                    case Opcode.Close => {
+                        if (payloadLen == 1) {
+                            failClose(client, 1002`u16, "Protocol Error")
+                            return
+                        }
+                        var code = 1000`u16
+                        @unused var reason = "".s
+                        if payloadLen >= 2 {
+                            var rawCode: u16 = 0
+                            memcpy(ptrof rawCode, ptrof ctrlBuf.[0], 2)
+                            code = ntohs(rawCode)
+                            if payloadLen > 2 {
+                                reason = strview(ptrof ctrlBuf.[2] !: string, payloadLen - 2)
+                            }
+                        }
+                        #if (has_member!(#Application, "onClose", #func(_: &WebSocket[Context], _: u16, _: strview) -> void)) {
+                            _app.onClose(client, code, reason)
+                        }
+                        client.close(code) catch {
+                            ERR!("Failed to close WebSocket: " << ex!.what())
+                        }
+                        return
+                    }
+                    ... => {}
                 }
-                ... => {}
+                continue
+            }
+
+            // Data frames (Text, Binary, Continuation)
+            if (op == Opcode.Text || op == Opcode.Binary) {
+                if (curOpcode != Opcode.Continuation) {
+                    failClose(client, 1002`u16, "Protocol Error")
+                    return
+                }
+                if ((client._maxFrameSize > 0 && payloadLen > client._maxFrameSize)
+                    || (client._maxMessageSize > 0 && payloadLen > client._maxMessageSize)
+                    || payloadLen > 0x7FFFFFFFFFFFFFFF`u64)
+                {
+                    failClose(client, 1009`u16, "Message Too Big")
+                    return
+                }
+                msgBuf.clear()
+                curOpcode = op
+                if (payloadLen > 0) {
+                    var dst = msgBuf.reserve(payloadLen)
+                    if !readExact(client.socket(), dst !: ^void, payloadLen, client._readTimeout) {
+                        break
+                    }
+                    var p = dst !: ^u8
+                    for (var i: 0`u64..payloadLen) {
+                        p.[i] = p.[i] ^ mask.[i & 3`u64]
+                    }
+                    msgBuf.resize(payloadLen)
+                }
+            }
+            else if (op == Opcode.Continuation) {
+                if (curOpcode == Opcode.Continuation) {
+                    failClose(client, 1002`u16, "Protocol Error")
+                    return
+                }
+                var oldSize = msgBuf.size()
+                if ((client._maxFrameSize > 0 && payloadLen > client._maxFrameSize)
+                    || (client._maxMessageSize > 0 && (payloadLen > client._maxMessageSize || oldSize > client._maxMessageSize - payloadLen))
+                    || payloadLen > (0x7FFFFFFFFFFFFFFF`u64 - oldSize))
+                {
+                    failClose(client, 1009`u16, "Message Too Big")
+                    return
+                }
+                if (payloadLen > 0) {
+                    var dst = msgBuf.reserve(payloadLen)
+                    if !readExact(client.socket(), dst !: ^void, payloadLen, client._readTimeout) {
+                        break
+                    }
+                    var p = dst !: ^u8
+                    for (var i: 0`u64..payloadLen) {
+                        p.[i] = p.[i] ^ mask.[i & 3`u64]
+                    }
+                    msgBuf.resize(oldSize + payloadLen)
+                }
             }
 
             if fin && curOpcode != Opcode.Continuation {
@@ -354,19 +680,38 @@ class WebSocketConnection[Application, Context]: Upgrade {
 }
 
 /// Upgrades an HTTP request `req` to a WebSocket connection on `resp`, moving `ctx` (`&&`) and borrowing `app` (must outlive the connection).
-/// Responds `400 Bad Request` and returns `false` if `Sec-WebSocket-Key` is absent; optional `Application` hooks: `onOpen`, `onConnect`, `onMessage`, `onBinary`, `onClose`.
+/// Validates RFC 6455 §4.2.1 (`GET`, `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13`, valid 24-char base64 `Sec-WebSocket-Key`); responds `400 Bad Request` and returns `false` on failure.
 pub func wssUpgrade[Application, Context](
     req: &const Request,
     resp: &Response,
     app:  &Application,
     ctx:  Context
 ): bool {
-    var key = req.header(String("Sec-WebSocket-Key"))
-    if !key {
+    if (req.method() != Method.Get) {
         resp.end(Status.BadRequest)
         return false
     }
-    var accept = computeAcceptHeader(key&.s())
+    var upgradeHdr = req.header(String("Upgrade"))
+    if (!upgradeHdr || !headerContainsToken(upgradeHdr&.s(), "websocket".s)) {
+        resp.end(Status.BadRequest)
+        return false
+    }
+    var connHdr = req.header(String("Connection"))
+    if (!connHdr || !headerContainsToken(connHdr&.s(), "upgrade".s)) {
+        resp.end(Status.BadRequest)
+        return false
+    }
+    var verHdr = req.header(String("Sec-WebSocket-Version"))
+    if (!verHdr || verHdr&.s().trim() != "13".s) {
+        resp.end(Status.BadRequest)
+        return false
+    }
+    var key = req.header(String("Sec-WebSocket-Key"))
+    if (!key || !isValidWebSocketKey(key&.s())) {
+        resp.end(Status.BadRequest)
+        return false
+    }
+    var accept = computeAcceptHeader(key&.s().trim())
     resp.header(String("Upgrade"), String("websocket"))
     resp.header(String("Connection"), String("Upgrade"))
     resp.header(String("Sec-WebSocket-Accept"), &&accept)
@@ -376,14 +721,23 @@ pub func wssUpgrade[Application, Context](
 }
 
 /// Client-side WebSocket connection returned by `wsConnect()`, always masking outgoing frames per RFC 6455.
-/// Owns its underlying `Socket` (`&&` in `init`); send methods silently no-op when `isClosed()` is `true`.
+/// Owns its underlying `Socket` (`&&` in `init`); send methods silently no-op when `isClosed()` is `true` and serialize concurrent writes.
 pub class WebSocketClient {
     _sock: Socket = null
     _closed: bool = false
+    _writeLock = WsWriteLock()
+    _writeTimeout: u64 = DEFAULT_IO_TIMEOUT
+    _readTimeout: u64 = DEFAULT_IO_TIMEOUT
+    _maxFrameSize: u64 = DEFAULT_MAX_FRAME_SIZE
+    _maxMessageSize: u64 = DEFAULT_MAX_MESSAGE_SIZE
+    _pending: String = null
+    _pendingOff: u64 = 0
 
     /// Constructs a `WebSocketClient` taking ownership of connected `sock` (`&&`) with RFC 6455 client frame masking enabled.
-    func `init`(sock: Socket) {
+    func `init`(sock: Socket, pending: String = null) {
         _sock = &&sock
+        _pending = &&pending
+        _pendingOff = 0
     }
 
     /// Returns a borrowed reference to the underlying `Socket`.
@@ -394,56 +748,81 @@ pub class WebSocketClient {
     @[prop, inline]
     func isClosed() => _closed || _sock == null || !_sock
 
+    /// Sets the maximum accepted incoming frame size in bytes (default `16 MiB`).
+    @inline
+    func maxFrameSize(limit: u64): void { _maxFrameSize = limit }
+
+    /// Sets the maximum accepted reassembled incoming message size in bytes (default `16 MiB`).
+    @inline
+    func maxMessageSize(limit: u64): void { _maxMessageSize = limit }
+
+    /// Sets the incoming frame read timeout in milliseconds (`0` = wait indefinitely; default `30000`).
+    @inline
+    func readTimeout(timeoutMs: u64): void { _readTimeout = timeoutMs }
+
+    /// Sets the outgoing frame write timeout in milliseconds (`0` = wait indefinitely; default `30000`).
+    @inline
+    func writeTimeout(timeoutMs: u64): void { _writeTimeout = timeoutMs }
+
+    - func sendLocked(opcode: Opcode, data: ^const void, size: u64): !void {
+        _writeLock.lock()
+        defer _writeLock.unlock()
+        if isClosed() { return }
+        sendFrame(&_sock, opcode, data, size, true, _writeTimeout)
+    }
+
     /// Sends a masked UTF-8 text frame from `msg`; no-ops if closed, raises `WebSocketError` on write failure.
     func send(msg: strview): !void {
         if isClosed() { return }
-        sendFrame(&_sock, Opcode.Text, msg.data(), msg.size(), true)
+        sendLocked(Opcode.Text, msg.data(), msg.size())
     }
 
     /// Sends a masked UTF-8 text frame from `msg`; no-ops if closed, raises `WebSocketError` on write failure.
     func send(msg: String): !void {
         if isClosed() { return }
-        sendFrame(&_sock, Opcode.Text, msg.data(), msg.size(), true)
+        sendLocked(Opcode.Text, msg.data(), msg.size())
     }
 
     /// Sends a masked UTF-8 text frame from C string `msg`; no-ops if closed, raises `WebSocketError` on write failure.
     func send(msg: string): !void {
         if isClosed() { return }
-        sendFrame(&_sock, Opcode.Text, msg !: ^const void, len!(msg), true)
+        sendLocked(Opcode.Text, msg !: ^const void, len!(msg))
     }
 
     /// Sends a masked binary frame of `size` bytes from `data`; no-ops if closed, raises `WebSocketError` on write failure.
     func sendBinary(data: ^const void, size: u64): !void {
         if isClosed() { return }
-        sendFrame(&_sock, Opcode.Binary, data, size, true)
+        sendLocked(Opcode.Binary, data, size)
     }
 
-    /// Sends a masked Ping control frame with optional payload `data`; no-ops if closed, raises `WebSocketError` on write failure.
+    /// Sends a masked Ping control frame with optional payload `data` (max 125 bytes); no-ops if closed, raises `WebSocketError` on write failure.
     func ping(data: strview = "".s): !void {
         if isClosed() { return }
-        sendFrame(&_sock, Opcode.Ping, data.data(), data.size(), true)
+        sendLocked(Opcode.Ping, data.data(), data.size())
     }
 
-    /// Sends a masked Pong control frame with optional payload `data`; no-ops if closed, raises `WebSocketError` on write failure.
+    /// Sends a masked Pong control frame with optional payload `data` (max 125 bytes); no-ops if closed, raises `WebSocketError` on write failure.
     func pong(data: strview = "".s): !void {
         if isClosed() { return }
-        sendFrame(&_sock, Opcode.Pong, data.data(), data.size(), true)
+        sendLocked(Opcode.Pong, data.data(), data.size())
     }
 
-    /// Sends a masked Close frame with status `code` (default 1000) and `reason` (truncated at 125 bytes) and closes the socket (idempotent).
+    /// Sends a masked Close frame with status `code` (default 1000) and `reason` (truncated at 123 bytes so total payload <= 125 bytes) and closes the socket (idempotent).
     /// Discards any send failure when transmitting the close frame rather than raising.
     func close(code: u16 = 1000, reason: string = ""): !void {
+        _writeLock.lock()
+        defer _writeLock.unlock()
         if isClosed() { return }
         _closed = true
-        var payload: [u8, 128] = []
+        var payload: [u8, 125] = []
         var len16 = htons(code)
         memcpy(ptrof payload.[0], ptrof len16, 2)
-        var reasonLen = len!(reason)
-        if reasonLen > 125 { reasonLen = 125 }
+        var reasonLen = reason != null ? len!(reason) : 0`u64
+        if reasonLen > MAX_CLOSE_REASON { reasonLen = MAX_CLOSE_REASON }
         if reasonLen > 0 {
             memcpy(ptrof payload.[2], reason !: ^const void, reasonLen)
         }
-        sendFrame(&_sock, Opcode.Close, ptrof payload.[0], 2 + reasonLen, true) catch discard
+        sendFrame(&_sock, Opcode.Close, ptrof payload.[0], 2 + reasonLen, true, _writeTimeout) catch discard
         _sock.close()
     }
 
@@ -456,15 +835,15 @@ class WebSocketStream[Application]: WebSocketClient {
     require!(Application.isClass, "Application must be a class")
     _app: &Application
 
-    func `init`(sock: Socket, app: &Application) {
-        super(&&sock)
+    func `init`(sock: Socket, app: &Application, pending: String = null) {
+        super(&&sock, &&pending)
         _app = app
     }
 
     @static
     func connect(url: strview, app: &Application): !This {
-        var sock = _connect(url, app)
-        var client = This(&&sock, app)
+        var taken = _connect(url, app)
+        var client = This(&&taken.0, app, &&taken.1)
 
         #if (has_member!(#Application, "onOpen", #func(_: WebSocketClient) -> bool)) {
             if !app.onOpen(client) {
@@ -482,33 +861,18 @@ class WebSocketStream[Application]: WebSocketClient {
     }
 
     @static
-    func _connect(url: strview, @unused app: &Application): !Socket {
-        var sessUrl: String = null
-        if (url.startswith("ws://".s)) {
-            sessUrl = String("http://")
-            sessUrl << url.substr(5)
-        }
-        else if (url.startswith("wss://".s)) {
-            sessUrl = "https://".S
-            sessUrl << url.substr(6)
-        }
-        else {
-            sessUrl = String(url)
-        }
+    func _connect(url: strview, @unused app: &Application): !(Socket, String) {
+        var parts = splitWsUrl(url)
+        var baseUrl = &&parts.0
+        var path = &&parts.1
 
-        var sess = Session.create(sessUrl.s())
-        var path = "/".s
-        var idx = sessUrl.find("://")
-        if (idx) {
-            var hostAndPath = sessUrl.substr(*idx + 3)
-            var slashIdx = hostAndPath.find("/".s)
-            if (slashIdx) {
-                path = hostAndPath.substr(*slashIdx)
-            }
-        }
+        var sess = Session.create(baseUrl.s())
+        sess.autoDecompress(false)
 
         var rawKey: [u8, 16] = []
-        OpenSSLRand.RAND_bytes(ptrof rawKey.[0], 16)
+        if (OpenSSLRand.RAND_bytes(ptrof rawKey.[0], 16) != 1) {
+            raise WebSocketError(String("Failed to generate WebSocket handshake key"))
+        }
         var keyStr = String()
         encodeBuffer(&keyStr, ptrof rawKey.[0], 16)
 
@@ -521,23 +885,44 @@ class WebSocketStream[Application]: WebSocketClient {
             app.configureSession(&sess)
         }
 
-        println("WebSocketClient connecting to ", path)
-        var resp = sess.perform(Method.Get, path)
+        var resp = sess.perform(Method.Get, path.s())
         if (resp.status() != .SwitchingProtocols) {
+            sess.resetConnection()
             raise WebSocketError(f"WebSocket handshake failed: {resp.statusCode()}")
+        }
+
+        var upgradeHdr = resp.header("Upgrade".S)
+        if (!upgradeHdr || !headerContainsToken(upgradeHdr&.s(), "websocket".s)) {
+            sess.resetConnection()
+            raise WebSocketError("Invalid or missing Upgrade header in WebSocket handshake response")
+        }
+        var connHdr = resp.header("Connection".S)
+        if (!connHdr || !headerContainsToken(connHdr&.s(), "upgrade".s)) {
+            sess.resetConnection()
+            raise WebSocketError("Invalid or missing Connection header in WebSocket handshake response")
         }
 
         var expectedAccept = computeAcceptHeader(keyStr.s())
         var acceptHeader = resp.header("Sec-WebSocket-Accept".S)
         if (!acceptHeader || *acceptHeader != expectedAccept) {
+            sess.resetConnection()
             raise WebSocketError("Invalid Sec-WebSocket-Accept received from server")
         }
 
-        return sess.takeSocket()
+        return sess.takeSocketAndPending()
+    }
+
+    - func failClose(code: u16, reason: string): void {
+        #if (has_member!(#Application, "onClose", #func(_: u16, _: strview) -> void)) {
+            _app.onClose(code, strview(reason))
+        }
+        close(code, reason) catch {
+            ERR!("Failed to close WebSocket: " << ex!.what())
+        }
     }
 
     func listen(): void {
-        if _closed {
+        if isClosed() {
             return
         }
 
@@ -546,92 +931,143 @@ class WebSocketStream[Application]: WebSocketClient {
 
         while !isClosed() {
             var hdr: [u8, 2] = []
-            if !readExact(_sock, ptrof hdr.[0], 2) {
+            if !readExactBuffered(&_sock, &_pending, ptrof _pendingOff, ptrof hdr.[0], 2, _readTimeout) {
                 break
             }
 
             var fin = (hdr.[0] & 0x80`u8) != 0
-            var op = <Opcode>(hdr.[0] & 0x0F`u8)
+            var rsv = hdr.[0] & 0x70`u8
+            var rawOp = hdr.[0] & 0x0F`u8
             var masked = (hdr.[1] & 0x80`u8) != 0
             var payloadLen = <u64>(hdr.[1] & 0x7F`u8)
 
+            // RFC 6455: RSV must be 0, opcode must be valid, server->client frames MUST NOT be masked
+            if (rsv != 0 || !isValidOpcode(rawOp) || masked) {
+                failClose(1002`u16, "Protocol Error")
+                return
+            }
+
+            var op = <Opcode>rawOp
+
             if payloadLen == 126 {
                 var lenBuf: [u8, 2] = []
-                if !readExact(_sock, ptrof lenBuf.[0], 2) {
+                if !readExactBuffered(&_sock, &_pending, ptrof _pendingOff, ptrof lenBuf.[0], 2, _readTimeout) {
                     break
                 }
-                payloadLen = <u64>ntohs(*(ptrof lenBuf.[0] !: ^u16))
+                var raw16: u16 = 0
+                memcpy(ptrof raw16, ptrof lenBuf.[0], 2)
+                payloadLen = <u64>ntohs(raw16)
             }
             else if payloadLen == 127 {
                 var lenBuf: [u8, 8] = []
-                if !readExact(_sock, ptrof lenBuf.[0], 8) {
+                if !readExactBuffered(&_sock, &_pending, ptrof _pendingOff, ptrof lenBuf.[0], 8, _readTimeout) {
                     break
                 }
-                payloadLen = ntohll(*(ptrof lenBuf.[0] !: ^u64))
-            }
-
-            var mask: [u8, 4] = []
-            if masked {
-                if !readExact(_sock, ptrof mask.[0], 4) {
-                    break
-                }
-            }
-
-            var payload: ^char = null
-            if payloadLen > 0 {
-                msgBuf.reserve(payloadLen)
-                payload = msgBuf.data() as ^char
-                if !readExact(_sock, payload !: ^void, payloadLen) {
-                    break
-                }
-
-                if masked {
-                    var p = payload !: ^u8
-                    for (var i: 0..payloadLen) {
-                        p.[i] = p.[i] ^ mask.[i % 4]
-                    }
-                }
-            }
-
-            switch op {
-                case Opcode.Ping => {
-                    sendFrame(_sock, Opcode.Pong, payload !: ^const void, payloadLen, true) catch discard
-                }
-                case Opcode.Pong => {
-                    #if (has_member!(#Application, "onPong", #func(_: strview) -> void)) {
-                        _app.onPong(strview(payload !: string, payloadLen))
-                    }
-                }
-                case Opcode.Close => {
-                    var code = 1000`u16
-                    @unused var reason = "".s
-                    if payloadLen >= 2 {
-                        code = ntohs(*(payload !: ^u16))
-                        if payloadLen > 2 {
-                            reason = strview(ptroff!(payload + 2) !: string, payloadLen - 2)
-                        }
-                    }
-                    #if (has_member!(#Application, "onClose", #func(_: u16, _: strview) -> void)) {
-                        _app.onClose(code, reason)
-                    }
-
-                    close(code) catch {
-                        ERR!("Failed to close WebSocket: " << ex!.what())
-                    }
+                var raw64: u64 = 0
+                memcpy(ptrof raw64, ptrof lenBuf.[0], 8)
+                payloadLen = ntohll(raw64)
+                if ((payloadLen & (1`u64 << 63)) != 0) {
+                    failClose(1002`u16, "Protocol Error")
                     return
                 }
-                case Opcode.Text, Opcode.Binary => {
-                    curOpcode = op
-                    if payloadLen > 0 {
-                        msgBuf.resize(payloadLen)
+            }
+
+            // Control frames: must not be fragmented, max 125 bytes, read into separate stack buffer
+            if (isControlOpcode(rawOp)) {
+                if (!fin || payloadLen > MAX_CONTROL_PAYLOAD) {
+                    failClose(1002`u16, "Protocol Error")
+                    return
+                }
+                var ctrlBuf: [u8, 125] = []
+                if (payloadLen > 0) {
+                    if !readExactBuffered(&_sock, &_pending, ptrof _pendingOff, ptrof ctrlBuf.[0], payloadLen, _readTimeout) {
+                        break
                     }
                 }
-                case Opcode.Continuation => {
-                    if payloadLen > 0 {
-                        msgBuf.resize(msgBuf.size() + payloadLen)
+
+                switch op {
+                    case Opcode.Ping => {
+                        var pingData = payloadLen > 0 ? strview(ptrof ctrlBuf.[0] !: string, payloadLen) : "".s
+                        pong(pingData) catch discard
                     }
+                    case Opcode.Pong => {
+                        #if (has_member!(#Application, "onPong", #func(_: strview) -> void)) {
+                            var pongData = payloadLen > 0 ? strview(ptrof ctrlBuf.[0] !: string, payloadLen) : "".s
+                            _app.onPong(pongData)
+                        }
+                    }
+                    case Opcode.Close => {
+                        if (payloadLen == 1) {
+                            failClose(1002`u16, "Protocol Error")
+                            return
+                        }
+                        var code = 1000`u16
+                        @unused var reason = "".s
+                        if payloadLen >= 2 {
+                            var rawCode: u16 = 0
+                            memcpy(ptrof rawCode, ptrof ctrlBuf.[0], 2)
+                            code = ntohs(rawCode)
+                            if payloadLen > 2 {
+                                reason = strview(ptrof ctrlBuf.[2] !: string, payloadLen - 2)
+                            }
+                        }
+                        #if (has_member!(#Application, "onClose", #func(_: u16, _: strview) -> void)) {
+                            _app.onClose(code, reason)
+                        }
+
+                        close(code) catch {
+                            ERR!("Failed to close WebSocket: " << ex!.what())
+                        }
+                        return
+                    }
+                    ... => {}
                 }
-                ... => {}
+                continue
+            }
+
+            // Data frames (Text, Binary, Continuation)
+            if (op == Opcode.Text || op == Opcode.Binary) {
+                if (curOpcode != Opcode.Continuation) {
+                    failClose(1002`u16, "Protocol Error")
+                    return
+                }
+                if ((_maxFrameSize > 0 && payloadLen > _maxFrameSize)
+                    || (_maxMessageSize > 0 && payloadLen > _maxMessageSize)
+                    || payloadLen > 0x7FFFFFFFFFFFFFFF`u64)
+                {
+                    failClose(1009`u16, "Message Too Big")
+                    return
+                }
+                msgBuf.clear()
+                curOpcode = op
+                if (payloadLen > 0) {
+                    var dst = msgBuf.reserve(payloadLen)
+                    if !readExactBuffered(&_sock, &_pending, ptrof _pendingOff, dst !: ^void, payloadLen, _readTimeout) {
+                        break
+                    }
+                    msgBuf.resize(payloadLen)
+                }
+            }
+            else if (op == Opcode.Continuation) {
+                if (curOpcode == Opcode.Continuation) {
+                    failClose(1002`u16, "Protocol Error")
+                    return
+                }
+                var oldSize = msgBuf.size()
+                if ((_maxFrameSize > 0 && payloadLen > _maxFrameSize)
+                    || (_maxMessageSize > 0 && (payloadLen > _maxMessageSize || oldSize > _maxMessageSize - payloadLen))
+                    || payloadLen > (0x7FFFFFFFFFFFFFFF`u64 - oldSize))
+                {
+                    failClose(1009`u16, "Message Too Big")
+                    return
+                }
+                if (payloadLen > 0) {
+                    var dst = msgBuf.reserve(payloadLen)
+                    if !readExactBuffered(&_sock, &_pending, ptrof _pendingOff, dst !: ^void, payloadLen, _readTimeout) {
+                        break
+                    }
+                    msgBuf.resize(oldSize + payloadLen)
+                }
             }
 
             if fin && curOpcode != Opcode.Continuation {
@@ -641,7 +1077,7 @@ class WebSocketStream[Application]: WebSocketClient {
                     }
                 }
                 else if curOpcode == Opcode.Binary {
-                    #if (has_member!(#Application, "onBinary", #func(_: strview) -> void)) {
+                    #if (has_member!(#Application, "onBinary", #func(_: ^const void, _: u64) -> void)) {
                         _app.onBinary(msgBuf.data(), msgBuf.size())
                     }
                 }
@@ -667,4 +1103,402 @@ class WebSocketStream[Application]: WebSocketClient {
 pub func wsConnect[Application](url: strview, app: &Application): !WebSocketClient {
     var stream: WebSocketClient = WebSocketStream[Application].connect(url, app)
     return &&stream
+}
+
+test {
+    import { Address } from "./net.cxy"
+
+    class MockWsSocket : Socket {
+        incoming = String()
+        outgoingSink: &String = null
+        sendCallsSink: ^u64 = null
+        readOff = 0`u64
+        closed = false
+
+        func `init`(data: strview = "".s, outSink: &String = null, callsSink: ^u64 = null) {
+            super(999`i32, Address())
+            outgoingSink = outSink
+            sendCallsSink = callsSink
+            if (!data.empty())
+                incoming.append(data.data(), data.size())
+        }
+
+        func receive(buffer: ^void, size: u64, timeout: u64 = 0): u64? {
+            if (closed || readOff >= incoming.size())
+                return 0`u64
+            var avail = incoming.size() - readOff
+            var take = avail < size ? avail : size
+            memcpy(buffer, ptroff!(incoming.data() + readOff) !: ^const void, take)
+            readOff += take
+            return take
+        }
+
+        func sendBuffer(buffer: ^const void, size: u64, timeout: u64 = 0): u64? {
+            if (sendCallsSink != null)
+                *sendCallsSink += 1
+            if (outgoingSink != null)
+                outgoingSink.append(buffer !: ^const char, size)
+            return size
+        }
+
+        func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64? => count
+
+        func close(): void {
+            closed = true
+            super._fd = -1`i32
+        }
+
+        func `deinit`() {
+            super._fd = -1`i32
+        }
+    }
+
+    func appendByte(out: &String, b: u8) {
+        var byte = b
+        out.append((ptrof byte) !: ^const char, 1)
+    }
+
+    func appendRawFrame(
+        out: &String,
+        fin: bool,
+        opcode: u8,
+        payload: strview,
+        masked: bool,
+        rsv: u8 = 0`u8
+    ) {
+        var b0 = (fin ? 0x80`u8 : 0x00`u8) | (rsv & 0x70`u8) | (opcode & 0x0F`u8)
+        var maskBit = masked ? 0x80`u8 : 0x00`u8
+        var sz = payload.size()
+        appendByte(out, b0)
+        if (sz <= 125) {
+            appendByte(out, maskBit | <u8>sz)
+        }
+        else if (sz <= 65535) {
+            appendByte(out, maskBit | 126`u8)
+            var l16 = htons(<u16>sz)
+            out.append((ptrof l16) !: ^const char, 2)
+        }
+        else {
+            appendByte(out, maskBit | 127`u8)
+            var l64 = htonll(sz)
+            out.append((ptrof l64) !: ^const char, 8)
+        }
+        var key: [u8, 4] = [0x12`u8, 0x34`u8, 0x56`u8, 0x78`u8]
+        if (masked) {
+            out.append((ptrof key.[0]) !: ^const char, 4)
+            var src = payload.data() !: ^const u8
+            for (const i: 0..sz) {
+                appendByte(out, src.[i] ^ key.[i & 3`u64])
+            }
+        }
+        else if (sz > 0) {
+            out.append(payload.data(), sz)
+        }
+    }
+
+    class ClientTestApp {
+        messages = String()
+        pongs = String()
+        closeCode = 0`u16
+        closeReason = String()
+
+        func `init`() {}
+
+        func onMessage(msg: strview) {
+            messages << "[" << msg << "]"
+        }
+
+        func onPong(data: strview) {
+            pongs << "[" << data << "]"
+        }
+
+        func onClose(code: u16, reason: strview) {
+            closeCode = code
+            closeReason = String(reason)
+        }
+    }
+
+    class ServerTestApp {
+        messages = String()
+        closeCode = 0`u16
+
+        func `init`() {}
+
+        func onMessage(ws: &WebSocket[i32], msg: strview) {
+            messages << "[" << msg << "]"
+        }
+
+        func onClose(ws: &WebSocket[i32], code: u16, reason: strview) {
+            closeCode = code
+        }
+    }
+}
+
+test "WEB-038: 64-bit length MSB overflow and maxFrameSize/maxMessageSize rejected without OOM or heap overflow" {
+    // 1. Client rejects 64-bit payloadLen == 0xFFFFFFFFFFFFFFFF (MSB set) with 1002
+    var badMsb = String()
+    appendByte(&badMsb, 0x81`u8) // FIN=1, Text
+    appendByte(&badMsb, 127`u8)  // 64-bit extended length, unmasked
+    for (_: 0..8) appendByte(&badMsb, 0xFF`u8)
+
+    var app1 = ClientTestApp()
+    var client1 = WebSocketStream[ClientTestApp](MockWsSocket(badMsb.s()), &app1)
+    client1.listen()
+    ok!(app1.closeCode == 1002`u16, "MSB=1 64-bit frame length must close with 1002")
+
+    // 2. Server rejects 64-bit payloadLen == 0xFFFFFFFFFFFFFFFF (masked) with 1002
+    var badMsbSrv = String()
+    appendByte(&badMsbSrv, 0x81`u8)
+    appendByte(&badMsbSrv, 0xFF`u8) // masked (0x80) | 127
+    for (_: 0..8) appendByte(&badMsbSrv, 0xFF`u8)
+    for (_: 0..4) appendByte(&badMsbSrv, 0x00`u8)
+
+    var srvApp1 = ServerTestApp()
+    var srvConn1 = WebSocketConnection[ServerTestApp, i32](&srvApp1, 0`i32)
+    var srvCtx1 = 0`i32
+    var srvWs1 = WebSocket[i32](MockWsSocket(badMsbSrv.s()), &srvCtx1, false)
+    srvConn1.readLoop(&srvWs1)
+    ok!(srvApp1.closeCode == 1002`u16, "server must close with 1002 on MSB=1 length")
+
+    // 3. Single frame exceeding maxFrameSize rejected with 1009 before reserving
+    var tooBig = String()
+    appendByte(&tooBig, 0x81`u8)
+    appendByte(&tooBig, 126`u8)
+    var len16 = htons(500`u16)
+    tooBig.append((ptrof len16) !: ^const char, 2)
+
+    var app2 = ClientTestApp()
+    var client2 = WebSocketStream[ClientTestApp](MockWsSocket(tooBig.s()), &app2)
+    client2.maxFrameSize(100)
+    client2.listen()
+    ok!(app2.closeCode == 1009`u16, "frame exceeding maxFrameSize must close with 1009")
+
+    // 4. Cumulative fragmented message exceeding maxMessageSize rejected with 1009
+    var fragBig = String()
+    appendRawFrame(&fragBig, false, 0x1`u8, "0123456789".s, false)
+    appendRawFrame(&fragBig, true, 0x0`u8, "0123456789".s, false)
+    var app3 = ClientTestApp()
+    var client3 = WebSocketStream[ClientTestApp](MockWsSocket(fragBig.s()), &app3)
+    client3.maxMessageSize(15)
+    client3.listen()
+    ok!(app3.closeCode == 1009`u16, "fragmented message exceeding maxMessageSize must close with 1009")
+}
+
+test "WEB-039: fragmented frames append at tail and interleaved Ping does not corrupt message buffer" {
+    // Client side: Text(FIN=0) + Ping(FIN=1) + Cont(FIN=0) + Cont(FIN=1) + Close
+    var wire = String()
+    appendRawFrame(&wire, false, 0x1`u8, "hello ".s, false)
+    appendRawFrame(&wire, true,  0x9`u8, "p1".s, false)
+    appendRawFrame(&wire, false, 0x0`u8, "interleaved ".s, false)
+    appendRawFrame(&wire, true,  0x0`u8, "world!".s, false)
+    var closePayload: [u8, 2] = [0x03`u8, 0xE8`u8] // 1000
+    appendRawFrame(&wire, true,  0x8`u8, strview(ptrof closePayload.[0] !: string, 2), false)
+
+    var clientOut = String()
+    var app = ClientTestApp()
+    var client = WebSocketStream[ClientTestApp](MockWsSocket(wire.s(), &clientOut), &app)
+    client.listen()
+    ok!(app.messages.s() == "[hello interleaved world!]".s)
+    ok!(app.closeCode == 1000`u16)
+    // Verify client sent a masked Pong frame for "p1" (0x8A, 0x82, 4-byte mask, 2-byte masked payload)
+    ok!(clientOut.size() >= 8)
+    ok!((<u8>clientOut.[0]) == 0x8A`u8)
+    ok!((<u8>clientOut.[1]) == 0x82`u8)
+
+    // Server side: masked Text(FIN=0) + masked Ping(FIN=1) + masked Cont(FIN=1) + masked Close
+    var srvWire = String()
+    appendRawFrame(&srvWire, false, 0x1`u8, "partA-".s, true)
+    appendRawFrame(&srvWire, true,  0x9`u8, "hb".s, true)
+    appendRawFrame(&srvWire, true,  0x0`u8, "partB".s, true)
+    appendRawFrame(&srvWire, true,  0x8`u8, strview(ptrof closePayload.[0] !: string, 2), true)
+
+    var srvOut = String()
+    var srvApp = ServerTestApp()
+    var srvConn = WebSocketConnection[ServerTestApp, i32](&srvApp, 0`i32)
+    var srvCtx = 0`i32
+    var srvWs = WebSocket[i32](MockWsSocket(srvWire.s(), &srvOut), &srvCtx, false)
+    srvConn.readLoop(&srvWs)
+    ok!(srvApp.messages.s() == "[partA-partB]".s)
+    ok!(srvApp.closeCode == 1000`u16)
+    // Server Pong is unmasked: 0x8A, 0x02, 'h', 'b'
+    ok!(srvOut.size() >= 4)
+    ok!((<u8>srvOut.[0]) == 0x8A`u8 && (<u8>srvOut.[1]) == 2`u8)
+    ok!(srvOut.[2] == 'h'`char && srvOut.[3] == 'b'`char)
+
+    // Unexpected continuation without active fragmented message -> 1002
+    var badCont = String()
+    appendRawFrame(&badCont, true, 0x0`u8, "orphan".s, false)
+    var appBad = ClientTestApp()
+    var clientBad = WebSocketStream[ClientTestApp](MockWsSocket(badCont.s()), &appBad)
+    clientBad.listen()
+    ok!(appBad.closeCode == 1002`u16)
+}
+
+test "WEB-040: RFC 6455 masking, RSV, control frames, Close length <= 125, and wssUpgrade validation" {
+    // 1. Server rejects unmasked client frame with 1002
+    var unmasked = String()
+    appendRawFrame(&unmasked, true, 0x1`u8, "hi".s, false)
+    var srvApp = ServerTestApp()
+    var srvConn = WebSocketConnection[ServerTestApp, i32](&srvApp, 0`i32)
+    var ctx = 0`i32
+    var srvWs = WebSocket[i32](MockWsSocket(unmasked.s()), &ctx, false)
+    srvConn.readLoop(&srvWs)
+    ok!(srvApp.closeCode == 1002`u16)
+
+    // 2. Client rejects masked server frame with 1002
+    var maskedSrv = String()
+    appendRawFrame(&maskedSrv, true, 0x1`u8, "hi".s, true)
+    var cApp1 = ClientTestApp()
+    var c1 = WebSocketStream[ClientTestApp](MockWsSocket(maskedSrv.s()), &cApp1)
+    c1.listen()
+    ok!(cApp1.closeCode == 1002`u16)
+
+    // 3. RSV != 0 rejected with 1002
+    var badRsv = String()
+    appendRawFrame(&badRsv, true, 0x1`u8, "hi".s, false, 0x40`u8)
+    var cApp2 = ClientTestApp()
+    var c2 = WebSocketStream[ClientTestApp](MockWsSocket(badRsv.s()), &cApp2)
+    c2.listen()
+    ok!(cApp2.closeCode == 1002`u16)
+
+    // 4. Fragmented Ping (FIN=0) rejected with 1002
+    var fragPing = String()
+    appendRawFrame(&fragPing, false, 0x9`u8, "p".s, false)
+    var cApp3 = ClientTestApp()
+    var c3 = WebSocketStream[ClientTestApp](MockWsSocket(fragPing.s()), &cApp3)
+    c3.listen()
+    ok!(cApp3.closeCode == 1002`u16)
+
+    // 5. 1-byte Close payload rejected with 1002
+    var oneByteClose = String()
+    appendRawFrame(&oneByteClose, true, 0x8`u8, "x".s, false)
+    var cApp4 = ClientTestApp()
+    var c4 = WebSocketStream[ClientTestApp](MockWsSocket(oneByteClose.s()), &cApp4)
+    c4.listen()
+    ok!(cApp4.closeCode == 1002`u16)
+
+    // 6. Close frame reason truncated to 123 bytes so total payload is 125 bytes (<= 125 RFC limit)
+    var longReason = String()
+    for (_: 0..200) longReason << 'r'
+    var closeOut = String()
+    var closeCtx = 0`i32
+    var closeWs = WebSocket[i32](MockWsSocket("".s, &closeOut), &closeCtx, false)
+    closeWs.close(1000, longReason.str()) catch discard
+    // Unmasked Close frame: 2-byte header + 125-byte payload = 127 bytes total, header[1] == 125
+    ok!(closeOut.size() == 127)
+    ok!((<u8>closeOut.[1]) == 125`u8)
+
+    // 7. wssUpgrade validation
+    var dummyApp = ServerTestApp()
+    var badReq = Request(Method.Post, "/ws".S)
+    badReq.header("Upgrade".S, "websocket".S)
+    badReq.header("Connection".S, "Upgrade".S)
+    badReq.header("Sec-WebSocket-Version".S, "13".S)
+    badReq.header("Sec-WebSocket-Key".S, "dGhlIHNhbXBsZSBub25jZQ==".S)
+    var badResp = Response()
+    ok!(!wssUpgrade(&badReq, &badResp, &dummyApp, 0`i32))
+
+    var missingVer = Request(Method.Get, "/ws".S)
+    missingVer.header("Upgrade".S, "websocket".S)
+    missingVer.header("Connection".S, "keep-alive, Upgrade".S)
+    missingVer.header("Sec-WebSocket-Key".S, "dGhlIHNhbXBsZSBub25jZQ==".S)
+    var resp2 = Response()
+    ok!(!wssUpgrade(&missingVer, &resp2, &dummyApp, 0`i32))
+
+    var badKey = Request(Method.Get, "/ws".S)
+    badKey.header("Upgrade".S, "websocket".S)
+    badKey.header("Connection".S, "Upgrade".S)
+    badKey.header("Sec-WebSocket-Version".S, "13".S)
+    badKey.header("Sec-WebSocket-Key".S, "not-a-valid-key".S)
+    var resp3 = Response()
+    ok!(!wssUpgrade(&badKey, &resp3, &dummyApp, 0`i32))
+
+    var goodReq = Request(Method.Get, "/ws".S)
+    goodReq.header("Upgrade".S, "websocket".S)
+    goodReq.header("Connection".S, "keep-alive, Upgrade".S)
+    goodReq.header("Sec-WebSocket-Version".S, "13".S)
+    goodReq.header("Sec-WebSocket-Key".S, "dGhlIHNhbXBsZSBub25jZQ==".S)
+    var goodResp = Response()
+    ok!(wssUpgrade(&goodReq, &goodResp, &dummyApp, 0`i32))
+    var acc = goodResp.header("Sec-WebSocket-Accept".S)
+    ok!(!!acc && acc&.s() == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".s, "accept header mismatch")
+}
+
+test "WEB-041, WEB-042, WEB-043: splitWsUrl without :port, pending post-101 frames, coalesced & chunked masked send" {
+    // 1. URL splitting without :port and with IPv6/query/fragment
+    var p1 = splitWsUrl("ws://example.com/chat?room=1#frag") catch {
+        ok!(false, "splitWsUrl ws:// failed")
+        return
+    }
+    ok!(p1.0 == "http://example.com" && p1.1 == "/chat?room=1")
+
+    var p2 = splitWsUrl("wss://example.com?token=abc") catch {
+        ok!(false, "splitWsUrl wss://? failed")
+        return
+    }
+    ok!(p2.0 == "https://example.com" && p2.1 == "/?token=abc")
+
+    var p3 = splitWsUrl("ws://[::1]:8080/ws") catch {
+        ok!(false, "splitWsUrl ipv6 failed")
+        return
+    }
+    ok!(p3.0 == "http://[::1]:8080" && p3.1 == "/ws")
+
+    var badScheme = false
+    splitWsUrl("ftp://example.com/ws") catch { badScheme = true }
+    ok!(badScheme)
+
+    // 2. Post-101 buffered pending bytes split across pending and socket are delivered intact
+    var fullWire = String()
+    appendRawFrame(&fullWire, true, 0x1`u8, "early-message".s, false)
+    var closePayload: [u8, 2] = [0x03`u8, 0xE8`u8]
+    appendRawFrame(&fullWire, true, 0x8`u8, strview(ptrof closePayload.[0] !: string, 2), false)
+    // Put first 5 bytes in _pending and rest in socket
+    var pendingPart = String(fullWire.data(), 5)
+    var restPart = strview(ptroff!(fullWire.data() + 5) !: string, fullWire.size() - 5)
+    var appPend = ClientTestApp()
+    var clientPend = WebSocketStream[ClientTestApp](MockWsSocket(restPart), &appPend, &&pendingPart)
+    clientPend.listen()
+    ok!(appPend.messages.s() == "[early-message]".s, f"pending msg mismatch: {appPend.messages}")
+    ok!(appPend.closeCode == 1000`u16, f"pending close mismatch: {appPend.closeCode}")
+
+    // 3. Coalesced single-write for small frame + chunked masked send > 16 KiB without malloc
+    var smallOut = String()
+    var smallCalls = 0`u64
+    var dummyApp1 = ClientTestApp()
+    var cli = WebSocketStream[ClientTestApp](MockWsSocket("".s, &smallOut, ptrof smallCalls), &dummyApp1)
+    cli.send("abc") catch {
+        ok!(false, "small send failed")
+        return
+    }
+    ok!(smallCalls == 1, "small frame must be coalesced into 1 sendBuffer call")
+
+    var bigPayload = String()
+    for (const i: 0..20000) bigPayload << <char>('a'`u8 + <u8>(i % 26))
+    var bigOut = String()
+    var dummyApp2 = ClientTestApp()
+    var cliBig = WebSocketStream[ClientTestApp](MockWsSocket("".s, &bigOut), &dummyApp2)
+    cliBig.send(bigPayload.s()) catch {
+        ok!(false, "large masked send failed")
+        return
+    }
+    // Verify frame header (2 + 2 len + 4 mask = 8 bytes) + 20000 masked payload bytes = 20008 bytes
+    ok!(bigOut.size() == 20008, f"bigOut size mismatch: {bigOut.size()}")
+    ok!((<u8>bigOut.[0]) == 0x81`u8, "bigOut byte 0 mismatch")
+    ok!((<u8>bigOut.[1]) == 0xFE`u8, "bigOut byte 1 mismatch")
+    var key: [u8, 4] = [
+        <u8>bigOut.[4],
+        <u8>bigOut.[5],
+        <u8>bigOut.[6],
+        <u8>bigOut.[7]
+    ]
+    var allMatch = true
+    for (const i: 0..20000) {
+        var unmaskedByte = (<u8>bigOut.[8 + i]) ^ key.[i & 3`u64]
+        if (unmaskedByte != <u8>bigPayload.[i]) {
+            allMatch = false
+            break
+        }
+    }
+    ok!(allMatch, "chunked masked payload must unmask identically to input")
 }

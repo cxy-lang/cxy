@@ -9,8 +9,13 @@
 module unix
 
 import { Address, StreamSocket, configureSocket, unixAddress } from "./net.cxy"
-import { State } from "./coro.cxy"
+import { State, Coroutine, running, cancelCoroutine, yld } from "./coro.cxy"
+import { Vector } from "./vector.cxy"
 import { lstat, Stat } from "./os.cxy"
+
+##if (defined __CXY_THREADS_ENABLED__) {
+    import "native/thread/tinythread.h" as tinyThread
+}
 
 import "sys/socket.h" as socket
 import "unistd.h" as unistd
@@ -48,16 +53,20 @@ pub exception UnixError(msg: String) => msg == null? "": msg.str()
 
 // What is at the path of a unix address
 enum PathState {
-    Free,       // nothing
+    Free,       // nothing (ENOENT)
     InUse,      // a socket someone listens on
     Stale,      // a socket nobody listens on any more
-    NotSocket   // something else, which is never removed
+    NotSocket,  // something else, which is never removed
+    Error       // lstat failed with an error other than ENOENT (errno! preserved)
 }
 
 func probePath(addr: &Address): PathState {
     var st = Stat{}
-    if (lstat(addr.path(), ptrof st) != 0)
-        return PathState.Free
+    if (lstat(addr.path(), ptrof st) != 0) {
+        if (errno! == ENOENT!)
+            return PathState.Free
+        return PathState.Error
+    }
     if ((<u32>st.st_mode & S_TYPE_MASK!) != S_TYPE_SOCKET!)
         return PathState.NotSocket
 
@@ -75,35 +84,63 @@ func probePath(addr: &Address): PathState {
 }
 
 /// Non-blocking Unix domain stream listener that binds a filesystem path, accepts `UnixSocket` connections, and unlinks its socket file on `close()`/`deinit`.
-/// Evaluates truthy (`!!`) when open (`fd != -1`).
+/// Evaluates truthy (`!!`) when open (`fd != -1` and not closing).
 pub class UnixListener {
     - bind: Address
     - fd: i32
     // Whether this listener made the socket file, so closing it removes the file
     - created: bool
+    - _closing: bool
+    - _activeAccepts: i32
+    - _waiters = Vector[^Coroutine]()
+    #if (defined __CXY_THREADS_ENABLED__) {
+        - _waitMtx = tinyThread.mtx_t{}
+    }
 
     /// Constructs an unbound `UnixListener` for Unix socket `addr` (`fd = -1`); call `listen()` to bind and start accepting.
     func `init`(addr: Address) {
         bind = addr
         fd = -1
         created = false
+        _closing = false
+        _activeAccepts = 0
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_init(ptrof _waitMtx, mtx_plain!)
+        }
     }
 
-    /// Returns `true` if the listener instance is non-null and holds an open socket descriptor (`fd != -1`).
-    func `!!`() => (this !: ^void) != null && fd != -1
+    /// Returns `true` if the listener instance is non-null and holds an open socket descriptor (`fd != -1` and not closing).
+    func `!!`() => (this !: ^void) != null && fd != -1 && !_closing
 
     /// Returns a borrowed reference to the listener's bound Unix `Address` (valid while `this` is alive).
     const func address() => &bind
 
     /// Binds and listens on the Unix socket path with `backlog`, replacing a stale socket file left by a dead process.
-    /// Returns `false` if `bind` is not a Unix address (`EINVAL!`), the path is held by a live listener or non-socket (`EADDRINUSE!`), or bind/listen fails.
+    /// Prefer placing Unix sockets inside a private (`0700`) directory to avoid path-swap races in shared directories.
+    /// Returns `false` if already listening (`EALREADY!`), `bind` is not a Unix address (`EINVAL!`), `lstat` fails, the path is held by a live listener or non-socket (`EADDRINUSE!`), or bind/listen fails.
     func listen(backlog: i32 = 127) {
         if (!bind.isUnix()) {
             errno! = EINVAL!
             return false
         }
 
+        var alreadyOpen = false
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_lock(ptrof _waitMtx)
+        }
+        alreadyOpen = (fd != -1)
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_unlock(ptrof _waitMtx)
+        }
+        if (alreadyOpen) {
+            errno! = EALREADY!
+            return false
+        }
+
         var state = probePath(&bind);
+        if (state == PathState.Error) {
+            return false
+        }
         if (state == PathState.Stale) {
             if (unistd.unlink(bind.path() !: ^const char) != 0 && errno! != ENOENT!)
                 return false
@@ -113,45 +150,152 @@ pub class UnixListener {
             return false
         }
 
-        fd = socket.socket(AF_UNIX!, <i32>SOCK_STREAM!, 0)
-        if (fd == -1)
+        var newFd = socket.socket(AF_UNIX!, <i32>SOCK_STREAM!, 0)
+        if (newFd == -1)
             return false
-        configureSocket(fd)
+        configureSocket(newFd)
 
-        var rc = socket.bind(fd, bind.nativeAddr(), <u32>bind.len());
+        var rc = socket.bind(newFd, bind.nativeAddr(), <u32>bind.len());
         if (rc == -1) {
             var err = errno!;
-            close()
+            unistd.close(newFd)
             errno! = err
             return false
         }
-        created = true
 
-        rc = socket.listen(fd, backlog)
+        rc = socket.listen(newFd, backlog)
         if (rc != 0) {
             var err = errno!;
-            close()
+            unistd.close(newFd)
+            unistd.unlink(bind.path() !: ^const char)
             errno! = err
             return false
+        }
+
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_lock(ptrof _waitMtx)
+        }
+        if (fd != -1) {
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_unlock(ptrof _waitMtx)
+            }
+            unistd.close(newFd)
+            errno! = EALREADY!
+            return false
+        }
+        fd = newFd
+        created = true
+        _closing = false
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_unlock(ptrof _waitMtx)
         }
         return true
     }
 
     /// Accepts an incoming Unix domain connection inside a coroutine, waiting up to `timeout` milliseconds (`0` = wait indefinitely).
-    /// Returns a configured non-blocking `UnixSocket`, or `null` on timeout (`errno! = ETIMEDOUT!`), closed listener, or socket error.
+    /// Retries on `EINTR!`/`ECONNABORTED!`; returns a configured non-blocking `UnixSocket`, or `null` on timeout (`errno! = ETIMEDOUT!`), closed listener, or socket error.
     func accept(timeout: u64 = 0): UnixSocket? {
+        var listenFd = -1`i32
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_lock(ptrof _waitMtx)
+        }
+        if (fd != -1 && !_closing) {
+            listenFd = fd
+            _activeAccepts += 1
+        }
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_unlock(ptrof _waitMtx)
+        }
+        if (listenFd == -1)
+            return null
+
+        defer {
+            var savedErr = errno!
+            var closeFd = -1`i32
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_lock(ptrof _waitMtx)
+            }
+            _activeAccepts -= 1
+            if (_closing && _activeAccepts == 0 && fd != -1) {
+                closeFd = fd
+                fd = -1
+            }
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_unlock(ptrof _waitMtx)
+            }
+            if (closeFd != -1) {
+                unistd.close(closeFd)
+            }
+            errno! = savedErr
+        }
+
         var addr = Address();
-        while (this) {
+        while {
             var len = <u32> sizeof!(addr);
-            var accepted = socket.accept(fd, addr.nativeAddr(), ptrof len);
+            var accepted = socket.accept(listenFd, addr.nativeAddr(), ptrof len);
             if (accepted >= 0) {
                 configureSocket(accepted)
                 return UnixSocket(accepted, addr)
             }
 
+            if (errno! == EINTR! || errno! == ECONNABORTED!) {
+                var closing = false
+                #if (defined __CXY_THREADS_ENABLED__) {
+                    tinyThread.mtx_lock(ptrof _waitMtx)
+                }
+                closing = _closing || fd == -1
+                #if (defined __CXY_THREADS_ENABLED__) {
+                    tinyThread.mtx_unlock(ptrof _waitMtx)
+                }
+                if (closing)
+                    return null
+                continue
+            }
+
             if (errno! != EAGAIN! && errno! != EWOULDBLOCK!)
                 return null
-            var rc = fdWaitRead(fd, timeout);
+
+            var self = running()
+            var closing = false
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_lock(ptrof _waitMtx)
+            }
+            closing = _closing || fd == -1
+            if (!closing && self != null) {
+                _waiters.push(self)
+            }
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_unlock(ptrof _waitMtx)
+            }
+            if (closing)
+                return null
+
+            var rc = fdWaitRead(listenFd, timeout);
+
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_lock(ptrof _waitMtx)
+            }
+            if (self != null) {
+                var wi = 0`i32
+                while (<u64>wi < _waiters.size()) {
+                    if ((_waiters.[wi] !: ^void) == (self !: ^void)) {
+                        var last = _waiters.pop()
+                        if (<u64>wi < _waiters.size()) {
+                            _waiters.[wi] = last
+                        }
+                        break
+                    }
+                    wi += 1
+                }
+            }
+            closing = _closing || fd == -1
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_unlock(ptrof _waitMtx)
+            }
+
+            if (closing)
+                return null
+
             if (rc != State.AE_READABLE) {
                 errno! = ETIMEDOUT!;
                 return null
@@ -164,46 +308,164 @@ pub class UnixListener {
     @inline
     func close(): void { shutdown() }
 
-    /// Shuts down (`how` = `SHUT_RD!`, `SHUT_WR!`, or `SHUT_RDWR!`), closes the listening `fd`, and unlinks the socket file if created by this listener.
+    /// Shuts down (`how` = `SHUT_RD!`, `SHUT_WR!`, or `SHUT_RDWR!`), closes the listening `fd` (deferring `unistd.close` until any in-flight `accept()` exits), unlinks the socket file if created by this listener, and wakes any coroutine blocked in `accept()`.
     func shutdown(how: i32 = <i32>SHUT_RDWR!): void {
-        if (fd != -1) {
-            socket.shutdown(fd, how)
-            unistd.close(fd)
-            fd = -1
+        var toWake = Vector[^Coroutine]()
+        var shutdownFd = -1`i32
+        var closeFd = -1`i32
+        var shouldUnlink = false
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_lock(ptrof _waitMtx)
+        }
+        if (fd != -1 && !_closing) {
+            _closing = true
+            shutdownFd = fd
+            if (_activeAccepts == 0) {
+                closeFd = fd
+                fd = -1
+            }
         }
         if (created) {
-            unistd.unlink(bind.path() !: ^const char)
+            shouldUnlink = true
             created = false
+        }
+        while (!_waiters.empty()) {
+            toWake.push(_waiters.pop())
+        }
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_unlock(ptrof _waitMtx)
+        }
+        if (shutdownFd != -1) {
+            socket.shutdown(shutdownFd, how)
+        }
+        if (closeFd != -1) {
+            unistd.close(closeFd)
+        }
+        if (shouldUnlink) {
+            unistd.unlink(bind.path() !: ^const char)
+        }
+        while (!toWake.empty()) {
+            cancelCoroutine(toWake.pop())
         }
     }
 
-    func `deinit`() { close(); }
+    func `deinit`() {
+        close();
+        while {
+            var active = 0`i32
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_lock(ptrof _waitMtx)
+            }
+            active = _activeAccepts
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.mtx_unlock(ptrof _waitMtx)
+            }
+            if (active == 0)
+                break
+            yld()
+            #if (defined __CXY_THREADS_ENABLED__) {
+                tinyThread.thrd_yield()
+            }
+        }
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.mtx_destroy(ptrof _waitMtx)
+        }
+    }
 }
 
 /// Connects a non-blocking Unix domain stream socket to `addr` and returns the raw file descriptor (owned by caller; pass to `UnixSocket` or close with `unistd.close`).
-/// Retries every 10 ms via `sleepAsync` on `EAGAIN` (full listener backlog) up to `timeout` milliseconds (`0` = wait indefinitely); raises `UnixError` if `addr` is not a Unix address or connection fails/times out.
+/// Handles `EINPROGRESS` via `fdWaitWrite` + `SO_ERROR` and retries on `EAGAIN` (full listener backlog) up to `timeout` milliseconds (`0` = wait indefinitely); raises `UnixError` if `addr` is not a Unix address or connection fails/times out.
 pub func unixConnect(addr: Address, timeout: u64 = 0): !i32 {
-    if (!addr.isUnix())
-        raise UnixError(f"{addr} is not a unix address")
+    if (!addr.isUnix()) {
+        var msg = f"{addr} is not a unix address"
+        errno! = EINVAL!
+        raise UnixError(msg)
+    }
 
     var fd = socket.socket(AF_UNIX!, <i32>SOCK_STREAM!, 0);
-    if (fd == -1)
-        raise UnixError(f"socket.socket({addr}) failed: {strerr()}")
+    if (fd == -1) {
+        var err = errno!
+        var errStr = strerror(err)
+        var msg = f"socket.socket({addr}) failed: {errStr}"
+        errno! = err
+        raise UnixError(msg)
+    }
     configureSocket(fd)
 
-    var waited: u64 = 0;
+    var deadline: i64 = timeout > 0 ? timestamp() + <i64>timeout : 0
     while {
         var rc = socket.connect(fd, addr.nativeAddr(), <i32>addr.len());
         if (rc == 0)
             break
 
-        if (errno! != EAGAIN! || (timeout != 0 && waited >= timeout)) {
-            var msg = f"socket.connect({addr}) failed: {strerr()}";
-            unistd.close(fd)
-            raise UnixError(msg)
+        var err = errno!
+        if (err == EINPROGRESS! || err == EINTR!) {
+            var rem: u64 = 0
+            if (timeout > 0) {
+                var now = timestamp()
+                if (now >= deadline) {
+                    unistd.close(fd)
+                    var errStr = strerror(ETIMEDOUT!)
+                    var msg = f"socket.connect({addr}) timed out: {errStr}"
+                    errno! = ETIMEDOUT!
+                    raise UnixError(msg)
+                }
+                rem = <u64>(deadline - now)
+            }
+            rc = fdWaitWrite(fd, rem)
+            if (rc != State.AE_WRITABLE) {
+                unistd.close(fd)
+                var errStr = strerror(ETIMEDOUT!)
+                var msg = f"Waiting for socket({addr}) to be writable failed: {errStr}"
+                errno! = ETIMEDOUT!
+                raise UnixError(msg)
+            }
+            var sockErr: i32 = 0
+            var errSize = <u32>sizeof!(sockErr)
+            rc = socket.getsockopt(fd, SOL_SOCKET!, SO_ERROR!, (ptrof sockErr) !: ^void, ptrof errSize)
+            if (rc != 0) {
+                err = errno!
+                unistd.close(fd)
+                var errStr = strerror(err)
+                var msg = f"socket.getsockopt({addr}) failed: {errStr}"
+                errno! = err
+                raise UnixError(msg)
+            }
+            if (sockErr != 0) {
+                unistd.close(fd)
+                var errStr = strerror(sockErr)
+                var msg = f"socket({addr}) error: {errStr}"
+                errno! = sockErr
+                raise UnixError(msg)
+            }
+            break
         }
-        sleepAsync(10)
-        waited += 10
+
+        if (err == EAGAIN!) {
+            if (timeout > 0) {
+                var now = timestamp()
+                if (now >= deadline) {
+                    unistd.close(fd)
+                    var errStr = strerror(ETIMEDOUT!)
+                    var msg = f"socket.connect({addr}) timed out: {errStr}"
+                    errno! = ETIMEDOUT!
+                    raise UnixError(msg)
+                }
+                var rem = deadline - now
+                var step: i64 = rem < 10 ? rem : 10
+                sleepAsync(step)
+            }
+            else {
+                sleepAsync(10)
+            }
+            continue
+        }
+
+        unistd.close(fd)
+        var errStr = strerror(err)
+        var msg = f"socket.connect({addr}) failed: {errStr}"
+        errno! = err
+        raise UnixError(msg)
     }
 
     errno! = 0
@@ -379,4 +641,69 @@ test "UnixSocket: sendFile sends a file over a unix socket" {
         ok!(false, "server task raised")
     }
     unistd.unlink("/tmp/cxy-unix-file.txt")
+}
+
+test "probePath: non-ENOENT lstat errors are propagated rather than treated as Free" {
+    var addr = unixAddress("/dev/null/child.sock")
+    ok!(probePath(&addr) == PathState.Error)
+    ok!(errno! == ENOTDIR!)
+
+    var listener = UnixListener(addr)
+    ok!(!listener.listen())
+    ok!(errno! == ENOTDIR!)
+}
+
+test "UnixListener: unopened accept returns null and shutdown is idempotent" {
+    var listener = UnixListener(unixAddress("/tmp/cxy-unix-unopened.sock"))
+    ok!(!listener)
+    ok!(!listener.accept(10))
+    listener.shutdown()
+    listener.shutdown()
+    ok!(!listener)
+}
+
+test "unixConnect: non-unix address raises UnixError with EINVAL" {
+    var raised = false
+    unixConnect(Address("127.0.0.1", 80), 100) catch {
+        raised = true
+    }
+    ok!(raised)
+    ok!(errno! == EINVAL!)
+}
+
+test {
+    class UnixAcceptWaiter {
+        listener: UnixListener
+        done: bool = false
+        gotConn: bool = true
+
+        func `init`(addr: Address) {
+            listener = UnixListener(addr)
+        }
+
+        @task
+        func waitAccept(): void {
+            var conn = listener.accept(0)
+            gotConn = !!conn
+            done = true
+        }
+    }
+}
+
+test "UnixListener: double listen fails with EALREADY and shutdown wakes blocked accept" {
+    unistd.unlink("/tmp/cxy-unix-wake.sock")
+    var w = UnixAcceptWaiter(unixAddress("/tmp/cxy-unix-wake.sock"))
+    ok!(w.listener.listen())
+    ok!(!w.listener.listen())
+    ok!(errno! == EALREADY!)
+
+    var task = @async w.waitAccept()
+    yld()
+    w.listener.shutdown()
+    task.join() catch {
+        ok!(false, "accept task raised")
+    }
+    ok!(w.done && !w.gotConn)
+    ok!(!w.listener)
+    ok!(!pathExists("/tmp/cxy-unix-wake.sock"))
 }

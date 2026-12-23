@@ -8,10 +8,13 @@
 module jwt
 
 import "./base64.cxy"
-import split from "./utils.cxy"
+import test split from "./utils.cxy"
 import Value from "./value.cxy"
 import { parse, toJSON } from "./json.cxy"
 import { HMAC_256, SHA256Digest, constantTimeEqual } from "./crypto.cxy"
+
+import "time.h" as ctime
+import "openssl/sha.h" as OpenSSLSHA
 
 import test "./testing.cxy"
 
@@ -96,78 +99,149 @@ pub struct Jwt {
     const func payload() => &_payload
 
     /// Serializes header and payload to base64url JSON and signs them with HMAC-SHA256 using `secret`.
-    /// Returns an owned token `String`; always signs with HS256 regardless of `alg()` and raises `CryptoError` on HMAC failure.
+    /// Returns an owned token `String`; raises `JwtError` if `alg()` is not `"HS256"` or `CryptoError` on HMAC failure.
     func encode(secret: strview): !String {
+        if (_header.alg != "HS256") {
+            raise JwtError(f"Unsupported JWT algorithm: {_header.alg}")
+        }
+
         var os = String()
         var tmp = String()
 
         // 1. Encode header as JSON string
         toJSON(&tmp, &_header)
-        // 2. Get base64 of header
+        // 2. Get base64url of header
         base64.urlEncode(&os, &tmp)
-        // 3. Append '.' seperator
+        // 3. Append '.' separator
         os << '.'
 
         // 4. Encode payload as JSON string
         tmp.clear()
         toJSON(&tmp, &_payload)
-        // 5. Get base64 of payload
+        // 5. Get base64url of payload
         base64.urlEncode(&os, &tmp)
-        // 7. Calculate signature
+        // 6. Calculate signature
         var digest = SHA256Digest{}
         HMAC_256(&digest, secret, os.data(), os.size())
-        // 6. Append '.' seperator
+        // 7. Append '.' separator
         os << '.'
-        // 8. Get base64 of signature
-        digest.toString(&os, true)
+        // 8. Get unpadded base64url of signature
+        base64.urlEncodeBuffer(&os, digest.hash, SHA256_DIGEST_LENGTH!)
 
         return &&os
     }
 }
 
-/// Verifies the HMAC-SHA256 signature of `token` against `secret` in constant time.
-/// Returns `false` on signature mismatch; raises `JwtError` if `token` has no `.` separator or `CryptoError` on HMAC failure. Does not validate `alg`, `exp`, or `nbf`.
-pub func verify(token: strview, secret: strview): !bool {
-    var pos = token.rIndexOf('.')
-    if !pos {
-        raise JwtError("Invalid JWT")
-    }
-
-    var data = token.substr(0, <i64>*pos)
-    var digest = SHA256Digest{}
-    HMAC_256(&digest, secret, data.data(), data.size())
-    var signature = digest.b64()
-    return constantTimeEqual(signature.s(), token.substr(<i64>*pos + 1))
+struct JwtParts {
+    header: strview
+    payload: strview
+    signature: strview
+    signingInput: strview
 }
 
-/// Verifies the HMAC-SHA256 signature of a 3-part `token` with `secret` and decodes its header and payload into `jwt`.
-/// Returns `false` (leaving `jwt` unchanged) on signature mismatch; raises `JwtError` (format), `CryptoError` (HMAC), `Base64Error`, or `JsonError` on failure. Does not check `exp`/`nbf`/`alg`.
-pub func decode(jwt: &Jwt, token: strview, secret: strview): !bool {
-    var pos = token.rIndexOf('.')
-    if !pos {
-        raise JwtError("Invalid JWT")
+func parseJwtParts(token: strview): !JwtParts {
+    var dot1 = token.indexOf('.')
+    if (!dot1) {
+        raise JwtError("Invalid JWT".S)
     }
-    var parts = split(token, ".")
-    if parts.size() != 3 {
-        raise JwtError("Invalid JWT")
+    var d1 = *dot1
+    if (d1 == 0 || d1 + 1 >= token.size()) {
+        raise JwtError("Invalid JWT".S)
     }
 
-    var data = token.substr(0, <i64>*pos)
+    var rest = token.substr(d1 + 1)
+    var dot2Rel = rest.indexOf('.')
+    if (!dot2Rel) {
+        raise JwtError("Invalid JWT".S)
+    }
+    var d2Rel = *dot2Rel
+    var d2 = d1 + 1 + d2Rel
+    if (d2Rel == 0 || d2 + 1 >= token.size()) {
+        raise JwtError("Invalid JWT".S)
+    }
+
+    var sig = token.substr(d2 + 1)
+    if (sig.indexOf('.')) {
+        raise JwtError("Invalid JWT".S)
+    }
+
+    return JwtParts{
+        header: token.substr(0, <i64>d1),
+        payload: token.substr(d1 + 1, <i64>d2Rel),
+        signature: sig,
+        signingInput: token.substr(0, <i64>d2)
+    }
+}
+
+func computeSignature(signingInput: strview, secret: strview): !String {
     var digest = SHA256Digest{}
-    HMAC_256(&digest, secret, data.data(), data.size())
-    var signature = digest.b64()
-    if !constantTimeEqual(signature.s(), @copy parts.[2]) {
+    HMAC_256(&digest, secret, signingInput.data(), signingInput.size())
+    var signature = String()
+    base64.urlEncodeBuffer(&signature, digest.hash, SHA256_DIGEST_LENGTH!)
+    return &&signature
+}
+
+/// Verifies the format, header algorithm (`HS256`), and HMAC-SHA256 signature of a 3-part `token` against `secret` in constant time.
+/// Returns `false` on signature mismatch; raises `JwtError` on malformed token or unsupported `alg`, `CryptoError` on HMAC failure, `Base64Error`, or `JsonError`.
+pub func verify(token: strview, secret: strview): !bool {
+    var parts = parseJwtParts(token)
+    var signature = computeSignature(parts.signingInput, secret)
+    if !constantTimeEqual(signature.s(), parts.signature) {
         return false
     }
 
-    var header = String()
-    var payload = String()
+    var headerStr = String()
+    base64.urlDecode(&headerStr, &parts.header)
+    var hdr = parse[Header](headerStr.s())
+    if (hdr.alg != "HS256") {
+        raise JwtError(f"Unsupported JWT algorithm: {hdr.alg}")
+    }
+    return true
+}
 
-    base64.urlDecode(&header, &parts.[0])
-    base64.urlDecode(&payload, &parts.[1])
-    jwt._header = parse[Header](header.s())
-    jwt._payload = parse[Payload](payload.s())
+/// Verifies the format, HMAC-SHA256 signature, header `alg == "HS256"`, and (when `validateTime` is `true`) `exp`/`nbf` claims of a 3-part `token`, then decodes into `jwt`.
+/// Returns `false` (leaving `jwt` unchanged) on signature mismatch or failed time check (`exp`/`nbf` with `leeway` seconds);
+/// raises `JwtError` (format or unsupported `alg`), `CryptoError` (HMAC), `Base64Error`, or `JsonError` on failure (always leaving `jwt` unchanged).
+pub func decode(
+    jwt: &Jwt,
+    token: strview,
+    secret: strview,
+    validateTime: bool = true,
+    leeway: u64 = 0
+): !bool {
+    var parts = parseJwtParts(token)
+    var signature = computeSignature(parts.signingInput, secret)
+    if !constantTimeEqual(signature.s(), parts.signature) {
+        return false
+    }
 
+    var headerStr = String()
+    var payloadStr = String()
+    base64.urlDecode(&headerStr, &parts.header)
+    base64.urlDecode(&payloadStr, &parts.payload)
+
+    var hdr = parse[Header](headerStr.s())
+    if (hdr.alg != "HS256") {
+        raise JwtError(f"Unsupported JWT algorithm: {hdr.alg}")
+    }
+
+    var pay = parse[Payload](payloadStr.s())
+    if (validateTime && (pay.exp > 0 || pay.nbf > 0)) {
+        var t = ctime.time(null)
+        if (t < 0) {
+            raise JwtError("Failed to read system clock".S)
+        }
+        var nowSec = <u64>t
+        if (pay.exp > 0 && nowSec >= pay.exp && (nowSec - pay.exp) >= leeway) {
+            return false
+        }
+        if (pay.nbf > 0 && pay.nbf > nowSec && (pay.nbf - nowSec) > leeway) {
+            return false
+        }
+    }
+
+    jwt._header = &&hdr
+    jwt._payload = &&pay
     return true
 }
 
@@ -182,7 +256,7 @@ test "Jwt::claims" {
     ok!(!!role && role&.asString() == "admin")
 }
 
-test "Jwt::encode valid" {
+test "Jwt::encode valid base64url signature" {
     var jwt = Jwt();
     jwt.payload().sub = "test-user".S
     jwt.claim("role", Value("user"))
@@ -190,6 +264,11 @@ test "Jwt::encode valid" {
     var token = jwt.encode("secret");
     var parts = split(token.s(), ".");
     ok!(parts.size() == 3)  // header.payload.signature
+    // Signature must be unpadded Base64URL (43 chars for 32-byte HMAC-SHA256, no '+', '/', '=')
+    ok!(parts.[2].size() == 43)
+    ok!(!parts.[2].contains('+'))
+    ok!(!parts.[2].contains('/'))
+    ok!(!parts.[2].contains('='))
 }
 
 test "Jwt::verify correct secret" {
@@ -227,9 +306,22 @@ test "Jwt::decode valid secret" {
     ok!(decodedJwt.claim("role")&.asString() == "admin")
 }
 
-test "Jwt::decode with invalid token format" {
+test "Jwt::decode and verify reject malformed segment counts" {
     var jwt = Jwt();
+    assertThrows!(decode(&jwt, "".s, "secret"), #JwtError)
+    assertThrows!(decode(&jwt, "nodots".s, "secret"), #JwtError)
     assertThrows!(decode(&jwt, "invalid.token".s, "secret"), #JwtError)
+    assertThrows!(decode(&jwt, "a.b.c.d".s, "secret"), #JwtError)
+    assertThrows!(decode(&jwt, "a.b.c.".s, "secret"), #JwtError)
+    assertThrows!(decode(&jwt, ".b.c".s, "secret"), #JwtError)
+    assertThrows!(decode(&jwt, "a..c".s, "secret"), #JwtError)
+    assertThrows!(decode(&jwt, "a.b.".s, "secret"), #JwtError)
+
+    assertThrows!(verify("".s, "secret"), #JwtError)
+    assertThrows!(verify("invalid.token".s, "secret"), #JwtError)
+    assertThrows!(verify("a.b.c.d".s, "secret"), #JwtError)
+    assertThrows!(verify("a.b.c.".s, "secret"), #JwtError)
+    assertThrows!(verify("a.b.".s, "secret"), #JwtError)
 }
 
 test "Jwt::decode invalid signature" {
@@ -243,11 +335,12 @@ test "Jwt::decode invalid signature" {
     ok!(!result)
 }
 
-test "Jwt::encode/decode claims" {
+test "Jwt::encode/decode claims with future exp" {
+    var futureExp = <u64>ctime.time(null) + 3600
     var originalJwt = Jwt()
     originalJwt.payload().iss = "api.test.com".S
     originalJwt.payload().sub = "user456".S
-    originalJwt.payload().exp = 999999999
+    originalJwt.payload().exp = futureExp
     originalJwt.claim("department", Value("engineering"))
     originalJwt.claim("level", Value("senior"))
     originalJwt.claim("active", Value(true))
@@ -261,8 +354,132 @@ test "Jwt::encode/decode claims" {
     ok!(success)
     ok!(decodedJwt.payload().iss == "api.test.com")
     ok!(decodedJwt.payload().sub == "user456")
-    ok!(decodedJwt.payload().exp == 999999999)
+    ok!(decodedJwt.payload().exp == futureExp)
     ok!(decodedJwt.claim("department")&.asString() == "engineering")
     ok!(decodedJwt.claim("level")&.asString() == "senior")
     ok!(decodedJwt.claim("active")&.asBool() == true)
+}
+
+test "Jwt::decode rejects expired exp and future nbf" {
+    var secret = "time-secret".s
+    var nowSec = <u64>ctime.time(null)
+
+    // Expired token (from 2001)
+    var expiredJwt = Jwt()
+    expiredJwt.payload().sub = "old-user".S
+    expiredJwt.payload().exp = 999999999
+    var expiredToken = expiredJwt.encode(secret)
+
+    var out = Jwt()
+    out.payload().sub = "sentinel".S
+    ok!(!decode(&out, expiredToken.s(), secret))
+    // Must not mutate out on failure
+    ok!(out.payload().sub == "sentinel")
+    // Explicit validateTime = false still allows decoding
+    ok!(decode(&out, expiredToken.s(), secret, false))
+    ok!(out.payload().sub == "old-user")
+
+    // Future nbf token
+    var futureJwt = Jwt()
+    futureJwt.payload().sub = "future-user".S
+    futureJwt.payload().nbf = nowSec + 3600
+    var futureToken = futureJwt.encode(secret)
+
+    var out2 = Jwt()
+    out2.payload().sub = "sentinel2".S
+    ok!(!decode(&out2, futureToken.s(), secret))
+    ok!(out2.payload().sub == "sentinel2")
+
+    // Token with nbf in the past and exp in the future succeeds
+    var validJwt = Jwt()
+    validJwt.payload().sub = "valid-user".S
+    validJwt.payload().nbf = nowSec - 60
+    validJwt.payload().exp = nowSec + 60
+    var validToken = validJwt.encode(secret)
+    var out3 = Jwt()
+    ok!(decode(&out3, validToken.s(), secret))
+    ok!(out3.payload().sub == "valid-user")
+}
+
+test "Jwt::rejects alg none and RS256" {
+    var secret = "alg-secret".s
+
+    // Jwt.encode rejects non-HS256
+    var noneJwt = Jwt("JWT".S, "none".S)
+    assertThrows!(noneJwt.encode(secret), #JwtError)
+    var rsJwt = Jwt("JWT".S, "RS256".S)
+    assertThrows!(rsJwt.encode(secret), #JwtError)
+
+    // Craft signed tokens with alg="none" and alg="RS256" to test algorithm confusion defense
+    var payloadJson = "{\"sub\":\"admin\"}".s
+    var noneHdrJson = "{\"alg\":\"none\",\"typ\":\"JWT\"}".s
+    var rsHdrJson = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}".s
+
+    var noneInput = String()
+    base64.urlEncode(&noneInput, &noneHdrJson)
+    noneInput << '.'
+    base64.urlEncode(&noneInput, &payloadJson)
+    var noneSig = computeSignature(noneInput.s(), secret)
+    var noneToken = f"{noneInput}.{noneSig}"
+
+    var out = Jwt()
+    out.payload().sub = "unchanged".S
+    assertThrows!(verify(noneToken.s(), secret), #JwtError)
+    assertThrows!(decode(&out, noneToken.s(), secret), #JwtError)
+    ok!(out.payload().sub == "unchanged")
+
+    var rsInput = String()
+    base64.urlEncode(&rsInput, &rsHdrJson)
+    rsInput << '.'
+    base64.urlEncode(&rsInput, &payloadJson)
+    var rsSig = computeSignature(rsInput.s(), secret)
+    var rsToken = f"{rsInput}.{rsSig}"
+
+    assertThrows!(verify(rsToken.s(), secret), #JwtError)
+    assertThrows!(decode(&out, rsToken.s(), secret), #JwtError)
+    ok!(out.payload().sub == "unchanged")
+}
+
+test "Jwt::base64url round-trip with - and _ characters in payload" {
+    // "?>?" encodes with '_' and ">>>?" / "~" produce '-' and '_' in Base64URL
+    var originalJwt = Jwt()
+    originalJwt.payload().sub = "?>?>?>~?user".S
+    originalJwt.claim("special", Value("?>?>>>~~???>>>"))
+
+    var secret = "b64url-secret".s
+    var token = originalJwt.encode(secret)
+    ok!(!token.s().contains('+'))
+    ok!(!token.s().contains('/'))
+    ok!(!token.s().contains('='))
+    ok!(token.s().contains('_') || token.s().contains('-'))
+
+    ok!(verify(token.s(), secret))
+
+    var decoded = Jwt()
+    ok!(decode(&decoded, token.s(), secret))
+    ok!(decoded.payload().sub == "?>?>?>~?user")
+    ok!(decoded.claim("special")&.asString() == "?>?>>>~~???>>>")
+}
+
+test "Jwt::decode leaves jwt unmutated on payload parse error" {
+    var secret = "atomic-secret".s
+    var hdrJson = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}".s
+    var badPayload = "not valid json{".s
+
+    var input = String()
+    base64.urlEncode(&input, &hdrJson)
+    input << '.'
+    base64.urlEncode(&input, &badPayload)
+    var sig = computeSignature(input.s(), secret)
+    var tok = f"{input}.{sig}"
+
+    var out = Jwt("CUSTOM".S, "HS256".S)
+    out.payload().sub = "keep-me".S
+    var threw = false
+    decode(&out, tok.s(), secret) catch {
+        threw = true
+    }
+    ok!(threw)
+    ok!(out.typ() == "CUSTOM")
+    ok!(out.payload().sub == "keep-me")
 }

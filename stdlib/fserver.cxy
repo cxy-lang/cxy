@@ -13,14 +13,21 @@ import { HashMap } from "./hash.cxy"
 import "./log.cxy"
 import { Stat, stat, fstat, FileDescriptor } from "stdlib/os.cxy"
 import { Path } from "stdlib/path.cxy"
-import { Request, Response, Server, Method, Status, SendFile, HttpEncoding } from "./http.cxy"
+import { Request, Response, Server, Method, Status, SendFile, ChunkOwner, OwnedChunk, HttpEncoding } from "./http.cxy"
 import { Format, LEVEL_DEFAULT, Compressor, compress } from "./compress.cxy"
 
 import "stdlib.h" as stdlib
+import "stdio.h" as cstdio
 import "unistd.h" as unistd
 import "fcntl.h" as fcntl
+import "errno.h" as errno
+import "sys/stat.h" as cstat
 import "sys/mman.h" as vmem
 import "limits.h" as limits // for PATH_MAX! macro
+
+##if (defined __CXY_THREADS_ENABLED__) {
+    import { Mutex } from "./coro.cxy"
+}
 
 #if (!defined CXY_FILE_SERVER_ROUTE) {
     /// Default HTTP route prefix registered by `FileServer` (`"/www"`).
@@ -58,9 +65,46 @@ pub struct Config {
     /// Globally enables or disables HTTP `Range` requests across MIME types.
     @json(optional:true)
     allowRange = true;
+    /// Maximum number of cached file entries (`0` = unlimited; default 1024).
+    @json(optional:true)
+    maxCacheEntries = 1024`u64;
+    /// Maximum total cached payload bytes (`0` = unlimited; default 128 MiB).
+    @json(optional:true)
+    maxCacheBytes = 134217728`u64;
 }
 
-struct CachedFile {
+func findExtensionDot(p: strview): u64? {
+    var slashIdx = p.rIndexOf('/'`char)
+    var segStart = slashIdx ? (*slashIdx + 1) : 0`u64
+    if (segStart >= p.size()) {
+        return null
+    }
+    var seg = p.substr(segStart)
+    var dotIdx = seg.rIndexOf('.'`char)
+    if (!dotIdx) {
+        return null
+    }
+    return segStart + *dotIdx
+}
+
+func parseUintStrict(sv: strview): u64? {
+    if (sv.empty()) {
+        return null
+    }
+    var n = sv.size()
+    for (const i: 0`u64..n) {
+        var c = sv.[i]
+        if (c < '0'`char || c > '9'`char) {
+            return null
+        }
+    }
+    var val = sv.toInteger[u64](10) catch {
+        return null
+    }
+    return val
+}
+
+class CachedFile : ChunkOwner {
     fd: i32 = -1;
     data: ^void = null;
     path: String = null;
@@ -68,42 +112,54 @@ struct CachedFile {
     size = 0`u64;
     lastMod: time_t = 0;
     lastAccess: time_t = 0;
+    lastTouch = 0`u64;
     useFd = false;
     isMapped = false;
-    valid = false;
     flags = 0`u8;
     gzBody: String = null;
     gzTried = false;
 
-    func `init`() {}
+    func `init`() {
+        super()
+    }
 
     const func `str`(_: &OutputStream) {}
+
+    const func memoryUsage(): u64 {
+        var total = data != null ? size : 0`u64
+        if (gzBody != null) {
+            total += gzBody.size()
+        }
+        return total
+    }
 
     func clear() {
         if (data != null) {
             if (isMapped) {
-                vmem.munmap(data, size)
+                if (size > 0) {
+                    vmem.munmap(data, size)
+                }
             }
             else {
                 free(data)
             }
             data = null
+            size = 0
         }
         gzBody = null
         gzTried = false
-        unistd.close(fd)
+        if (fd >= 0) {
+            unistd.close(fd)
+            fd = -1
+        }
         isMapped = false
         useFd = false
-        fd = -1
         lastMod = 0
         lastAccess = 0
     }
 
     func `deinit`() {
-        if (valid) {
-            clear()
-            valid = false
-        }
+        clear()
     }
 }
 
@@ -137,17 +193,31 @@ pub class FileServer {
     - cachedFiles = CachedFiles();
     - redirects = HashMap[String, String, HashCase, EqualsCase]();
     - wwwDir: Path
+    - rootValid = false;
     - config: Config
+    - _cacheBytes = 0`u64;
+    - _accessSeq = 0`u64;
+    #if (defined __CXY_THREADS_ENABLED__) {
+        - _cacheMtx: Mutex = null;
+    }
 
     /// Initializes default MIME types and the resolved root directory from `config`, then registers `GET`, `HEAD`, and `OPTIONS` static-file routes on `ep` under `config.route`.
     func `init`[Endpoint](ep: &Endpoint, config: Config = Config{}) {
         this.config = config
+        #if (defined __CXY_THREADS_ENABLED__) {
+            _cacheMtx = Mutex()
+        }
         initialize()
 
         ep(config.route.str(), (req: &const Request, resp: &Response) => {
             var uri = req.uri()
-            var path = @copy uri
-            if (path.empty()) {
+            var uriView = uri.s()
+            // Strip query string (?...) before alias/extension/file resolution
+            var qIdx = uriView.indexOf('?'`char)
+            var cleanView = qIdx ? uriView.substr(0, <i64>(*qIdx)) : uriView
+            var path = String(cleanView)
+
+            if (path.empty() || path.s() == "/".s) {
                 var rootAliasOpt = this.redirects.["/"];
                 if (!rootAliasOpt) {
                     // `/` does not redirect to anything
@@ -158,7 +228,7 @@ pub class FileServer {
                 path = @copy rootAlias
             }
 
-            var idx = path.rIndexOf('.'`char)
+            var idx = findExtensionDot(path.s())
             if (!idx) {
                 var aliasedPath = this.redirects.[path]
                 if (!aliasedPath) {
@@ -167,7 +237,11 @@ pub class FileServer {
                 }
                 var tmp = *aliasedPath;
                 path = @copy tmp
-                idx =  path.rIndexOf('.'`char)
+                idx = findExtensionDot(path.s())
+                if (!idx) {
+                    resp.end(Status.NotFound)
+                    return
+                }
             }
             var pathOpt = this.fileExists(&path);
             if (!pathOpt) {
@@ -187,6 +261,26 @@ pub class FileServer {
             }
         })([Method.Get, Method.Head, Method.Options])
           .setAttrs({isStatic: true})
+    }
+
+    func `deinit`() {
+        cachedFiles.clear()
+    }
+
+    @private
+    @inline
+    func lockCache(): void {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            _cacheMtx.lock()
+        }
+    }
+
+    @private
+    @inline
+    func unlockCache(): void {
+        #if (defined __CXY_THREADS_ENABLED__) {
+            _cacheMtx.unlock()
+        }
     }
 
     /// Registers MIME type `mm` for file extension `ext` (case-insensitive, e.g. `".html"`) if absent, then applies `config` fields.
@@ -273,19 +367,27 @@ pub class FileServer {
     @private
     func setupWwwDir() : void {
         var absolute: [char, PATH_MAX!] = [];
+        var resolved: ^char = null;
         if (config.root.empty()) {
-            unistd.getcwd(absolute !: ^char, PATH_MAX!)
+            resolved = unistd.getcwd(absolute !: ^char, PATH_MAX!)
         }
         else {
-            stdlib.realpath(config.root.str() !: ^const char, absolute)
+            resolved = stdlib.realpath(config.root.str() !: ^const char, absolute)
         }
-        wwwDir = Path(absolute !: string)
+        if (resolved == null) {
+            ERR!("Failed to resolve static root directory '" << config.root << "'")
+            wwwDir = Path("")
+            rootValid = false
+            return
+        }
+        wwwDir = Path(resolved !: string)
+        rootValid = !wwwDir.empty()
     }
 
-    /// Maps a virtual request path `src` (such as `"/"`) to target file path `dst` (which must include a `.` extension).
+    /// Maps a virtual request path `src` (such as `"/"`) to target file path `dst` (which must include a `.` extension in its final path segment).
     /// Asserts (aborts) if `dst` has no `.` extension or if `src` is already registered.
     func alias(src: String, dst: String) : void {
-        if (!dst.rIndexOf('.'`char)) {
+        if (!findExtensionDot(dst.s())) {
             ERR!( "redirecting '" << src << "' to unsupported file format: '" << dst << "'" )
             assert!(false)
         }
@@ -297,40 +399,73 @@ pub class FileServer {
     }
 
     @private
-    func ensureGzip(cf: &CachedFile): bool {
-        if cf.gzTried { return cf.gzBody != null }
-        cf.gzTried = true
-        if cf.data != null {
-            var gz = compress(strview(cf.data !: string, cf.len), config.compressLevel, Format.Gzip) catch {
-                return false
-            }
-            if gz.size() < cf.len {
-                cf.gzBody = &&gz
-                return true
-            }
-            return false
+    func ensureGzip(cf: CachedFile): String {
+        lockCache()
+        if (cf.gzTried) {
+            var existing = cf.gzBody != null ? @copy cf.gzBody : null
+            unlockCache()
+            return &&existing
         }
-        if cf.useFd && cf.fd >= 0 {
+        unlockCache()
+
+        var compressed: String = null
+        if (cf.data != null && cf.len > 0) {
+            var gz = compress(strview(cf.data !: string, cf.len), config.compressLevel, Format.Gzip) catch {
+                yield null
+            }
+            if (gz != null && gz.size() < cf.len) {
+                compressed = &&gz
+            }
+        }
+        else if (cf.useFd && cf.fd >= 0 && cf.len > 0) {
             var out = String()
             var comp = Compressor(out, config.compressLevel, Format.Gzip)
             var buf: [u8, 16384] = []
             var off = 0.u64
+            var okRead = true
             while off < cf.len {
                 var rem = cf.len - off
                 var want = rem < 16384.u64 ? rem : 16384.u64
                 var n = unistd.pread(cf.fd, ptrof buf.[0] !: ^void, want, <i64>off)
-                if n <= 0 { return false }
+                if (n < 0 && errno! == EINTR!) {
+                    continue
+                }
+                if (n <= 0) {
+                    okRead = false
+                    break
+                }
                 var w = comp.append(ptrof buf.[0] !: ^const void, <u64>n)
-                if !w { return false }
+                if (!w) {
+                    okRead = false
+                    break
+                }
                 off += <u64>n
             }
-            comp.finish() catch { return false }
-            if out.size() < cf.len {
-                cf.gzBody = &&out
-                return true
+            if (okRead) {
+                var finished = true
+                comp.finish() catch {
+                    finished = false
+                }
+                if (finished && out.size() < cf.len) {
+                    compressed = &&out
+                }
             }
         }
-        return false
+
+        lockCache()
+        if (!cf.gzTried) {
+            cf.gzTried = true
+            if (compressed != null) {
+                cf.gzBody = @copy compressed
+                _cacheBytes += compressed.size()
+                if (cf.path != null) {
+                    evictIfNeeded(&cf.path)
+                }
+            }
+        }
+        var result = cf.gzBody != null ? @copy cf.gzBody : null
+        unlockCache()
+        return &&result
     }
 
     @private
@@ -359,7 +494,7 @@ pub class FileServer {
     @private
     func requestPrologue(
         req: &const Request, resp: &Response, path: String, ext: String
-    ) : Status | (&MimeType, &CachedFile, bool) {
+    ) : Status | (&MimeType, CachedFile, String) {
         var mime = mimeTypes.[ext]
         if (!mime) {
             TRC!("extension type " << ext << " not supported")
@@ -367,13 +502,12 @@ pub class FileServer {
         }
 
         var mm = *mime
-        var sf = loadFile(path)
-        if (!sf) {
+        var cf = loadFile(path)
+        if (cf == null) {
             TRC!("requested static resource (" << path << ") does not exist");
             return Status.NotFound
         }
 
-        var cf = *sf
         resp.header("X-Content-Type-Options", "nosniff")
 
         var canCompress = mm.config.allowCompress &&
@@ -383,15 +517,16 @@ pub class FileServer {
             resp.appendVary("Accept-Encoding".s)
         }
 
-        var useGzip = false
+        var gzBody: String = null
         if canCompress && !req.header("Range") {
             if req.negotiateEncoding(false) == HttpEncoding.Gzip {
-                useGzip = ensureGzip(cf)
+                gzBody = ensureGzip(@copy cf)
             }
         }
+        var useGzip = gzBody != null
 
         if (mm.config.allowCaching) {
-            var expectedEtag = formatEtag(cf, useGzip)
+            var expectedEtag = formatEtag(&cf, useGzip)
             // ETag validation: If-None-Match takes priority over If-Modified-Since
             const inm = req.header("If-None-Match")
             if inm {
@@ -426,18 +561,18 @@ pub class FileServer {
             resp.header("Accept-Ranges", "none");
         }
 
-        return (mm, cf, useGzip)
+        return (mm, &&cf, &&gzBody)
     }
 
     @private
     func get(req: &const Request, resp: &Response, path: String, ext: String): Status {
         match (requestPrologue(req, resp, path, ext)) {
             case Status as s => return s
-            case (&MimeType, &CachedFile, bool) as s {
+            case (&MimeType, CachedFile, String) as s {
                 // set the content type
-                resp.header("Content-Type", s.0.mime)
+                resp.header("Content-Type", @copy s.0.mime)
                 // prepare the Response
-                return prepareResponse(req, resp, s.1, s.0, s.2)
+                return prepareResponse(req, resp, @copy s.1, s.0, s.2 != null ? @copy s.2 : null)
             }
             else => return Status.InternalError
         }
@@ -448,11 +583,11 @@ pub class FileServer {
     func head(req: &const Request, resp: &Response, path: String, ext: String) {
         match (requestPrologue(req, resp, path, ext)) {
             case Status as s => return s
-            case (&MimeType, &CachedFile, bool) as s {
-                resp.header("Content-Type", s.0.mime)
-                if s.2 && s.1.gzBody != null {
+            case (&MimeType, CachedFile, String) as s {
+                resp.header("Content-Type", @copy s.0.mime)
+                if s.2 != null {
                     resp.header("Content-Encoding", "gzip")
-                    resp.header("Content-Length", f"{s.1.gzBody.size()}")
+                    resp.header("Content-Length", f"{s.2.size()}")
                 } else {
                     resp.header("Content-Length", f"{s.1.len}")
                 }
@@ -467,25 +602,31 @@ pub class FileServer {
     func prepareResponse(
         req: &const Request,
         resp: &Response,
-        cf: &CachedFile,
+        cf: CachedFile,
         mm: &const MimeType,
-        useGzip: bool = false
+        gzBody: String = null
     ): Status {
         const rng = req.header("Range");
         if (!!rng && mm.config.allowRange) {
             // prepare range based Request (always uncompressed identity bytes)
-            return buildRangeResponse(resp, *rng, cf);
+            return buildRangeResponse(resp, *rng, &&cf);
         }
-        else if useGzip && cf.gzBody != null {
+        else if gzBody != null {
             resp.header("Content-Encoding", "gzip")
-            resp.chunk(cf.gzBody.view())
+            resp.chunk(&&gzBody)
             return Status.Ok
         }
         else {
-            if (cf.useFd)
-                resp.chunk(SendFile(FileDescriptor(cf.fd), cf.len))
-            else
-                resp.chunk(strview(cf.data !: string, cf.len))
+            if (cf.useFd) {
+                var fd = cf.fd
+                var len = cf.len
+                resp.chunk(SendFile(FileDescriptor(fd), len, 0, &&cf))
+            }
+            else if (cf.data != null && cf.len > 0) {
+                var data = cf.data !: ^const char
+                var len = cf.len
+                resp.chunk(OwnedChunk(&&cf, data, len))
+            }
             return Status.Ok
         }
     }
@@ -494,75 +635,134 @@ pub class FileServer {
     func buildRangeResponse(
         resp: &Response,
         rng: &const String,
-        cf: &CachedFile
+        cf: CachedFile
     ) : Status {
-        var s = rng.s();
+        if (cf.len == 0) {
+            resp.header("Content-Range", f"bytes */{cf.len}")
+            return Status.RequestRangeInvalid
+        }
+
+        var s = rng.s().trim();
         var eq = s.indexOf('='`char);
         if (!eq) {
             TRC!("Range header does not contain '=' character: " << rng)
+            resp.header("Content-Range", f"bytes */{cf.len}")
             return Status.RequestRangeInvalid
         }
-        if (s.substr(0, <i64> *eq) != "bytes".s) {
+        if (s.substr(0, <i64> *eq).trim() != "bytes".s) {
             TRC!("Range header does not start with 'bytes': " << rng)
+            resp.header("Content-Range", f"bytes */{cf.len}")
             return Status.RequestRangeInvalid
         }
 
-        var ranges = Vector[(i64, i64)]();
-        s = s.substr(<i64> *eq + 1);
-        while {
-            s = s.trimLeft()
-            var start = s.toi[i64]();
-            var end: i64;
-            var tmp = s.indexOf('-');
-            if (tmp) {
-                s = s.substr(*tmp + 1).trimLeft()
-                end = s.toi[i64]()
+        var ranges = Vector[(u64, u64)]();
+        s = s.substr(*eq + 1).trim();
+        if (s.empty()) {
+            resp.header("Content-Range", f"bytes */{cf.len}")
+            return Status.RequestRangeInvalid
+        }
+
+        while (!s.empty()) {
+            var commaOpt = s.indexOf(','`char)
+            var spec = (commaOpt ? s.substr(0, <i64>(*commaOpt)) : s).trim()
+            s = commaOpt ? s.substr(*commaOpt + 1).trim() : "".s
+
+            var dashOpt = spec.indexOf('-'`char)
+            if (!dashOpt) {
+                TRC!("Range spec missing '-': " << spec)
+                resp.header("Content-Range", f"bytes */{cf.len}")
+                return Status.RequestRangeInvalid
+            }
+
+            var firstStr = spec.substr(0, <i64>(*dashOpt)).trim()
+            var lastStr = spec.substr(*dashOpt + 1).trim()
+
+            var start = 0`u64
+            var end = 0`u64
+
+            if (firstStr.empty() && lastStr.empty()) {
+                resp.header("Content-Range", f"bytes */{cf.len}")
+                return Status.RequestRangeInvalid
+            }
+            else if (firstStr.empty()) {
+                // RFC 9110 §14.1.2 suffix-byte-range-spec: bytes=-<suffix-length>
+                var suffixOpt = parseUintStrict(lastStr)
+                if (!suffixOpt || *suffixOpt == 0) {
+                    resp.header("Content-Range", f"bytes */{cf.len}")
+                    return Status.RequestRangeInvalid
+                }
+                if (*suffixOpt >= cf.len) {
+                    start = 0
+                } else {
+                    start = cf.len - *suffixOpt
+                }
+                end = cf.len - 1
+            }
+            else if (lastStr.empty()) {
+                // RFC 9110 §14.1.2 open-ended range: bytes=<first-pos>-
+                var startOpt = parseUintStrict(firstStr)
+                if (!startOpt || *startOpt >= cf.len) {
+                    resp.header("Content-Range", f"bytes */{cf.len}")
+                    return Status.RequestRangeInvalid
+                }
+                start = *startOpt
+                end = cf.len - 1
             }
             else {
-                end = <i64>cf.len
+                // RFC 9110 §14.1.2 closed range: bytes=<first-pos>-<last-pos> (inclusive)
+                var startOpt = parseUintStrict(firstStr)
+                var endOpt = parseUintStrict(lastStr)
+                if (!startOpt || !endOpt) {
+                    resp.header("Content-Range", f"bytes */{cf.len}")
+                    return Status.RequestRangeInvalid
+                }
+                start = *startOpt
+                end = *endOpt
+                if (start > end || start >= cf.len) {
+                    TRC!("requested range is out of bounds, " << start << "-" << end << "/" << cf.len)
+                    resp.header("Content-Range", f"bytes */{cf.len}")
+                    return Status.RequestRangeInvalid
+                }
+                if (end >= cf.len) {
+                    end = cf.len - 1
+                }
             }
 
             TRC!("partial content: " << start << "-" << end << "/" << cf.len)
-            // build partial content chunk
-            if (start > end || start >= cf.len || end > cf.len) {
-                TRC!("requested range is out of bounds, " << start << "-" << end << "/" << cf.len)
-                return Status.RequestRangeInvalid
-            }
-            ranges.push((start, end-start))
-
-            tmp = s.indexOf(','`char)
-            if (tmp) {
-                s = s.substr(<i64> *tmp + 1);
-            }
-            else {
-                break
-            }
+            ranges.push((start, end))
         }
 
         // depending on the number of requested ranges, build Response
         if (ranges.size() == 1) {
-            var rng = ranges.[0];
-            if (cf.useFd)
-                resp.chunk(SendFile(FileDescriptor(cf.fd), rng.0, rng.1))
-            else
-                resp.chunk(strview(cf.data !: string, cf.len).substr(rng.0, rng.1))
-            // add the range header
-            var header = String();
-            header << "bytes " << rng.0 << '-' << rng.1 << '/' << cf.len
-            resp.header("Content-Range", &&header)
+            var r = ranges.[0];
+            var start = r.0
+            var end = r.1
+            var count = end - start + 1
+            var totalLen = cf.len
+            if (cf.useFd) {
+                var fd = cf.fd
+                resp.chunk(SendFile(FileDescriptor(fd), count, start, &&cf))
+            }
+            else if (cf.data != null) {
+                var ptr = ptroff!((cf.data !: ^const char) + start)
+                resp.chunk(OwnedChunk(&&cf, ptr, count))
+            }
+            // RFC 9110 §14.4: Content-Range: bytes <first>-<last>/<complete-length>
+            resp.header("Content-Range", f"bytes {start}-{end}/{totalLen}")
             return Status.PartialContent
         }
-        else if (ranges.size() != 0) {
+        else if (ranges.size() > 1) {
             // multiple ranges specified, not supported for now
             return Status.NotAcceptable
         }
-        return Status.Ok
+        resp.header("Content-Range", f"bytes */{cf.len}")
+        return Status.RequestRangeInvalid
     }
 
     /// Writes `Last-Modified`, representation-specific `ETag`, and (when `mm.config.cacheExpires > 0`) `Cache-Control` headers to `resp`.
     func cacheControl(
         _: &const Request,
-        resp: &Response, cf: &CachedFile,
+        resp: &Response, cf: &const CachedFile,
         mm: &const MimeType,
         useGzip: bool = false
     ) : void {
@@ -581,119 +781,218 @@ pub class FileServer {
         }
     }
 
-    /// Loads a file into `cachedFiles` (or refreshes it if its `mtime` changed) and returns a borrowed reference, or `null` on I/O failure.
-    /// Mutates the internal file cache; uses `SendFile` fd, `mmap`, or heap buffer according to `config`.
-    func loadFile(path: String) : &CachedFile? {
-        var it = cachedFiles.[path];
-        if (!it) {
-            var cf = CachedFile{};
-            var s = Stat{};
-
-            cf.fd = fcntl.open(path.str() !: ^const char, O_RDONLY!)
-            if (cf.fd < 0) {
-                WRN!("opening static resource(" << path << ") failed")
-                return null
+    @private
+    func evictIfNeeded(keepKey: &const String): void {
+        while ((config.maxCacheEntries > 0 && cachedFiles.size() > config.maxCacheEntries) ||
+               (config.maxCacheBytes > 0 && _cacheBytes > config.maxCacheBytes)) {
+            if (cachedFiles.size() <= 1) {
+                break
             }
-
-            if (fstat(cf.fd, ptrof s) != 0) {
-                DBG!("static resource cannot b stat'd: " << path)
-                return null
-            }
-            TRC!(
-                "lastModified: " << s.#{StatField!("m")}.tv_sec << ", " <<
-                "lassAccessed: " << s.#{StatField!("a")}.tv_sec
-            )
-            if (config.enableSendFile) {
-                TRC!( "enable send fd(" << cf.fd << ") for " << path)
-                cf.useFd = true
-            }
-            else if (!readFile(&cf, &s)) {
-                TRC!("loading file (" << path << ") failed")
-                unistd.close(cf.fd)
-                return null
-            }
-
-            cf.lastMod    = <time_t> s.#{StatField!("m")}.tv_sec
-            cf.lastAccess = <time_t> s.#{StatField!("a")}.tv_sec
-            cf.len        = s.st_size
-            cf.path       = path
-
-            // file successfully loaded, add file to cache
-            TRC!("file '" << cf.path << "' loaded and cached")
-            cachedFiles.[path] = &&cf
-            return cachedFiles.[&&path]
-        }
-        else {
-            var cf = *it;
-            var s = Stat{};
-            stat(cf.path.str(), ptrof s)
-
-            // reload file if it was recently modified
-            if(cf.lastMod != s.#{StatField!("m")}.tv_sec) {
-                cf.clear();
-
-                cf.fd = fcntl.open(cf.path.data(), O_RDONLY!)
-                if (cf.fd < 0) {
-                    WRN!("opening static resource(" << cf.path << ") failed")
-                    cachedFiles.remove(path)
-                    return null
+            var victimKey: String = null
+            var minTouch = ~0`u64
+            var victimBytes = 0`u64
+            for (const k, v: cachedFiles) {
+                if (k == keepKey) {
+                    continue
                 }
-
-                if (config.enableSendFile) {
-                    TRC!( "enable send fd(" << cf.fd << ") for " << cf.path)
-                    cf.useFd = true
+                if (victimKey == null || v.lastTouch < minTouch) {
+                    victimKey = @copy k
+                    minTouch = v.lastTouch
+                    victimBytes = v.memoryUsage()
                 }
-                else if (!readFile(cf, s)) {
-                    TRC!("loading file " << cf.path << " failed")
-                    unistd.close(cf.fd)
-                    cachedFiles.remove(path)
-                    return null
-                }
-
-                cf.lastMod    = <time_t> s.#{StatField!("m")}.tv_sec
-                cf.lastAccess = <time_t> s.#{StatField!("a")}.tv_sec
-                cf.len        = s.st_size
-                TRC!("file '" << cf.path << "' cache refreshed")
             }
-            return it
+            if (victimKey == null) {
+                break
+            }
+            if (_cacheBytes >= victimBytes) {
+                _cacheBytes -= victimBytes
+            } else {
+                _cacheBytes = 0
+            }
+            cachedFiles.remove(&victimKey)
         }
     }
 
+    @private
+    func loadSnapshotFromDisk(path: &const String): CachedFile {
+        var fd = fcntl.open(path.str() !: ^const char, O_RDONLY!)
+        if (fd < 0) {
+            WRN!("opening static resource(" << path << ") failed")
+            return null
+        }
+
+        var s = Stat{};
+        if (fstat(fd, ptrof s) != 0) {
+            DBG!("static resource cannot be fstat'd: " << path)
+            unistd.close(fd)
+            return null
+        }
+        if (!S_ISREG!(s.st_mode)) {
+            DBG!("static resource is not a regular file: " << path)
+            unistd.close(fd)
+            return null
+        }
+
+        TRC!(
+            "lastModified: " << s.#{StatField!("m")}.tv_sec << ", " <<
+            "lastAccessed: " << s.#{StatField!("a")}.tv_sec
+        )
+
+        var cf = CachedFile()
+        cf.fd = fd
+        cf.lastMod    = <time_t> s.#{StatField!("m")}.tv_sec
+        cf.lastAccess = <time_t> s.#{StatField!("a")}.tv_sec
+        cf.len        = <u64> s.st_size
+        cf.path       = @copy path
+
+        if (config.enableSendFile) {
+            TRC!( "enable send fd(" << cf.fd << ") for " << path)
+            cf.useFd = true
+        }
+        else {
+            var okRead = readFile(&cf, &s)
+            // Always close fd immediately once file content is loaded into memory/mmap
+            if (cf.fd >= 0) {
+                unistd.close(cf.fd)
+                cf.fd = -1
+            }
+            if (!okRead) {
+                TRC!("loading file (" << path << ") failed")
+                return null
+            }
+        }
+        return &&cf
+    }
+
+    /// Loads a file into `cachedFiles` (or refreshes it with a new immutable snapshot if its `mtime`/size changed) and returns a refcounted `CachedFile`, or `null` on I/O failure.
+    /// Thread-safe and concurrency-safe: in-flight responses retain a strong reference to their snapshot until streaming completes.
+    func loadFile(path: String) : CachedFile {
+        var cached: CachedFile = null
+        lockCache()
+        var it = cachedFiles.[path]
+        if (it) {
+            cached = @copy *it
+            _accessSeq += 1
+            cached.lastTouch = _accessSeq
+        }
+        unlockCache()
+
+        if (cached != null) {
+            var s = Stat{};
+            if (stat(cached.path.str(), ptrof s) != 0) {
+                // File removed or unreadable: evict stale cache entry
+                lockCache()
+                var cur = cachedFiles.[path]
+                if (cur && (*cur !: ^void) == (cached !: ^void)) {
+                    var used = cached.memoryUsage()
+                    _cacheBytes = _cacheBytes >= used ? (_cacheBytes - used) : 0`u64
+                    cachedFiles.remove(&path)
+                }
+                unlockCache()
+                return null
+            }
+
+            if (cached.lastMod == <time_t>s.#{StatField!("m")}.tv_sec &&
+                cached.len == <u64>s.st_size) {
+                return &&cached
+            }
+        }
+
+        // Load a brand-new immutable snapshot from disk without touching any in-flight snapshot
+        var fresh = loadSnapshotFromDisk(&path)
+        if (fresh == null) {
+            if (cached != null) {
+                lockCache()
+                var cur = cachedFiles.[path]
+                if (cur && (*cur !: ^void) == (cached !: ^void)) {
+                    var used = cached.memoryUsage()
+                    _cacheBytes = _cacheBytes >= used ? (_cacheBytes - used) : 0`u64
+                    cachedFiles.remove(&path)
+                }
+                unlockCache()
+            }
+            return null
+        }
+
+        lockCache()
+        _accessSeq += 1
+        fresh.lastTouch = _accessSeq
+        var prev = cachedFiles.[path]
+        if (prev) {
+            var prevBytes = (*prev).memoryUsage()
+            _cacheBytes = _cacheBytes >= prevBytes ? (_cacheBytes - prevBytes) : 0`u64
+        }
+        _cacheBytes += fresh.memoryUsage()
+        cachedFiles.[@copy path] = @copy fresh
+        evictIfNeeded(&path)
+        unlockCache()
+
+        TRC!("file '" << fresh.path << "' loaded and cached")
+        return &&fresh
+    }
+
     /// Populates `cf.data` from open descriptor `cf.fd` using `mmap` when `s.st_size >= config.mappedMin` or `malloc` + `read` otherwise.
-    /// Returns `false` if `cf.fd < 0` or `mmap`/`read` fails; mutates `cf` in place.
+    /// Returns `false` if `cf.fd < 0` or `mmap`/`read` fails (including unexpected EOF on file truncation); mutates `cf` in place.
     func readFile(cf: &CachedFile, s: &const Stat) : bool {
         if (cf.fd < 0) {
             TRC!("reloading a closed file not allowed")
             return false
         }
 
-        if (s.st_size >= config.mappedMin) {
-            var total = s.st_size;
-            total += SysConfPageSize - (total % SysConfPageSize)
+        var fileSize = <u64>s.st_size
+        if (fileSize == 0) {
+            cf.data = null
+            cf.isMapped = false
+            cf.size = 0
+            return true
+        }
+
+        if (fileSize >= config.mappedMin) {
+            var total = fileSize
+            var pageSize = <u64>SysConfPageSize
+            if (pageSize > 0) {
+                var rem = total % pageSize
+                if (rem != 0) {
+                    total += pageSize - rem
+                }
+            }
             cf.data = vmem.mmap(null, total, PROT_READ!, MAP_SHARED!, cf.fd, 0)
-            if (cf.data == ((-1`u64) !: ^void)) {
+            if (cf.data == ((-1`i64) !: ^void)) {
                 WRN!("mapping static resource (" << cf.fd << ") of size " << total << " failed: " << errno!);
+                cf.data = null
                 return false;
             }
             cf.isMapped = true
-            cf.size = s.st_size
+            cf.size = total
         }
         else {
             // read file
-            var total = s.st_size + 8;
+            var total = fileSize + 8;
             var nread = 0`u64;
-            var toread = s.st_size;
+            var toread = fileSize;
             var b = malloc(total) !: ^char;
-             while (nread < toread) {
+            if (b == null) {
+                WRN!("allocating buffer for file " << cf.fd << " failed")
+                return false
+            }
+            while (nread < toread) {
                 var cread = unistd.read(cf.fd, ptroff!(b + nread), toread - nread);
                 if (cread < 0) {
+                    if (errno! == EINTR!) {
+                        continue
+                    }
                     WRN!("reading file " << cf.fd << " failed: " << errno!())
                     free(b !: ^void)
                     return false
                 }
-                nread += cread
+                if (cread == 0) {
+                    WRN!("file " << cf.fd << " truncated during read (" << nread << "/" << toread << ")")
+                    free(b !: ^void)
+                    return false
+                }
+                nread += <u64>cread
             }
-            cf.data = b
+            cf.data = b !: ^void
             cf.isMapped = false
             cf.size = nread
         }
@@ -701,9 +1000,13 @@ pub class FileServer {
         return true
     }
 
-    /// Resolves `rel` under `wwwDir` with `realpath` and verifies it is a regular file within the root prefix.
-    /// Returns the resolved absolute path as an owned `String`, or `null` if missing, outside `wwwDir`, or not a regular file.
+    /// Resolves `rel` under `wwwDir` with `realpath` and verifies it is a regular file strictly inside `wwwDir`.
+    /// Returns the resolved absolute path as an owned `String`, or `null` if root is invalid, missing, outside `wwwDir`, or not a regular file.
     func fileExists(rel: &const String) : String? {
+        if (!rootValid || wwwDir.empty()) {
+            return null
+        }
+
         // we want to ensure that the file is within the base directory
         var b = wwwDir / rel.s()
         var absolute: [char, PATH_MAX!] = [];
@@ -712,9 +1015,14 @@ pub class FileServer {
             return null
 
         var absStr = p !: string
-        if (strview(absStr, wwwDir.size()) != wwwDir.s()) {
-            // path violation
-            DBG!("requested path has back references: " << rel)
+        var absLen = strlen(absStr)
+        var rootLen = wwwDir.size()
+        var rootView = wwwDir.s()
+        if (absLen < rootLen ||
+            strview(absStr, rootLen) != rootView ||
+            !(absLen == rootLen || absStr.[rootLen] == '/'`char || rootView.endswith("/".s))) {
+            // path violation (including sibling prefix escape like /srv/www-secret)
+            DBG!("requested path escapes root: " << rel)
             return null
         }
 
@@ -734,4 +1042,217 @@ pub class FileServer {
         // dup over the generated path buffer
         return String(absStr)
     }
+}
+
+test "WEB-025: FileServer blocks sibling-prefix traversal, symlink escape, and invalid root" {
+    var pid = unistd.getpid()
+    var baseDir = f"/tmp/cxy_fs_sec_{pid}"
+    var wwwRoot = f"{baseDir.view()}/www"
+    var secretDir = f"{baseDir.view()}/www-secret"
+    cstat.mkdir(baseDir.str() !: ^const char, 0o755)
+    cstat.mkdir(wwwRoot.str() !: ^const char, 0o755)
+    cstat.mkdir(secretDir.str() !: ^const char, 0o755)
+    defer {
+        var rm = f"rm -rf {baseDir.view()}"
+        stdlib.system(rm.str() !: ^const char)
+    }
+
+    var okFile = f"{wwwRoot.view()}/hello.txt"
+    var fp1 = cstdio.fopen(okFile.str() !: ^const char, "wb".s.data() !: ^const char)
+    ok!(fp1 != null)
+    cstdio.fwrite("hello".s.data() !: ^const void, 1, 5, fp1)
+    cstdio.fclose(fp1)
+
+    var secFile = f"{secretDir.view()}/secret.txt"
+    var fp2 = cstdio.fopen(secFile.str() !: ^const char, "wb".s.data() !: ^const char)
+    ok!(fp2 != null)
+    cstdio.fwrite("top-secret".s.data() !: ^const void, 1, 10, fp2)
+    cstdio.fclose(fp2)
+
+    var linkPath = f"{wwwRoot.view()}/escape.txt"
+    unistd.symlink(secFile.str() !: ^const char, linkPath.str() !: ^const char)
+
+    var srv = Server()
+    var fs = FileServer(&srv, Config{ root: String(wwwRoot.view()), route: "/static".S })
+
+    // Legitimate file inside root works
+    ok!(!!fs.fileExists(&String("/hello.txt")))
+    // Sibling prefix escape (/www/../www-secret/secret.txt) MUST be blocked
+    ok!(!fs.fileExists(&String("/../www-secret/secret.txt")))
+    // Symlink pointing into sibling prefix directory MUST be blocked
+    ok!(!fs.fileExists(&String("/escape.txt")))
+
+    // Invalid/nonexistent root MUST fail closed and NEVER expose /
+    var srv2 = Server()
+    var badFs = FileServer(&srv2, Config{ root: f"/tmp/cxy_does_not_exist_{pid}", route: "/bad".S })
+    ok!(!badFs.fileExists(&String("/etc/hosts")))
+    ok!(!badFs.fileExists(&okFile))
+}
+
+test "WEB-026: FileServer RFC 9110 Range parsing, suffix/open ranges, invalid ranges, and SendFile order" {
+    var pid = unistd.getpid()
+    var wwwRoot = f"/tmp/cxy_fs_rng_{pid}"
+    cstat.mkdir(wwwRoot.str() !: ^const char, 0o755)
+    defer {
+        var rm = f"rm -rf {wwwRoot.view()}"
+        stdlib.system(rm.str() !: ^const char)
+    }
+
+    var alphaPath = f"{wwwRoot.view()}/alpha.txt"
+    var fp = cstdio.fopen(alphaPath.str() !: ^const char, "wb".s.data() !: ^const char)
+    ok!(fp != null)
+    cstdio.fwrite("abcdefghijklmnopqrstuvwxyz".s.data() !: ^const void, 1, 26, fp)
+    cstdio.fclose(fp)
+
+    var emptyPath = f"{wwwRoot.view()}/empty.txt"
+    var fpE = cstdio.fopen(emptyPath.str() !: ^const char, "wb".s.data() !: ^const char)
+    ok!(fpE != null)
+    cstdio.fclose(fpE)
+
+    var srv = Server()
+    var fs = FileServer(&srv, Config{ root: String(wwwRoot.view()), route: "/s".S, mappedMin: 0`u64 })
+    var cf = fs.loadFile(String(alphaPath.view()))
+    ok!(cf != null)
+    var mmOpt = fs.mimeTypes.[".txt"]
+    ok!(!!mmOpt)
+    var mm = *mmOpt
+
+    // 1. Suffix range bytes=-10 (previously crashed with negative offset!)
+    var r1 = Request(Method.Get, "/s/alpha.txt".S)
+    r1.header("Range".S, "bytes=-10".S)
+    var res1 = Response()
+    ok!(fs.prepareResponse(&r1, &res1, @copy cf, mm) == Status.PartialContent)
+    ok!(*res1.header("Content-Range".S) == "bytes 16-25/26")
+    var out1 = String()
+    ok!(res1.writeBodyTo(out1))
+    ok!(out1.view() == "qrstuvwxyz".s)
+
+    // 2. Single-byte inclusive range bytes=0-0
+    var r2 = Request(Method.Get, "/s/alpha.txt".S)
+    r2.header("Range".S, "bytes=0-0".S)
+    var res2 = Response()
+    ok!(fs.prepareResponse(&r2, &res2, @copy cf, mm) == Status.PartialContent)
+    ok!(*res2.header("Content-Range".S) == "bytes 0-0/26")
+    var out2 = String()
+    ok!(res2.writeBodyTo(out2))
+    ok!(out2.view() == "a".s)
+
+    // 3. Open-ended range bytes=20-
+    var r3 = Request(Method.Get, "/s/alpha.txt".S)
+    r3.header("Range".S, "bytes=20-".S)
+    var res3 = Response()
+    ok!(fs.prepareResponse(&r3, &res3, @copy cf, mm) == Status.PartialContent)
+    ok!(*res3.header("Content-Range".S) == "bytes 20-25/26")
+    var out3 = String()
+    ok!(res3.writeBodyTo(out3))
+    ok!(out3.view() == "uvwxyz".s)
+
+    // 4. Invalid / inverted / garbage / overflow ranges -> 416 with Content-Range: bytes */26
+    var badRanges = [
+        "bytes=10-5".s,
+        "bytes=foo-bar".s,
+        "bytes=-0".s,
+        "bytes=26-".s,
+        "bytes=--5".s,
+        "bytes=-".s,
+        "bytes=9999999999999999999999999-1".s
+    ]
+    for (const br, _: badRanges) {
+        var rBad = Request(Method.Get, "/s/alpha.txt".S)
+        rBad.header("Range".S, String(br))
+        var resBad = Response()
+        ok!(fs.prepareResponse(&rBad, &resBad, @copy cf, mm) == Status.RequestRangeInvalid)
+        ok!(*resBad.header("Content-Range".S) == "bytes */26")
+    }
+
+    // 5. Empty file with mappedMin=0 loads safely (no mmap(0) EINVAL) and returns 416 on Range
+    var cfEmpty = fs.loadFile(String(emptyPath.view()))
+    ok!(cfEmpty != null && cfEmpty.len == 0)
+    var rEmpty = Request(Method.Get, "/s/empty.txt".S)
+    rEmpty.header("Range".S, "bytes=0-0".S)
+    var resEmpty = Response()
+    ok!(fs.prepareResponse(&rEmpty, &resEmpty, @copy cfEmpty, mm) == Status.RequestRangeInvalid)
+    ok!(*resEmpty.header("Content-Range".S) == "bytes */0")
+
+    // 6. enableSendFile: SendFile chunk gets (count=10, offset=5) in the right order
+    var srvSf = Server()
+    var fsSf = FileServer(&srvSf, Config{ root: String(wwwRoot.view()), route: "/sf".S, enableSendFile: true })
+    var cfSf = fsSf.loadFile(String(alphaPath.view()))
+    ok!(cfSf != null && cfSf.useFd && cfSf.fd >= 0)
+    var rSf = Request(Method.Get, "/sf/alpha.txt".S)
+    rSf.header("Range".S, "bytes=5-14".S)
+    var resSf = Response()
+    ok!(fsSf.prepareResponse(&rSf, &resSf, @copy cfSf, mm) == Status.PartialContent)
+    ok!(resSf.size() == 10)
+    ok!(*resSf.header("Content-Range".S) == "bytes 5-14/26")
+}
+
+test "WEB-027, WEB-028, WEB-029: Snapshot lifetime safety, FD closing, LRU eviction, and query/dot handling" {
+    var pid = unistd.getpid()
+    var wwwRoot = f"/tmp/cxy_fs_life_{pid}"
+    cstat.mkdir(wwwRoot.str() !: ^const char, 0o755)
+    defer {
+        var rm = f"rm -rf {wwwRoot.view()}"
+        stdlib.system(rm.str() !: ^const char)
+    }
+
+    var p1 = f"{wwwRoot.view()}/f1.txt"
+    var p2 = f"{wwwRoot.view()}/f2.txt"
+    var p3 = f"{wwwRoot.view()}/f3.txt"
+    var fp1 = cstdio.fopen(p1.str() !: ^const char, "wb".s.data() !: ^const char)
+    cstdio.fwrite("version-one".s.data() !: ^const void, 1, 11, fp1)
+    cstdio.fclose(fp1)
+    var fp2 = cstdio.fopen(p2.str() !: ^const char, "wb".s.data() !: ^const char)
+    cstdio.fwrite("file-two".s.data() !: ^const void, 1, 8, fp2)
+    cstdio.fclose(fp2)
+    var fp3 = cstdio.fopen(p3.str() !: ^const char, "wb".s.data() !: ^const char)
+    cstdio.fwrite("file-three".s.data() !: ^const void, 1, 10, fp3)
+    cstdio.fclose(fp3)
+
+    var srv = Server()
+    var fs = FileServer(&srv, Config{
+        root: String(wwwRoot.view()),
+        route: "/s".S,
+        maxCacheEntries: 2`u64,
+        mappedMin: 4096`u64
+    })
+
+    // In-memory load closes FD immediately (no FD leak)
+    var snap1 = fs.loadFile(String(p1.view()))
+    ok!(snap1 != null && snap1.fd == -1)
+    var mm = *(fs.mimeTypes.[".txt"])
+
+    // Queue snap1 into an in-flight Response
+    var req1 = Request(Method.Get, "/s/f1.txt".S)
+    var resp1 = Response()
+    ok!(fs.prepareResponse(&req1, &resp1, @copy snap1, mm) == Status.Ok)
+
+    // Overwrite f1.txt on disk with different length so reload replaces cache entry
+    var fp1b = cstdio.fopen(p1.str() !: ^const char, "wb".s.data() !: ^const char)
+    cstdio.fwrite("version-two-longer".s.data() !: ^const void, 1, 18, fp1b)
+    cstdio.fclose(fp1b)
+
+    var snap2 = fs.loadFile(String(p1.view()))
+    ok!(snap2 != null && snap2.len == 18)
+
+    // In-flight resp1 STILL safely reads snap1 ("version-one") without UAF!
+    var body1 = String()
+    ok!(resp1.writeBodyTo(body1))
+    ok!(body1.view() == "version-one".s)
+
+    var resp2 = Response()
+    ok!(fs.prepareResponse(&req1, &resp2, @copy snap2, mm) == Status.Ok)
+    var body2 = String()
+    ok!(resp2.writeBodyTo(body2))
+    ok!(body2.view() == "version-two-longer".s)
+
+    // LRU cap: loading 3 files with maxCacheEntries=2 keeps cache size <= 2
+    ok!(fs.loadFile(String(p2.view())) != null)
+    ok!(fs.loadFile(String(p3.view())) != null)
+    ok!(fs.cachedFiles.size() <= 2)
+
+    // WEB-029: findExtensionDot ignores dots in parent directories
+    ok!(!findExtensionDot("/v1.0/readme".s))
+    var dotIdx = findExtensionDot("/v1.0/app.js".s)
+    ok!(!!dotIdx && "/v1.0/app.js".s.substr(*dotIdx) == ".js".s)
 }

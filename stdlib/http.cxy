@@ -18,8 +18,9 @@ import { Trie } from "./trie.cxy"
 import { split } from "./utils.cxy"
 import { percentDecode } from "./base64.cxy"
 
-import { Address, BufferedSocketOutputStream } from "./net.cxy"
+import { Address, BufferedSocketOutputStream, configureSocket } from "./net.cxy"
 import { TcpSocket, TcpListener, tcpConnect } from "./tcp.cxy"
+import "sys/socket.h" as csocket
 ##if (defined __CXY_THREADS_ENABLED__) {
     import { Thread } from "./thread.cxy"
 }
@@ -119,8 +120,11 @@ pub enum Status : i32 {
 func toupper(c: wchar) => <char>(<u32>ctype.toupper(<i32>c))
 
 /// Parses a leading case-insensitive HTTP method name from `method`, returning `(Method, bytesConsumed)` or `(Method.Unknown, 0)` on mismatch.
-/// Matches by prefix only (e.g. `"GET /path"` returns `(Method.Get, 3)`); `method` must be non-empty.
+/// Matches by prefix only (e.g. `"GET /path"` returns `(Method.Get, 3)`); returns `(Method.Unknown, 0)` for empty input.
 pub func methodFromString(method: strview) {
+    if (method.empty())
+        return (Method.Unknown, 0`u64)
+
     var x = toupper(method.[0]);
     var maybe = (Method.Unknown, "");
 
@@ -129,6 +133,8 @@ pub func methodFromString(method: strview) {
         case 'G' => maybe = (Method.Get, "GET")
         case 'H' => maybe = (Method.Head, "HEAD")
         case 'P' => {
+            if (method.size() < 2)
+                return (Method.Unknown, 0`u64)
             if (toupper(method.[1]) == 'O')
                 maybe = (Method.Post, "POST")
             else if (toupper(method.[1]) == 'A')
@@ -297,18 +303,110 @@ pub var CACHE_CONTROL_S = String("Cache-Control");
 pub var ETAG_S = String("ETag");
 /// Pre-allocated `"Range"` header name.
 pub var RANGE_S = String("Range");
+/// Pre-allocated `"Content-Range"` header name.
+pub var CONTENT_RANGE_S = String("Content-Range");
+/// Pre-allocated `"Location"` header name.
+pub var LOCATION_S = String("Location");
+/// Pre-allocated `"Origin"` header name.
+pub var ORIGIN_S = String("Origin");
+/// Pre-allocated `"User-Agent"` header name.
+pub var USER_AGENT_S = String("User-Agent");
+/// Pre-allocated `"Cookie"` header name.
+pub var COOKIE_S = String("Cookie");
+/// Pre-allocated `"Access-Control-Request-Method"` header name.
+pub var AC_REQ_METHOD_S = String("Access-Control-Request-Method");
+/// Pre-allocated `"Access-Control-Request-Headers"` header name.
+pub var AC_REQ_HEADERS_S = String("Access-Control-Request-Headers");
+/// Pre-allocated `"Access-Control-Allow-Origin"` header name.
+pub var AC_ALLOW_ORIGIN_S = String("Access-Control-Allow-Origin");
+/// Pre-allocated `"Access-Control-Allow-Methods"` header name.
+pub var AC_ALLOW_METHODS_S = String("Access-Control-Allow-Methods");
+/// Pre-allocated `"Access-Control-Allow-Headers"` header name.
+pub var AC_ALLOW_HEADERS_S = String("Access-Control-Allow-Headers");
+/// Pre-allocated `"Access-Control-Expose-Headers"` header name.
+pub var AC_EXPOSE_HEADERS_S = String("Access-Control-Expose-Headers");
+/// Pre-allocated `"Access-Control-Allow-Credentials"` header name.
+pub var AC_ALLOW_CREDENTIALS_S = String("Access-Control-Allow-Credentials");
+/// Pre-allocated `"Access-Control-Max-Age"` header name.
+pub var AC_MAX_AGE_S = String("Access-Control-Max-Age");
+var HEADER_TRUE_S = String("true");
+var HEADER_STAR_S = String("*");
 
-/// Descriptor for zero-copy streaming of `count` bytes starting at byte `offset` from an owned `FileDescriptor`.
+/// Validates an HTTP header field name against RFC 9110 §5.6.2 `token` (tchar) rules; rejects CRLF, NUL, whitespace, and control bytes.
+pub func isValidHeaderName(name: strview): bool {
+    if (name.empty()) {
+        return false
+    }
+    var n = name.size()
+    for (const i: 0`u64..n) {
+        var c = <u8>name.[i]
+        var isAlphaNum = (c >= '0'`u8 && c <= '9'`u8) ||
+                         (c >= 'A'`u8 && c <= 'Z'`u8) ||
+                         (c >= 'a'`u8 && c <= 'z'`u8)
+        if (isAlphaNum) {
+            continue
+        }
+        switch (c) {
+            case '!'`u8, '#'`u8, '$'`u8, '%'`u8, '&'`u8, '\''`u8, '*'`u8, '+'`u8,
+                 '-'`u8, '.'`u8, '^'`u8, '_'`u8, '`'`u8, '|'`u8, '~'`u8 => {}
+            default => return false
+        }
+    }
+    return true
+}
+
+/// Validates an HTTP header field value against CRLF injection, NUL bytes, and disallowed control characters.
+pub func isValidHeaderValue(value: strview): bool {
+    var n = value.size()
+    for (const i: 0`u64..n) {
+        var c = <u8>value.[i]
+        if (c == '\r'`u8 || c == '\n'`u8 || c == 0`u8 || c == 0x7f`u8) {
+            return false
+        }
+        if (c < 0x20`u8 && c != '\t'`u8) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Base class for reference-counted response payload owners (e.g. mmap/cache snapshots) kept alive while queued in a `Response`.
+pub class ChunkOwner {
+    func `init`() {}
+}
+
+/// Read-only byte slice paired with a refcounted `ChunkOwner` so backing storage stays alive until `Response` finishes streaming.
+pub struct OwnedChunk {
+    owner: ChunkOwner
+    data: ^const char
+    len: u64
+
+    func `init`(owner: ChunkOwner, data: ^const char, len: u64) {
+        this.owner = &&owner
+        this.data = data
+        this.len = len
+    }
+
+    @inline
+    const func view() => (data == null || len == 0) ? "".s : strview(data !: string, len)
+
+    @inline
+    const func size() => len
+}
+
+/// Descriptor for zero-copy streaming of `count` bytes starting at byte `offset` from an owned `FileDescriptor` (optionally retaining a `ChunkOwner`).
 pub struct SendFile {
     fd: FileDescriptor
     count: u64
     offset: u64
+    owner: ChunkOwner = null
 
-    /// Constructs a `SendFile` taking ownership of `fd` (`&&`) to stream `count` bytes starting at byte `offset` (default `0`).
-    func `init`(fd: FileDescriptor, count: u64, offset: u64 = 0) {
+    /// Constructs a `SendFile` taking ownership of `fd` (`&&`) to stream `count` bytes starting at byte `offset` (default `0`), optionally retaining `owner`.
+    func `init`(fd: FileDescriptor, count: u64, offset: u64 = 0, owner: ChunkOwner = null) {
         this.fd = &&fd
         this.count = count
         this.offset = offset
+        this.owner = &&owner
     }
 
     /// Returns the underlying OS file descriptor integer.
@@ -338,13 +436,18 @@ pub struct SendTempFile {
     const func size() => count
 }
 
-/// Union of body chunk types accepted by `Response.chunk`: `string`, `strview`, `String`, `SendTempFile`, or `SendFile`.
-pub type ResponseChunk = string | strview | String | SendTempFile | SendFile
+/// Union of body chunk types accepted by `Response.chunk`: `string`, `strview`, `String`, `SendTempFile`, `SendFile`, or `OwnedChunk`.
+pub type ResponseChunk = string | strview | String | SendTempFile | SendFile | OwnedChunk
 
 /// Base class for connection takeover handlers (e.g. WebSocket or Server-Sent Events) invoked after HTTP response headers are flushed.
 pub class Upgrade {
     /// Virtual hook called with the moved client `TcpSocket` after HTTP response headers are sent; raised errors are caught and logged by the server.
     virtual func start(sock: TcpSocket): !void
+
+    /// Virtual hook called with the moved client `TcpSocket` plus any unread bytes already buffered after the HTTP upgrade headers; defaults to `start(&&sock)`.
+    virtual func startWithBuffer(sock: TcpSocket, @unused initialData: strview): !void {
+        start(&&sock)
+    }
 }
 
 /// Outgoing HTTP/1.1 server response builder passed to route handlers and middlewares.
@@ -420,6 +523,7 @@ pub class Response {
             return true
         }
 
+        if _chunks == null { return true }
         if hasFileChunks() { return false }
         for (var chunk, _: _chunks) {
             match (chunk) {
@@ -440,6 +544,12 @@ pub class Response {
                     if s != null && !s.empty() {
                         var w = out.append(s.str() !: ^const void, s.size())
                         if !w || *w < s.size() { return false }
+                    }
+                }
+                case OwnedChunk as oc => {
+                    if oc.data != null && oc.len > 0 {
+                        var w = out.append(oc.data !: ^const void, oc.len)
+                        if !w || *w < oc.len { return false }
                     }
                 }
                 else => return false
@@ -470,7 +580,7 @@ pub class Response {
     }
 
     /// Writes the buffered body or all queued chunks (using zero-copy `sendFile` for file chunks) to `sos`.
-    func stream(sos: &BufferedSocketOutputStream) {
+    func stream(sos: &BufferedSocketOutputStream, timeout: u64 = 0) {
         if (_body != null) {
             sos << _body
         }
@@ -480,13 +590,14 @@ pub class Response {
                     case string as s => sos << s
                     case strview as s => sos << s
                     case String as s => sos << s
+                    case OwnedChunk as oc => sos << oc.view()
                     case SendFile as sf {
                         // send the file
-                        sos.sendFile(sf.raw(), sf.offset, sf.count)
+                        sos.sendFile(sf.raw(), sf.offset, sf.count, timeout)
                     }
                     case SendTempFile as st {
                         // Send temp file
-                        sos.sendFile(st.raw(), 0, st.size())
+                        sos.sendFile(st.raw(), 0, st.size(), timeout)
                     }
                 }
             }
@@ -509,6 +620,7 @@ pub class Response {
                 case string as s => sz += len!(s)
                 case strview as s => sz += s.size()
                 case String as s => sz += s.size()
+                case OwnedChunk as oc => sz += oc.len
                 case SendFile as sf => sz += sf.count
                 case SendTempFile as st => sz += st.size()
             }
@@ -528,23 +640,43 @@ pub class Response {
         _status = status
     }
 
-    /// Sets the `Location` header (moves `location`) and ends the response with `status` (default `302 Found`).
+    /// Sets the `Location` header (moves `location`, rejecting CRLF/NUL injection) and ends the response with `status` (default `302 Found`).
     @inline
     func redirect(location: String, status: Status = .Found) {
-        _headers.[String("Location")] = &&location
+        if (location != null && isValidHeaderValue(location.s())) {
+            _headers.[@copy LOCATION_S] = &&location
+        } else {
+            WRN!("Rejected invalid redirect Location header value")
+        }
         end(status)
     }
 
-    /// Sets the `Location` header (copies `location`) and ends the response with `status` (default `302 Found`).
+    /// Sets the `Location` header (copies `location`, rejecting CRLF/NUL injection) and ends the response with `status` (default `302 Found`).
     @inline
     func redirect(location: strview, status: Status = .Found) {
-        _headers.[String("Location")] = String(location)
+        if (isValidHeaderValue(location)) {
+            _headers.[@copy LOCATION_S] = String(location)
+        } else {
+            WRN!("Rejected invalid redirect Location header value")
+        }
         end(status)
     }
 
-    /// Sets or overwrites a case-insensitive response header (moves `name` and `value`).
+    /// Sets or overwrites a case-insensitive response header (moves `name` and `value`); rejects invalid header names or values containing CR/LF/NUL.
     @inline
     func header(name: String, value: String) {
+        if (name == null || !isValidHeaderName(name.s())) {
+            WRN!("Rejected invalid response header name")
+            return
+        }
+        if (value == null) {
+            _headers.[&&name] = String()
+            return
+        }
+        if (!isValidHeaderValue(value.s())) {
+            WRN!("Rejected invalid response header value for '" << name << "'")
+            return
+        }
         _headers.[&&name] = &&value
     }
 
@@ -561,6 +693,7 @@ pub class Response {
     /// Appends `token` to the `Vary` response header without clobbering or duplicating existing tokens (respects `*`).
     func appendVary(token: strview): void {
         if token.empty() { return }
+        if (token != "*".s && !isValidHeaderName(token)) { return }
         var curOpt = _headers.[VARY_S]
         if !curOpt || curOpt&.empty() {
             _headers.[@copy VARY_S] = String(token)
@@ -569,7 +702,7 @@ pub class Response {
         var cur = curOpt&.s()
         if cur.trim() == "*".s { return }
         if token == "*".s {
-            _headers.[@copy VARY_S] = "*".S
+            _headers.[@copy VARY_S] = @copy HEADER_STAR_S
             return
         }
         var rest = cur
@@ -659,6 +792,11 @@ pub class Request {
     _decodedParams: String = null;
     _headersComplete = false;
     _headerBytes: u64 = 0;
+    _maxHeaderSize: u64 = 0;
+    _maxBodySize: u64 = 0;
+    _headerTooLarge = false;
+    _bodyTooLarge = false;
+    _lastConsumed: u64 = 0;
     _isComplete = false;
     _cookiesParsed = false;
     _qparamsParsed = false;
@@ -673,6 +811,7 @@ pub class Request {
     /// Query parameters in `path` are parsed automatically; chain `.header(...)`, `.cookie(...)`, `.param(...)`, `.body(...)`, or call `.feed(...)` to populate raw HTTP bytes.
     func `init`(method: Method = Method.Get, path: String = "/".S, body: String = null) {
         _parser = parser.llhttp_alloc(parser.llhttp_type_t.HTTP_REQUEST, defaultRequestParserSettings())
+        assert!(_parser != null)
         _parser.data = this
         _parser.method = methodToLlhttp(method)
         _parser.http_major = 1`u8
@@ -692,6 +831,7 @@ pub class Request {
     func `init`(addr: &Address, settings: ^const parser.llhttp_settings_t, sock: &TcpSocket? = null) {
         _addr = addr
         _parser = parser.llhttp_alloc(parser.llhttp_type_t.HTTP_REQUEST, settings)
+        assert!(_parser != null)
         _parser.data = this
         _sock = sock
         _ip = String()
@@ -833,7 +973,22 @@ pub class Request {
 
     /// Returns `true` if the parser detected an HTTP `Upgrade` request.
     @[prop, inline]
-    const func isUpgrade() => _parser.upgrade != 0
+    const func isUpgrade() => _parser != null && _parser.upgrade != 0
+
+    /// Returns `true` if HTTP keep-alive should be maintained per RFC 9110 (`llhttp_should_keep_alive`).
+    @[prop, inline]
+    const func shouldKeepAlive() => _parser != null && parser.llhttp_should_keep_alive(_parser) != 0
+
+    /// Sets per-request parser limits (`0` = unlimited) preserved across `clear()`.
+    @inline
+    func setLimits(maxHeaderSize: u64, maxBodySize: u64): void {
+        _maxHeaderSize = maxHeaderSize
+        _maxBodySize = maxBodySize
+    }
+
+    /// Returns the number of bytes consumed from the buffer passed to the most recent `feed()` call.
+    @[prop, inline]
+    const func lastConsumed() => _lastConsumed
 
     /// Returns `true` once all request headers have been parsed.
     @[prop, inline]
@@ -988,6 +1143,9 @@ pub class Request {
         _decodedParams = null
         _headersComplete = false
         _headerBytes = 0
+        _headerTooLarge = false
+        _bodyTooLarge = false
+        _lastConsumed = 0
         _isComplete = false
         _cookiesParsed = false
         _qparamsParsed = false
@@ -995,21 +1153,35 @@ pub class Request {
             parser.llhttp_reset(_parser)
     }
 
-    /// Feeds `len` raw bytes into the `llhttp` request parser; returns `false` on HTTP syntax error.
-    /// Marks the request complete immediately if `llhttp` pauses for a protocol upgrade.
+    /// Feeds `len` raw bytes into the `llhttp` request parser; returns `false` on HTTP syntax or limit error.
+    /// Pauses cleanly at message completion or protocol upgrade, recording consumed byte count in `lastConsumed()`.
     func feed(buf: ^const char, len: u64) {
-        const ret = parser.llhttp_execute(_parser, buf !: ^const char, len)
-        if (ret == parser.llhttp_errno.HPE_PAUSED_UPGRADE) {
-            _isComplete = true
-            return true
-        }
-        if (ret != parser.llhttp_errno.HPE_OK) {
-            const s = parser.llhttp_errno_name(ret) !: string
-            const reason = parser.llhttp_get_error_reason(_parser) !: string;
-            DBG!("parsing request failed - error: " << s << ", reason: " << reason )
+        _lastConsumed = 0
+        if (_parser == null) {
             return false
         }
-        return true
+        const ret = parser.llhttp_execute(_parser, buf !: ^const char, len)
+        if (ret == parser.llhttp_errno.HPE_OK) {
+            _lastConsumed = len
+            return true
+        }
+        if (ret == parser.llhttp_errno.HPE_PAUSED_UPGRADE ||
+            (ret == parser.llhttp_errno.HPE_PAUSED && _isComplete)) {
+            _isComplete = true
+            var errPos = parser.llhttp_get_error_pos(_parser)
+            var baseAddr = buf !: u64
+            var posAddr = errPos !: u64
+            if (errPos != null && posAddr >= baseAddr && posAddr <= baseAddr + len) {
+                _lastConsumed = posAddr - baseAddr
+            } else {
+                _lastConsumed = len
+            }
+            return true
+        }
+        const s = parser.llhttp_errno_name(ret) !: string
+        const reason = parser.llhttp_get_error_reason(_parser) !: string;
+        DBG!("parsing request failed - error: " << s << ", reason: " << reason )
+        return false
     }
 
     /// Lazily parses the `Cookie` header into trimmed key/value views valid for this request.
@@ -1066,10 +1238,15 @@ pub class Request {
     const func cookie(name: strview) => _cookies.[name]
 
     /// Lazily percent-decodes query parameters after `?` in `path()` into views owned by `this`.
-    /// Returns `false` if `path()` has no `?` on the first call; subsequent calls return `true`.
+    /// Returns `false` if `path()` is null or has no `?` on the first call; subsequent calls return `true`.
     func parseQParams(): bool {
         if _qparamsParsed {
             return true
+        }
+
+        if (_path == null) {
+            _qparamsParsed = true
+            return false
         }
 
         // Find the '?' in the path
@@ -1095,15 +1272,15 @@ pub class Request {
             var eqPos = remaining.indexOf('=')
             var ampPos = remaining.indexOf('&')
 
-            if !!eqPos {
-                // We have key=value
+            if (!!eqPos && (!ampPos || *eqPos < *ampPos)) {
+                // We have key=value within this segment
                 var keyPart = remaining.substr(0, <i64>*eqPos)
 
                 var start = _decodedParams.size()
                 percentDecode(&_decodedParams, &keyPart)
                 var key = _decodedParams.substr(start)
 
-                var valueEnd = !!ampPos ? *ampPos : len - pos
+                var valueEnd = !!ampPos ? *ampPos : <u64>(len - pos)
                 var valuePart = remaining.substr(*eqPos + 1, <i64>(valueEnd - *eqPos - 1))
 
                 start = _decodedParams.size()
@@ -1114,23 +1291,23 @@ pub class Request {
 
                 pos += <i64>(valueEnd + 1)
             } else if !!ampPos {
-                // We have key without value
+                // We have key without value before '&'
                 var keyPart = remaining.substr(0, <i64>*ampPos)
-
-                var start = _decodedParams.size()
-                percentDecode(&_decodedParams, &keyPart)
-                var key = _decodedParams.substr(start)
-
-                _qparams.[key] = strview()
-
+                if (!keyPart.empty()) {
+                    var start = _decodedParams.size()
+                    percentDecode(&_decodedParams, &keyPart)
+                    var key = _decodedParams.substr(start)
+                    _qparams.[key] = strview()
+                }
                 pos += <i64>(*ampPos + 1)
             } else {
                 // Last key without value
-                var start = _decodedParams.size()
-                percentDecode(&_decodedParams, &remaining)
-                var key = _decodedParams.substr(start)
-
-                _qparams.[key] = strview()
+                if (!remaining.empty()) {
+                    var start = _decodedParams.size()
+                    percentDecode(&_decodedParams, &remaining)
+                    var key = _decodedParams.substr(start)
+                    _qparams.[key] = strview()
+                }
                 break
             }
         }
@@ -1167,14 +1344,58 @@ pub class Request {
     }
 }
 
+func commitParsedHeader(req: &Request): void {
+    if (req._s1 == null) {
+        return
+    }
+    var name = &&req._s1
+    var val = req._s2 != null ? &&req._s2 : String()
+    req._s1 = null
+    req._s2 = null
+    TRC3!("    Header: " << name << " = " << val)
+    var existing = req._headers.[name]
+    if (existing) {
+        var sep = name.s().iequals("Cookie".s) ? "; ".s : ", ".s
+        if (!existing&.empty() && !val.empty()) {
+            *existing << sep << val
+        } else if (existing&.empty() && !val.empty()) {
+            *existing << val
+        }
+    } else {
+        req._headers.[&&name] = &&val
+    }
+}
+
 func requestParserOnMessageBegin(p: ^parser.llhttp_t) {
     var req = &(p.data !: Request);
-    req.clear()
+    req._headers.clear()
+    req._params.clear()
+    req._cookies.clear()
+    req._qparams.clear()
+    req._s1 = null
+    req._s2 = null
+    req._uri = null
+    req._path = null
+    req._body = null
+    req._decodedParams = null
+    req._headersComplete = false
+    req._headerBytes = 0
+    req._headerTooLarge = false
+    req._bodyTooLarge = false
+    req._isComplete = false
+    req._cookiesParsed = false
+    req._qparamsParsed = false
     return 0`i32
 }
 
 func requestParserOnUrl(p: ^parser.llhttp_t, at: ^const char, len: u64) {
     var req = &(p.data !: Request);
+    req._headerBytes += len
+    if (req._maxHeaderSize > 0 && req._headerBytes > req._maxHeaderSize) {
+        req._headerTooLarge = true
+        parser.llhttp_set_error_reason(p, "Header size exceeds limit")
+        return -1`i32
+    }
     if (req._path == null) {
         req._path = String(at, len)
     }
@@ -1186,11 +1407,11 @@ func requestParserOnUrl(p: ^parser.llhttp_t, at: ^const char, len: u64) {
 
 func requestParserOnHeaderField(p: ^parser.llhttp_t, at: ^const char, len: u64) {
     var req = &(p.data !: Request);
-    if (req._s2 != null) {
-        // We have seen a new header
-        assert!(req._s1 != null)
-        TRC3!("    Header: " << req._s1 << " = " << req._s2)
-        req._headers.[&&req._s1] = &&req._s2
+    req._headerBytes += len
+    if (req._maxHeaderSize > 0 && req._headerBytes > req._maxHeaderSize) {
+        req._headerTooLarge = true
+        parser.llhttp_set_error_reason(p, "Header size exceeds limit")
+        return -1`i32
     }
     if (req._s1 == null) {
         req._s1 = String(at, len)
@@ -1203,6 +1424,12 @@ func requestParserOnHeaderField(p: ^parser.llhttp_t, at: ^const char, len: u64) 
 
 func requestParserOnHeaderValue(p: ^parser.llhttp_t, at: ^const char, len: u64) {
     var req = &(p.data !: Request);
+    req._headerBytes += len
+    if (req._maxHeaderSize > 0 && req._headerBytes > req._maxHeaderSize) {
+        req._headerTooLarge = true
+        parser.llhttp_set_error_reason(p, "Header size exceeds limit")
+        return -1`i32
+    }
     assert!(req._s1 != null)
     if (req._s2 == null) {
         req._s2 = String(at, len)
@@ -1213,33 +1440,45 @@ func requestParserOnHeaderValue(p: ^parser.llhttp_t, at: ^const char, len: u64) 
     return 0`i32
 }
 
+func requestParserOnHeaderValueComplete(p: ^parser.llhttp_t) {
+    var req = &(p.data !: Request);
+    commitParsedHeader(req)
+    return 0`i32
+}
+
 func requestParserOnHeadersComplete(p: ^parser.llhttp_t) {
     var req = &(p.data !: Request);
-    if (req._s1 != null) {
-        assert!(req._s1 != null)
-        req._headers.[&&req._s1] = &&req._s2
-        req._s1 = null
-        req._s2 = null
-    }
+    commitParsedHeader(req)
     req._headersComplete = true;
-    return 0
+    return 0`i32
 }
 
 func requestParserOnBody(p: ^parser.llhttp_t, at: ^const char, len: u64) {
     var req = &(p.data !: Request);
+    var curSize = req._body == null ? 0`u64 : req._body.size()
+    if (req._maxBodySize > 0 && (len > req._maxBodySize || curSize > req._maxBodySize - len)) {
+        req._bodyTooLarge = true
+        parser.llhttp_set_error_reason(p, "Body size exceeds limit")
+        return -1`i32
+    }
     if (req._body == null) {
         req._body = String(at, len)
     }
     else {
         req._body << strview(at !: string, len)
     }
-    return 0
+    return 0`i32
 }
 
 func requestParserOnMessageComplete(p: ^parser.llhttp_t) {
     var req = &(p.data !: Request);
     req._isComplete = true;
-    return 0
+    // Pause after message completion so pipelined bytes stay unconsumed for the next request.
+    // For Upgrade requests, return 0 so llhttp pauses with HPE_PAUSED_UPGRADE at the exact boundary.
+    if (p.upgrade != 0) {
+        return 0`i32
+    }
+    return <i32>parser.llhttp_errno.HPE_PAUSED
 }
 
 const HTTP_PARSER_SETTINGS = parser.llhttp_settings_t{
@@ -1247,6 +1486,7 @@ const HTTP_PARSER_SETTINGS = parser.llhttp_settings_t{
     on_url: requestParserOnUrl,
     on_header_field: requestParserOnHeaderField,
     on_header_value: requestParserOnHeaderValue,
+    on_header_value_complete: requestParserOnHeaderValueComplete,
     on_headers_complete: requestParserOnHeadersComplete,
     on_body: requestParserOnBody,
     on_message_complete: requestParserOnMessageComplete
@@ -1298,7 +1538,12 @@ class RouteLeaf {
     }
 
     @private
-    func matchPattern(remainingPath: strview, pattern: &Vector[RouteSegment], req: &Request, isStatic: bool = false) {
+    func matchPattern(
+        remainingPath: strview,
+        pattern: &Vector[RouteSegment],
+        outParams: &Vector[(strview, strview)],
+        isStatic: bool = false
+    ) {
         var pos = 0`i64
         var len = remainingPath.size() as i64
 
@@ -1329,7 +1574,7 @@ class RouteLeaf {
                     return false  // empty param
                 }
                 var value = remainingPath.substr(start, pos - start)
-                req.param(segment.value, value)
+                outParams.push((segment.value, value))
             }
         }
 
@@ -1341,6 +1586,7 @@ class RouteLeaf {
     func find(method: Method, remainingPath: strview, req: &Request): &Route? {
         // Try to find matching route - prioritize exact matches (fewer dynamic segments)
         var bestMatch: &Route
+        var bestParams = Vector[(strview, strview)]()
         var found = false
 
         var bestDynamicCount = 999999 as i32
@@ -1357,19 +1603,24 @@ class RouteLeaf {
                 }
             }
 
-            // Try to match this route
-            if matchPattern(remainingPath, &route.pattern, req, route.attrs().isStatic) {
+            // Try to match this route into a local param buffer (never pollute req on failure)
+            var candidateParams = Vector[(strview, strview)]()
+            if matchPattern(remainingPath, &route.pattern, &candidateParams, route.attrs().isStatic) {
                 // Prefer routes with fewer dynamic segments (more specific)
-                if dynamicCount < bestDynamicCount {
+                if !found || dynamicCount < bestDynamicCount {
                     bestMatch = route
                     bestDynamicCount = dynamicCount
+                    bestParams = &&candidateParams
+                    found = true
                 }
-                found = true
             }
         }
 
         if !found {
             return null
+        }
+        for (const kv, _: bestParams) {
+            req.param(kv.0, kv.1)
         }
         return bestMatch
     }
@@ -1657,7 +1908,6 @@ pub class PathThreatDetector {
             pathBuilder.add("\\".s)
             pathBuilder.add("/.".s)
             pathBuilder.add("%2e".s)
-            pathBuilder.add("%2E".s)
             pathBuilder.add("%00".s)
         }
         if (config.additionalTraversal != null) {
@@ -1734,8 +1984,7 @@ pub class PathThreatDetector {
         }
     }
 
-    /// Checks URL `path` case-insensitively for traversal patterns, common probes, or dangerous trailing file extensions; non-`const`.
-    /// Note: checks the substring after the last `.` in the full `path` (including any query string).
+    /// Checks URL `path` case-insensitively for traversal patterns, common probes, or dangerous trailing file extensions (stripping any `?query` string); non-`const`.
     func isPathThreat(path: strview): bool {
         var lower = String(path).toLower()
         var s = lower.s()
@@ -1745,9 +1994,13 @@ pub class PathThreatDetector {
         }
 
         if (blockExtensions && extensions != null) {
-            var dotIdx = s.rIndexOf('.'`char)
+            var qIdx = s.indexOf('?'`char)
+            var pathOnly = qIdx ? s.substr(0, <i64>(*qIdx)) : s
+            var slashIdx = pathOnly.rIndexOf('/'`char)
+            var segment = slashIdx ? pathOnly.substr(*slashIdx + 1) : pathOnly
+            var dotIdx = segment.rIndexOf('.'`char)
             if (dotIdx) {
-                var ext = s.substr(*dotIdx + 1)
+                var ext = segment.substr(*dotIdx + 1)
                 if (extensions.contains(String(ext))) {
                     return true
                 }
@@ -1773,7 +2026,7 @@ pub class PathThreatDetector {
             return true
         }
 
-        if (var ua = req.header(String("User-Agent"))) {
+        if (var ua = req.header(USER_AGENT_S)) {
             if (isScannerUserAgent((*ua).s())) {
                 return true
             }
@@ -1800,6 +2053,15 @@ pub struct Config {
     maxHeaderSize = 8192`u64;
     /// Maximum incoming body bytes (`0` = unlimited; defaults to `10485760`).
     maxBodySize = 10485760`u64;
+    /// Timeout in milliseconds for receiving complete request headers (`0` = disabled; defaults to `10000`).
+    @json(optional: true)
+    readHeaderTimeout = 10000`u64;
+    /// Timeout in milliseconds for receiving the request body (`0` = disabled; defaults to `30000`).
+    @json(optional: true)
+    readBodyTimeout = 30000`u64;
+    /// Timeout in milliseconds for writing responses (`0` = disabled; defaults to `10000`).
+    @json(optional: true)
+    writeTimeout = 10000`u64;
     /// Optional early request filter hook invoked after headers complete (defaults to `null`).
     @json(ignore: true)
     filter: RequestFilter = null;
@@ -1834,6 +2096,14 @@ pub struct Dependencies[T] {
     }
 }
 
+func statusForbidsBody(st: Status): bool {
+    var code = <i32>st
+    return (code >= 100 && code < 200) ||
+           st == Status.NoContent ||
+           st == Status.ResetContent ||
+           st == Status.NotModified
+}
+
 class Connection[Middlewares] {
     type Contexts = `Middlewares as T, i => T.Context, has_type!(#T, :Context)`
     @static
@@ -1845,7 +2115,11 @@ class Connection[Middlewares] {
     - resp: Response
     - config: ^Config
     - _close: bool = false;
-    - _notFoundRoute: &Route? = null
+    - _notFoundRoute: &Route? = null;
+    - _recvBuf: [char, 8192];
+    - _recvStart: u64 = 0;
+    - _recvEnd: u64 = 0;
+    - _requestCount: u64 = 0;
 
     func `init`(config: ^Config,
                 mws: ^Middlewares,
@@ -1861,12 +2135,19 @@ class Connection[Middlewares] {
 
     func handle() {
         req = Request(sock.address(), ptrof HTTP_PARSER_SETTINGS, &sock)
+        req.setLimits(config.maxHeaderSize, config.maxBodySize)
         resp = Response()
         while (!_close && req.isConnected()) {
             handleConnection()
+            _requestCount++
             if (resp.upgrade() != null) {
                 var up = resp.upgrade()
-                up.start(&&sock) catch {
+                var leftover = (_recvStart < _recvEnd)
+                    ? strview(ptrof _recvBuf.[_recvStart] !: string, _recvEnd - _recvStart)
+                    : "".s
+                _recvStart = 0
+                _recvEnd = 0
+                up.startWithBuffer(&&sock, leftover) catch {
                     WRN!("Unhandled upgrade error: " << ex!.what())
                 }
                 break
@@ -1910,6 +2191,8 @@ class Connection[Middlewares] {
                         resp.end(Status.NotFound)
                     else
                         (*_notFoundRoute)(&req, &resp)
+                } else if (!resp.isComplete()) {
+                    resp.end(Status.Forbidden)
                 }
                 sendResponse()
                 return;
@@ -2034,26 +2317,97 @@ class Connection[Middlewares] {
     }
 
     @private
+    func feedFromBuffer(): bool {
+        var avail = _recvEnd - _recvStart
+        if (avail == 0) {
+            return true
+        }
+        var ok = req.feed(ptrof _recvBuf.[_recvStart] !: ^const char, avail)
+        var consumed = req.lastConsumed()
+        if (consumed >= avail) {
+            _recvStart = 0
+            _recvEnd = 0
+        } else {
+            _recvStart += consumed
+        }
+        if (!ok) {
+            if (req._headerTooLarge) {
+                resp.end(Status.RequestHeaderFieldsTooLarge)
+            } else if (req._bodyTooLarge) {
+                resp.end(Status.PayloadTooLarge)
+            } else {
+                resp.end(Status.BadRequest)
+            }
+            _close = true
+            return false
+        }
+        return true
+    }
+
+    @private
     func receiveHeaders() : bool {
-        var buf: [char, 8192] = [];
+        var sawFirstByte = (_recvStart < _recvEnd)
+        var deadline = (sawFirstByte && config.readHeaderTimeout > 0)
+            ? (<u64>timestamp() + config.readHeaderTimeout)
+            : 0`u64
+        var uncompletedRawBytes = 0`u64
+
         while (!req.isHeadersComplete()) {
-            var received = sock.receive(buf, 8192);
-            if (!received)
-                return false;
+            if (_recvStart < _recvEnd) {
+                var before = _recvEnd - _recvStart
+                if (!feedFromBuffer()) {
+                    return false
+                }
+                if (!req.isHeadersComplete()) {
+                    var after = _recvEnd - _recvStart
+                    uncompletedRawBytes += (before - after)
+                    if (config.maxHeaderSize > 0 && uncompletedRawBytes > config.maxHeaderSize) {
+                        resp.end(Status.RequestHeaderFieldsTooLarge)
+                        _close = true
+                        return false
+                    }
+                }
+                continue
+            }
+
+            var timeout = 0`u64
+            if (!sawFirstByte && _requestCount > 0) {
+                if (config.keepAliveTime > 0) {
+                    timeout = <u64>config.keepAliveTime
+                } else {
+                    timeout = config.readHeaderTimeout
+                }
+            } else if (deadline > 0) {
+                var now = <u64>timestamp()
+                if (now >= deadline) {
+                    resp.end(Status.RequestTimeout)
+                    _close = true
+                    return false
+                }
+                timeout = deadline - now
+            } else if (config.readHeaderTimeout > 0) {
+                timeout = config.readHeaderTimeout
+            }
+
+            var received = sock.receive(_recvBuf, 8192, timeout);
+            if (!received) {
+                if (sawFirstByte && errno! == ETIMEDOUT!) {
+                    resp.end(Status.RequestTimeout)
+                }
+                _close = true
+                return false
+            }
 
             var len = *received;
             if (len > 0) {
-                req._headerBytes += len
-                if (config.maxHeaderSize > 0 && req._headerBytes > config.maxHeaderSize) {
-                    resp.end(Status.RequestHeaderFieldsTooLarge)
-                    _close = true
-                    return false
+                if (!sawFirstByte) {
+                    sawFirstByte = true
+                    if (config.readHeaderTimeout > 0) {
+                        deadline = <u64>timestamp() + config.readHeaderTimeout
+                    }
                 }
-                if (!req.feed(buf !: ^const char, len)) {
-                    resp.end(Status.BadRequest)
-                    _close = true
-                    return false
-                }
+                _recvStart = 0
+                _recvEnd = len
             }
         }
         return req.isHeadersComplete()
@@ -2061,32 +2415,54 @@ class Connection[Middlewares] {
 
     @private
     func receiveBody() : bool {
-        if (config.maxBodySize > 0 && req.contentLength() > config.maxBodySize) {
-            resp.end(Status.PayloadTooLarge)
-            _close = true
-            return false
+        if (config.maxBodySize > 0) {
+            var curBody = req.body().size()
+            var remLen = req.contentLength()
+            if (curBody > config.maxBodySize ||
+                remLen > config.maxBodySize ||
+                remLen > config.maxBodySize - curBody) {
+                resp.end(Status.PayloadTooLarge)
+                _close = true
+                return false
+            }
         }
 
-        var buf: [char, 8192] = [];
-        var bodyBytes = req.body().size();
+        var deadline = config.readBodyTimeout > 0
+            ? (<u64>timestamp() + config.readBodyTimeout)
+            : 0`u64
+
         while (!req.isComplete()) {
-            var received = sock.receive(buf, 8192);
-            if (!received)
-                return false;
+            if (_recvStart < _recvEnd) {
+                if (!feedFromBuffer()) {
+                    return false
+                }
+                continue
+            }
+
+            var timeout = 0`u64
+            if (deadline > 0) {
+                var now = <u64>timestamp()
+                if (now >= deadline) {
+                    resp.end(Status.RequestTimeout)
+                    _close = true
+                    return false
+                }
+                timeout = deadline - now
+            }
+
+            var received = sock.receive(_recvBuf, 8192, timeout);
+            if (!received) {
+                if (errno! == ETIMEDOUT!) {
+                    resp.end(Status.RequestTimeout)
+                }
+                _close = true
+                return false
+            }
 
             var len = *received;
             if (len > 0) {
-                bodyBytes += len
-                if (config.maxBodySize > 0 && bodyBytes > config.maxBodySize) {
-                    resp.end(Status.PayloadTooLarge)
-                    _close = true
-                    return false
-                }
-                if (!req.feed(buf !: ^const char, len)) {
-                    resp.end(Status.BadRequest)
-                    _close = true
-                    return false
-                }
+                _recvStart = 0
+                _recvEnd = len
             }
         }
         return req.isComplete()
@@ -2094,19 +2470,25 @@ class Connection[Middlewares] {
 
     @private
     func sendResponse() : void {
-        var sos = BufferedSocketOutputStream(sock);
+        var sos = BufferedSocketOutputStream(sock, config.writeTimeout);
         var line0 = strview(statusText(resp.status()));
         sos << line0 << "\r\n"
-        if (resp.status() != .Ok && resp.empty() &&
-            resp.status() != .NoContent &&
-            resp.status() != .NotModified &&
-            resp.status() != .SwitchingProtocols &&
-            req.method() != .Head) {
+
+        var noBody = statusForbidsBody(resp.status()) || req.method() == .Head
+        if (resp.status() != .Ok && resp.empty() && !noBody) {
             resp.body() << line0.substr(9)
         }
 
+        if (!resp.isUpgrade()) {
+            if (config.keepAliveTime <= 0 || !req.shouldKeepAlive()) {
+                _close = true
+            }
+        }
+
         if (var conn = resp.header(CONNECTION_S)) {
-            _close = *conn == "Close"
+            if (conn&.s().trim().iequals("close".s)) {
+                _close = true
+            }
         }
         else if (_close) {
             sos << "Connection: close\r\n"
@@ -2122,27 +2504,39 @@ class Connection[Middlewares] {
         }
 
         for (var header: resp.headers()) {
+            if (header.0 == null || header.1 == null ||
+                !isValidHeaderName(header.0.s()) || !isValidHeaderValue(header.1.s())) {
+                continue
+            }
             sos << header.0 << ": " << header.1 << "\r\n"
         }
 
-
-        if (!resp.header(SERVER_S)) {
+        if (!resp.header(SERVER_S) &&
+            config.serverName != null &&
+            isValidHeaderValue(config.serverName.s())) {
             sos << "Server: " << config.serverName << "\r\n"
         }
 
         if (!resp.header(DATE_S))
             sos << "Date: " << Time() << "\r\n"
 
-        if (resp.status() != .SwitchingProtocols &&
+        var statusCode = <i32>resp.status()
+        if (!(statusCode >= 100 && statusCode < 200) &&
             resp.status() != .NoContent &&
             resp.status() != .NotModified &&
             !resp.isUpgrade() &&
             !resp.header(CONTENT_LENGTH_S)) {
-            sos << "Content-Length: " << resp.size() << "\r\n"
+            if (resp.status() == .ResetContent) {
+                sos << "Content-Length: 0\r\n"
+            } else {
+                sos << "Content-Length: " << resp.size() << "\r\n"
+            }
         }
 
         sos << "\r\n"
-        resp.stream(&sos)
+        if (!noBody) {
+            resp.stream(&sos, config.writeTimeout)
+        }
         sos.sync()
     }
 }
@@ -2361,18 +2755,27 @@ pub class Cors {
 
     @private
     func resolveOrigin(req: &const Request): String? {
-        var reqOrigin = req.header(String("Origin"));
+        var reqOrigin = req.header(ORIGIN_S);
         if (allowOrigin == "*") {
             if (allowCredentials && reqOrigin) {
                 return @copy *reqOrigin
             }
-            return String("*")
+            return @copy HEADER_STAR_S
         }
 
         if (reqOrigin) {
-            var originStr = (*reqOrigin).s()
-            if (allowOrigin.s() == originStr || allowOrigin.s().contains(originStr)) {
-                return @copy *reqOrigin
+            var originStr = (*reqOrigin).s().trim()
+            if (originStr.empty()) {
+                return null
+            }
+            var rest = allowOrigin.s()
+            while (!rest.empty()) {
+                var commaOpt = rest.indexOf(',')
+                var entry = (commaOpt ? rest.substr(0, <i64>(*commaOpt)) : rest).trim()
+                if (!entry.empty() && entry == originStr) {
+                    return @copy *reqOrigin
+                }
+                rest = commaOpt ? rest.substr(*commaOpt + 1) : "".s
             }
             return null
         }
@@ -2384,11 +2787,11 @@ pub class Cors {
     func before(req: &const Request, res: &Response) {
         if (req.method() == .Options) {
             /* Requesting options */
-            var requestMethod = req.header(String("Access-Control-Request-Method"));
+            var requestMethod = req.header(AC_REQ_METHOD_S);
             if (requestMethod) {
-                var method = *requestMethod;
-                var corsMethod = methodFromString(method.s());
-                if (corsMethod.0 == .Unknown) {
+                var method = (*requestMethod).s().trim();
+                var corsMethod = methodFromString(method);
+                if (corsMethod.0 == .Unknown || corsMethod.1 != method.size()) {
                     TRC!("bad request: unknown method " << method)
                     res.end(Status.BadRequest)
                     return
@@ -2401,19 +2804,19 @@ pub class Cors {
                 }
 
                 if (!allowMethods.empty()) {
-                    res.header(String("Access-Control-Allow-Methods"), @copy allowMethods)
+                    res.header(@copy AC_ALLOW_METHODS_S, @copy allowMethods)
                 } else {
-                    res.header(String("Access-Control-Allow-Methods"), @copy *requestMethod)
+                    res.header(@copy AC_ALLOW_METHODS_S, @copy *requestMethod)
                 }
 
                 if (!allowHeaders.empty()) {
-                    res.header(String("Access-Control-Allow-Headers"), @copy allowHeaders)
-                } else if (var reqHeaders = req.header(String("Access-Control-Request-Headers"))) {
-                    res.header(String("Access-Control-Allow-Headers"), @copy *reqHeaders)
+                    res.header(@copy AC_ALLOW_HEADERS_S, @copy allowHeaders)
+                } else if (var reqHeaders = req.header(AC_REQ_HEADERS_S)) {
+                    res.header(@copy AC_ALLOW_HEADERS_S, @copy *reqHeaders)
                 }
 
                 if (maxAge > 0) {
-                    res.header(String("Access-Control-Max-Age"), f"{maxAge}")
+                    res.header(@copy AC_MAX_AGE_S, f"{maxAge}")
                 }
 
                 res.end(Status.NoContent)
@@ -2431,22 +2834,22 @@ pub class Cors {
     func after(req: &const Request, res: &Response) {
         var origin = resolveOrigin(req);
         if (origin) {
-            res.header(String("Access-Control-Allow-Origin"), @copy *origin)
+            res.header(@copy AC_ALLOW_ORIGIN_S, @copy *origin)
             if (*origin != "*") {
                 res.appendVary("Origin".s)
             }
         }
 
         if (allowCredentials) {
-            res.header(String("Access-Control-Allow-Credentials"), String("true"))
+            res.header(@copy AC_ALLOW_CREDENTIALS_S, @copy HEADER_TRUE_S)
         }
 
         if (exposeHeaders != null && !exposeHeaders.empty()) {
-            res.header(String("Access-Control-Expose-Headers"), @copy exposeHeaders)
+            res.header(@copy AC_EXPOSE_HEADERS_S, @copy exposeHeaders)
         }
 
-        if (!allowHeaders.empty() && !res.header(String("Access-Control-Allow-Headers"))) {
-            res.header(String("Access-Control-Allow-Headers"), @copy allowHeaders)
+        if (!allowHeaders.empty() && !res.header(AC_ALLOW_HEADERS_S)) {
+            res.header(@copy AC_ALLOW_HEADERS_S, @copy allowHeaders)
         }
     }
 
@@ -3096,4 +3499,317 @@ test "Server port 0, address(), and stop() waking accept cleanly" {
     ok!(respView.contains("200 OK".s))
     ok!(respView.contains("pong".s))
     sock.close()
+}
+
+test "WEB-001: parseQParams handles & before =, valueless flags, and null path" {
+    var addr = Address()
+    var req1 = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    // null _path must not crash
+    ok!(!req1.parseQParams())
+    ok!(req1.qparams().empty())
+
+    var req2 = Request(Method.Get, "/items?flag&key=value&empty=&tail".S)
+    var f = req2.qparam("flag".s)
+    ok!(!!f && f&.empty())
+    var k = req2.qparam("key".s)
+    ok!(!!k && *k == "value".s)
+    var e = req2.qparam("empty".s)
+    ok!(!!e && e&.empty())
+    var t = req2.qparam("tail".s)
+    ok!(!!t && t&.empty())
+
+    var req3 = Request(Method.Get, "/x?a&b=1&c&d=2".S)
+    ok!(!!req3.qparam("a".s) && req3.qparam("a".s)&.empty())
+    ok!(!!req3.qparam("b".s) && *req3.qparam("b".s) == "1".s)
+    ok!(!!req3.qparam("c".s) && req3.qparam("c".s)&.empty())
+    ok!(!!req3.qparam("d".s) && *req3.qparam("d".s) == "2".s)
+}
+
+test "WEB-002: pipelined requests pause cleanly, upgrade preserves trailing bytes, and body/header limits enforce" {
+    var addr = Address()
+    // 1. Two pipelined requests in a single buffer
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    var pipelined = "GET /first HTTP/1.1\r\nHost: a\r\n\r\nGET /second HTTP/1.1\r\nHost: a\r\n\r\n".s
+    ok!(req.feed(pipelined.data() !: ^const char, pipelined.size()))
+    ok!(req.isComplete())
+    ok!(req.path() == "/first")
+    var consumed1 = req.lastConsumed()
+    ok!(consumed1 > 0 && consumed1 < pipelined.size())
+    var rem = pipelined.substr(consumed1)
+    ok!(rem.startswith("GET /second".s))
+
+    req.clear()
+    ok!(req.feed(rem.data() !: ^const char, rem.size()))
+    ok!(req.isComplete())
+    ok!(req.path() == "/second")
+    ok!(req.lastConsumed() == rem.size())
+
+    // 2. Upgrade request with trailing protocol bytes
+    var upReq = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    var upWire = "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nEXTRA_FRAME".s
+    ok!(upReq.feed(upWire.data() !: ^const char, upWire.size()))
+    ok!(upReq.isComplete())
+    ok!(upReq.isUpgrade())
+    var upConsumed = upReq.lastConsumed()
+    ok!(upWire.substr(upConsumed) == "EXTRA_FRAME".s)
+
+    // 3. maxBodySize enforced during feed (even when body arrives with headers)
+    var limReq = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    limReq.setLimits(256, 4)
+    var bigBody = "POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n0123456789".s
+    ok!(!limReq.feed(bigBody.data() !: ^const char, bigBody.size()))
+    ok!(limReq._bodyTooLarge)
+
+    // 4. Small headers + body exceeding maxHeaderSize must NOT trigger _headerTooLarge
+    var hdrOkReq = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    hdrOkReq.setLimits(40, 200)
+    var smallHdrBigBody = "POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 60\r\n\r\n012345678901234567890123456789012345678901234567890123456789".s
+    ok!(hdrOkReq.feed(smallHdrBigBody.data() !: ^const char, smallHdrBigBody.size()))
+    ok!(hdrOkReq.isComplete())
+    ok!(!hdrOkReq._headerTooLarge)
+    ok!(hdrOkReq.body().size() == 60)
+}
+
+test "WEB-003 & WEB-008: Cors exact origin allowlist and methodFromString edge cases" {
+    // methodFromString on empty and 1-byte views
+    var m0 = methodFromString("".s)
+    ok!(m0.0 == Method.Unknown && m0.1 == 0)
+    var m1 = methodFromString("P".s)
+    ok!(m1.0 == Method.Unknown && m1.1 == 0)
+    var m2 = methodFromString("GET".s)
+    ok!(m2.0 == Method.Get && m2.1 == 3)
+
+    // Cors.resolveOrigin rejects substring attacks
+    var cors = Cors()
+    cors.configure({ allowOrigin: "https://app.example.com, https://admin.example.com" })
+
+    var reqSub = Request(Method.Get, "/api".S)
+    reqSub.header("Origin".S, "https://app.example.co".S)
+    var resSub = Response()
+    cors.after(&reqSub, &resSub)
+    ok!(!resSub.header(AC_ALLOW_ORIGIN_S))
+
+    var reqSub2 = Request(Method.Get, "/api".S)
+    reqSub2.header("Origin".S, "https://app".S)
+    var resSub2 = Response()
+    cors.after(&reqSub2, &resSub2)
+    ok!(!resSub2.header(AC_ALLOW_ORIGIN_S))
+
+    var reqExact = Request(Method.Get, "/api".S)
+    reqExact.header("Origin".S, "https://admin.example.com".S)
+    var resExact = Response()
+    cors.after(&reqExact, &resExact)
+    ok!(!!resExact.header(AC_ALLOW_ORIGIN_S) && *resExact.header(AC_ALLOW_ORIGIN_S) == "https://admin.example.com")
+
+    // Cors.before rejects prefix-only method like GETFOO
+    var preReq = Request(Method.Options, "/api".S)
+    preReq.header("Access-Control-Request-Method".S, "GETFOO".S)
+    var preRes = Response()
+    cors.before(&preReq, &preRes)
+    ok!(preRes.status() == Status.BadRequest)
+}
+
+test "WEB-005, WEB-006, WEB-007: CRLF header rejection, empty/duplicate headers, and empty writeBodyTo" {
+    // WEB-005: CRLF / NUL injection rejected in header() and redirect()
+    var res = Response()
+    res.header("X-Valid".S, "hello".S)
+    res.header("X-Bad\r\nInjected".S, "val".S)
+    res.header("X-ValCrlf".S, "ok\r\nSet-Cookie: evil=1".S)
+    res.header("X-ValLf".S, "ok\nEvil: 1".S)
+    res.header("X-ValNul".S, String("a\0b" !: ^const char, 3))
+    ok!(!!res.header("X-Valid".S))
+    ok!(!res.header("X-Bad\r\nInjected".S))
+    ok!(!res.header("X-ValCrlf".S))
+    ok!(!res.header("X-ValLf".S))
+    ok!(!res.header("X-ValNul".S))
+
+    var redir = Response()
+    redir.redirect("/next\r\nSet-Cookie: evil=1".S)
+    ok!(!redir.header("Location".S))
+
+    // WEB-006: empty header value does not concatenate next header name; duplicates merged
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    var raw = "GET / HTTP/1.1\r\nX-Empty:\r\nHost: example.com\r\nCookie: a=1\r\nCookie: b=2\r\nAccept-Encoding: gzip\r\nAccept-Encoding: deflate\r\nX-Last:\r\n\r\n".s
+    ok!(req.feed(raw.data() !: ^const char, raw.size()))
+    ok!(req.isComplete())
+    var xe = req.header("X-Empty".S)
+    ok!(!!xe && xe&.empty())
+    var host = req.header("Host".S)
+    ok!(!!host && *host == "example.com")
+    var xl = req.header("X-Last".S)
+    ok!(!!xl && xl&.empty())
+    var ck = req.header("Cookie".S)
+    ok!(!!ck && *ck == "a=1; b=2")
+    var ae = req.header("Accept-Encoding".S)
+    ok!(!!ae && *ae == "gzip, deflate")
+
+    // WEB-007: Response.writeBodyTo on completely empty response does not deref null _chunks
+    var emptyRes = Response()
+    var out = String()
+    ok!(emptyRes.writeBodyTo(out))
+    ok!(out.empty())
+}
+
+test "WEB-011, WEB-012, WEB-015: PathThreatDetector query stripping, RouteLeaf param isolation, llhttp unknown enum" {
+    // WEB-011: query string does not bypass dangerous extension check
+    var detector = PathThreatDetector()
+    ok!(detector.isPathThreat("/uploads/shell.php?x=1".s))
+    ok!(detector.isPathThreat("/backup.sql?download=true".s))
+    ok!(!detector.isPathThreat("/assets/app.js?v=1.php".s))
+
+    // WEB-012: failed / less-specific route must not pollute req._params
+    var router = Router()
+    router.add("GET /items/{wrong}/detail", (@unused req: &const Request, @unused res: &Response) => {})
+    router.add("GET /items/{id}/summary", (@unused req: &const Request, @unused res: &Response) => {})
+    var addr = Address()
+    var req = Request(&addr, ptrof HTTP_PARSER_SETTINGS)
+    req._path = String("/items/42/summary")
+    req._parser.method = 1`u8
+    var resp = Response()
+    var matched = router.find(&req, &resp)
+    ok!(!!matched)
+    ok!(!!req.param("id".s) && *req.param("id".s) == "42".s)
+    ok!(!req.param("wrong".s))
+
+    // WEB-015: unknown llhttp enums return "UNKNOWN" instead of abort()
+    var errName = strview(parser.llhttp_errno_name(<parser.llhttp_errno_t>9999) !: string)
+    var methName = strview(parser.llhttp_method_name(<parser.llhttp_method_t>9999) !: string)
+    var statName = strview(parser.llhttp_status_name(<parser.llhttp_status_t>9999) !: string)
+    ok!(errName == "UNKNOWN".s)
+    ok!(methName == "UNKNOWN".s)
+    ok!(statName == "UNKNOWN".s)
+}
+
+test {
+    #if (!defined MACOS) {
+        #if (!defined __ALPINE__) {
+            macro HTTP_TEST_SOCK_STREAM csocket.__socket_type.SOCK_STREAM
+        } else {
+            macro HTTP_TEST_SOCK_STREAM SOCK_STREAM!
+        }
+    } else {
+        macro HTTP_TEST_SOCK_STREAM SOCK_STREAM!
+    }
+
+    class BlockMatchedFilter : RequestFilter {
+        func `init`() { super() }
+        func filter(req: &const Request, @unused route: &const Route?): FilterAction {
+            var p = req.path()
+            if (p.s() == "/blocked".s) {
+                return FilterAction.Close
+            }
+            return FilterAction.Continue
+        }
+    }
+
+    class RecordingUpgrade : Upgrade {
+        captured: &String
+        func `init`(captured: &String) {
+            this.captured = captured
+        }
+        @override
+        func start(sock: TcpSocket): !void {
+            sock.close()
+        }
+        @override
+        func startWithBuffer(sock: TcpSocket, initialData: strview): !void {
+            captured << initialData
+            sock.close()
+        }
+    }
+}
+
+test "WEB-002, WEB-004, WEB-009, WEB-010: Connection pipelining, Connection: close, HEAD framing, FilterAction.Close 403, Upgrade leftover" {
+    var cfg = Config{
+        keepAliveTime: 5000,
+        readHeaderTimeout: 2000,
+        readBodyTimeout: 2000,
+        writeTimeout: 2000,
+        filter: BlockMatchedFilter()
+    }
+    var srv = Server[Cors](cfg)
+    srv("GET /one", (@unused req: &const Request, res: &Response) => {
+        res.body() << "FIRST"
+        res.end(Status.Ok)
+    })
+    srv("GET /two", (@unused req: &const Request, res: &Response) => {
+        res.body() << "SECOND"
+        res.end(Status.Ok)
+    })
+    srv("HEAD /head", (@unused req: &const Request, res: &Response) => {
+        res.body() << "SHOULD_NOT_BE_SENT"
+        res.end(Status.Ok)
+    })
+    srv("GET /blocked", (@unused req: &const Request, res: &Response) => {
+        res.body() << "SECRET"
+        res.end(Status.Ok)
+    })
+    var capturedUpgrade = String()
+    srv("GET /ws", |&capturedUpgrade|(@unused req: &const Request, res: &Response) => {
+        res.upgrade(RecordingUpgrade(&capturedUpgrade))
+    })
+
+    // 1. Pipelining three requests in one write + HEAD body suppression + lowercase Connection: close
+    var fds: [i32, 2] = [-1`i32, -1`i32]
+    ok!(csocket.socketpair(AF_UNIX!, <i32>HTTP_TEST_SOCK_STREAM!, 0, ptrof fds.[0]) == 0)
+    configureSocket(fds.[0])
+    configureSocket(fds.[1])
+    var client = TcpSocket(fds.[0], Address())
+    var serverSock = TcpSocket(fds.[1], Address())
+
+    var wire = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nHEAD /head HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".s
+    var sent = client.sendBuffer(wire.data() !: ^const void, wire.size(), 1000)
+    ok!(!!sent && *sent == wire.size())
+
+    srv.handleConnection(&&serverSock)
+
+    var respBuf = String()
+    var tmp: [char, 2048] = []
+    while {
+        var got = client.receive(tmp, 2048, 200)
+        if (!got || *got == 0) break
+        respBuf << strview(tmp !: string, *got)
+    }
+    client.close()
+
+    var all = respBuf.s()
+    ok!(all.contains("FIRST".s))
+    ok!(all.contains("SECOND".s))
+    ok!(all.contains("Content-Length: 18".s))
+    ok!(!all.contains("SHOULD_NOT_BE_SENT".s))
+    ok!(all.contains("Connection: close".s))
+
+    // 2. FilterAction.Close on matched route returns 403 Forbidden (not 200 OK!)
+    var fds2: [i32, 2] = [-1`i32, -1`i32]
+    ok!(csocket.socketpair(AF_UNIX!, <i32>HTTP_TEST_SOCK_STREAM!, 0, ptrof fds2.[0]) == 0)
+    configureSocket(fds2.[0])
+    configureSocket(fds2.[1])
+    var client2 = TcpSocket(fds2.[0], Address())
+    var serverSock2 = TcpSocket(fds2.[1], Address())
+    var wire2 = "GET /blocked HTTP/1.1\r\nHost: a\r\n\r\n".s
+    client2.sendBuffer(wire2.data() !: ^const void, wire2.size(), 1000)
+    srv.handleConnection(&&serverSock2)
+    var resp2 = String()
+    while {
+        var got = client2.receive(tmp, 2048, 200)
+        if (!got || *got == 0) break
+        resp2 << strview(tmp !: string, *got)
+    }
+    client2.close()
+    ok!(resp2.s().contains("403 Forbidden".s))
+    ok!(!resp2.s().contains("SECRET".s))
+
+    // 3. Upgrade passes buffered trailing bytes to Upgrade.startWithBuffer
+    var fds3: [i32, 2] = [-1`i32, -1`i32]
+    ok!(csocket.socketpair(AF_UNIX!, <i32>HTTP_TEST_SOCK_STREAM!, 0, ptrof fds3.[0]) == 0)
+    configureSocket(fds3.[0])
+    configureSocket(fds3.[1])
+    var client3 = TcpSocket(fds3.[0], Address())
+    var serverSock3 = TcpSocket(fds3.[1], Address())
+    var wire3 = "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nFRAME_BYTES_123".s
+    client3.sendBuffer(wire3.data() !: ^const void, wire3.size(), 1000)
+    srv.handleConnection(&&serverSock3)
+    client3.close()
+    ok!(capturedUpgrade.s() == "FRAME_BYTES_123".s)
 }

@@ -29,7 +29,12 @@ import "native/dns/dns.h" as dns
 
 // bring in coroutine stuff
 import { State } from "./coro.cxy"
+import { Atomic, MemoryOrder } from "./atomic.cxy"
 import { htonl, htons, ntohs } from "./endian.cxy"
+
+##if (defined __CXY_THREADS_ENABLED__) {
+    import "native/thread/tinythread.h" as tinyThread
+}
 
 type sockaddr = socket.sockaddr
 #if (defined MACOS) {
@@ -46,9 +51,51 @@ else {
 /// IPv4 wildcard bind address (`0.0.0.0`); redefined because C macros with casts cannot be imported.
 macro INADDR_ANY 0x00000000`u32
 
+var cxy_DNS_state = Atomic[i32](0`i32); // 0 = uninit, 1 = initializing, 2 = ready
 var cxy_DNS_conf: ^dns.dns_resolv_conf = null;
 var cxy_DNS_hosts: ^dns.dns_hosts = null;
 var cxy_DNS_hints: ^dns.dns_hints = null;
+
+func initDnsConfig(): bool {
+    while {
+        var state = cxy_DNS_state.load(MemoryOrder.Acquire)
+        if (state == 2)
+            return true
+        if (state == 0 && cxy_DNS_state.compareAndSwap(0, 1, MemoryOrder.AcqRel)) {
+            var rc: i32 = 0
+            var conf = dns.dns_resconf_local(ptrof rc)
+            if (conf == null) {
+                cxy_DNS_state.store(0, MemoryOrder.Release)
+                return false
+            }
+            var hosts = dns.dns_hosts_local(ptrof rc)
+            if (hosts == null) {
+                dns.dns_resconf_close(conf)
+                cxy_DNS_state.store(0, MemoryOrder.Release)
+                return false
+            }
+            var hints = dns.dns_hints_local(conf, ptrof rc)
+            if (hints == null) {
+                dns.dns_hosts_close(hosts)
+                dns.dns_resconf_close(conf)
+                cxy_DNS_state.store(0, MemoryOrder.Release)
+                return false
+            }
+            cxy_DNS_conf = conf
+            cxy_DNS_hosts = hosts
+            cxy_DNS_hints = hints
+            cxy_DNS_state.store(2, MemoryOrder.Release)
+            return true
+        }
+        #if (defined __CXY_THREADS_ENABLED__) {
+            tinyThread.thrd_yield()
+        }
+        else {
+            return false
+        }
+    }
+    return false
+}
 
 /// IP address family filter used when constructing or resolving network addresses.
 pub enum IPVersion {
@@ -91,6 +138,10 @@ pub struct Address {
     /// Parses numeric IP literal `ip` with `port` constrained by `mode` (use `Address("127.0.0.1", 0)` with `TcpListener` in tests; configured host/port in `main`).
     /// Produces an invalid (`!addr`) address if parsing fails; with `TcpListener`, port `0` assigns an ephemeral port readable via `listener.address().port()`.
     func `init`(ip: string, port: u16, mode: IPVersion = IPVersion.Any) {
+        if (ip == null) {
+            (addr !: ^sockaddr).sa_family = <u8>AF_UNSPEC!
+            return
+        }
         switch (mode) {
             case IPVersion.Any => {
                 if (!parseIpv4(ip, port))
@@ -202,7 +253,7 @@ pub struct Address {
                           buffer,
                           INET_ADDRSTRLEN!) != null;
         }
-        else {
+        else if (family() == AF_INET6!) {
             var ipv6 = addr !: ^sockaddr_in6;
             rc = arpa.inet_ntop(AF_INET6!,
                           ptrof ipv6.sin6_addr,
@@ -252,8 +303,10 @@ pub func unixAddress(path: string): Address {
 }
 
 /// Resolves a local bind `Address` from an empty string (wildcard), numeric IP literal, or network interface name via `getifaddrs`.
-/// Returns an invalid (`!addr`) address if no matching interface/family is found; asserts if `name` is null or an interface has multiple addresses of the same family.
+/// Returns an invalid (`!addr`) address if `name` is null, `getifaddrs` fails, or no matching interface/family is found.
 pub func getLocalAddress(name: string, port: u16, mode: IPVersion = IPVersion.Any) {
+    if (name == null)
+        return Address()
     if (name.[0] == '\0'`char)
         return Address(port, mode);
 
@@ -262,9 +315,9 @@ pub func getLocalAddress(name: string, port: u16, mode: IPVersion = IPVersion.An
        return addr;
     /* address is not a literal. It must be an interface name then. */
     var ifaces: ^ifaddrs.ifaddrs = null;
-    @unused var rc = ifaddrs.getifaddrs(ptrof ifaces);
-    assert!(rc == 0);
-    assert!(ifaces != null);
+    var rc = ifaddrs.getifaddrs(ptrof ifaces);
+    if (rc != 0 || ifaces == null)
+        return Address()
     /*  Find first IPv4 and first IPv6 address. */
     var ipv4 : ^ifaddrs.ifaddrs = null;
     var ipv6 : ^ifaddrs.ifaddrs = null;
@@ -281,31 +334,31 @@ pub func getLocalAddress(name: string, port: u16, mode: IPVersion = IPVersion.An
             continue
         }
 
-        var addr = (it.ifa_addr !: ^sockaddr);
-        if (addr.sa_family == AF_INET!) {
-            assert!(ipv4 == null)
-            ipv4 = it
+        var ifaAddr = (it.ifa_addr !: ^sockaddr);
+        if (ifaAddr.sa_family == AF_INET!) {
+            if (ipv4 == null)
+                ipv4 = it
         }
-        else if (addr.sa_family == AF_INET6!) {
-            assert!(ipv6 == null)
-            ipv6 = it;
+        else if (ifaAddr.sa_family == AF_INET6!) {
+            if (ipv6 == null)
+                ipv6 = it
         }
 
         if (ipv4 != null && ipv6 != null)
             break
 
-        it  = it.ifa_next
+        it = it.ifa_next
     }
 
     /* choose the correct address family based on mode. */
     switch (mode) {
         case IPVersion.V4 => ipv6 = null
         case IPVersion.V6 => ipv4 = null
-        default =>{}
+        default => {}
     }
 
     if (ipv4 != null) {
-       var inaddr = addr.addr !: ^inet.sockaddr_in;
+        var inaddr = addr.addr !: ^inet.sockaddr_in;
         memcpy(inaddr, ipv4.ifa_addr, sizeof!(#inet.sockaddr_in));
         inaddr.sin_port = htons(port);
     }
@@ -313,73 +366,83 @@ pub func getLocalAddress(name: string, port: u16, mode: IPVersion = IPVersion.An
         var inaddr = addr.addr !: ^sockaddr_in6;
         memcpy(inaddr, ipv6.ifa_addr, sizeof!(#sockaddr_in6))
         inaddr.sin6_port = htons(port)
-        printf("size is %lu\n", sizeof!(#sockaddr_in6))
     }
 
     ifaddrs.freeifaddrs(ifaces);
     return addr
 }
 
-/// Resolves a remote hostname or IP literal to an `Address` asynchronously using a non-blocking DNS resolver, preferring IPv4 when `mode == IPVersion.Any`.
-/// Must be called from a coroutine (waits on DNS socket readability via `fdWaitRead`); returns an invalid (`!addr`) address if lookup fails.
-pub async func getRemoteAddress(name: string, port: u16, mode: IPVersion = IPVersion.Any) {
-    var rc: i32 = 0;
-    var addr = Address(name, port, mode);
-    if(addr)
-       return addr
+const DNS_OVERALL_TIMEOUT_MS: i64 = 15000
 
-    /* Load DNS config files, unless they are already chached. */
-    if (cxy_DNS_conf == null) {
-        /* TODO: Maybe re-read the configuration once in a while? */
-        cxy_DNS_conf = dns.dns_resconf_local(ptrof rc)
-        assert!(cxy_DNS_conf != null)
-        cxy_DNS_hosts = dns.dns_hosts_local(ptrof rc)
-        assert!(cxy_DNS_hosts != null)
-        cxy_DNS_hints = dns.dns_hints_local(cxy_DNS_conf, ptrof rc)
-        assert!(cxy_DNS_hints != null)
-    }
+func resolveDnsQuery(
+    name: string,
+    ports: ^const char,
+    port: u16,
+    qtype: dns.dns_type,
+    mode: IPVersion,
+    deadlineMs: i64
+): Address {
+    var addr = Address()
+    var rc: i32 = 0
 
-    /* Let's do asynchronous DNS query here. */
     var resolver = dns.dns_res_open(
         cxy_DNS_conf,
         cxy_DNS_hosts,
         cxy_DNS_hints,
         null,
         null,
-        ptrof rc);
-    assert!(resolver != null)
-    var ports: [char, 8]  = [];
-    sprintf(ports !: ^char, "%d", port)
+        ptrof rc
+    );
+    if (resolver == null)
+        return addr
 
     var hints = netdb.addrinfo{};
     memset(ptrof hints, 0, sizeof!(hints))
-    hints.ai_family = PF_UNSPEC!;
+    hints.ai_family = (qtype == dns.dns_type.DNS_T_AAAA) ? PF_INET6! : PF_INET!;
 
     var ai = dns.dns_ai_open(
         name !: ^const char,
-        ports !: ^const char,
-        dns.dns_type.DNS_T_A,
+        ports,
+        qtype,
         ptrof hints,
         resolver,
         ptrof rc
     );
-
-    assert!(ai != null)
     dns.dns_res_close(resolver)
+    if (ai == null)
+        return addr
 
     var ipv4 : ^netdb.addrinfo = null;
     var ipv6 : ^netdb.addrinfo = null;
     var it : ^netdb.addrinfo = null;
     while {
+        it = null
         rc = dns.dns_ai_nextent(ptrof it, ai)
         if (rc == EAGAIN!) {
+            var now = timestamp()
+            if (now >= deadlineMs)
+                break
             var fd = dns.dns_ai_pollfd(ai);
-            assert!(fd >= 0)
-            fdWaitRead(fd)
+            if (fd < 0)
+                break
+            var remMs = <u64>(deadlineMs - now)
+            var dnsSec = dns.dns_ai_timeout(ai)
+            var waitMs: u64 = dnsSec > 0 ? <u64>dnsSec * 1000`u64 : 1000`u64
+            if (waitMs < 1000`u64)
+                waitMs = 1000`u64
+            else if (waitMs > 5000`u64)
+                waitMs = 5000`u64
+            if (waitMs > remMs)
+                waitMs = remMs
+            if (waitMs == 0)
+                break
+            var ev = fdWaitRead(fd, waitMs)
+            if (ev != State.AE_READABLE && ev != State.AE_TIMEOUT)
+                break
             continue
         }
 
-        if (rc == ENOENT!)
+        if (rc == ENOENT! || rc != 0)
             break
 
         if (ipv4 == null && it != null && it.ai_family == AF_INET!) {
@@ -388,7 +451,7 @@ pub async func getRemoteAddress(name: string, port: u16, mode: IPVersion = IPVer
         else if (ipv6 == null && it != null && it.ai_family == AF_INET6!) {
             ipv6 = it
         }
-        else {
+        else if (it != null) {
             free(it)
         }
 
@@ -410,12 +473,12 @@ pub async func getRemoteAddress(name: string, port: u16, mode: IPVersion = IPVer
             }
 
         case IPVersion.Any =>
-            if(ipv4 != null && ipv6 != null) {
+            if (ipv4 != null && ipv6 != null) {
                 free(ipv6)
                 ipv6 = null
             }
 
-        default =>{}
+        default => {}
     }
 
     if (ipv4 != null) {
@@ -424,7 +487,7 @@ pub async func getRemoteAddress(name: string, port: u16, mode: IPVersion = IPVer
         inaddr.sin_port = htons(port);
         free(ipv4);
     }
-    else if (ipv6) {
+    else if (ipv6 != null) {
         var inaddr = addr.addr !: ^sockaddr_in6;
         memcpy(inaddr, ipv6.ai_addr, sizeof!(#sockaddr_in6))
         inaddr.sin6_port = htons(port)
@@ -436,6 +499,38 @@ pub async func getRemoteAddress(name: string, port: u16, mode: IPVersion = IPVer
 
     dns.dns_ai_close(ai)
     return addr
+}
+
+/// Resolves a remote hostname or IP literal to an `Address` asynchronously using a non-blocking DNS resolver, preferring IPv4 and falling back to IPv6 when `mode == IPVersion.Any`.
+/// Must be called from a coroutine (waits on DNS socket readability via `fdWaitRead`); returns an invalid (`!addr`) address if lookup fails or times out.
+pub async func getRemoteAddress(name: string, port: u16, mode: IPVersion = IPVersion.Any) {
+    if (name == null || name.[0] == '\0'`char)
+        return Address()
+
+    var addr = Address(name, port, mode);
+    if (addr)
+        return addr
+
+    /* Load DNS config files, unless they are already cached. */
+    if (!initDnsConfig())
+        return Address()
+
+    var ports: [char, 8] = [];
+    sprintf(ports !: ^char, "%d", port)
+    var deadlineMs = timestamp() + DNS_OVERALL_TIMEOUT_MS
+
+    switch (mode) {
+        case IPVersion.V4 =>
+            return resolveDnsQuery(name, ports !: ^const char, port, dns.dns_type.DNS_T_A, IPVersion.V4, deadlineMs)
+        case IPVersion.V6 =>
+            return resolveDnsQuery(name, ports !: ^const char, port, dns.dns_type.DNS_T_AAAA, IPVersion.V6, deadlineMs)
+        default => {
+            var v4 = resolveDnsQuery(name, ports !: ^const char, port, dns.dns_type.DNS_T_A, IPVersion.V4, deadlineMs)
+            if (v4)
+                return v4
+            return resolveDnsQuery(name, ports !: ^const char, port, dns.dns_type.DNS_T_AAAA, IPVersion.V6, deadlineMs)
+        }
+    }
 }
 
 /// Non-copyable base socket owning a raw file descriptor (`-1` when closed) and its `Address`; closes automatically on `deinit`.
@@ -565,26 +660,32 @@ pub class Socket {
 
 #if (!defined MACOS) {
     @inline
-    func Socket_sendfile(outFd: i32, inFd: i32, off: ^u64, count: u64) {
+    func Socket_sendfile(outFd: i32, inFd: i32, off: ^u64, count: u64): i64 {
+        if (count == 0)
+            return 0
         var offset = <i64>*off;
         var status = sf.sendfile(outFd, inFd, ptrof offset, count)
         if (status >= 0)
-            *off = offset
+            *off = <u64>offset
         return status
     }
 }
 else {
     @inline
-    func Socket_sendfile(outFd: i32, inFd: i32, off: ^u64, count: u64) {
+    func Socket_sendfile(outFd: i32, inFd: i32, off: ^u64, count: u64): i64 {
+        if (count == 0)
+            return 0
         var size = <i64> count;
         var status = socket.sendfile(inFd, outFd, <i64>*off, ptrof size, null, 0`i32)
-        if (status >= 0)
-            *off = *off + size
-        return status
+        if (status == 0 || (status == -1 && (errno! == EAGAIN! || errno! == EINTR!) && size > 0)) {
+            *off = *off + <u64>size
+            return size
+        }
+        return -1
     }
 }
 
-/// Configures `fd` as non-blocking (`O_NONBLOCK`) and enables `SO_REUSEADDR`; asserts both calls succeed.
+/// Configures `fd` as non-blocking (`O_NONBLOCK`), enables `SO_REUSEADDR`, and suppresses `SIGPIPE` (`SO_NOSIGPIPE` on macOS); asserts calls succeed.
 pub func configureSocket(fd: i32)  {
     /* Make the socket non-blocking. */
     var opt = fcntl.fcntl(fd, F_GETFL!, 0);
@@ -596,6 +697,12 @@ pub func configureSocket(fd: i32)  {
     opt = 1;
     rc = socket.setsockopt(fd, SOL_SOCKET!, SO_REUSEADDR!, ptrof opt, <u32>sizeof!(opt));
     assert!(rc == 0);
+    #if (defined MACOS) {
+        /* Suppress SIGPIPE on peer disconnect so send returns EPIPE instead of killing the process. */
+        opt = 1;
+        rc = socket.setsockopt(fd, SOL_SOCKET!, SO_NOSIGPIPE!, ptrof opt, <u32>sizeof!(opt));
+        assert!(rc == 0);
+    }
 }
 
 /// Connected non-blocking stream socket (TCP or Unix) implementing coroutine-aware `receive`, `sendBuffer`, and `sendFile`.
@@ -606,8 +713,13 @@ pub class StreamSocket: Socket {
     }
 
     /// Receives up to `size` bytes into `buffer`, waiting up to `timeout` milliseconds (`0` = wait indefinitely) inside a coroutine if no data is ready yet.
-    /// Returns partial bytes read once `EAGAIN` or EOF is hit; closes socket and returns `null` on immediate EOF or `ECONNRESET!`, or returns `null` on timeout/error.
+    /// Returns `null` with `errno! = EBADF!` if closed; returns partial bytes read once `EAGAIN`, EOF, or an error after progress is hit; closes socket and returns `null` on immediate EOF or `ECONNRESET!`.
     func receive(buffer: ^void, size: u64, timeout: u64 = 0): u64? {
+        if (super._fd == -1) {
+            errno! = EBADF!
+            return null
+        }
+
         var remaining = size;
         var data = buffer !: ^char;
         var total: u64 = 0;
@@ -622,10 +734,15 @@ pub class StreamSocket: Socket {
                 return null
             }
 
-            if (sz == -1 || sz == 0) {
+            if (sz < 0) {
+                if (errno! == EINTR!)
+                    continue
+
                 if (errno! != EAGAIN! && errno! != EWOULDBLOCK!) {
                     if (errno! == ECONNRESET!)
                         close()
+                    if (total > 0)
+                        return total
                     return null
                 }
 
@@ -638,29 +755,43 @@ pub class StreamSocket: Socket {
                 continue
             }
 
-            total += sz
-            remaining -= sz
+            total += <u64>sz
+            remaining -= <u64>sz
         }
 
         return total
     }
 
     /// Loops sending all `size` bytes from `buffer`, waiting up to `timeout` milliseconds per wait (`0` = wait indefinitely) inside a coroutine.
-    /// On `EPIPE!`, sets `errno! = ECONNRESET!`, closes the socket, and returns `null`; returns `null` on timeout/error or total bytes written on success.
+    /// Returns `null` with `errno! = EBADF!` if closed; on `EPIPE!`, sets `errno! = ECONNRESET!`, closes the socket, and returns `null`; returns `null` on timeout/error or total bytes written on success.
     func sendBuffer(buffer: ^const void, size: u64, timeout: u64 = 0): u64? {
+        if (super._fd == -1) {
+            errno! = EBADF!
+            return null
+        }
+
         var data = buffer !: ^const char;
         var remaining = size;
         var total: u64 = 0;
         while (super._fd != -1 && remaining > 0) {
-            var sz = socket.send(super._fd, ptrof data.[total], remaining, 0);
-            if (sz == -1 || sz == 0) {
-                if(errno! == EPIPE!) {
+            var sz: i64 = 0
+            #if (defined MACOS) {
+                sz = socket.send(super._fd, ptrof data.[total], remaining, 0);
+            }
+            else {
+                sz = socket.send(super._fd, ptrof data.[total], remaining, MSG_NOSIGNAL!);
+            }
+            if (sz <= 0) {
+                if (sz < 0 && errno! == EINTR!)
+                    continue
+
+                if (sz < 0 && errno! == EPIPE!) {
                     errno! = ECONNRESET!
                     close()
                     return null
                 }
 
-                if (errno! != EAGAIN! && errno! != EWOULDBLOCK!)
+                if (sz == 0 || (errno! != EAGAIN! && errno! != EWOULDBLOCK!))
                     return null
 
                 if (!wait(timeout, State.AE_WRITABLE))
@@ -669,22 +800,32 @@ pub class StreamSocket: Socket {
                 continue
             }
 
-            total += sz
-            remaining -= sz
+            total += <u64>sz
+            remaining -= <u64>sz
         }
         errno! = 0
         return total
     }
 
-    /// Sends `count` bytes from file descriptor `fd` starting at `offset` via OS `sendfile`, waiting up to `timeout` milliseconds per wait (`0` = wait indefinitely) inside a coroutine.
-    /// On `EPIPE!`, sets `errno! = ECONNRESET!`, closes the socket, and returns `null`; returns `count` on success or `null` on error/timeout.
+    /// Sends up to `count` bytes from file descriptor `fd` starting at `offset` via OS `sendfile`, waiting up to `timeout` milliseconds per wait (`0` = wait indefinitely) inside a coroutine.
+    /// Returns `null` with `errno! = EBADF!` if closed; on `EPIPE!`, sets `errno! = ECONNRESET!`, closes the socket, and returns `null`; stops on input EOF and returns total bytes sent, or `null` on error/timeout.
     func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64? {
-        var toffset = offset + count
+        if (super._fd == -1) {
+            errno! = EBADF!
+            return null
+        }
+
         var remaining = count
-        while (toffset > offset) {
+        var total: u64 = 0
+        while (remaining > 0) {
             var sz = Socket_sendfile(super._fd, fd, ptrof offset, remaining)
-            if (sz == -1 || sz == 0) {
-                if (errno!  == EPIPE!) {
+            if (sz == 0)
+                break
+            if (sz < 0) {
+                if (errno! == EINTR!)
+                    continue
+
+                if (errno! == EPIPE!) {
                     errno! = ECONNRESET!
                     close()
                     return null
@@ -697,10 +838,11 @@ pub class StreamSocket: Socket {
                     return null
                 continue
             }
-            remaining -= sz
+            total += <u64>sz
+            remaining -= <u64>sz
         }
         errno! = 0
-        return count
+        return total
     }
 }
 
@@ -788,4 +930,128 @@ test "Address: IP addresses are as they were" {
     var text = String()
     v4.toString(&text)
     ok!(text == "127.0.0.1:8080")
+}
+
+test "Address: AF_UNSPEC formats as 0.0.0.0 fallback and IPv6 formats normally" {
+    var unspec = Address()
+    ok!(!unspec)
+    ok!(unspec.family() == AF_UNSPEC!)
+    var withPort = String()
+    unspec.toString(&withPort, true)
+    ok!(withPort == "0.0.0.0:0000")
+    var noPort = String()
+    unspec.toString(&noPort, false)
+    ok!(noPort == "0.0.0.0")
+
+    var v6 = Address("::1", 443, IPVersion.V6)
+    ok!(!!v6 && v6.family() == AF_INET6! && v6.port() == 443)
+    var v6Text = String()
+    v6.toString(&v6Text)
+    ok!(v6Text == "::1:443")
+
+    var invalid = Address("not-an-ip", 80)
+    ok!(!invalid)
+    var invText = String()
+    invalid.toString(&invText)
+    ok!(invText == "0.0.0.0:0000")
+}
+
+test "getLocalAddress: handles literals, unknown interfaces, and multi-address loopback" {
+    var wild = getLocalAddress("", 8080, IPVersion.V4)
+    ok!(!!wild && wild.port() == 8080)
+
+    var lit = getLocalAddress("127.0.0.1", 9090)
+    ok!(!!lit && lit.port() == 9090)
+
+    var missing = getLocalAddress("cxy-nonexistent-iface-999", 80)
+    ok!(!missing)
+
+    #if (defined MACOS) {
+        var lo6 = getLocalAddress("lo0", 8080, IPVersion.V6)
+        ok!(!!lo6 && lo6.family() == AF_INET6! && lo6.port() == 8080)
+    }
+}
+
+test "StreamSocket: closed socket returns null with EBADF" {
+    var sock = StreamSocket(-1`i32, Address())
+    ok!(!sock)
+    var buf: [char, 8] = []
+    ok!(!sock.receive(buf, 8))
+    ok!(errno! == EBADF!)
+    ok!(!sock.sendBuffer("hi" !: ^const void, 2))
+    ok!(errno! == EBADF!)
+    ok!(!sock.sendFile(0, 0, 4))
+    ok!(errno! == EBADF!)
+}
+
+test "getRemoteAddress: IP literals resolve and overlong hostnames fail gracefully" {
+    var v4 = getRemoteAddress("127.0.0.1", 80, IPVersion.V4)
+    ok!(!!v4 && v4.family() == AF_INET! && v4.port() == 80)
+
+    var v6 = getRemoteAddress("::1", 443, IPVersion.V6)
+    ok!(!!v6 && v6.family() == AF_INET6! && v6.port() == 443)
+
+    ok!(!getRemoteAddress("", 80))
+
+    var longHost = String()
+    for (const i: 0..300)
+        longHost.appendChar('a')
+    ok!(!getRemoteAddress(longHost.str(), 80))
+}
+
+#if (!defined MACOS) {
+    #if (!defined __ALPINE__) {
+        macro NET_SOCK_STREAM socket.__socket_type.SOCK_STREAM
+    }
+    else {
+        macro NET_SOCK_STREAM SOCK_STREAM!
+    }
+}
+else {
+    macro NET_SOCK_STREAM SOCK_STREAM!
+}
+
+test "StreamSocket: socketpair send/receive, sendFile EOF, and SIGPIPE suppression" {
+    var fds: [i32, 2] = [-1`i32, -1`i32]
+    ok!(socket.socketpair(AF_UNIX!, <i32>NET_SOCK_STREAM!, 0, ptrof fds.[0]) == 0)
+    configureSocket(fds.[0])
+    configureSocket(fds.[1])
+    var a = StreamSocket(fds.[0], Address())
+    var b = StreamSocket(fds.[1], Address())
+
+    // Roundtrip sendBuffer + receive
+    var sent = a.sendBuffer("hello" !: ^const void, 5, 1000)
+    ok!(!!sent && *sent == 5)
+    var buf: [char, 32] = []
+    var got = b.receive(buf, 5, 1000)
+    ok!(!!got && *got == 5)
+    ok!(buf.[0] == 'h' && buf.[4] == 'o')
+
+    // sendFile exact and past-EOF count
+    var path = "/tmp/cxy-net-sendfile-test.txt"
+    unistd.unlink(path !: ^const char)
+    var out = fcntl.creat(path !: ^const char, 420)
+    ok!(out >= 0)
+    unistd.write(out, "0123456789abcdef" !: ^const void, 16)
+    unistd.close(out)
+
+    var inFd = fcntl.open(path !: ^const char, <i32>O_RDONLY!)
+    ok!(inFd >= 0)
+    // Request 64 bytes from a 16-byte file: must send 16 and stop cleanly on EOF
+    var sfSent = a.sendFile(inFd, 0, 64, 1000)
+    unistd.close(inFd)
+    unistd.unlink(path !: ^const char)
+    ok!(!!sfSent && *sfSent == 16)
+
+    var sfBuf: [char, 32] = []
+    var sfGot = b.receive(sfBuf, 16, 1000)
+    ok!(!!sfGot && *sfGot == 16)
+    ok!(sfBuf.[0] == '0' && sfBuf.[9] == '9' && sfBuf.[15] == 'f')
+
+    // Close peer b, then write to a: must NOT crash with SIGPIPE, must return null + ECONNRESET + close
+    b.close()
+    var afterClose = a.sendBuffer("bye" !: ^const void, 3, 1000)
+    ok!(!afterClose)
+    ok!(errno! == ECONNRESET!)
+    ok!(!a)
 }

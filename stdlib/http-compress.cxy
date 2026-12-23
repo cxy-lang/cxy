@@ -14,6 +14,7 @@ import {
     HttpEncoding,
     CONTENT_ENCODING_S,
     CONTENT_LENGTH_S,
+    CONTENT_RANGE_S,
     CONTENT_TYPE_S,
     CACHE_CONTROL_S,
     ETAG_S
@@ -22,6 +23,7 @@ import {
     Format,
     LEVEL_DEFAULT,
     Compressor,
+    compress,
     decompress
 } from "./compress.cxy"
 
@@ -49,7 +51,7 @@ pub func isCompressibleContentType(contentType: strview): bool {
 func isStatusCompressible(st: Status): bool {
     var code = <i32>st
     if code in 100..200 { return false }
-    if code == 204 || code == 304 { return false }
+    if code == 204 || code == 205 || code == 206 || code == 304 { return false }
     return true
 }
 
@@ -100,10 +102,20 @@ pub class Compress {
         } else if enc.iequals("identity".s) {
             return
         }
-        if !known { return }
+        if !known {
+            res.header(@copy CONTENT_TYPE_S, "text/plain".S)
+            res.body() << "Unsupported Content-Encoding: " << enc
+            res.end(Status.UnsupportedMediaType)
+            return
+        }
 
         var raw = req.body()
-        if raw.empty() { return }
+        if raw.empty() {
+            res.header(@copy CONTENT_TYPE_S, "text/plain".S)
+            res.body() << "Invalid compressed request body: empty payload"
+            res.end(Status.BadRequest)
+            return
+        }
         var inflated = decompress(raw, fmt, maxRequestSize) catch {
             var msg = strview(ex!.what())
             if msg.icontains("exceeds limit".s) {
@@ -117,14 +129,17 @@ pub class Compress {
             }
             return
         }
+        var inflatedSize = inflated.size()
         req.replaceBody(&&inflated)
         req.removeHeader(@copy CONTENT_ENCODING_S)
+        req.header(@copy CONTENT_LENGTH_S, f"{inflatedSize}")
     }
 
     /// Compresses eligible response bodies using the client's negotiated `Accept-Encoding`.
     func after(req: &const Request, res: &Response): void {
         if res.isUpgrade() || !isStatusCompressible(res.status()) { return }
         if res.header(@copy CONTENT_ENCODING_S) { return }
+        if res.header(@copy CONTENT_RANGE_S) { return }
         if res.hasFileChunks() { return }
 
         if var cc = res.header(@copy CACHE_CONTROL_S) {
@@ -136,7 +151,7 @@ pub class Compress {
         }
 
         var origSize = res.size()
-        if origSize < minSize { return }
+        if origSize == 0 || origSize < minSize { return }
 
         // RFC 9110 §12.5.5: always advertise Vary: Accept-Encoding on compressible responses
         res.appendVary("Accept-Encoding".s)
@@ -173,4 +188,75 @@ pub class Compress {
             res.body(&&out)
         }
     }
+}
+
+test "WEB-030, WEB-031, WEB-032: skip 206/205/Content-Range, minSize=0 empty response, Content-Length & 415 on before()" {
+    var mw = Compress()
+    mw.configure({ minSize: 0.u64, decompressRequests: true })
+
+    var payload = String()
+    for _ in 0..50 {
+        payload << "compressible-payload-line-0123456789\n"
+    }
+
+    var req = Request(Method.Get, "/file".S)
+    req.header("Accept-Encoding".S, "gzip".S)
+
+    // WEB-030: 206 Partial Content must NOT be compressed
+    var res206 = Response()
+    res206.header("Content-Type".S, "text/plain".S)
+    res206.header("Content-Range".S, "bytes 0-100/5000".S)
+    res206.body() << payload.view()
+    res206.end(Status.PartialContent)
+    mw.after(&req, &res206)
+    ok!(!res206.header(CONTENT_ENCODING_S))
+    ok!(res206.size() == payload.size())
+
+    // WEB-030: 205 Reset Content must NOT be compressed
+    var res205 = Response()
+    res205.end(Status.ResetContent)
+    mw.after(&req, &res205)
+    ok!(!res205.header(CONTENT_ENCODING_S))
+
+    // WEB-032: minSize == 0 on empty response must NOT crash (null _chunks)
+    var emptyRes = Response()
+    emptyRes.header("Content-Type".S, "text/plain".S)
+    emptyRes.end(Status.Ok)
+    mw.after(&req, &emptyRes)
+    ok!(!emptyRes.header(CONTENT_ENCODING_S))
+
+    // WEB-031: before() updates Content-Length after decompression
+    var plain = "{\"msg\":\"hello world\"}".s
+    var gz = compress(plain, LEVEL_DEFAULT, Format.Gzip)
+    var postReq = Request(Method.Post, "/echo".S)
+    postReq.header("Content-Encoding".S, "gzip".S)
+    postReq.header("Content-Length".S, f"{gz.size()}")
+    postReq.replaceBody(&&gz)
+    var postRes = Response()
+    mw.before(&postReq, &postRes)
+    ok!(!postRes.isComplete())
+    ok!(postReq.body() == plain)
+    ok!(!postReq.header(CONTENT_ENCODING_S))
+    var cl = postReq.header(CONTENT_LENGTH_S)
+    ok!(!!cl && *cl == f"{plain.size()}")
+
+    // WEB-031: unsupported & stacked Content-Encoding -> 415 Unsupported Media Type
+    var brReq = Request(Method.Post, "/echo".S, "rawbytes".S)
+    brReq.header("Content-Encoding".S, "br".S)
+    var brRes = Response()
+    mw.before(&brReq, &brRes)
+    ok!(brRes.isComplete() && brRes.status() == Status.UnsupportedMediaType)
+
+    var stackedReq = Request(Method.Post, "/echo".S, "rawbytes".S)
+    stackedReq.header("Content-Encoding".S, "gzip, gzip".S)
+    var stackedRes = Response()
+    mw.before(&stackedReq, &stackedRes)
+    ok!(stackedRes.isComplete() && stackedRes.status() == Status.UnsupportedMediaType)
+
+    // WEB-031: empty body with Content-Encoding: gzip -> 400 Bad Request
+    var emptyGzReq = Request(Method.Post, "/echo".S)
+    emptyGzReq.header("Content-Encoding".S, "gzip".S)
+    var emptyGzRes = Response()
+    mw.before(&emptyGzReq, &emptyGzRes)
+    ok!(emptyGzRes.isComplete() && emptyGzRes.status() == Status.BadRequest)
 }
