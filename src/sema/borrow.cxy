@@ -5,13 +5,16 @@ module sema_borrow
 // Runs after BodyChecker resolves expression types and symbol resolutions so
 // every check uses exact types rather than syntactic guesses.
 //
-// Diagnostics emitted (warnings in Phase 1 before graduating to errors):
+// Diagnostics emitted:
 //   W0707 - Mutating, reassigning, or moving a local while a borrow/view of it is live
 //   W0708 - Conflicting borrows of the same local in a single call (aliasing exclusivity)
-//   W0709 - Returning a borrow/view of a local variable that dies on function return
-//   W0710 - Escaping borrow (&local, local strview, or struct &this) in async/launch/closure
-//   W0711 - Closure stored on `this` strongly captures `this` (reference cycle; use @weak or [&this])
-//   W0712 - Strong class reference cycle or unchecked `&This` back-pointer (use @weak)
+//   E0709 - Returning a borrow/view of a local variable that dies on function return
+//   E0710 - Escaping borrow (&local, local strview, or struct &this) in async/launch/closure
+//   E0711 - Closure stored on `this` strongly captures `this` (reference cycle; use @weak or |&this|)
+//   E0712 - Strong class reference cycle or unchecked `&This` back-pointer (use @weak)
+//   E0713 - `@scoped` value escapes its scope or is stored in a non-`@scoped` type
+//   W0713 - Type holds a `&T` reference field without being marked `@scoped`
+//   W0714 - Locally-borrowed view/reference stored into a longer-lived container or struct field
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
@@ -81,9 +84,11 @@ class LocalBorrowChecker {
     - _types: TypeTable;
     - _names: Interner;
     - _lookupExtFunc: func(defId: DefId) -> FuncSig?;
+    - _lookupExtTypeDef: func(defId: DefId) -> TypeDefSig?;
     - _ownerDef: DefId = NO_DEF;
     - _ownerIsClass: bool = false;
     - _ownerIsStruct: bool = false;
+    - _ownerIsScoped: bool = false;
     - _ownerFieldNames = HashMap[Name, bool]();
 
     - _locals = HashMap[Name, LocalVarMeta]();
@@ -102,6 +107,7 @@ class LocalBorrowChecker {
         types: TypeTable,
         names: Interner,
         lookupExtFunc: func(defId: DefId) -> FuncSig?,
+        lookupExtTypeDef: func(defId: DefId) -> TypeDefSig?,
         ownerDef: DefId,
         ownerIsClass: bool,
         ownerIsStruct: bool
@@ -113,12 +119,14 @@ class LocalBorrowChecker {
         _types = types
         _names = names
         _lookupExtFunc = lookupExtFunc
+        _lookupExtTypeDef = lookupExtTypeDef
         _ownerDef = ownerDef
         _ownerIsClass = ownerIsClass
         _ownerIsStruct = ownerIsStruct
         if ownerDef != NO_DEF {
             var tdOpt = sigs.getTypeDef(ownerDef)
             if tdOpt {
+                _ownerIsScoped = (*tdOpt).isScoped
                 for (const f, _: (*tdOpt).fields) {
                     if !f.isStatic { _ownerFieldNames.insert(f.name, true) }
                 }
@@ -130,6 +138,86 @@ class LocalBorrowChecker {
         var f = _sigs.getFunc(id)
         if f { return f }
         return _lookupExtFunc(id)
+    }
+
+    - func lookupTypeDefSig(id: DefId): TypeDefSig? {
+        var t = _sigs.getTypeDef(id)
+        if t { return t }
+        return _lookupExtTypeDef(id)
+    }
+
+    - func isScopedType(ty: TypeId, depth: u32 = 0): bool {
+        if ty == NO_TYPE || depth > 4 { return false }
+        var d = _types.get(_types.stripRef(ty))
+        switch (d.kind) {
+            case TypeKind.Optional, TypeKind.Result, TypeKind.Array, TypeKind.Slice => {
+                return isScopedType(d.inner, depth + 1)
+            }
+            case TypeKind.Tuple, TypeKind.Union => {
+                for (const el, _: d.elems) {
+                    if isScopedType(el, depth + 1) { return true }
+                }
+                return false
+            }
+            case TypeKind.Nominal => {
+                var td = lookupTypeDefSig(d.defId)
+                return !!td && (*td).isScoped
+            }
+            ... => return false
+        }
+    }
+
+    - func isCollectionContainerType(ty: TypeId): bool {
+        if ty == NO_TYPE { return false }
+        var d = _types.get(_types.stripRef(ty))
+        if d.kind != TypeKind.Nominal { return false }
+        var info = _defs.info(d.defId)
+        if !info { return false }
+        var sym = asSym((*info).name)
+        if sym == Sym.Vector || sym == Sym.HashMap || sym == Sym.HashSet { return true }
+        var nm = _names.lookup((*info).name)
+        return nm == "Deque".s || nm == "List".s || nm == "Channel".s
+    }
+
+    - func isRawCStringType(ty: TypeId): bool =>
+        ty != NO_TYPE && _types.stripRef(ty) == _types.tString
+
+    - func extractLocalBorrowInExpr(e: Expr, depth: u32 = 0): BorrowOrigin {
+        if depth > 4 { return BorrowOrigin{} }
+        var cur = unwrapParensAndCatch(e)
+        var eTy = _body.typeOf(cur.rawIndex()) ?? NO_TYPE
+        if isBorrowLikeType(eTy) || isRawCStringType(eTy) || isScopedType(eTy) {
+            var orig = extractBorrowOrigin(cur)
+            if orig.owner != 0 && orig.ownerIsLocal { return orig }
+        }
+        // Check `StructExpr` fields (`Foo{label: tmp.view()}`) and `@scoped` ctor args (`TablePrinter(&buf)`)
+        if cur.kind() == SyntaxKind.StructExpr {
+            var sx = *cur.to[StructExpr]()
+            for (const fi, _: sx.fields()) {
+                if fi.value() {
+                    var fo = extractLocalBorrowInExpr(*fi.value(), depth + 1)
+                    if fo.owner != 0 && fo.ownerIsLocal { return fo }
+                }
+            }
+        } else if cur.kind() == SyntaxKind.CallExpr {
+            var ce = *cur.to[CallExpr]()
+            if isScopedType(eTy) {
+                if ce.args() {
+                    for (const arg, _: (*ce.args()).args()) {
+                        var ao = extractLocalBorrowInExpr(arg, depth + 1)
+                        if ao.owner != 0 && ao.ownerIsLocal { return ao }
+                    }
+                }
+                if ce.callee() && (*ce.callee()).kind() == SyntaxKind.MemberExpr {
+                    var me = *(*ce.callee()).to[MemberExpr]()
+                    if me.base() {
+                        var bo = extractLocalBorrowInExpr(*me.base(), depth + 1)
+                        if bo.owner != 0 && bo.ownerIsLocal { return bo }
+                    }
+                }
+            }
+        }
+        return BorrowOrigin{}
     }
 
     // ---- Type classification helpers
@@ -723,26 +811,35 @@ class LocalBorrowChecker {
                         }
                         if warnStructThis && _ownerIsStruct && !reported.[symName(Sym.KwThis)] {
                             reported.insert(symName(Sym.KwThis), true)
-                            _body.diags.warning(
+                            _body.diags.error(
                                 pe.span(),
                                 f"{kindLabel} in struct method captures `&this` by raw pointer, which may dangle if the struct moves or goes out of scope",
-                                "W0710".s
+                                "E0710".s
                             )
                         }
                     } else {
                         var loc = _locals.[nm0]
                         if loc && !reported.[nm0] {
-                            var td = _types.get((*loc).typeId)
-                            var isNonClassRef = td.kind == TypeKind.Reference && !isClassNominal(td.inner)
-                            var bOpt = _borrows.[nm0]
-                            var isLocalBorrow = !!bOpt && (*bOpt).ownerIsLocal
-                            if isNonClassRef || isLocalBorrow {
+                            if isScopedType((*loc).typeId) {
                                 reported.insert(nm0, true)
-                                _body.diags.warning(
+                                _body.diags.error(
                                     pe.span(),
-                                    f"{kindLabel} captures borrowed local `{_names.lookup(nm0)}`, which may outlive its owner",
-                                    "W0710".s
+                                    f"{kindLabel} cannot capture `@scoped` variable `{_names.lookup(nm0)}`",
+                                    "E0713".s
                                 )
+                            } else {
+                                var td = _types.get((*loc).typeId)
+                                var isNonClassRef = td.kind == TypeKind.Reference && !isClassNominal(td.inner)
+                                var bOpt = _borrows.[nm0]
+                                var isLocalBorrow = !!bOpt && (*bOpt).ownerIsLocal
+                                if isNonClassRef || isLocalBorrow {
+                                    reported.insert(nm0, true)
+                                    _body.diags.error(
+                                        pe.span(),
+                                        f"{kindLabel} captures borrowed local `{_names.lookup(nm0)}`, which may outlive its owner",
+                                        "E0710".s
+                                    )
+                                }
                             }
                         }
                     }
@@ -772,21 +869,21 @@ class LocalBorrowChecker {
         var hasWeakThis = false
         collectExplicitRefOrWeakCaptures(cl, &refCaps, &hasDefaultRef, &hasWeakThis)
 
-        // Flag explicit `[&local]` captures in escaping closures / async
+        // Flag explicit `|&local|` captures in escaping closures / async
         for (const rnm, rsp: refCaps) {
             if rnm == symName(Sym.KwThis) {
                 if _ownerIsStruct {
-                    _body.diags.warning(
+                    _body.diags.error(
                         rsp,
                         f"{kindLabel} in struct method captures `&this` by raw pointer, which may dangle if the struct moves or goes out of scope",
-                        "W0710".s
+                        "E0710".s
                     )
                 }
             } else if isLocalNonParam(rnm) {
-                _body.diags.warning(
+                _body.diags.error(
                     rsp,
                     f"{kindLabel} captures local `{_names.lookup(rnm)}` by reference (`&`), which dangles once the enclosing scope exits",
-                    "W0710".s
+                    "E0710".s
                 )
             }
         }
@@ -804,10 +901,10 @@ class LocalBorrowChecker {
         }
 
         if storedOnThis && _ownerIsClass && foundClassThis && !hasDefaultRef && !refCaps.[symName(Sym.KwThis)] && !hasWeakThis {
-            _body.diags.warning(
+            _body.diags.error(
                 cl.span(),
                 String("closure stored on `this` strongly captures `this`, creating a reference cycle; capture a `@weak` alias or use `|&this|` if `this` strictly outlives the closure"),
-                "W0711".s
+                "E0711".s
             )
         }
     }
@@ -847,6 +944,7 @@ class LocalBorrowChecker {
         // Check receiver mutation & receiver borrow access
         var recvName: Name = 0
         var recvIsThisField = false
+        var recvTy: TypeId = NO_TYPE
         var methodNmStr = "".s
         if ce.callee() {
             var cal = *ce.callee()
@@ -855,6 +953,7 @@ class LocalBorrowChecker {
                 if me.base() && me.member() {
                     methodNmStr = (*me.member()).text()
                     recvIsThisField = isThisFieldTarget(*me.base())
+                    recvTy = _body.typeOf((*me.base()).rawIndex()) ?? NO_TYPE
                     var rIdent = extractSimpleIdent(*me.base())
                     if rIdent != 0 {
                         recvName = rIdent
@@ -864,8 +963,10 @@ class LocalBorrowChecker {
                 var segs = (*cal.to[PathExpr]()).segments()
                 if segs.size() == 2 && segs.[0].name() && segs.[1].name() {
                     var rNm = _names.intern((*segs.[0].name()).text())
-                    if !!_locals.[rNm] {
+                    var rLoc = _locals.[rNm]
+                    if rLoc {
                         recvName = rNm
+                        recvTy = (*rLoc).typeId
                         methodNmStr = (*segs.[1].name()).text()
                     } else if _ownerFieldNames.[rNm] {
                         recvIsThisField = true
@@ -885,10 +986,17 @@ class LocalBorrowChecker {
             }
         }
 
+        var isContainerStore = isCollectionContainerType(recvTy) && (
+            methodNmStr == "push".s || methodNmStr == "insert".s ||
+            methodNmStr == "set".s || methodNmStr == "emplace".s ||
+            methodNmStr == "send".s
+        )
+
         if ce.args() {
             var ai = 0.u64
             for (const arg, _: (*ce.args()).args()) {
                 var aExpr = arg
+                var aTy = _body.typeOf(aExpr.rawIndex()) ?? NO_TYPE
                 var pIsMutRef = false
                 var pIsRef = false
                 var pIsEscaping = false
@@ -900,6 +1008,39 @@ class LocalBorrowChecker {
                         pIsMutRef = !pd.flag
                     }
                     pIsEscaping = p.isEscaping
+                }
+
+                // Forbid storing a `@scoped` value into a container (`vec.push(scopedVal)`)
+                if isContainerStore && isScopedType(aTy) {
+                    _body.diags.error(
+                        aExpr.span(),
+                        String("cannot store a `@scoped` value inside a container"),
+                        "E0713".s
+                    )
+                }
+
+                // Check locally-borrowed `strview`/`&T`/`[T]` stored into a longer-lived container (W0714)
+                if isContainerStore {
+                    var escOrig = extractLocalBorrowInExpr(aExpr)
+                    if escOrig.owner != 0 && escOrig.ownerIsLocal {
+                        var oLocOpt = _locals.[escOrig.owner]
+                        if recvIsThisField || recvName == 0 || !isLocalNonParam(recvName) {
+                            _body.diags.warning(
+                                aExpr.span(),
+                                f"storing borrow/view of local `{_names.lookup(escOrig.owner)}` into longer-lived container may dangle; clone to an owned value first",
+                                "W0714".s
+                            )
+                        } else if oLocOpt {
+                            var rLocOpt = _locals.[recvName]
+                            if rLocOpt && (*oLocOpt).declStart > (*rLocOpt).declStart {
+                                _body.diags.warning(
+                                    aExpr.span(),
+                                    f"storing borrow/view of inner local `{_names.lookup(escOrig.owner)}` into outer container `{_names.lookup(recvName)}` will dangle when `{_names.lookup(escOrig.owner)}` drops; clone to an owned value first",
+                                    "W0714".s
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Check escaping closure passed to @escaping param or stored into `this.field.push(cl)`
@@ -1017,6 +1158,9 @@ class LocalBorrowChecker {
                             })
                             if vd.init() {
                                 var orig = extractBorrowOrigin(*vd.init())
+                                if orig.owner == 0 && isScopedType(ty) {
+                                    orig = extractLocalBorrowInExpr(*vd.init())
+                                }
                                 if orig.owner != 0 {
                                     _borrows.insert(nm, BorrowBinding{
                                         borrowVar: nm,
@@ -1083,6 +1227,12 @@ class LocalBorrowChecker {
                         if bTok.text() != "_".s {
                             loopBorrowVar = _names.intern(bTok.text())
                             var orig = originFromIdent(iterRoot, false)
+                            if orig.owner == 0 {
+                                var iterLoc = _locals.[iterRoot]
+                                if iterLoc && ((*iterLoc).isParam || (*iterLoc).isThis) {
+                                    orig = BorrowOrigin{owner: iterRoot, ownerIsLocal: false, isMut: false}
+                                }
+                            }
                             if orig.owner != 0 {
                                 _borrows.insert(loopBorrowVar, BorrowBinding{
                                     borrowVar: loopBorrowVar,
@@ -1148,11 +1298,44 @@ class LocalBorrowChecker {
                         walkNode(lhsExpr.rawIndex())
                     }
 
-                    // Check `this.field = closureExpr` strong-capture cycle (W0711)
-                    if ax.rhs() && isThisFieldTarget(lhsExpr) {
-                        var rUnwrap = unwrapParensAndCatch(*ax.rhs())
-                        if rUnwrap.kind() == SyntaxKind.ClosureExpr {
+                    // Check `this.field = closureExpr` strong-capture cycle (E0711),
+                    // `@scoped` escape into non-`@scoped` field/global (E0713),
+                    // and local-borrow escape into longer-lived field/global (W0714).
+                    if ax.rhs() {
+                        var rExpr = *ax.rhs()
+                        var rUnwrap = unwrapParensAndCatch(rExpr)
+                        var rTy = _body.typeOf(rExpr.rawIndex()) ?? NO_TYPE
+                        var lTy = _body.typeOf(lhsExpr.rawIndex()) ?? NO_TYPE
+                        var targetIsRawPtr = lTy != NO_TYPE && _types.get(_types.stripRef(lTy)).kind == TypeKind.Pointer
+                        var targetIsField = lhsId == 0 || isThisFieldTarget(lhsExpr)
+                        var targetIsGlobal = lhsId != 0 && !_locals.[lhsId] && !isThisFieldTarget(lhsExpr)
+                        var targetIsScopedOwner = isThisFieldTarget(lhsExpr) && _ownerIsScoped
+                        if !targetIsScopedOwner && lhsId == 0 && lhsExpr.kind() == SyntaxKind.MemberExpr {
+                            var meL = *lhsExpr.to[MemberExpr]()
+                            if meL.base() {
+                                var baseTy = _body.typeOf((*meL.base()).rawIndex()) ?? NO_TYPE
+                                if isScopedType(baseTy) { targetIsScopedOwner = true }
+                            }
+                        }
+                        if (targetIsField || targetIsGlobal) && !targetIsScopedOwner && !targetIsRawPtr && isScopedType(rTy) {
+                            _body.diags.error(
+                                rExpr.span(),
+                                String("cannot store a `@scoped` value into a non-`@scoped` field or global"),
+                                "E0713".s
+                            )
+                        }
+                        if isThisFieldTarget(lhsExpr) && rUnwrap.kind() == SyntaxKind.ClosureExpr {
                             checkEscapingClosure(*rUnwrap.to[ClosureExpr](), "escaping closure".s, true)
+                        }
+                        if (isThisFieldTarget(lhsExpr) || targetIsGlobal) && !targetIsScopedOwner {
+                            var escOrig = extractLocalBorrowInExpr(rExpr)
+                            if escOrig.owner != 0 && escOrig.ownerIsLocal {
+                                _body.diags.warning(
+                                    rExpr.span(),
+                                    f"storing borrow/view of local `{_names.lookup(escOrig.owner)}` into longer-lived field or global will dangle when `{_names.lookup(escOrig.owner)}` drops; clone to an owned value first",
+                                    "W0714".s
+                                )
+                            }
                         }
                     }
                 }
@@ -1214,17 +1397,26 @@ class LocalBorrowChecker {
                         checkEscapingClosure(*rUnwrap.to[ClosureExpr](), "returned closure".s, false)
                     }
                     var rTy = _body.typeOf(rExpr.rawIndex()) ?? NO_TYPE
-                    if isBorrowLikeType(rTy) {
+                    if isScopedType(rTy) {
+                        var sOrig = extractLocalBorrowInExpr(rExpr)
+                        if sOrig.owner != 0 && sOrig.ownerIsLocal {
+                            _body.diags.error(
+                                rExpr.span(),
+                                f"cannot return `@scoped` value borrowing local variable `{_names.lookup(sOrig.owner)}`",
+                                "E0713".s
+                            )
+                        }
+                    } else if isBorrowLikeType(rTy) {
                         var orig = extractBorrowOrigin(rExpr)
                         if orig.owner != 0 && orig.ownerIsLocal {
                             var oLoc = _locals.[orig.owner]
                             var isHeapNonBufClass = !!oLoc && isClassNominal((*oLoc).typeId) && !isBufferOrContainerType((*oLoc).typeId)
                             var isRawPtrLocal = !!oLoc && (*oLoc).typeId != NO_TYPE && _types.get(_types.stripRef((*oLoc).typeId)).kind == TypeKind.Pointer
                             if !isHeapNonBufClass && !isRawPtrLocal {
-                                _body.diags.warning(
+                                _body.diags.error(
                                     rExpr.span(),
                                     f"returning a borrow/view of local variable `{_names.lookup(orig.owner)}`, which is destroyed when this function returns",
-                                    "W0709".s
+                                    "E0709".s
                                 )
                             }
                         }
@@ -1265,10 +1457,10 @@ class LocalBorrowChecker {
                             var tok = *cp.name()
                             var nm = tok.kind() == SyntaxKind.KwThis ? symName(Sym.KwThis) : _names.intern(tok.text())
                             if cp.isRef() && (isLocalNonParam(nm) || (nm == symName(Sym.KwThis) && _ownerIsStruct)) {
-                                _body.diags.warning(
+                                _body.diags.error(
                                     cp.span(),
                                     f"`launch` block captures `{_names.lookup(nm)}` by reference (`&`), which may dangle across threads",
-                                    "W0710".s
+                                    "E0710".s
                                 )
                             }
                             if cp.value() { shadowed.insert(nm, true) }
@@ -1349,6 +1541,7 @@ pub func checkFunctionBorrows(
     types: TypeTable,
     names: Interner,
     lookupExtFunc: func(defId: DefId) -> FuncSig?,
+    lookupExtTypeDef: func(defId: DefId) -> TypeDefSig?,
     fn: FuncDecl,
     sig: &const FuncSig,
     ownerDef: DefId,
@@ -1357,8 +1550,68 @@ pub func checkFunctionBorrows(
     if body.diags.hasErrors() { return }
     var isClass = ownerDef != NO_DEF && (ownerKind == DefKind.Class || ownerKind == DefKind.Exception)
     var isStruct = ownerDef != NO_DEF && ownerKind == DefKind.Struct
-    var checker = LocalBorrowChecker(tree, body, sigs, defs, types, names, lookupExtFunc, ownerDef, isClass, isStruct)
+    var checker = LocalBorrowChecker(tree, body, sigs, defs, types, names, lookupExtFunc, lookupExtTypeDef, ownerDef, isClass, isStruct)
     checker.run(fn, sig)
+}
+
+func typeContainsReference(ty: TypeId, types: TypeTable, depth: u32 = 0): bool {
+    if ty == NO_TYPE || depth > 4 { return false }
+    var d = types.get(ty)
+    switch (d.kind) {
+        case TypeKind.Reference => return true
+        case TypeKind.Optional, TypeKind.Result, TypeKind.Array, TypeKind.Slice => {
+            return typeContainsReference(d.inner, types, depth + 1)
+        }
+        case TypeKind.Tuple, TypeKind.Union => {
+            for (const el, _: d.elems) {
+                if typeContainsReference(el, types, depth + 1) { return true }
+            }
+            return false
+        }
+        ... => return false
+    }
+}
+
+func findScopedTypeInField(
+    ty: TypeId,
+    sigs: ModuleSignatures,
+    types: TypeTable,
+    defs: DefTable,
+    lookupExternalTypeDef: func(defId: DefId) -> TypeDefSig?,
+    depth: u32 = 0
+): DefId {
+    if ty == NO_TYPE || depth > 4 { return NO_DEF }
+    var d = types.get(ty)
+    switch (d.kind) {
+        case TypeKind.Reference, TypeKind.Pointer, TypeKind.Weak => return NO_DEF
+        case TypeKind.Optional, TypeKind.Result, TypeKind.Array, TypeKind.Slice => {
+            return findScopedTypeInField(d.inner, sigs, types, defs, lookupExternalTypeDef, depth + 1)
+        }
+        case TypeKind.Tuple, TypeKind.Union => {
+            for (const el, _: d.elems) {
+                var hit = findScopedTypeInField(el, sigs, types, defs, lookupExternalTypeDef, depth + 1)
+                if hit != NO_DEF { return hit }
+            }
+            return NO_DEF
+        }
+        case TypeKind.Nominal => {
+            var tdOpt = sigs.getTypeDef(d.defId)
+            if !tdOpt { tdOpt = lookupExternalTypeDef(d.defId) }
+            if tdOpt && (*tdOpt).isScoped { return d.defId }
+            var info = defs.info(d.defId)
+            if info {
+                var sym = asSym((*info).name)
+                if sym == Sym.Vector || sym == Sym.HashSet || sym == Sym.HashMap {
+                    for (const el, _: d.elems) {
+                        var hit = findScopedTypeInField(el, sigs, types, defs, lookupExternalTypeDef, depth + 1)
+                        if hit != NO_DEF { return hit }
+                    }
+                }
+            }
+            return NO_DEF
+        }
+        ... => return NO_DEF
+    }
 }
 
 // ---- Module-level @weak cycle & back-reference enforcement (W0712)
@@ -1425,7 +1678,7 @@ pub func checkModuleCycles(
     lookupExternalTypeDef: func(defId: DefId) -> TypeDefSig?
 ): void {
     for (const defId, td: sigs.typeDefs) {
-        if td.kind != DefKind.Class { continue }
+        if td.kind != DefKind.Class && td.kind != DefKind.Struct { continue }
         var aName = names.lookup(td.name)
         var reportedPeers = HashMap[DefId, bool]()
         for (const f, _: td.fields) {
@@ -1433,18 +1686,40 @@ pub func checkModuleCycles(
             var fSpanOpt = spans.getDef(f.defId)
             var fSpan = fSpanOpt ? (*fSpanOpt).fullSpan : TextRange{}
 
-            // 1. Self back-pointer `&This` / `&This?` on a class -> suggest `@weak`
+            // 1. Self back-pointer `&This` / `&This?` on a class -> error E0712 suggesting `@weak`
             var refTarget = unwrapRefClassTarget(f.typeId, types, defs)
-            if refTarget == defId {
-                diags.warning(
+            if td.kind == DefKind.Class && refTarget == defId {
+                diags.error(
                     fSpan,
                     f"class field `{aName}.{names.lookup(f.name)}` uses unchecked `&{aName}` back-reference; use `@weak {aName}` for memory-safe weak ownership",
-                    "W0712".s
+                    "E0712".s
                 )
                 continue
             }
 
-            // 2. Mutual strong reference cycle `class A <-> class B`
+            // 2. Non-`@scoped` type storing a `@scoped` field -> error E0713
+            if !td.isScoped {
+                var scopedDef = findScopedTypeInField(f.typeId, sigs, types, defs, lookupExternalTypeDef)
+                if scopedDef != NO_DEF {
+                    var sInf = defs.info(scopedDef)
+                    var sName = sInf ? names.lookup((*sInf).name) : "scoped".s
+                    diags.error(
+                        fSpan,
+                        f"non-`@scoped` type `{aName}` cannot store `@scoped` field `{names.lookup(f.name)}` (`{sName}`); mark `{aName}` as `@scoped` or use an owned type",
+                        "E0713".s
+                    )
+                } else if typeContainsReference(f.typeId, types) {
+                    diags.warning(
+                        fSpan,
+                        f"type `{aName}` holds reference field `{names.lookup(f.name)}` without `@scoped`; mark `{aName}` as `@scoped` (or use `@weak` / an owned type)",
+                        "W0713".s
+                    )
+                }
+            }
+
+            if td.kind != DefKind.Class { continue }
+
+            // 3. Mutual strong reference cycle `class A <-> class B` -> error E0712
             var targets = Vector[DefId]()
             collectStrongClassTargets(f.typeId, types, defs, &targets)
             for (const bDef, _: targets) {
@@ -1454,7 +1729,7 @@ pub func checkModuleCycles(
                     bTdOpt = lookupExternalTypeDef(bDef)
                 }
                 if !bTdOpt || (*bTdOpt).kind != DefKind.Class { continue }
-                // Only warn once when both A and B are in the same file (lower DefId reports),
+                // Only report once when both A and B are in the same file (lower DefId reports),
                 // or always when B is in another file.
                 var bInfo = defs.info(bDef)
                 var aInfo = defs.info(defId)
@@ -1476,10 +1751,10 @@ pub func checkModuleCycles(
                 if backField != 0 {
                     reportedPeers.insert(bDef, true)
                     var bName = names.lookup((*bTdOpt).name)
-                    diags.warning(
+                    diags.error(
                         fSpan,
                         f"strong reference cycle between `{aName}.{names.lookup(f.name)}` and `{bName}.{names.lookup(backField)}`; mark one back-reference `@weak` to prevent memory leaks",
-                        "W0712".s
+                        "E0712".s
                     )
                 }
             }
