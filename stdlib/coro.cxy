@@ -2014,7 +2014,7 @@ pub struct CoWaitGroup {
         }
 
         /// Sends `x` into the channel (taking ownership), suspending up to `dd` milliseconds if full (`dd == 0` waits indefinitely).
-        /// Returns `true` if sent, or `false` on timeout; must be called from a coroutine.
+        /// Returns `true` if sent, or `false` on timeout or cancellation; must be called from a coroutine.
         func send(x: T, dd: i64 = 0): bool {
             var deadline: i64 = 0
             if (dd > 0) {
@@ -2022,6 +2022,10 @@ pub struct CoWaitGroup {
             }
             tinyThread.mtx_lock(ptrof _mtx)
             while _buffer.full() {
+                if (running().cancelled.load(MemoryOrder.Acquire)) {
+                    tinyThread.mtx_unlock(ptrof _mtx)
+                    return false
+                }
                 var rem: i64 = 0
                 if (dd > 0) {
                     rem = deadline - ae.aeOsTime()
@@ -2044,16 +2048,30 @@ pub struct CoWaitGroup {
                     var timer = ae.aeCreateTimeEvent(
                         loop, rem, sharedChanTimeoutCb, ptrof w !: ^void, null)
                     assert!(timer != ae.Status.AE_ERR)
-                    suspend()
+                    suspendInterruptible()
                     ae.aeDeleteTimeEvent(loop, timer)
                 } else {
-                    suspend()
+                    suspendInterruptible()
                 }
 
-                if (w.timedOut) {
+                var cancelled = wasCancelled()
+                tinyThread.mtx_lock(ptrof _mtx)
+                var wasQueued = w.queued
+                if (wasQueued) {
+                    sharedChanUnlinkWaiter(ptrof _inHead, ptrof _inTail, ptrof w)
+                }
+                if (w.timedOut || cancelled) {
+                    var nextCr: ^Coroutine = null
+                    if (cancelled && !wasQueued && !_buffer.full()) {
+                        var nextW = sharedChanPopWaiter(ptrof _inHead, ptrof _inTail)
+                        if (nextW != null) { nextCr = nextW.cr }
+                    }
+                    tinyThread.mtx_unlock(ptrof _mtx)
+                    if (nextCr != null) {
+                        resumeWaiter(nextCr)
+                    }
                     return false
                 }
-                tinyThread.mtx_lock(ptrof _mtx)
             }
 
             _buffer.push(&&x) catch discard
@@ -2068,7 +2086,7 @@ pub struct CoWaitGroup {
         }
 
         /// Receives and returns (by move) the next value from the channel, suspending up to `dd` milliseconds if empty (`dd == 0` waits indefinitely).
-        /// Returns `null` on timeout; must be called from a coroutine.
+        /// Returns `null` on timeout or cancellation; must be called from a coroutine.
         func receive(dd: i64 = 0): T? {
             var deadline: i64 = 0
             if (dd > 0) {
@@ -2076,6 +2094,10 @@ pub struct CoWaitGroup {
             }
             tinyThread.mtx_lock(ptrof _mtx)
             while _buffer.empty() {
+                if (running().cancelled.load(MemoryOrder.Acquire)) {
+                    tinyThread.mtx_unlock(ptrof _mtx)
+                    return null
+                }
                 var rem: i64 = 0
                 if (dd > 0) {
                     rem = deadline - ae.aeOsTime()
@@ -2098,16 +2120,30 @@ pub struct CoWaitGroup {
                     var timer = ae.aeCreateTimeEvent(
                         loop, rem, sharedChanTimeoutCb, ptrof w !: ^void, null)
                     assert!(timer != ae.Status.AE_ERR)
-                    suspend()
+                    suspendInterruptible()
                     ae.aeDeleteTimeEvent(loop, timer)
                 } else {
-                    suspend()
+                    suspendInterruptible()
                 }
 
-                if (w.timedOut) {
+                var cancelled = wasCancelled()
+                tinyThread.mtx_lock(ptrof _mtx)
+                var wasQueued = w.queued
+                if (wasQueued) {
+                    sharedChanUnlinkWaiter(ptrof _outHead, ptrof _outTail, ptrof w)
+                }
+                if (w.timedOut || cancelled) {
+                    var nextCr: ^Coroutine = null
+                    if (cancelled && !wasQueued && !_buffer.empty()) {
+                        var nextW = sharedChanPopWaiter(ptrof _outHead, ptrof _outTail)
+                        if (nextW != null) { nextCr = nextW.cr }
+                    }
+                    tinyThread.mtx_unlock(ptrof _mtx)
+                    if (nextCr != null) {
+                        resumeWaiter(nextCr)
+                    }
                     return null
                 }
-                tinyThread.mtx_lock(ptrof _mtx)
             }
 
             var val = _buffer.pop() catch {
@@ -2313,5 +2349,49 @@ test "Channel send/receive with multiple coroutines and timeout" {
         }
         wg.wait()
         ok!(sum.load(MemoryOrder.Acquire) == 210)
+    }
+
+    @task
+    func _sharedChanRecvTask(chPtr: ^SharedChannel[i32], gotPtr: ^Atomic[i32]): void {
+        var v = chPtr.receive(60000)
+        gotPtr.store(v ? *v : -1, MemoryOrder.Release)
+    }
+
+    @task
+    func _sharedChanSendTask(chPtr: ^SharedChannel[i32], okPtr: ^Atomic[i32]): void {
+        var sent = chPtr.send(99, 60000)
+        okPtr.store(sent ? 1 : 0, MemoryOrder.Release)
+    }
+
+    test "SharedChannel receive and send wake immediately on Task.cancel" {
+        var ch = SharedChannel[i32](1)
+        var got = Atomic[i32](0)
+        var tRecv = @async _sharedChanRecvTask(ptrof ch, ptrof got)
+        yld()
+        var t0 = ae.aeOsTime()
+        tRecv.cancel()
+        tRecv.join() catch discard
+        var dtRecv = ae.aeOsTime() - t0
+        ok!(got.load(MemoryOrder.Acquire) == -1)
+        ok!(dtRecv < 500)
+
+        // Fill channel so send blocks, then cancel it
+        ok!(ch.send(7, 50))
+        var sentFlag = Atomic[i32](-1)
+        var tSend = @async _sharedChanSendTask(ptrof ch, ptrof sentFlag)
+        yld()
+        var t1 = ae.aeOsTime()
+        tSend.cancel()
+        tSend.join() catch discard
+        var dtSend = ae.aeOsTime() - t1
+        ok!(sentFlag.load(MemoryOrder.Acquire) == 0)
+        ok!(dtSend < 500)
+
+        // Channel remains usable with no dangling waiter pointers
+        var popped = ch.receive(50)
+        ok!(!!popped && *popped == 7)
+        ok!(ch.send(42, 50))
+        var popped2 = ch.receive(50)
+        ok!(!!popped2 && *popped2 == 42)
     }
 }
