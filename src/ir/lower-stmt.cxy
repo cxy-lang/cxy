@@ -18,7 +18,7 @@ import {
 } from "@cxy-core/src/syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind } from "../sema/items.cxy"
 import { TypeId, NO_TYPE, PrimKind, TypeKind, cloneTypeIds } from "../sema/types.cxy"
-import { ModuleSignatures, EnumOptionSig, extractAlignAttr } from "../sema/signatures.cxy"
+import { ModuleSignatures, EnumOptionSig, extractAlignAttr, SIG_FUNC_ATTR_PROPERTY } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
 import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory } from "./types.cxy"
 import {
@@ -878,6 +878,58 @@ func typeNeedsInferFallback(ctx: &LowerCtx, ty: TypeId, depth: u32 = 0): bool {
     return false
 }
 
+func resolveStructDestructureField(ctx: &LowerCtx, baseTy: TypeId, fieldNm: Name): (TypeId, DefId) {
+    var stripped = ctx.db.types.stripRef(baseTy)
+    var sd = ctx.db.types.get(stripped)
+    if sd.kind == TypeKind.Pointer {
+        stripped = ctx.db.types.stripRef(sd.inner)
+        sd = ctx.db.types.get(stripped)
+    }
+    if sd.kind == TypeKind.AnonStruct {
+        var ai = 0.u64
+        while ai < sd.fieldNames.size() && ai < sd.elems.size() {
+            if sd.fieldNames.[<i32>ai] == fieldNm { return (sd.elems.[<i32>ai], NO_DEF) }
+            ai += 1
+        }
+        return (NO_TYPE, NO_DEF)
+    }
+    if sd.kind == TypeKind.Nominal {
+        var curDef = sd.defId
+        var curArgs = cloneTypeIds(&sd.elems)
+        var depth = 0.u32
+        while curDef != NO_DEF && depth < 16 {
+            depth += 1
+            var tdOpt = ctx.lookupTypeDefSig(curDef)
+            if !tdOpt { break }
+            for (const f, _: (*tdOpt).fields) {
+                if f.name == fieldNm {
+                    return (ctx.db.types.substitute(f.typeId, curDef, &curArgs), NO_DEF)
+                }
+            }
+            for (const mDef, _: (*tdOpt).methods) {
+                var mFsOpt = ctx.lookupFuncSig(mDef)
+                if !mFsOpt { continue }
+                var mFs = *mFsOpt
+                if mFs.isMethod && ((mFs.funcAttrs & SIG_FUNC_ATTR_PROPERTY) != 0) &&
+                   mFs.params.empty() && mFs.name == fieldNm {
+                    return (ctx.db.types.substitute(mFs.retType, curDef, &curArgs), mDef)
+                }
+            }
+            if (*tdOpt).baseType != NO_TYPE {
+                var bSub = ctx.db.types.substitute((*tdOpt).baseType, curDef, &curArgs)
+                var bd = ctx.db.types.get(ctx.db.types.stripRef(bSub))
+                if bd.kind == TypeKind.Nominal {
+                    curDef = bd.defId
+                    curArgs = cloneTypeIds(&bd.elems)
+                    continue
+                }
+            }
+            break
+        }
+    }
+    return (NO_TYPE, NO_DEF)
+}
+
 func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
     if vd.isComptime() {
         if vd.names() && vd.init() {
@@ -914,6 +966,14 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
         var initExpr = *vd.init()
         var initVal = ctx.lowerExprHook(initExpr, false)
         if initVal == NO_IR_ID { return }
+        if typeNeedsInferFallback(ctx, ty) {
+            var infTy = ctx.resolveExprCxyType(initExpr.rawIndex(), ctx.lastExprCxyType)
+            if ctx.isValidCxyType(infTy) {
+                ty = infTy
+                td = ctx.db.types.get(ctx.db.types.stripRef(ty))
+                irTy = ctx.lowerTypeHook(ty)
+            }
+        }
         var initIr = ctx.b.exprType(initVal)
         if initIr == NO_IR_TYPE || initIr == ctx.mod.types.tVoid { initIr = irTy }
         // Determine whether the RHS expression is an lvalue (borrow) vs rvalue/move (owned temp)
@@ -945,6 +1005,23 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
             var fieldNm = ctx.db.names.intern(fieldTok.text())
             var bindNm = ctx.db.names.intern(bindTok.text())
             var localTy = ctx.substType(ctx.exprType(fi.rawIndex()))
+            var propGetter = ctx.curBody.propertyReadOf(fi.rawIndex()) ?? NO_DEF
+            if typeNeedsInferFallback(ctx, localTy) {
+                var wasRef = ctx.db.types.get(localTy).kind == TypeKind.Reference
+                var resolved = resolveStructDestructureField(ctx, ty, fieldNm)
+                if ctx.isValidCxyType(resolved.0) {
+                    localTy = wasRef ? ctx.db.types.reference(resolved.0, true) : resolved.0
+                    if propGetter == NO_DEF && resolved.1 != NO_DEF {
+                        propGetter = resolved.1
+                    }
+                    if !wasRef && isLvalSrc && propGetter == NO_DEF && vd.isConst() {
+                        var fIrChk = ctx.lowerTypeHook(resolved.0)
+                        if ctx.mod.types.isDestructible(fIrChk) && !ctx.mod.types.needsCopy(fIrChk) {
+                            localTy = ctx.db.types.reference(resolved.0, true)
+                        }
+                    }
+                }
+            }
             var localBaseTy = ctx.db.types.stripRef(localTy)
             var localIr = ctx.lowerTypeHook(localTy)
             var localBaseIr = ctx.lowerTypeHook(localBaseTy)
@@ -955,7 +1032,6 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
             }
             ctx.bindLocal(bindNm, vid, localTy)
             ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: vid, scopeId: sid})
-            var propGetter = ctx.curBody.propertyReadOf(fi.rawIndex()) ?? NO_DEF
             if propGetter != NO_DEF {
                 var gRes = ctx.emitPropertyGetterCallHook(
                     ctx.b.varRef(srcVar, srcIr),
@@ -991,10 +1067,21 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
         return
     }
     var idents = vnl.idents()
-    if (idents.size() > 1 || vnl.isTupleParens()) && td.kind == TypeKind.Tuple && vd.init() {
+    if (idents.size() > 1 || vnl.isTupleParens()) && (td.kind == TypeKind.Tuple || typeNeedsInferFallback(ctx, ty)) && vd.init() {
         var initExpr = *vd.init()
         var initVal = ctx.lowerExprHook(initExpr, false)
         if initVal == NO_IR_ID { return }
+        if td.kind != TypeKind.Tuple || typeNeedsInferFallback(ctx, ty) {
+            var infTy = ctx.resolveExprCxyType(initExpr.rawIndex(), ctx.lastExprCxyType)
+            if ctx.isValidCxyType(infTy) {
+                var infTd = ctx.db.types.get(ctx.db.types.stripRef(infTy))
+                if infTd.kind == TypeKind.Tuple {
+                    ty = infTy
+                    td = infTd
+                    irTy = ctx.lowerTypeHook(ty)
+                }
+            }
+        }
         var initIr = ctx.b.exprType(initVal)
         if initIr == NO_IR_TYPE || initIr == ctx.mod.types.tVoid { initIr = irTy }
         var unwrappedInit = initExpr
@@ -1025,7 +1112,16 @@ func lowerVarDecl(ctx: &LowerCtx, vd: VarDecl): void {
             }
             var elemTy = k < <u32>td.elems.size() ? td.elems.[<i32>k] : ctx.db.types.tI32
             var localTy = ctx.substType(ctx.exprType(tok.rawIndex()))
-            if !ctx.isValidCxyType(localTy) || localTy == ctx.db.types.tAuto { localTy = elemTy }
+            if typeNeedsInferFallback(ctx, localTy) {
+                var wasRef = ctx.db.types.get(localTy).kind == TypeKind.Reference
+                localTy = wasRef ? ctx.db.types.reference(elemTy, true) : elemTy
+                if !wasRef && isLvalTup && vd.isConst() {
+                    var elemIrChk = ctx.lowerTypeHook(elemTy)
+                    if ctx.mod.types.isDestructible(elemIrChk) && !ctx.mod.types.needsCopy(elemIrChk) {
+                        localTy = ctx.db.types.reference(elemTy, true)
+                    }
+                }
+            }
             var localBaseTy = ctx.db.types.stripRef(localTy)
             var localIr = ctx.lowerTypeHook(localTy)
             var localBaseIr = ctx.lowerTypeHook(localBaseTy)
