@@ -155,7 +155,13 @@ static inline void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, co
 
 // Runtime unit tests observe faults instead of aborting
 #if defined(CXY_RUNTIME_TEST)
+#if defined(CXY_SHARDED) && !defined(CXY_SHARD_RT)
+extern void (*__mm_fault_hook)(int kind, void *obj);
+#elif defined(CXY_SHARD_RT)
+void (*__mm_fault_hook)(int kind, void *obj);
+#else
 static void (*__mm_fault_hook)(int kind, void *obj);
+#endif
 #endif
 
 // Clamps the 24-bit weak count to __MM_WEAK_SATURATED while preserving flags
@@ -228,8 +234,16 @@ extern unsigned long malloc_usable_size(void *ptr);
 #if !defined(__MM_ASAN)
 // Freed blocks wait here (oldest freed first) so a late use still sees poison
 #define __MM_QUARANTINE_SLOTS 128
+#if defined(CXY_SHARDED) && !defined(CXY_SHARD_RT)
+extern void *__mm_quarantine[__MM_QUARANTINE_SLOTS];
+extern unsigned __mm_quarantine_pos;
+#elif defined(CXY_SHARD_RT)
+void *__mm_quarantine[__MM_QUARANTINE_SLOTS];
+unsigned __mm_quarantine_pos;
+#else
 static void *__mm_quarantine[__MM_QUARANTINE_SLOTS];
 static unsigned __mm_quarantine_pos;
+#endif
 #endif
 #endif
 

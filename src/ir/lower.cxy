@@ -699,8 +699,11 @@ pub class IrLowerer : LowerCtx {
                 if d.defId != NO_DEF {
                     s << "_" << d.defId
                 }
-                if !d.elems.empty() {
-                    for (const a, _: d.elems) {
+                var effArgs = (!info || db.isCHeaderFile((*info).file))
+                    ? cloneTypeIds(&d.elems)
+                    : fillDefaultTypeArgs(d.defId, &d.elems)
+                if !effArgs.empty() {
+                    for (const a, _: effArgs) {
                         var argStr = mangleTypeKey(a, depth + 1)
                         s << "__" << argStr.view()
                     }
@@ -959,6 +962,16 @@ pub class IrLowerer : LowerCtx {
                 }
             }
             case TypeKind.Nominal => {
+                var info = db.defs.info(d.defId)
+                if info && !db.isCHeaderFile((*info).file) {
+                    var effArgs = fillDefaultTypeArgs(d.defId, &d.elems)
+                    if effArgs.size() != d.elems.size() {
+                        var canonTy = db.types.nominal(d.defId, &&effArgs)
+                        res = lowerType(canonTy)
+                        insertTypeCache(ty, res)
+                        return res
+                    }
+                }
                 var key = mangleTypeKey(ty)
                 res = lowerNominalType(ty, d.defId, &d.elems, key.view())
             }
@@ -1187,6 +1200,7 @@ pub class IrLowerer : LowerCtx {
                 var baseIr = lowerType(subBase)
                 var baseIrD = mod.types.get(baseIr)
                 if baseIrD.tag == IrTypeTag.Pointer && baseIrD.inner != NO_IR_TYPE {
+                    mod.types.getMut(aggId).baseType = baseIrD.inner
                     baseDtorFunc = mod.types.get(baseIrD.inner).dtorFunc
                     var bVtOpt = vtableGlobalByAgg.[baseIrD.inner]
                     if bVtOpt { baseVtGid = *bVtOpt }
@@ -2415,6 +2429,9 @@ pub class IrLowerer : LowerCtx {
         if existing { return *existing }
 
         var fid = mod.addFunction(mangledId, mod.types.tVoid)
+        if !typeArgs.empty() || !variadicTypes.empty() {
+            mod.getFunction(fid).isGenericInst = true
+        }
         funcByMangled.insert(mangledId, fid)
         worklist.push(LowerWorkItem{
             defId: defId,
@@ -3673,16 +3690,19 @@ pub class IrLowerer : LowerCtx {
                 return val
             }
             if srcKind != TypeKind.Reference && srcKind != TypeKind.Pointer {
-                if sameCxyType(srcBase, dstBase) && (ve0.tag == IrExprTag.VarRef || ve0.tag == IrExprTag.GlobalRef || ve0.tag == IrExprTag.Member || ve0.tag == IrExprTag.Deref || ve0.tag == IrExprTag.Index) {
+                var baseIr = lowerType(dstBase)
+                if sameCxyType(srcBase, dstBase) && ve0.typeId == baseIr && (ve0.tag == IrExprTag.VarRef || ve0.tag == IrExprTag.GlobalRef || ve0.tag == IrExprTag.Member || ve0.tag == IrExprTag.Deref || ve0.tag == IrExprTag.Index) {
                     return b.fn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: refIr, lhs: val})
                 }
                 var convVal = wrapForExpected(val, srcTy, dstBase, false)
                 var ve = &b.fn.exprs.[<i32>convVal]
-                if srcBase == dstBase && (ve.tag == IrExprTag.VarRef || ve.tag == IrExprTag.GlobalRef || ve.tag == IrExprTag.Member || ve.tag == IrExprTag.Deref || ve.tag == IrExprTag.Index) {
+                if srcBase == dstBase && ve.typeId == baseIr && (ve.tag == IrExprTag.VarRef || ve.tag == IrExprTag.GlobalRef || ve.tag == IrExprTag.Member || ve.tag == IrExprTag.Deref || ve.tag == IrExprTag.Index) {
                     return b.fn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: refIr, lhs: convVal})
                 }
+                if ve.typeId != baseIr && mod.types.get(baseIr).tag != IrTypeTag.Struct && mod.types.get(ve.typeId).tag != IrTypeTag.Struct && mod.types.get(baseIr).tag != IrTypeTag.Array {
+                    convVal = b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: baseIr, lhs: convVal})
+                }
                 var sid = b.scopeId
-                var baseIr = lowerType(dstBase)
                 var rTmp = b.fn.freshTemp(baseIr, sid)
                 b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: rTmp, scopeId: sid})
                 b.fn.emitStmt(b.bb, IrStmt{
@@ -3872,6 +3892,81 @@ pub class IrLowerer : LowerCtx {
             }
             var slA = b.fn.allocArgs2(arrRef, b.fn.emitExpr(IrExpr{tag: IrExprTag.UIntConst, typeId: mod.types.tU64, uintVal: sd.count}))
             return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: sliceIr, args: slA.0, argsLen: slA.1})
+        }
+
+        if dd.kind == TypeKind.Optional && sd.kind == TypeKind.Optional {
+            var dstOptIr = lowerType(dstBase)
+            var srcOptIr = b.fn.exprs.[<i32>val].typeId
+            if srcOptIr != dstOptIr && mod.types.get(srcOptIr).category == IrTypeCategory.Optional {
+                var sid = b.scopeId
+                var srcVar = NO_IR_ID
+                if b.fn.exprs.[<i32>val].tag == IrExprTag.VarRef {
+                    srcVar = b.fn.exprs.[<i32>val].varId
+                } else {
+                    srcVar = b.fn.freshTemp(srcOptIr, sid)
+                    b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: srcVar, scopeId: sid})
+                    b.fn.emitStmt(b.bb, IrStmt{
+                        tag: IrStmtTag.Assign,
+                        lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcOptIr, varId: srcVar}),
+                        rhs: val
+                    })
+                }
+                var dstTmp = b.fn.freshTemp(dstOptIr, sid)
+                b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: dstTmp, scopeId: sid})
+                var srcTag = b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: mod.types.tU32,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcOptIr, varId: srcVar}),
+                    memberIdx: 0,
+                    memberName: symName(Sym.Tag)
+                })
+                var hasVal = b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Binary,
+                    typeId: mod.types.tBool,
+                    bop: IrBinaryOp.Neq,
+                    lhs: srcTag,
+                    rhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: 0})
+                })
+                var nnBB = b.fn.addBlock(BlockLabel.OptNn)
+                var nilBB = b.fn.addBlock(BlockLabel.OptNil)
+                var endBB = b.fn.addBlock(BlockLabel.OptEnd)
+                b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.BranchIf, cond: hasVal, target: nnBB, falseTarget: nilBB})
+                b.bb = nnBB
+                var srcInnerIr = mod.types.get(srcOptIr).fields.[1].typeId
+                var srcInner = b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: srcInnerIr,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: srcOptIr, varId: srcVar}),
+                    memberIdx: 1,
+                    memberName: symName(Sym.Val)
+                })
+                var convInner = wrapForExpected(srcInner, sd.inner, dd.inner, false)
+                var dstInnerIr = mod.types.get(dstOptIr).fields.[1].typeId
+                if mod.types.isClassHandle(dstInnerIr) && !mod.types.isClassHandle(srcInnerIr) {
+                    convInner = b.fn.emitExpr(IrExpr{tag: IrExprTag.Copy, typeId: dstInnerIr, lhs: convInner})
+                }
+                var someA = b.fn.allocArgs2(b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: 1}), convInner)
+                b.fn.emitStmt(b.bb, IrStmt{
+                    tag: IrStmtTag.Assign,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: dstOptIr, varId: dstTmp}),
+                    rhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: dstOptIr, args: someA.0, argsLen: someA.1})
+                })
+                b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: endBB})
+                b.bb = nilBB
+                var noneA = b.fn.allocArgs1(b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: 0}))
+                b.fn.emitStmt(b.bb, IrStmt{
+                    tag: IrStmtTag.Assign,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: dstOptIr, varId: dstTmp}),
+                    rhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: dstOptIr, args: noneA.0, argsLen: noneA.1})
+                })
+                b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Branch, target: endBB})
+                b.bb = endBB
+                var outRef = b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: dstOptIr, varId: dstTmp})
+                if mod.types.isDestructible(dstOptIr) || mod.types.needsCopy(dstOptIr) {
+                    return b.fn.emitExpr(IrExpr{tag: IrExprTag.Move, typeId: dstOptIr, lhs: outRef})
+                }
+                return outRef
+            }
         }
 
         if dd.kind == TypeKind.Optional && sd.kind != TypeKind.Optional {

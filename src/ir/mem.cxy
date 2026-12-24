@@ -1251,6 +1251,316 @@ class FuncMemPass {
     }
 }
 
+// Post-RAII single-block temp coalescing (CG-07):
+// Reuses stack slots for temporary variables whose entire live range is
+// contained within a single basic block and begins with a full overwrite.
+// Because such temps are dead on entry and exit of their block, disjoint
+// blocks also share the same pool slots — dramatically shrinking coroutine
+// stack frames without affecting cross-block liveness or user debug locals.
+struct TempPoolSlot {
+    typeId: IrTypeId = NO_IR_TYPE
+    canonVar: IrVarId = NO_IR_ID
+    freeAfter: i32 = -1
+}
+
+class TempCoalescer {
+    _mod: IrModule;
+    _fn: IrFunction;
+    _types: IrTypeTable;
+    _nVars: u64 = 0;
+    _blockOf = Vector[i32]();
+    _firstStmt = Vector[i32]();
+    _lastStmt = Vector[i32]();
+    _startsWithFullAssign = Vector[bool]();
+    _ineligible = Vector[bool]();
+    _addrTaken = Vector[bool]();
+    _addrEscapes = Vector[bool]();
+    _curBlock: i32 = 0;
+    _curStmt: i32 = 0;
+
+    func `init`(mod: IrModule, fn: IrFunction) {
+        _mod = mod
+        _fn = fn
+        _types = mod.types
+        _nVars = fn.vars.size()
+    }
+
+    @private
+    func recordUse(vid: IrVarId, inAsm: bool, inAddrOf: bool, allowRefAddr: bool): void {
+        if vid == NO_IR_ID || <u64>vid >= _nVars { return }
+        var idx = <i32>vid
+        if inAsm { _ineligible.[idx] = true }
+        if inAddrOf {
+            _addrTaken.[idx] = true
+            if !allowRefAddr { _addrEscapes.[idx] = true }
+        }
+        var b = _blockOf.[idx]
+        if b == -1 {
+            _blockOf.[idx] = _curBlock
+            _firstStmt.[idx] = _curStmt
+            _lastStmt.[idx] = _curStmt
+        } else if b == _curBlock {
+            if _curStmt > _lastStmt.[idx] { _lastStmt.[idx] = _curStmt }
+        } else {
+            _blockOf.[idx] = -2
+        }
+    }
+
+    @private
+    func exprContainsVar(eid: IrExprId, targetVar: IrVarId): bool {
+        if eid == NO_IR_ID || <u64>eid >= _fn.exprs.size() { return false }
+        var e = &_fn.exprs.[<i32>eid]
+        if e.tag == IrExprTag.VarRef { return e.varId == targetVar }
+        if e.lhs != NO_IR_ID && exprContainsVar(e.lhs, targetVar) { return true }
+        if e.rhs != NO_IR_ID && exprContainsVar(e.rhs, targetVar) { return true }
+        var i = 0.u32
+        while i < e.argsLen {
+            if exprContainsVar(e.args.[i], targetVar) { return true }
+            i += 1
+        }
+        return false
+    }
+
+    @private
+    func visitExpr(eid: IrExprId, inAsm: bool, inAddrOf: bool, allowRefAddr: bool): void {
+        if eid == NO_IR_ID || <u64>eid >= _fn.exprs.size() { return }
+        var e = &_fn.exprs.[<i32>eid]
+        switch (e.tag) {
+            case IrExprTag.VarRef => {
+                recordUse(e.varId, inAsm, inAddrOf, allowRefAddr)
+            }
+            case IrExprTag.AddrOf => {
+                var childAllow = allowRefAddr && e.lhs != NO_IR_ID && <u64>e.lhs < _fn.exprs.size() &&
+                    _fn.exprs.[<i32>e.lhs].tag == IrExprTag.VarRef
+                visitExpr(e.lhs, inAsm, true, childAllow)
+            }
+            case IrExprTag.Call => {
+                visitExpr(e.lhs, inAsm, false, false)
+                var calleeId = NO_IR_ID
+                if e.lhs != NO_IR_ID && <u64>e.lhs < _fn.exprs.size() {
+                    var le = &_fn.exprs.[<i32>e.lhs]
+                    if le.tag == IrExprTag.FuncRef && le.funcId != NO_IR_ID && <u64>le.funcId < _mod.funcs.size() {
+                        calleeId = le.funcId
+                    }
+                }
+                var i = 0.u32
+                while i < e.argsLen {
+                    var argId = e.args.[i]
+                    var isRefParam = false
+                    if calleeId != NO_IR_ID {
+                        var cfn = &_mod.funcs.[<i32>calleeId]
+                        if i < cfn.paramCount && <u64>i < cfn.vars.size() {
+                            var pTy = cfn.vars.[<i32>i].typeId
+                            isRefParam = _types.get(pTy).category == IrTypeCategory.Reference
+                        }
+                    }
+                    visitExpr(argId, inAsm, false, isRefParam)
+                    i += 1
+                }
+            }
+            ... => {
+                var subAllow = false
+                if e.lhs != NO_IR_ID { visitExpr(e.lhs, inAsm, inAddrOf, subAllow) }
+                if e.rhs != NO_IR_ID { visitExpr(e.rhs, inAsm, inAddrOf, subAllow) }
+                var i = 0.u32
+                while i < e.argsLen {
+                    visitExpr(e.args.[i], inAsm, inAddrOf, subAllow)
+                    i += 1
+                }
+            }
+        }
+    }
+
+    func run(): void {
+        if _nVars < 16 { return }
+        var vi = 0.u64
+        while vi < _nVars {
+            var v = &_fn.vars.[<i32>vi]
+            _blockOf.push(-1)
+            _firstStmt.push(-1)
+            _lastStmt.push(-1)
+            _startsWithFullAssign.push(false)
+            var bad = !v.isTemp || v.isParam || v.isRefParam || v.isDropFlag ||
+                      v.isVolatile || !v.reg.empty() || v.align > 0
+            _ineligible.push(bad)
+            _addrTaken.push(false)
+            _addrEscapes.push(false)
+            vi += 1
+        }
+
+        // 1. Scan all statements across all blocks
+        var bi = 0.i32
+        while <u64>bi < _fn.blocks.size() {
+            _curBlock = bi
+            var stmts = &_fn.blocks.[bi].stmts
+            var si = 0.i32
+            while <u64>si < stmts.size() {
+                _curStmt = si
+                var st = &stmts.[si]
+                switch (st.tag) {
+                    case IrStmtTag.VarDecl, IrStmtTag.ScopeEnter, IrStmtTag.ScopeExit, IrStmtTag.Branch, IrStmtTag.Unreachable => {}
+                    case IrStmtTag.Assign => {
+                        var directLhsVar = NO_IR_ID
+                        if st.lhs != NO_IR_ID && <u64>st.lhs < _fn.exprs.size() &&
+                           _fn.exprs.[<i32>st.lhs].tag == IrExprTag.VarRef {
+                            var lv = _fn.exprs.[<i32>st.lhs].varId
+                            if <u64>lv < _nVars && _blockOf.[<i32>lv] == -1 && !exprContainsVar(st.rhs, lv) {
+                                directLhsVar = lv
+                            }
+                        }
+                        visitExpr(st.rhs, false, false, false)
+                        visitExpr(st.lhs, false, false, false)
+                        if directLhsVar != NO_IR_ID && _blockOf.[<i32>directLhsVar] == bi && _firstStmt.[<i32>directLhsVar] == si {
+                            _startsWithFullAssign.[<i32>directLhsVar] = true
+                        }
+                    }
+                    case IrStmtTag.Eval => {
+                        visitExpr(st.lhs, false, false, false)
+                    }
+                    case IrStmtTag.Drop => {
+                        if st.varId != NO_IR_ID { recordUse(st.varId, false, false, false) }
+                        if st.flagVar != NO_IR_ID { recordUse(st.flagVar, false, false, false) }
+                        if st.lhs != NO_IR_ID { visitExpr(st.lhs, false, false, false) }
+                    }
+                    case IrStmtTag.Zeromem => {
+                        if st.varId != NO_IR_ID { recordUse(st.varId, false, false, false) }
+                    }
+                    case IrStmtTag.BranchIf, IrStmtTag.Switch => {
+                        visitExpr(st.cond, false, false, false)
+                    }
+                    case IrStmtTag.Return => {
+                        visitExpr(st.retVal, false, false, false)
+                    }
+                    case IrStmtTag.InlineAsm => {
+                        if st.asmData != null {
+                            var ad = st.asmData
+                            var oi = 0.u32
+                            while oi < ad.outputsLen { visitExpr(ad.outputs.[oi].expr, true, false, false); oi += 1 }
+                            var ii = 0.u32
+                            while ii < ad.inputsLen { visitExpr(ad.inputs.[ii].expr, true, false, false); ii += 1 }
+                        }
+                    }
+                }
+                si += 1
+            }
+            bi += 1
+        }
+
+        // 2. Collect per-block eligible temp lists and mark zero-use dead temps
+        var nBlocks = _fn.blocks.size()
+        var blockTemps = Vector[Vector[IrVarId]](nBlocks < 2 ? 2.u64 : nBlocks)
+        var b0 = 0.u64
+        while b0 < nBlocks { blockTemps.push(Vector[IrVarId]()); b0 += 1 }
+
+        vi = _fn.paramCount
+        while vi < _nVars {
+            var idx = <i32>vi
+            if !_ineligible.[idx] {
+                var b = _blockOf.[idx]
+                if b == -1 {
+                    _fn.vars.[idx].isDead = true
+                } else if b >= 0 && _startsWithFullAssign.[idx] && !_addrEscapes.[idx] {
+                    if !_addrTaken.[idx] || !_types.isDestructible(_fn.vars.[idx].typeId) {
+                        blockTemps.[b].push(<IrVarId>vi)
+                    }
+                }
+            }
+            vi += 1
+        }
+
+        // 3. Greedy interval coloring per block (resetting freeAfter between blocks)
+        var remap = Vector[IrVarId](_nVars)
+        vi = 0
+        while vi < _nVars { remap.push(NO_IR_ID); vi += 1 }
+        var pool = Vector[TempPoolSlot]()
+        var remappedAny = false
+
+        bi = 0
+        while <u64>bi < nBlocks {
+            var bList = &blockTemps.[bi]
+            if bList.empty() {
+                bi += 1
+                continue
+            }
+            // Reset pool availability for this block (single-block temps never cross blocks)
+            var pi = 0.i32
+            while <u64>pi < pool.size() {
+                pool.[pi].freeAfter = -1
+                pi += 1
+            }
+            // Insertion-sort bList by firstStmt ascending (typically small per block)
+            var k = 1.i32
+            while <u64>k < bList.size() {
+                var keyVar = bList.[k]
+                var keyStart = _firstStmt.[<i32>keyVar]
+                var j = k - 1
+                while j >= 0 && _firstStmt.[<i32>bList.[j]] > keyStart {
+                    bList.[j + 1] = bList.[j]
+                    j -= 1
+                }
+                bList.[j + 1] = keyVar
+                k += 1
+            }
+            var ti = 0.i32
+            while <u64>ti < bList.size() {
+                var vId = bList.[ti]
+                var vTy = _fn.vars.[<i32>vId].typeId
+                var vStart = _firstStmt.[<i32>vId]
+                var vEnd = _lastStmt.[<i32>vId]
+                var foundSlot = -1.i32
+                pi = 0
+                while <u64>pi < pool.size() {
+                    if pool.[pi].typeId == vTy && pool.[pi].freeAfter < vStart {
+                        foundSlot = pi
+                        break
+                    }
+                    pi += 1
+                }
+                if foundSlot >= 0 {
+                    var canon = pool.[foundSlot].canonVar
+                    pool.[foundSlot].freeAfter = vEnd
+                    if canon != vId {
+                        remap.[<i32>vId] = canon
+                        _fn.vars.[<i32>vId].isDead = true
+                        remappedAny = true
+                    }
+                } else {
+                    pool.push(TempPoolSlot{typeId: vTy, canonVar: vId, freeAfter: vEnd})
+                }
+                ti += 1
+            }
+            bi += 1
+        }
+
+        if !remappedAny { return }
+
+        // 4. Rewrite VarRef expressions and Drop statements to canonical slot vars
+        var ei = 0.i32
+        while <u64>ei < _fn.exprs.size() {
+            var e = &_fn.exprs.[ei]
+            if e.tag == IrExprTag.VarRef && <u64>e.varId < _nVars {
+                var r = remap.[<i32>e.varId]
+                if r != NO_IR_ID { e.varId = r }
+            }
+            ei += 1
+        }
+        bi = 0
+        while <u64>bi < nBlocks {
+            var stmts = &_fn.blocks.[bi].stmts
+            var si = 0.i32
+            while <u64>si < stmts.size() {
+                var st = &stmts.[si]
+                if (st.tag == IrStmtTag.Drop || st.tag == IrStmtTag.Zeromem) && st.varId != NO_IR_ID && <u64>st.varId < _nVars {
+                    var r = remap.[<i32>st.varId]
+                    if r != NO_IR_ID { st.varId = r }
+                }
+                si += 1
+            }
+            bi += 1
+        }
+    }
+}
+
 pub func runMemoryMgmt(mod: IrModule): void {
     var fi = 0.i32
     while <u64>fi < mod.funcs.size() {
@@ -1261,6 +1571,8 @@ pub func runMemoryMgmt(mod: IrModule): void {
         }
         var pass = FuncMemPass(mod, fn)
         pass.run()
+        var coal = TempCoalescer(mod, fn)
+        coal.run()
         fi += 1
     }
 }

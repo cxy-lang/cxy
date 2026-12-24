@@ -55,12 +55,10 @@ extern int64_t sysconf(int name);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wvisibility"
 #pragma clang diagnostic ignored "-Wmain-return-type"
-#pragma clang diagnostic ignored "-Wincompatible-pointer-types"
 #pragma clang diagnostic ignored "-Wincompatible-library-redeclaration"
 #elif defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wbuiltin-declaration-mismatch"
-#pragma GCC diagnostic ignored "-Wincompatible-pointer-types"
 #else
 #error "Unsupported compiler"
 #endif

@@ -688,6 +688,7 @@ pub class CEmitter {
             }
             os << embeddedSharedRtHeaderSource() << "\n"
         } else if sharded {
+            os << "#define CXY_SHARDED 1\n"
             var finiPos = proView.find("#define __CXY_MAX_THREAD_FINIS".s)
             if finiPos {
                 os << proView.substr(0, <i64>(*finiPos)) << "\n"
@@ -2178,6 +2179,10 @@ pub class CEmitter {
         var vi = fn.paramCount
         while <u64>vi < fn.vars.size() {
             var v = &fn.vars.[<i32>vi]
+            if v.isDead {
+                vi += 1
+                continue
+            }
             os << (singleLinePrologue ? " " : "    ")
             if !v.reg.empty() {
                 os << "register "
@@ -2333,7 +2338,7 @@ pub class CEmitter {
                 os << "    "
                 emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
                 os << " = "
-                emitExpr(os, &fn.exprs, &fn.vars, st.rhs)
+                emitExprMaybeUpcast(os, &fn.exprs, &fn.vars, st.rhs, lhsExpr.typeId)
                 os << ";\n"
             }
             case IrStmtTag.Eval => {
@@ -2470,7 +2475,7 @@ pub class CEmitter {
                     os << "    return"
                     if st.retVal != NO_IR_ID {
                         os << " "
-                        emitExpr(os, &fn.exprs, &fn.vars, st.retVal)
+                        emitExprMaybeUpcast(os, &fn.exprs, &fn.vars, st.retVal, fn.retType)
                     }
                     os << ";\n"
                 }
@@ -2684,37 +2689,41 @@ pub class CEmitter {
                         var fNm = e.fieldNames.[i]
                         os << "." << _names.lookup(fNm) << " = "
                         var isArrNull = false
-                        if exprs.[<i32>e.args.[i]].tag == IrExprTag.NullConst {
-                            for (const fld, _: sd.fields) {
-                                if fld.name == fNm && _types.get(fld.typeId).tag == IrTypeTag.Array {
+                        var fldTy = NO_IR_TYPE
+                        for (const fld, _: sd.fields) {
+                            if fld.name == fNm {
+                                fldTy = fld.typeId
+                                if exprs.[<i32>e.args.[i]].tag == IrExprTag.NullConst && _types.get(fld.typeId).tag == IrTypeTag.Array {
                                     isArrNull = true
-                                    break
                                 }
+                                break
                             }
                         }
                         if isArrNull {
                             os << "{0}"
                         } else {
-                            emitExpr(os, exprs, vars, e.args.[i])
+                            emitExprMaybeUpcast(os, exprs, vars, e.args.[i], fldTy)
                         }
                         i += 1
                     }
                 } else if sd.tag == IrTypeTag.UntaggedUnion && e.argsLen > 0 {
+                    var uFldTy = <u64>e.memberIdx < sd.fields.size() ? sd.fields.[<i32>e.memberIdx].typeId : NO_IR_TYPE
                     os << "._" << e.memberIdx << " = "
-                    emitExpr(os, exprs, vars, e.args.[0])
+                    emitExprMaybeUpcast(os, exprs, vars, e.args.[0], uFldTy)
                 } else if e.argsLen == 0 {
                     os << "0"
                 } else {
                     var i = 0.u32
                     while i < e.argsLen {
                         if i > 0 { os << ", " }
-                        var isArrNull = <u64>i < sd.fields.size() &&
-                            _types.get(sd.fields.[<i32>i].typeId).tag == IrTypeTag.Array &&
+                        var fldTy = <u64>i < sd.fields.size() ? sd.fields.[<i32>i].typeId : NO_IR_TYPE
+                        var isArrNull = fldTy != NO_IR_TYPE &&
+                            _types.get(fldTy).tag == IrTypeTag.Array &&
                             exprs.[<i32>e.args.[i]].tag == IrExprTag.NullConst
                         if isArrNull {
                             os << "{0}"
                         } else {
-                            emitExpr(os, exprs, vars, e.args.[i])
+                            emitExprMaybeUpcast(os, exprs, vars, e.args.[i], fldTy)
                         }
                         i += 1
                     }
@@ -2852,10 +2861,37 @@ pub class CEmitter {
                         emitSiteArg(os, e)
                         argOut += 1
                     }
+                    var calleeId = NO_IR_ID
+                    var indirectFnTy = NO_IR_TYPE
+                    if e.lhs != NO_IR_ID && <u64>e.lhs < exprs.size() {
+                        var lhsE = &exprs.[<i32>e.lhs]
+                        if lhsE.tag == IrExprTag.FuncRef && lhsE.funcId != NO_IR_ID && <u64>lhsE.funcId < _mod.funcs.size() {
+                            calleeId = lhsE.funcId
+                        } else if lhsE.typeId != NO_IR_TYPE {
+                            var ld0 = _types.get(lhsE.typeId)
+                            if ld0.tag == IrTypeTag.Pointer && ld0.inner != NO_IR_TYPE && _types.get(ld0.inner).tag == IrTypeTag.Func {
+                                indirectFnTy = ld0.inner
+                            } else if ld0.tag == IrTypeTag.Func {
+                                indirectFnTy = lhsE.typeId
+                            }
+                        }
+                    }
                     var i = 0.u32
                     while i < e.argsLen {
                         if argOut > 0 { os << ", " }
-                        emitExpr(os, exprs, vars, e.args.[i])
+                        var expTy = NO_IR_TYPE
+                        if calleeId != NO_IR_ID {
+                            var cfn = &_mod.funcs.[<i32>calleeId]
+                            if i < cfn.paramCount && <u64>i < cfn.vars.size() {
+                                expTy = cfn.vars.[<i32>i].typeId
+                            }
+                        } else if indirectFnTy != NO_IR_TYPE {
+                            var ftd = _types.get(indirectFnTy)
+                            if <u64>i < ftd.params.size() {
+                                expTy = ftd.params.[<i32>i]
+                            }
+                        }
+                        emitExprMaybeUpcast(os, exprs, vars, e.args.[i], expTy)
                         argOut += 1
                         i += 1
                     }
@@ -2965,6 +3001,28 @@ pub class CEmitter {
                 emitSimdOp(os, exprs, vars, e)
             }
         }
+    }
+
+    @private
+    func emitExprMaybeUpcast(
+        os: &OutputStream,
+        exprs: &const Vector[IrExpr],
+        vars: &const Vector[IrVar],
+        id: IrExprId,
+        expectedIr: IrTypeId
+    ): void {
+        if id != NO_IR_ID && <u64>id < exprs.size() && expectedIr != NO_IR_TYPE {
+            var actualIr = exprs.[<i32>id].typeId
+            if _types.isClassSubclassOf(actualIr, expectedIr) {
+                os << "(("
+                emitCType(os, expectedIr)
+                os << ")("
+                emitExpr(os, exprs, vars, id)
+                os << "))"
+                return
+            }
+        }
+        emitExpr(os, exprs, vars, id)
     }
 
     @private
@@ -3541,7 +3599,7 @@ pub class CEmitter {
 
     @private
     func shardIndexForFunc(fn: &const IrFunction, shardCount: u32): u32 {
-        if !isInternalCode(fn) && fn.srcFile != 0 {
+        if !isInternalCode(fn) && !fn.isGenericInst && fn.srcFile != 0 {
             return <u32>(fnv1a64Str(_names.lookup(fn.srcFile)) % <u64>shardCount)
         }
         return <u32>(fnv1a64Str(_names.lookup(fn.name)) % <u64>shardCount)
