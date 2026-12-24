@@ -42,3 +42,8 @@ int nos_execve_path(const char *cmd, char *const argv[], char *const envp[]);
 
 // Async-signal-safe stderr error report for failed exec in a forked child.
 void nos_write_exec_error(const char *cmd, int errnum);
+
+// Executes `sh -c <cmd>` in its own process group, forwarding SIGINT/SIGTERM/SIGHUP
+// to the entire child process group and waiting until the group exits.
+// Returns the exit status (or 128 + signal), or -1 on fork/wait error (with errno set).
+int nos_execute_fg(const char *cmd, char *const envp[]);

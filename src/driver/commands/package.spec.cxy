@@ -1,0 +1,118 @@
+module driver_package_spec
+
+// End-to-end tests for `cxy package run` signal forwarding and child-tree cleanup.
+
+import { Process, execvp, FileOutputStream, readAll } from "stdlib/os.cxy"
+import { Vector } from "stdlib/vector.cxy"
+import { parseCxyInt } from "@cxy-core/src/base/strings.cxy"
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+import "signal.h" as csignal
+import "sys/stat.h" as cstat
+import "sys/wait.h" as syswait
+import "errno.h" as cerrno
+
+test {
+    func writeText(path: strview, content: strview): !void {
+        var p = String(path)
+        var fos = FileOutputStream.open(p.str(), false, O_WRONLY! | O_CREAT! | O_TRUNC!)
+        fos << content
+    }
+
+    func waitForPidFile(path: strview, timeoutMs: i32): i32 {
+        var elapsed = 0`i32
+        while elapsed < timeoutMs {
+            var p = String(path)
+            var txt = readAll(p.str()) catch String("")
+            var trimmed = txt.view().trim()
+            if !trimmed.empty() {
+                var parsed = parseCxyInt(trimmed)
+                if parsed > 0 {
+                    return <i32>parsed
+                }
+            }
+            unistd.usleep(20000`u32)
+            elapsed += 20
+        }
+        return -1`i32
+    }
+
+    func runSignalForwardCheck(sig: i32, expectedExit: i32, bgChild: bool, tag: strview): !void {
+        var selfPid = unistd.getpid()
+        var dir = f"/tmp/cxy_pkg_sig_{tag}_{selfPid}"
+        var cxyfilePath = f"{dir}/Cxyfile.yaml"
+        var pidFilePath = f"{dir}/child.pid"
+
+        cstat.mkdir(dir.str() !: ^const char, 0o755)
+        var scriptBody = bgChild
+            ? f"      sleep 60 &\n      echo $! > \"{pidFilePath}\"\n      wait\n"
+            : f"      sh -c 'echo $$ > \"{pidFilePath}\"; exec sleep 60'\n"
+        var yaml = f"""package:
+  name: sig-test
+  version: 0.1.0
+
+scripts:
+  serve:
+    command: |
+{scriptBody}"""
+        writeText(cxyfilePath.view(), yaml.view()) catch {
+            ok!(false, "failed to write temp Cxyfile.yaml")
+            return
+        }
+
+        var childPid = -1`i32
+        defer {
+            if childPid > 0 && csignal.kill(childPid, 0) == 0 {
+                csignal.kill(childPid, SIGKILL!)
+            }
+            unistd.unlink(pidFilePath.str() !: ^const char)
+            unistd.unlink(cxyfilePath.str() !: ^const char)
+            unistd.rmdir(dir.str() !: ^const char)
+        }
+
+        var args = Vector[String]()
+        args.push(String(".cxy/build/cxy"))
+        args.push(String("package"))
+        args.push(String("run"))
+        args.push(String("--cxyfile"))
+        args.push(String(cxyfilePath.view()))
+        args.push(String("serve"))
+        var argv = Vector[string]()
+        for const s, _ in args { argv.push(s.str()) }
+        argv.push(null)
+
+        var proc = execvp(args.[0].str(), slice!(argv.data(), argv.size())) catch {
+            ok!(false, "failed to spawn cxy package run")
+            return
+        }
+        var cxyPid = proc.pid()
+
+        childPid = waitForPidFile(pidFilePath.view(), 5000)
+        ok!(childPid > 0, f"expected grandchild pid file for {tag}")
+        ok!(csignal.kill(childPid, 0) == 0, f"expected grandchild {childPid} to be running before signal")
+
+        // Send signal to `cxy package run`
+        ok!(csignal.kill(cxyPid, sig) == 0, f"failed to send signal {sig} to cxy package run")
+
+        var status = 0`i32
+        var wret = syswait.waitpid(cxyPid, ptrof status, 0)
+        while wret < 0 && errno! == EINTR! {
+            wret = syswait.waitpid(cxyPid, ptrof status, 0)
+        }
+        ok!(wret == cxyPid, f"waitpid for cxy package run failed")
+
+        var termSig = status & 0x7f`i32
+        var rc = termSig == 0 ? ((status >> 8) & 0xff`i32) : (128`i32 + termSig)
+        ok!(rc == expectedExit, f"expected exit code {expectedExit} for {tag}, got {rc}")
+
+        // Grandchild must already be dead by the time `cxy package run` exits
+        var alive = csignal.kill(childPid, 0)
+        ok!(alive != 0 && errno! == ESRCH!, f"grandchild {childPid} is still alive after {tag}!")
+    }
+}
+
+test "cxy package run forwards SIGINT and SIGTERM to script process tree and waits for children to exit" {
+    runSignalForwardCheck(SIGINT!, 130`i32, false, "fg_int".s)
+    runSignalForwardCheck(SIGTERM!, 143`i32, false, "fg_term".s)
+    runSignalForwardCheck(SIGINT!, 130`i32, true, "bg_int".s)
+}

@@ -20,6 +20,8 @@
 #include <stdbool.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sys/wait.h>
+#include <time.h>
 #if __APPLE__
 #include <crt_externs.h>
 #include <libproc.h>
@@ -580,4 +582,142 @@ void nos_write_exec_error(const char *cmd, int errnum) {
         numbuf[--pos] = '-';
     nos_write_all_stderr(numbuf + pos, sizeof(numbuf) - pos);
     nos_write_all_stderr(suffix, 2);
+}
+
+static volatile sig_atomic_t g_fg_pgid = 0;
+static volatile sig_atomic_t g_fg_sig = 0;
+
+static void nos_fg_sig_handler(int sig) {
+    int saved = errno;
+    pid_t pg = (pid_t)__atomic_load_n(&g_fg_pgid, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_fg_sig, sig, __ATOMIC_RELEASE);
+    if (pg > 0) {
+        (void)kill(-pg, sig);
+    }
+    errno = saved;
+}
+
+int nos_execute_fg(const char *cmd, char *const envp[]) {
+    if (cmd == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    sigset_t block_mask, old_mask;
+    sigemptyset(&block_mask);
+    sigaddset(&block_mask, SIGINT);
+    sigaddset(&block_mask, SIGTERM);
+    sigaddset(&block_mask, SIGHUP);
+    (void)sigprocmask(SIG_BLOCK, &block_mask, &old_mask);
+
+    struct sigaction sa_new, old_int, old_term, old_hup;
+    memset(&sa_new, 0, sizeof(sa_new));
+    memset(&old_int, 0, sizeof(old_int));
+    memset(&old_term, 0, sizeof(old_term));
+    memset(&old_hup, 0, sizeof(old_hup));
+    sa_new.sa_handler = nos_fg_sig_handler;
+    sigemptyset(&sa_new.sa_mask);
+    sa_new.sa_flags = 0;
+
+    bool int_saved = (sigaction(SIGINT, &sa_new, &old_int) == 0);
+    bool term_saved = (sigaction(SIGTERM, &sa_new, &old_term) == 0);
+    bool hup_saved = (sigaction(SIGHUP, &sa_new, &old_hup) == 0);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        if (int_saved) sigaction(SIGINT, &old_int, NULL);
+        if (term_saved) sigaction(SIGTERM, &old_term, NULL);
+        if (hup_saved) sigaction(SIGHUP, &old_hup, NULL);
+        (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
+        errno = err;
+        return -1;
+    }
+
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        if (int_saved && old_int.sa_handler == SIG_IGN) {
+            signal(SIGINT, SIG_IGN);
+        } else {
+            signal(SIGINT, SIG_DFL);
+        }
+        if (term_saved && old_term.sa_handler == SIG_IGN) {
+            signal(SIGTERM, SIG_IGN);
+        } else {
+            signal(SIGTERM, SIG_DFL);
+        }
+        if (hup_saved && old_hup.sa_handler == SIG_IGN) {
+            signal(SIGHUP, SIG_IGN);
+        } else {
+            signal(SIGHUP, SIG_DFL);
+        }
+        (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
+        nos_close_from(3);
+        char *argv[4] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
+        nos_execve_path("sh", argv, envp);
+        _exit(127);
+    }
+
+    // Parent: ensure child is in process group `pid` before unblocking signals.
+    (void)setpgid(pid, pid);
+    __atomic_store_n(&g_fg_sig, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fg_pgid, (sig_atomic_t)pid, __ATOMIC_RELEASE);
+    (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
+
+    int status = 0;
+    pid_t ret;
+    for (;;) {
+        ret = waitpid(pid, &status, 0);
+        if (ret < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+    int wait_err = (ret < 0) ? errno : 0;
+
+    int fwd_sig = (int)__atomic_load_n(&g_fg_sig, __ATOMIC_ACQUIRE);
+    if (fwd_sig != 0 || (ret > 0 && WIFSIGNALED(status))) {
+        int kill_sig = (fwd_sig != 0) ? fwd_sig : WTERMSIG(status);
+        // Re-signal the process group in case a grandchild spawned right after the first signal,
+        // then wait until every member of the group has exited (escalating to SIGKILL after 2s).
+        if (kill(-pid, 0) == 0) {
+            (void)kill(-pid, kill_sig);
+            for (int i = 0; i < 100; i++) {
+                while (waitpid(-pid, NULL, WNOHANG) > 0) {}
+                if (kill(-pid, 0) != 0 && errno == ESRCH)
+                    break;
+                struct timespec ts = { 0, 20000000L };
+                (void)nanosleep(&ts, NULL);
+            }
+            if (kill(-pid, 0) == 0) {
+                (void)kill(-pid, SIGKILL);
+                for (int i = 0; i < 50; i++) {
+                    while (waitpid(-pid, NULL, WNOHANG) > 0) {}
+                    if (kill(-pid, 0) != 0 && errno == ESRCH)
+                        break;
+                    struct timespec ts = { 0, 10000000L };
+                    (void)nanosleep(&ts, NULL);
+                }
+            }
+        }
+    }
+
+    (void)sigprocmask(SIG_BLOCK, &block_mask, NULL);
+    __atomic_store_n(&g_fg_pgid, 0, __ATOMIC_RELEASE);
+    if (int_saved) sigaction(SIGINT, &old_int, NULL);
+    if (term_saved) sigaction(SIGTERM, &old_term, NULL);
+    if (hup_saved) sigaction(SIGHUP, &old_hup, NULL);
+    (void)sigprocmask(SIG_SETMASK, &old_mask, NULL);
+
+    if (ret < 0) {
+        errno = wait_err;
+        return -1;
+    }
+    if (fwd_sig != 0) {
+        return 128 + fwd_sig;
+    }
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    if (WIFSIGNALED(status))
+        return 128 + WTERMSIG(status);
+    return -1;
 }
