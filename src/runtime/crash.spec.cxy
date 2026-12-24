@@ -1,0 +1,232 @@
+module runtime_crash_spec
+
+// End-to-end tests for Cxy's crash handler, stack trace printer, and RC memory
+// introspection (src/runtime/crash.c) across both embedded and --shared-rt builds.
+
+import { Process, execvp, FileOutputStream } from "stdlib/os.cxy"
+import { Vector } from "stdlib/vector.cxy"
+import "unistd.h" as unistd
+import "fcntl.h" as fcntl
+import "sys/wait.h" as syswait
+
+test {
+    struct RunResult {
+        code: i32
+        output: String
+    }
+
+    func writeTempSrc(path: strview, content: strview): !void {
+        var p = String(path)
+        var fos = FileOutputStream.open(p.str(), false, O_WRONLY! | O_CREAT! | O_TRUNC!)
+        fos << content
+    }
+
+    func runCmd(argvVec: &Vector[String]): !RunResult {
+        var cArgv = Vector[string]()
+        for const s, _ in argvVec {
+            cArgv.push(s.str())
+        }
+        cArgv.push(null)
+        var p = execvp(argvVec.[0].str(), slice!(cArgv.data(), cArgv.size()))
+        var out = p.stdout().readAsync() catch String("")
+        var err = p.stderr().readAsync() catch String("")
+        var status = 0`i32
+        var _ = syswait.waitpid(p.pid(), ptrof status, 0)
+        var sig = status & 0x7f`i32
+        var code = sig == 0 ? ((status >> 8) & 0xff`i32) : (128`i32 + sig)
+        var combined = String("")
+        combined << out.view() << err.view()
+        return RunResult{ code: code, output: &&combined }
+    }
+
+    func runCrashBinary(binPath: strview, mode: strview, disableHandler: bool = false): !RunResult {
+        var args = Vector[String]()
+        if disableHandler {
+            args.push(String("/usr/bin/env"))
+            args.push(String("CXY_CRASH_HANDLER=0"))
+            args.push(String(binPath))
+            args.push(String(mode))
+        } else {
+            args.push(String(binPath))
+            args.push(String(mode))
+        }
+        return runCmd(&args)
+    }
+
+    const CRASH_DEMO_SRC = """
+class SecretWidget {
+    id: i64 = 42
+    child: ^i64 = null
+    func `init`() {}
+}
+
+@scoped
+struct Holder {
+    ref: &SecretWidget = null
+}
+
+@noinline
+func triggerNull(): void {
+    var p = (0x17`u64) !: ^i32
+    var v = *p
+    println(v)
+}
+
+@noinline
+func triggerPoison(): void {
+    var w = SecretWidget()
+    var raw = w !: ^SecretWidget
+    w = null
+    var poisoned = (*raw).child
+    println(*poisoned)
+}
+
+@noinline
+func triggerQuarantine(): void {
+    var w = SecretWidget()
+    var raw = w !: ^void
+    w = null
+    var bad: SecretWidget = @copy (raw !: &SecretWidget)
+    println(bad.id)
+}
+
+@noinline
+func triggerZombie(): void {
+    var w = SecretWidget()
+    var weak = Weak[SecretWidget](&w)
+    var h = Holder{ ref: &w }
+    w = null
+    println(h.ref.id)
+    var _ = weak.upgrade()
+}
+
+@noinline
+func triggerPanic(): void {
+    panic!("crash-spec-boom")
+}
+
+@noinline
+func triggerAssert(): void {
+    assert!(1 == 2)
+}
+
+@noinline
+func recurse(n: i64): i64 {
+    var buf: [u8, 4096] = []
+    buf.[0] = <u8>(n & 0xFF)
+    return recurse(n + 1) + <i64>buf.[0]
+}
+
+func main(args: [string]): i32 {
+    if len!(args) < 2 { return 0 }
+    var mode = strview(args.[1])
+    if mode == "null".s { triggerNull() }
+    else if mode == "poison".s { triggerPoison() }
+    else if mode == "quarantine".s { triggerQuarantine() }
+    else if mode == "zombie".s { triggerZombie() }
+    else if mode == "panic".s { triggerPanic() }
+    else if mode == "assert".s { triggerAssert() }
+    else if mode == "stack".s { println(recurse(0)) }
+    return 0
+}
+""".s
+}
+
+test "Crash handler diagnoses null deref, 0xDD poison UAF, quarantine class, zombie borrow, panic, assert, stack overflow, and opt-out" {
+    var pid = unistd.getpid()
+    var srcPath = f"/tmp/cxy_crash_spec_{pid}.cxy"
+    var binPath = f"/tmp/cxy_crash_spec_{pid}"
+    var binSharedPath = f"/tmp/cxy_crash_spec_shared_{pid}"
+
+    writeTempSrc(srcPath.view(), CRASH_DEMO_SRC) catch {
+        ok!(false, "failed to write temp crash test source")
+        return
+    }
+    defer {
+        unistd.unlink(srcPath.str() !: ^const char)
+        unistd.unlink(binPath.str() !: ^const char)
+        unistd.unlink(binSharedPath.str() !: ^const char)
+    }
+
+    // Build embedded (-g) test binary
+    var buildArgs = Vector[String]()
+    buildArgs.push(String(".cxy/build/cxy"))
+    buildArgs.push(String("build"))
+    buildArgs.push(String("-g"))
+    buildArgs.push(String(srcPath.view()))
+    buildArgs.push(String("-o"))
+    buildArgs.push(String(binPath.view()))
+    var buildRes = runCmd(&buildArgs) catch {
+        ok!(false, "failed to spawn cxy build")
+        return
+    }
+    ok!(buildRes.code == 0, f"cxy build failed: {buildRes.output}")
+
+    // 1. Null / low-offset SIGSEGV
+    var rNull = runCrashBinary(binPath.view(), "null".s) catch { ok!(false); return }
+    ok!(rNull.code == 139 || rNull.code == 138, f"expected SIGSEGV/SIGBUS exit code, got {rNull.code}")
+    ok!(!!rNull.output.view().find("CXY CRASH: SIGSEGV".s), f"missing crash banner: {rNull.output}")
+    ok!(!!rNull.output.view().find("NULL POINTER DEREFERENCE (offset +0x17".s), f"missing null offset diagnosis: {rNull.output}")
+    ok!(!!rNull.output.view().find("triggerNull".s), f"missing triggerNull frame: {rNull.output}")
+
+    // 2. Poisoned 0xDD UAF pointer dereference
+    var rPoison = runCrashBinary(binPath.view(), "poison".s) catch { ok!(false); return }
+    ok!(rPoison.code == 139 || rPoison.code == 138, f"expected SIGSEGV/SIGBUS exit code, got {rPoison.code}")
+    ok!(!!rPoison.output.view().find("USE-AFTER-FREE (dereferenced 0xDD-poisoned pointer".s), f"missing 0xDD UAF diagnosis: {rPoison.output}")
+    ok!(!!rPoison.output.view().find("triggerPoison".s), f"missing triggerPoison frame: {rPoison.output}")
+
+    // 3. Quarantine ring exact Cxy class match
+    var rQuar = runCrashBinary(binPath.view(), "quarantine".s) catch { ok!(false); return }
+    ok!(rQuar.code == 134, f"expected SIGABRT (134), got {rQuar.code}")
+    ok!(!!rQuar.output.view().find("recently-freed 'SecretWidget' object".s), f"missing quarantine class name: {rQuar.output}")
+    ok!(!!rQuar.output.view().find("triggerQuarantine".s), f"missing triggerQuarantine frame: {rQuar.output}")
+
+    // 4. Zombie object borrow (__mm_check_live on DYING weak-held object)
+    var rZombie = runCrashBinary(binPath.view(), "zombie".s) catch { ok!(false); return }
+    ok!(rZombie.code == 134, f"expected SIGABRT (134), got {rZombie.code}")
+    ok!(!!rZombie.output.view().find("ZOMBIE OBJECT".s), f"missing zombie reason: {rZombie.output}")
+    ok!(!!rZombie.output.view().find("cxy object : SecretWidget".s), f"missing zombie object type: {rZombie.output}")
+    ok!(!!rZombie.output.view().find("state=DYING (zombie".s), f"missing DYING state: {rZombie.output}")
+    ok!(!!rZombie.output.view().find("triggerZombie".s), f"missing triggerZombie frame: {rZombie.output}")
+
+    // 5. panic! prints message + stack trace once (no duplicate SIGABRT banner)
+    var rPanic = runCrashBinary(binPath.view(), "panic".s) catch { ok!(false); return }
+    ok!(rPanic.code == 134, f"expected SIGABRT (134), got {rPanic.code}")
+    ok!(!!rPanic.output.view().find("panic: crash-spec-boom".s), f"missing panic msg: {rPanic.output}")
+    ok!(!!rPanic.output.view().find("triggerPanic".s), f"missing triggerPanic frame: {rPanic.output}")
+    ok!(!rPanic.output.view().find("CXY CRASH: SIGABRT".s), f"unexpected duplicate SIGABRT banner: {rPanic.output}")
+
+    // 6. assert! prints assertion + stack trace
+    var rAssert = runCrashBinary(binPath.view(), "assert".s) catch { ok!(false); return }
+    ok!(rAssert.code == 134, f"expected SIGABRT (134), got {rAssert.code}")
+    ok!(!!rAssert.output.view().find("assertion failed:".s), f"missing assert msg: {rAssert.output}")
+    ok!(!!rAssert.output.view().find("triggerAssert".s), f"missing triggerAssert frame: {rAssert.output}")
+
+    // 7. Stack overflow via sigaltstack with repeated-frame collapsing
+    var rStack = runCrashBinary(binPath.view(), "stack".s) catch { ok!(false); return }
+    ok!(rStack.code == 139 || rStack.code == 138, f"expected SIGSEGV/SIGBUS exit code, got {rStack.code}")
+    ok!(!!rStack.output.view().find("STACK OVERFLOW".s), f"missing stack overflow diagnosis: {rStack.output}")
+    ok!(!!rStack.output.view().find("repeated ".s), f"expected collapsed repeated frames: {rStack.output}")
+
+    // 8. CXY_CRASH_HANDLER=0 opt-out preserves raw signal without banner
+    var rOff = runCrashBinary(binPath.view(), "null".s, true) catch { ok!(false); return }
+    ok!(rOff.code == 139 || rOff.code == 138, f"expected SIGSEGV/SIGBUS exit code, got {rOff.code}")
+    ok!(!rOff.output.view().find("CXY CRASH:".s), f"handler should be disabled when CXY_CRASH_HANDLER=0: {rOff.output}")
+
+    // 9. Shared runtime (--shared-rt) also runs the crash handler and introspection
+    var sharedArgs = Vector[String]()
+    sharedArgs.push(String(".cxy/build/cxy"))
+    sharedArgs.push(String("build"))
+    sharedArgs.push(String("-g"))
+    sharedArgs.push(String("--shared-rt"))
+    sharedArgs.push(String(srcPath.view()))
+    sharedArgs.push(String("-o"))
+    sharedArgs.push(String(binSharedPath.view()))
+    var sharedBuild = runCmd(&sharedArgs) catch { ok!(false); return }
+    ok!(sharedBuild.code == 0, f"shared-rt build failed: {sharedBuild.output}")
+
+    var rSharedNull = runCrashBinary(binSharedPath.view(), "null".s) catch { ok!(false); return }
+    ok!(rSharedNull.code == 139 || rSharedNull.code == 138, f"expected SIGSEGV/SIGBUS in shared-rt, got {rSharedNull.code}")
+    ok!(!!rSharedNull.output.view().find("NULL POINTER DEREFERENCE (offset +0x17".s), f"missing shared-rt diagnosis: {rSharedNull.output}")
+    ok!(!!rSharedNull.output.view().find("triggerNull".s), f"missing shared-rt frame: {rSharedNull.output}")
+}

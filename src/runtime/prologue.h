@@ -195,6 +195,30 @@ static inline HashCode hash_fnv1a_bytes(HashCode h, const void *ptr, uint64_t si
     return h;
 }
 
+#if defined(CXY_SHARED_RT) || (defined(CXY_SHARDED) && !defined(CXY_SHARD_RT))
+extern void __cxy_crash_register_mm(void *const *quarantine, uint32_t quarantineSlots, uint32_t tracePrefix, void (*traceDump)(void *ptr));
+extern void __cxy_crash_register_symtab(const void *syms, uint32_t symCount, const void *types, uint32_t typeCount);
+extern void __cxy_crash_notify_panic(const char *kind, const char *msg, const char *file, uint64_t line, uint64_t col, const void *ptr);
+extern void __cxy_crash_print_backtrace(int skip);
+#else
+__attribute__((weak)) void __cxy_crash_register_mm(void *const *quarantine, uint32_t quarantineSlots, uint32_t tracePrefix, void (*traceDump)(void *ptr))
+{
+    (void)quarantine; (void)quarantineSlots; (void)tracePrefix; (void)traceDump;
+}
+__attribute__((weak)) void __cxy_crash_register_symtab(const void *syms, uint32_t symCount, const void *types, uint32_t typeCount)
+{
+    (void)syms; (void)symCount; (void)types; (void)typeCount;
+}
+__attribute__((weak)) void __cxy_crash_notify_panic(const char *kind, const char *msg, const char *file, uint64_t line, uint64_t col, const void *ptr)
+{
+    (void)kind; (void)msg; (void)file; (void)line; (void)col; (void)ptr;
+}
+__attribute__((weak)) void __cxy_crash_print_backtrace(int skip)
+{
+    (void)skip;
+}
+#endif
+
 #if defined(CXY_SHARDED) && !defined(CXY_SHARD_RT)
 extern uint64_t sputu128(uint128_t value, char *buf, uint64_t size);
 extern uint64_t sputi128(int128_t value, char *buf, uint64_t size);
@@ -278,6 +302,7 @@ __CXY_COLD_LINK __attribute__((noreturn)) void __cxy_assert_abort(const char *fi
         uint64_t n = (uint64_t)len < sizeof(buf) ? (uint64_t)len : (uint64_t)(sizeof(buf) - 1);
         write(2, buf, n);
     }
+    __cxy_crash_notify_panic("assertion failed", nullptr, file, line, column, nullptr);
     abort();
 }
 
@@ -296,6 +321,7 @@ __CXY_COLD_LINK __attribute__((noreturn)) void __cxy_panic(const char *file, uin
         uint64_t n = (uint64_t)len < sizeof(buf) ? (uint64_t)len : (uint64_t)(sizeof(buf) - 1);
         write(2, buf, n);
     }
+    __cxy_crash_notify_panic("panic", msg, file, line, column, nullptr);
     abort();
 }
 #endif

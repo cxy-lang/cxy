@@ -14,6 +14,12 @@
  * (in trace builds) one unified memory trace registry.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -289,6 +295,9 @@ __attribute__((destructor)) static void __cxy_shutdown(void)
 
 /* ----------------------------------------------------- panic & faults */
 
+#define CXY_CRASH_IN_SHARED_RT 1
+#include "crash.c"
+
 CXY_RT_EXPORT void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, const char *msg)
 {
     __ObjHeader *mem = ptr ? __MM_HEADER(ptr) : NULL;
@@ -299,6 +308,10 @@ CXY_RT_EXPORT void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, co
         reason = "Misaligned / Interior Pointer (Offset into object)";
     } else if (mem != NULL && __atomic_load_n(&mem->weakFlags, __ATOMIC_RELAXED) == __MM_DEAD) {
         reason = "USE-AFTER-FREE / DOUBLE-DROP (Object already destroyed and freed)";
+    } else if (mem != NULL &&
+               (__atomic_load_n(&mem->weakFlags, __ATOMIC_RELAXED) & (__MM_CANARY_MASK | __MM_F_DYING)) ==
+                   (__MM_CANARY | __MM_F_DYING)) {
+        reason = "ZOMBIE OBJECT (Destroyed, held alive by weak reference)";
     }
 
     const char *safeMsg = msg ? msg : "<null>";
@@ -315,6 +328,7 @@ CXY_RT_EXPORT void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, co
         rt_write_stderr(buf, n);
     }
     rt_trace_dump(ptr);
+    __cxy_crash_notify_panic("memory fault", msg, file, line, 0, ptr);
     abort();
 }
 
@@ -389,6 +403,18 @@ static inline void rt_poison_payload(__ObjHeader *h)
     unsigned long used = __MM_PREFIX + sizeof(__ObjHeader);
     if (total > used)
         memset((char *)base + used, 0xDD, total - used);
+}
+#endif
+
+#if !defined(NDEBUG) && !defined(__MM_ASAN)
+__attribute__((constructor)) static void __cxy_rt_crash_register(void)
+{
+    __cxy_crash_register_mm(__mm_quarantine, __MM_QUARANTINE_SLOTS, __MM_PREFIX, NULL);
+}
+#else
+__attribute__((constructor)) static void __cxy_rt_crash_register(void)
+{
+    __cxy_crash_register_mm(NULL, 0, __MM_PREFIX, NULL);
 }
 #endif
 
@@ -474,6 +500,7 @@ __attribute__((noinline, cold, noreturn)) static void rt_panic_oom(const char *n
         size_t n = (size_t)len < sizeof(buf) ? (size_t)len : sizeof(buf) - 1;
         (void)write(2, buf, n);
     }
+    __cxy_crash_notify_panic("out of memory", name, NULL, 0, 0, NULL);
     abort();
 }
 
@@ -633,7 +660,7 @@ CXY_RT_EXPORT void *__mm_check_live(void *obj, const char *file, uint64_t line)
         return obj;
     __ObjHeader *h = __MM_HEADER(obj);
     uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
-    if (CXY_UNLIKELY((wf & __MM_CANARY_MASK) != __MM_CANARY))
+    if (CXY_UNLIKELY((wf & __MM_CANARY_MASK) != __MM_CANARY || (wf & __MM_F_DYING) != 0))
         __cxy_panic_mem(obj, file, line, "borrowed reference used after its owner was destroyed");
     return obj;
 }

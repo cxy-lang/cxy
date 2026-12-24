@@ -103,6 +103,10 @@ extern void __cxy_register_process_fini(void (*fn)(void));
 
 /* Shared RC memory manager & buffer allocator */
 extern void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, const char *msg);
+extern void __cxy_crash_register_mm(void *const *quarantine, uint32_t quarantineSlots, uint32_t tracePrefix, void (*traceDump)(void *ptr));
+extern void __cxy_crash_register_symtab(const void *syms, uint32_t symCount, const void *types, uint32_t typeCount);
+extern void __cxy_crash_notify_panic(const char *kind, const char *msg, const char *file, uint64_t line, uint64_t col, const void *ptr);
+extern void __cxy_crash_print_backtrace(int skip);
 extern void *__mm_alloc_block(uint64_t size, uint32_t flags, const __Site *site);
 extern void *__mm_alloc(const __TypeInfo *type, const __Site *site);
 extern sptr __mm_alloc_trace(const __TypeInfo *type, const __Site *site);

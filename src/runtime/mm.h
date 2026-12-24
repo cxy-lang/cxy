@@ -135,6 +135,11 @@ static inline void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, co
     else if (mem != nullptr && __atomic_load_n(&mem->weakFlags, __ATOMIC_RELAXED) == __MM_DEAD) {
         reason = "USE-AFTER-FREE / DOUBLE-DROP (Object already destroyed and freed)";
     }
+    else if (mem != nullptr &&
+             (__atomic_load_n(&mem->weakFlags, __ATOMIC_RELAXED) & (__MM_CANARY_MASK | __MM_F_DYING)) ==
+                 (__MM_CANARY | __MM_F_DYING)) {
+        reason = "ZOMBIE OBJECT (Destroyed, held alive by weak reference)";
+    }
 
     const char *safeMsg = msg ? msg : "<null>";
     char buf[256];
@@ -150,6 +155,7 @@ static inline void __cxy_panic_mem(sptr ptr, const char *file, uint64_t line, co
         write(2, buf, n);
     }
     __mm_trace_dump(ptr);
+    __cxy_crash_notify_panic("memory fault", msg, file, line, 0, ptr);
     abort();
 }
 
@@ -245,6 +251,17 @@ static void *__mm_quarantine[__MM_QUARANTINE_SLOTS];
 static unsigned __mm_quarantine_pos;
 #endif
 #endif
+#endif
+
+#if !defined(CXY_SHARDED) || defined(CXY_SHARD_RT)
+__attribute__((constructor)) static void __cxy_mm_crash_register(void)
+{
+#if !defined(NDEBUG) && !defined(__MM_ASAN)
+    __cxy_crash_register_mm(__mm_quarantine, __MM_QUARANTINE_SLOTS, __MM_PREFIX, nullptr);
+#else
+    __cxy_crash_register_mm(nullptr, 0, __MM_PREFIX, nullptr);
+#endif
+}
 #endif
 
 #if !defined(NDEBUG)
@@ -358,6 +375,7 @@ __attribute__((noinline, cold, noreturn)) static void __cxy_panic_oom(const char
         uint64_t n = (uint64_t)len < sizeof(buf) ? (uint64_t)len : (uint64_t)(sizeof(buf) - 1);
         write(2, buf, n);
     }
+    __cxy_crash_notify_panic("out of memory", name, nullptr, 0, 0, nullptr);
     abort();
 }
 #endif

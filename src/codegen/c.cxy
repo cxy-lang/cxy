@@ -28,7 +28,7 @@ import {
 } from "../ir/ir.cxy"
 import {
     embeddedPrologueSource, embeddedMmSource, embeddedMmTraceSource,
-    embeddedEpilogueSource, embeddedSharedRtHeaderSource
+    embeddedEpilogueSource, embeddedCrashSource, embeddedSharedRtHeaderSource
 } from "../runtime/embedded.cxy"
 import { PluginManager, PluginDiagEntry } from "../plugin/host.cxy"
 
@@ -681,6 +681,7 @@ pub class CEmitter {
             os << "#define inline inline __CXY_ARTIFICIAL\n"
         }
         if _sharedRt && !_withoutMm {
+            os << "#define CXY_SHARED_RT 1\n"
             var finiPos = proView.find("#define __CXY_MAX_THREAD_FINIS".s)
             if finiPos {
                 os << proView.substr(0, <i64>(*finiPos)) << "\n"
@@ -2087,6 +2088,9 @@ pub class CEmitter {
         os << "    { nullptr, nullptr, 0U }\n"
         os << "};\n"
         os << "const uint32_t __cxy_typetab_count = " << tCnt << "U;\n"
+        os << "__attribute__((constructor)) static void __cxy_symtab_register(void) {\n"
+        os << "    __cxy_crash_register_symtab(__cxy_symtab, __cxy_symtab_count, __cxy_typetab, __cxy_typetab_count);\n"
+        os << "}\n"
     }
 
     // ---- Pass 3: Function bodies
@@ -4174,6 +4178,39 @@ pub func compileShardedCToBinary(
         ni += 1
     }
 
+    // 3b. Register embedded crash handler (cached by flags + content hash)
+    if !cOpts.shared && !cOpts.sharedRt {
+        keepFiles.insert(String("crash.c"))
+        keepFiles.insert(String("crash.c.hash"))
+        keepFiles.insert(String("crash.o"))
+        keepFiles.insert(String("crash.o.hash"))
+        var crashSrcPath = f"{shardDir}/crash.c"
+        var crashHashPath = f"{shardDir}/crash.c.hash"
+        var crashObjPath = f"{shardDir}/crash.o"
+        var crashObjHashPath = f"{shardDir}/crash.o.hash"
+        var crashSrc = embeddedCrashSource()
+        var crashHash = hashStr128Hex(crashSrc)
+        var oldCrashSrcHash = readSmallFile(crashHashPath.view())
+        if !(oldCrashSrcHash != null && oldCrashSrcHash.view() == crashHash.view() && fileExistsOnDisk(crashSrcPath.view())) {
+            writeSmallFile(crashSrcPath.view(), crashSrc) catch discard
+            writeSmallFile(crashHashPath.view(), crashHash.view()) catch discard
+        }
+        var crashKey = f"{flagsHash.view()}:crash:{crashHash.view()}"
+        allObjPaths.push(String(crashObjPath.view()))
+        var cachedCrashKey = readSmallFile(crashObjHashPath.view())
+        if !(cachedCrashKey != null && cachedCrashKey.view() == crashKey.view() && fileExistsOnDisk(crashObjPath.view())) {
+            dirtyJobs.push(ShardCompileJob{
+                srcPath: &&crashSrcPath,
+                objPath: &&crashObjPath,
+                hashPath: &&crashObjHashPath,
+                expectedKey: &&crashKey,
+                srcSize: crashSrc.size(),
+                isNative: true,
+                isObjC: false
+            })
+        }
+    }
+
     // 4. Remove stale shard/object files if shard count or nativeSources shrunk
     cleanupStaleShardFiles(shardDir, &keepFiles)
 
@@ -4430,7 +4467,18 @@ pub func compileCFileToBinary(
     for (const hd, _: cOpts.cHeaderDirs) { owned.push(f"-I{hd.view()}") }
     for (const cd, _: cOpts.cDefines) { owned.push(f"-D{cd.view()}") }
     for (const cf, _: cOpts.cflags) { owned.push(String(cf.view())) }
+    var crashSrcPath = String("")
+    if !cOpts.shared && !cOpts.sharedRt {
+        crashSrcPath = f"{binPath}.crash.c"
+        var crashSrc = embeddedCrashSource()
+        writeSmallFile(crashSrcPath.view(), crashSrc) catch {
+            crashSrcPath = String("")
+        }
+    }
     owned.push(String(cPath))
+    if !crashSrcPath.empty() {
+        owned.push(String(crashSrcPath.view()))
+    }
     for (const op, _: objPaths) {
         owned.push(String(op.view()))
     }
@@ -4487,6 +4535,7 @@ pub func compileCFileToBinary(
     var proc = execvp(owned.[0].str(), argSlice)
     var errText = proc.stderr().readAsync() catch String("")
     var code = proc.wait()
+    if !crashSrcPath.empty() { unistd.unlink(crashSrcPath.str() !: ^const char) }
     for (const op, _: objPaths) { unistd.unlink(op.str() !: ^const char) }
     if code != 0 {
         raise IOError(f"cc failed ({code}): {errText}")
