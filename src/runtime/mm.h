@@ -339,7 +339,14 @@ static inline void *__mm_alloc_block(uint64_t size, uint32_t flags, const __Site
     return obj;
 }
 
+#if defined(CXY_SHARDED) && !defined(CXY_SHARD_RT)
+__attribute__((noreturn)) extern void __cxy_panic_oom(const char *name, uint64_t size);
+#else
+#if defined(CXY_SHARD_RT)
+__attribute__((noinline, cold, noreturn)) void __cxy_panic_oom(const char *name, uint64_t size)
+#else
 __attribute__((noinline, cold, noreturn)) static void __cxy_panic_oom(const char *name, uint64_t size)
+#endif
 {
     char buf[256];
     int len = snprintf(buf,
@@ -353,6 +360,7 @@ __attribute__((noinline, cold, noreturn)) static void __cxy_panic_oom(const char
     }
     abort();
 }
+#endif
 
 // Typed allocation: strong = 1, payload zeroed. `site` is used by trace builds.
 static inline void *__mm_alloc(const __TypeInfo *type, const __Site *site)

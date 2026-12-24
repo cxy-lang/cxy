@@ -195,7 +195,19 @@ static inline HashCode hash_fnv1a_bytes(HashCode h, const void *ptr, uint64_t si
     return h;
 }
 
-static inline uint64_t sputu128(uint128_t value, char *buf, uint64_t size)
+#if defined(CXY_SHARDED) && !defined(CXY_SHARD_RT)
+extern uint64_t sputu128(uint128_t value, char *buf, uint64_t size);
+extern uint64_t sputi128(int128_t value, char *buf, uint64_t size);
+__attribute__((noreturn)) extern void __cxy_assert_abort(const char *file, uint64_t line, uint64_t column);
+__attribute__((noreturn)) extern void __cxy_panic(const char *file, uint64_t line, uint64_t column, const char *msg);
+#else
+#if defined(CXY_SHARD_RT)
+#define __CXY_COLD_LINK __attribute__((noinline, cold))
+#else
+#define __CXY_COLD_LINK __attribute__((noinline, cold)) static
+#endif
+
+__CXY_COLD_LINK uint64_t sputu128(uint128_t value, char *buf, uint64_t size)
 {
     if (buf == nullptr || size == 0)
         return 0;
@@ -237,7 +249,7 @@ static inline uint64_t sputu128(uint128_t value, char *buf, uint64_t size)
     return to_copy;
 }
 
-static inline uint64_t sputi128(int128_t value, char *buf, uint64_t size)
+__CXY_COLD_LINK uint64_t sputi128(int128_t value, char *buf, uint64_t size)
 {
     if (buf == nullptr || size == 0)
         return 0;
@@ -254,7 +266,7 @@ static inline uint64_t sputi128(int128_t value, char *buf, uint64_t size)
     }
 }
 
-static inline void __cxy_assert_abort(const char *file, uint64_t line, uint64_t column)
+__CXY_COLD_LINK __attribute__((noreturn)) void __cxy_assert_abort(const char *file, uint64_t line, uint64_t column)
 {
     const char *safeFile = file ? file : "<unknown>";
     char buf[64];
@@ -269,14 +281,7 @@ static inline void __cxy_assert_abort(const char *file, uint64_t line, uint64_t 
     abort();
 }
 
-static inline void __cxy_assert(bool cond, const char *file, uint64_t line, uint64_t column)
-{
-    if (!cond) {
-        __cxy_assert_abort(file, line, column);
-    }
-}
-
-static inline void __cxy_panic(const char *file, uint64_t line, uint64_t column, const char *msg)
+__CXY_COLD_LINK __attribute__((noreturn)) void __cxy_panic(const char *file, uint64_t line, uint64_t column, const char *msg)
 {
     const char *safeMsg = msg ? msg : "<null>";
     const char *safeFile = file ? file : "<unknown>";
@@ -292,6 +297,14 @@ static inline void __cxy_panic(const char *file, uint64_t line, uint64_t column,
         write(2, buf, n);
     }
     abort();
+}
+#endif
+
+static inline void __cxy_assert(bool cond, const char *file, uint64_t line, uint64_t column)
+{
+    if (!cond) {
+        __cxy_assert_abort(file, line, column);
+    }
 }
 
 typedef void *sptr;
@@ -311,7 +324,20 @@ typedef struct __cxy_stack_trace {
     uint64_t capacity;
 } __cxy_stack_trace;
 
-static inline __cxy_stack_trace *__cxy_stack_trace_alloc(void)
+#if defined(CXY_SHARDED) && !defined(CXY_SHARD_RT)
+extern __cxy_stack_trace *__cxy_stack_trace_alloc(void);
+extern void __cxy_stack_trace_push(__cxy_stack_trace *st,
+                                   const char *mod,
+                                   const char *cls,
+                                   const char *fun,
+                                   const char *path,
+                                   uint64_t line);
+extern void __cxy_stack_trace_destroy(__cxy_stack_trace *st);
+extern void __cxy_dump_unhandled_exception(const char *name,
+                                           const char *msg,
+                                           void *st_ptr);
+#else
+__CXY_COLD_LINK __cxy_stack_trace *__cxy_stack_trace_alloc(void)
 {
     __cxy_stack_trace *st = (__cxy_stack_trace *)malloc(sizeof(__cxy_stack_trace));
     if (st) {
@@ -322,12 +348,12 @@ static inline __cxy_stack_trace *__cxy_stack_trace_alloc(void)
     return st;
 }
 
-static inline void __cxy_stack_trace_push(__cxy_stack_trace *st,
-                                          const char *mod,
-                                          const char *cls,
-                                          const char *fun,
-                                          const char *path,
-                                          uint64_t line)
+__CXY_COLD_LINK void __cxy_stack_trace_push(__cxy_stack_trace *st,
+                                            const char *mod,
+                                            const char *cls,
+                                            const char *fun,
+                                            const char *path,
+                                            uint64_t line)
 {
     if (!st)
         return;
@@ -351,7 +377,7 @@ static inline void __cxy_stack_trace_push(__cxy_stack_trace *st,
     st->calls[st->size++] = (__cxy_call_trace){mod, cls, fun, path, line};
 }
 
-static inline void __cxy_stack_trace_destroy(__cxy_stack_trace *st)
+__CXY_COLD_LINK void __cxy_stack_trace_destroy(__cxy_stack_trace *st)
 {
     if (!st)
         return;
@@ -360,34 +386,9 @@ static inline void __cxy_stack_trace_destroy(__cxy_stack_trace *st)
     free(st);
 }
 
-static inline bool __cxy_call_trace_has(void *st_ptr, int64_t i)
-{
-    __cxy_stack_trace *st = (__cxy_stack_trace *)st_ptr;
-    return st && st->calls != nullptr && i >= 0 && (uint64_t)i < st->size;
-}
-
-static inline bool __cxy_call_trace_get(void *st_ptr,
-                                        int64_t i,
-                                        char **mod,
-                                        char **cls,
-                                        char **fun,
-                                        char **path,
-                                        uint64_t *line)
-{
-    if (!__cxy_call_trace_has(st_ptr, i))
-        return false;
-    __cxy_call_trace *c = &((__cxy_stack_trace *)st_ptr)->calls[i];
-    *mod = (char *)c->mod;
-    *cls = (char *)c->cls;
-    *fun = (char *)c->fun;
-    *path = (char *)c->path;
-    *line = c->line;
-    return true;
-}
-
-static inline void __cxy_dump_unhandled_exception(const char *name,
-                                                  const char *msg,
-                                                  void *st_ptr)
+__CXY_COLD_LINK void __cxy_dump_unhandled_exception(const char *name,
+                                                    const char *msg,
+                                                    void *st_ptr)
 {
     __cxy_stack_trace *st = (__cxy_stack_trace *)st_ptr;
     write(2, "fatal: unhandled exception '", 28);
@@ -418,6 +419,32 @@ static inline void __cxy_dump_unhandled_exception(const char *name,
             }
         }
     }
+}
+#endif
+
+static inline bool __cxy_call_trace_has(void *st_ptr, int64_t i)
+{
+    __cxy_stack_trace *st = (__cxy_stack_trace *)st_ptr;
+    return st && st->calls != nullptr && i >= 0 && (uint64_t)i < st->size;
+}
+
+static inline bool __cxy_call_trace_get(void *st_ptr,
+                                        int64_t i,
+                                        char **mod,
+                                        char **cls,
+                                        char **fun,
+                                        char **path,
+                                        uint64_t *line)
+{
+    if (!__cxy_call_trace_has(st_ptr, i))
+        return false;
+    __cxy_call_trace *c = &((__cxy_stack_trace *)st_ptr)->calls[i];
+    *mod = (char *)c->mod;
+    *cls = (char *)c->cls;
+    *fun = (char *)c->fun;
+    *path = (char *)c->path;
+    *line = c->line;
+    return true;
 }
 
 #define __CXY_MAX_THREAD_FINIS 256
