@@ -12,10 +12,12 @@ module tls_spec
 //   rogue       a client certificate the server's CA did not sign
 
 import test { SslContext, SslSocket, SslError } from "stdlib/ssl.cxy"
-import test { Session } from "stdlib/fetch.cxy"
+import test { Session, Request, RequestBuilder } from "stdlib/fetch.cxy"
 import test { Method } from "stdlib/http.cxy"
 import test { Address } from "stdlib/net.cxy"
 import test { TcpListener } from "stdlib/tcp.cxy"
+import test { compress, Format } from "stdlib/compress.cxy"
+import test { yld } from "stdlib/coro.cxy"
 
 import "unistd.h" as unistd
 import "fcntl.h" as fcntl
@@ -292,4 +294,154 @@ test "SslContext: files that are missing or do not match are refused" {
     ctx.clientCert(CLIENT_FILE, CLIENT_KEY_FILE) catch {
         ok!(false, "the client certificate was refused")
     }
+}
+
+func hexU64(n: u64): String {
+    var digits = "0123456789abcdef"
+    if (n == 0)
+        return String("0")
+    var rev = String()
+    var v = n
+    while (v > 0) {
+        rev << digits.[v & 15`u64]
+        v = v >> 4
+    }
+    var out = String()
+    var i = rev.size()
+    while (i > 0) {
+        i -= 1
+        out << rev.[i]
+    }
+    return &&out
+}
+
+// A TLS server that mimics Cloudflare/Anthropic SSE: reads the POST request, compresses the
+// chunked text/event-stream body with gzip if the client advertised `Accept-Encoding: gzip`,
+// sends the headers + first chunk together (testing `pending`), then streams a second chunk
+// and the terminal chunk in separate TLS records (testing `sock.receive` after take).
+class TlsSseServer {
+    listener: TcpListener
+    ctx: ^TYPES.ssl_ctx_st = null
+    sawAcceptEncodingGzip = false
+
+    func `init`() {
+        listener = TcpListener(Address("127.0.0.1", 0))
+        ctx = SSL.SSL_CTX_new(SSL.TLS_server_method())
+        SSL.SSL_CTX_use_certificate_chain_file(ctx, SERVER_FILE !: ^const char)
+        SSL.SSL_CTX_use_PrivateKey_file(ctx, SERVER_KEY_FILE !: ^const char, SSL_FILETYPE_PEM!)
+    }
+
+    func `deinit`() {
+        if (ctx != null)
+            SSL.SSL_CTX_free(ctx)
+    }
+
+    func start(): bool => listener.listen()
+    func port() => listener.address().port()
+
+    @task
+    func serve(): void {
+        var conn = listener.accept(5000)
+        if (!conn)
+            return
+        var fd = unistd.dup((*conn).raw())
+        var sock = SslSocket.create(fd, Address(), null, ctx, true) catch {
+            return
+        }
+
+        // Read the HTTP request headers + body
+        var reqText = String()
+        var buf: [char, 2048] = []
+        while (reqText.size() < 4096) {
+            var got = sock.receive(buf, sizeof!(buf), 5000)
+            if (!got || *got == 0)
+                break
+            reqText << strview(buf !: string, *got)
+            if (reqText.s().contains("\r\n\r\n".s))
+                break
+        }
+        if (reqText.s().icontains("accept-encoding:".s) && reqText.s().icontains("gzip".s)) {
+            sawAcceptEncodingGzip = true
+        }
+
+        var ev1 = "event: message_start\ndata: {\"id\":\"1\"}\n\n"
+        var ev2 = "event: content_block_delta\ndata: {\"text\":\"hello\"}\n\n"
+
+        if (sawAcceptEncodingGzip) {
+            var full = String(ev1)
+            full << ev2
+            var gz = compress(full.view(), 6, Format.Gzip) catch String()
+            var hdr = String("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n")
+            var hexLen = hexU64(gz.size())
+            hdr << hexLen << "\r\n" << gz << "\r\n0\r\n\r\n"
+            sock.sendBuffer(hdr.data() !: ^const void, hdr.size(), 5000)
+        } else {
+            // Send headers + first SSE chunk together so `taken.1` (pending) is non-empty
+            var part1 = String("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n")
+            var h1 = hexU64(len!(ev1))
+            part1 << h1 << "\r\n" << ev1 << "\r\n"
+            sock.sendBuffer(part1.data() !: ^const void, part1.size(), 5000)
+            yld()
+
+            // Send second SSE chunk in a separate TLS record
+            var part2 = String()
+            var h2 = hexU64(len!(ev2))
+            part2 << h2 << "\r\n" << ev2 << "\r\n"
+            sock.sendBuffer(part2.data() !: ^const void, part2.size(), 5000)
+            yld()
+
+            // Terminal chunk
+            var endChunk = "0\r\n\r\n"
+            sock.sendBuffer(endChunk !: ^const void, len!(endChunk), 5000)
+        }
+        sock.close()
+    }
+}
+
+test "TLS: chunked text/event-stream read through takeSocketAndPending + receive yields events" {
+    writeFixtures()
+    var server = TlsSseServer()
+    ok!(server.start())
+    var task = @async server.serve()
+
+    var ctx = trusting()
+    var session = Session(
+        "https".s, String("localhost"), server.port(),
+        Address("127.0.0.1", server.port()), 5000`u64
+    )
+    session.tls(&&ctx)
+    session.header("Accept".S, "text/event-stream".S)
+    var builder: RequestBuilder = (req: &Request): !void => {
+        req.setContentType("application/json".S)
+        var out = req.body()
+        out << "{\"stream\":true}"
+    }
+    var resp = session.perform(Method.Post, "/v1/messages".s, &&builder) catch {
+        ok!(false, f"perform failed: {ex!.what()}")
+        task.join()
+        return
+    }
+    ok!(resp.ok())
+    ok!(resp.isEventStream())
+
+    var taken = session.takeSocketAndPending()
+    var sock = &&taken.0
+    defer sock.close()
+
+    var raw = String()
+    if (taken.1 != null) {
+        raw << taken.1.s()
+    }
+    var buffer: [char, 8192] = []
+    while (!raw.s().contains("0\r\n\r\n".s)) {
+        var count = sock.receive(buffer, sizeof!(buffer), 5000)
+        if (!count || *count == 0)
+            break
+        raw << strview(buffer !: string, *count)
+    }
+    task.join()
+
+    ok!(!server.sawAcceptEncodingGzip, "SSE request must not advertise Accept-Encoding: gzip")
+    ok!(raw.s().contains("event: message_start\ndata: {\"id\":\"1\"}\n\n".s))
+    ok!(raw.s().contains("event: content_block_delta\ndata: {\"text\":\"hello\"}\n\n".s))
 }
