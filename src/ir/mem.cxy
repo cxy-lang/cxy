@@ -1390,7 +1390,7 @@ class TempCoalescer {
             _lastStmt.push(-1)
             _startsWithFullAssign.push(false)
             var bad = !v.isTemp || v.isParam || v.isRefParam || v.isDropFlag ||
-                      v.isVolatile || !v.reg.empty() || v.align > 0
+                      v.isVolatile || !v.reg.empty() || v.align > 0 || v.isDead
             _ineligible.push(bad)
             _addrTaken.push(false)
             _addrEscapes.push(false)
@@ -1570,6 +1570,172 @@ class TempCoalescer {
     }
 }
 
+func isPureTempRhs(types: IrTypeTable, exprs: &const Vector[IrExpr], id: IrExprId, depth: u32 = 0): bool {
+    if id == NO_IR_ID || <u64>id >= exprs.size() || depth > 8 { return false }
+    var e = &exprs.[<i32>id]
+    switch (e.tag) {
+        case IrExprTag.NullConst, IrExprTag.BoolConst, IrExprTag.CharConst,
+             IrExprTag.IntConst, IrExprTag.UIntConst, IrExprTag.Int128Const, IrExprTag.UInt128Const,
+             IrExprTag.FloatConst, IrExprTag.StringConst, IrExprTag.VarRef,
+             IrExprTag.GlobalRef, IrExprTag.FuncRef,
+             IrExprTag.Sizeof, IrExprTag.Alignof, IrExprTag.Offsetof => return true
+        case IrExprTag.Cast, IrExprTag.AddrOf => return isPureTempRhs(types, exprs, e.lhs, depth + 1)
+        case IrExprTag.Member => {
+            if e.lhs == NO_IR_ID || <u64>e.lhs >= exprs.size() { return false }
+            if types.get(exprs.[<i32>e.lhs].typeId).tag == IrTypeTag.Pointer { return false }
+            return isPureTempRhs(types, exprs, e.lhs, depth + 1)
+        }
+        case IrExprTag.StructConst, IrExprTag.ArrayConst => {
+            var i = 0.u32
+            while i < e.argsLen {
+                if !isPureTempRhs(types, exprs, e.args.[i], depth + 1) { return false }
+                i += 1
+            }
+            return true
+        }
+        ... => return false
+    }
+}
+
+func markReadVarsInExpr(exprs: &const Vector[IrExpr], id: IrExprId, used: &Vector[bool]): void {
+    if id == NO_IR_ID || <u64>id >= exprs.size() { return }
+    var e = &exprs.[<i32>id]
+    if e.tag == IrExprTag.VarRef {
+        if <u64>e.varId < used.size() { used.[<i32>e.varId] = true }
+        return
+    }
+    if e.lhs != NO_IR_ID { markReadVarsInExpr(exprs, e.lhs, used) }
+    if e.rhs != NO_IR_ID { markReadVarsInExpr(exprs, e.rhs, used) }
+    var i = 0.u32
+    while i < e.argsLen {
+        markReadVarsInExpr(exprs, e.args.[i], used)
+        i += 1
+    }
+}
+
+func eliminateDeadPureTemps(mod: IrModule, fn: IrFunction): void {
+    var nVars = fn.vars.size()
+    if nVars <= <u64>fn.paramCount { return }
+    var types = mod.types
+    var used = Vector[bool](nVars)
+    var impureDef = Vector[bool](nVars)
+    var iter = 0.u32
+    while iter < 4 {
+        used.clear()
+        impureDef.clear()
+        var vi = 0.u64
+        while vi < nVars { used.push(false); impureDef.push(false); vi += 1 }
+
+        var bi = 0.i32
+        while <u64>bi < fn.blocks.size() {
+            var stmts = &fn.blocks.[bi].stmts
+            var si = 0.i32
+            while <u64>si < stmts.size() {
+                var st = &stmts.[si]
+                switch (st.tag) {
+                    case IrStmtTag.VarDecl, IrStmtTag.ScopeEnter, IrStmtTag.ScopeExit,
+                         IrStmtTag.Branch, IrStmtTag.Unreachable => {}
+                    case IrStmtTag.Assign => {
+                        if st.lhs != NO_IR_ID && <u64>st.lhs < fn.exprs.size() &&
+                           fn.exprs.[<i32>st.lhs].tag == IrExprTag.VarRef {
+                            var lv = fn.exprs.[<i32>st.lhs].varId
+                            markReadVarsInExpr(&fn.exprs, st.rhs, &used)
+                            if <u64>lv < nVars && !isPureTempRhs(types, &fn.exprs, st.rhs) {
+                                impureDef.[<i32>lv] = true
+                            }
+                        } else {
+                            markReadVarsInExpr(&fn.exprs, st.lhs, &used)
+                            markReadVarsInExpr(&fn.exprs, st.rhs, &used)
+                        }
+                    }
+                    case IrStmtTag.Eval => {
+                        markReadVarsInExpr(&fn.exprs, st.lhs, &used)
+                    }
+                    case IrStmtTag.Drop => {
+                        if st.varId != NO_IR_ID && <u64>st.varId < nVars { used.[<i32>st.varId] = true }
+                        if st.flagVar != NO_IR_ID && <u64>st.flagVar < nVars { used.[<i32>st.flagVar] = true }
+                        if st.lhs != NO_IR_ID { markReadVarsInExpr(&fn.exprs, st.lhs, &used) }
+                    }
+                    case IrStmtTag.Zeromem => {
+                        if st.varId != NO_IR_ID && <u64>st.varId < nVars { used.[<i32>st.varId] = true }
+                    }
+                    case IrStmtTag.BranchIf, IrStmtTag.Switch => {
+                        markReadVarsInExpr(&fn.exprs, st.cond, &used)
+                    }
+                    case IrStmtTag.Return => {
+                        markReadVarsInExpr(&fn.exprs, st.retVal, &used)
+                    }
+                    case IrStmtTag.InlineAsm => {
+                        if st.asmData != null {
+                            var ad = st.asmData
+                            var oi = 0.u32
+                            while oi < ad.outputsLen { markReadVarsInExpr(&fn.exprs, ad.outputs.[oi].expr, &used); oi += 1 }
+                            var ii = 0.u32
+                            while ii < ad.inputsLen { markReadVarsInExpr(&fn.exprs, ad.inputs.[ii].expr, &used); ii += 1 }
+                        }
+                    }
+                }
+                si += 1
+            }
+            bi += 1
+        }
+
+        var killedAny = false
+        vi = fn.paramCount
+        while vi < nVars {
+            var idx = <i32>vi
+            var v = &fn.vars.[idx]
+            if v.isTemp && !v.isParam && !v.isDropFlag &&
+               !v.isVolatile && v.reg.empty() && !v.isDead &&
+               !used.[idx] && !impureDef.[idx] {
+                v.isDead = true
+                killedAny = true
+            }
+            vi += 1
+        }
+        if !killedAny { break }
+
+        bi = 0
+        while <u64>bi < fn.blocks.size() {
+            var stmts = &fn.blocks.[bi].stmts
+            var hasDead = false
+            var si = 0.i32
+            while <u64>si < stmts.size() {
+                var st = &stmts.[si]
+                if st.tag == IrStmtTag.Assign && st.lhs != NO_IR_ID && <u64>st.lhs < fn.exprs.size() &&
+                   fn.exprs.[<i32>st.lhs].tag == IrExprTag.VarRef {
+                    var lv = fn.exprs.[<i32>st.lhs].varId
+                    if <u64>lv < nVars && fn.vars.[<i32>lv].isDead {
+                        hasDead = true
+                        break
+                    }
+                }
+                si += 1
+            }
+            if hasDead {
+                var kept = Vector[IrStmt](stmts.size())
+                si = 0
+                while <u64>si < stmts.size() {
+                    var st = &stmts.[si]
+                    var dropStmt = false
+                    if st.tag == IrStmtTag.Assign && st.lhs != NO_IR_ID && <u64>st.lhs < fn.exprs.size() &&
+                       fn.exprs.[<i32>st.lhs].tag == IrExprTag.VarRef {
+                        var lv = fn.exprs.[<i32>st.lhs].varId
+                        if <u64>lv < nVars && fn.vars.[<i32>lv].isDead {
+                            dropStmt = true
+                        }
+                    }
+                    if !dropStmt { kept.push(st.copyStmt()) }
+                    si += 1
+                }
+                fn.blocks.[bi].stmts = &&kept
+            }
+            bi += 1
+        }
+        iter += 1
+    }
+}
+
 pub func runMemoryMgmt(mod: IrModule): void {
     var fi = 0.i32
     while <u64>fi < mod.funcs.size() {
@@ -1580,6 +1746,7 @@ pub func runMemoryMgmt(mod: IrModule): void {
         }
         var pass = FuncMemPass(mod, fn)
         pass.run()
+        eliminateDeadPureTemps(mod, fn)
         var coal = TempCoalescer(mod, fn)
         coal.run()
         fi += 1
