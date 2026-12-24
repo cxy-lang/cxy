@@ -197,6 +197,7 @@ else
         src/runtime/mm.h \
         src/runtime/mm_trace.h \
         src/runtime/epilogue.h \
+        src/runtime/crash.c \
         src/runtime/cxy_rt.h \
         docs/ai-guide.yaml
     do
