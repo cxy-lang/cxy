@@ -504,6 +504,7 @@ pub class CEmitter {
     _cgDiags: ^Vector[PluginDiagEntry] = null;
     _cgOk: bool = true;
     _shardedMode: bool = false;
+    _shardLocalFuncs = Vector[bool]();
 
     func setPluginCodegen(plugins: PluginManager, diagsOut: ^Vector[PluginDiagEntry]): void {
         _plugins = plugins
@@ -968,6 +969,9 @@ pub class CEmitter {
                 }
                 os << " : " << f.bitWidth << ";\n"
             } else {
+                if !isExt && f.name == symName(Sym.Vptr) {
+                    os << "const "
+                }
                 emitFieldDecl(os, f.typeId, f.name, isExt, false)
                 os << ";\n"
             }
@@ -1337,8 +1341,9 @@ pub class CEmitter {
         var isExternal = !fn.isExtern && linkStr == "External".s
         var isInternal = !fn.isExtern && linkStr == "Internal".s
         var internalCode = isInternalCode(fn)
+        var isShardLocal = _shardedMode && !fn.isExtern && <u64>fn.id < _shardLocalFuncs.size() && _shardLocalFuncs.[<i32>fn.id]
         if _shardedMode && isDecl {
-            os << "extern "
+            os << (isShardLocal ? "static " : "extern ")
             var firstD = true
             if !fn.isExtern {
                 if isWeak {
@@ -1422,7 +1427,7 @@ pub class CEmitter {
         // `dladdr`/`backtrace_symbols` preserve full symbols and call frames.
         // In sharded mode, all cross-shard reachable functions keep external linkage
         // (and `-fvisibility=hidden` hides non-exported ones in shared/plugin builds).
-        if !_shardedMode && !fn.isExtern && !isExternal && !isWeak && !isDirectMain(fn) {
+        if ((!_shardedMode || isShardLocal) && !fn.isExtern && !isExternal && !isWeak && !isDirectMain(fn)) {
             var keepDebugSymbol = _debug && !internalCode && !isInternal
             if !keepDebugSymbol {
                 if (a & IR_FUNC_ATTR_INLINE) != 0 &&
@@ -1569,24 +1574,7 @@ pub class CEmitter {
             emitFieldDecl(os, g.typeId, g.name, g.isExtern, true)
             if !g.isExtern && g.initExpr != NO_IR_ID {
                 os << " = "
-                var emptyVars = Vector[IrVar]()
-                var ge = &_mod.globalExprs.[<i32>g.initExpr]
-                if ge.tag == IrExprTag.StructConst {
-                    os << "{"
-                    if ge.argsLen == 0 {
-                        os << "0"
-                    } else {
-                        var gi = 0.u32
-                        while gi < ge.argsLen {
-                            if gi > 0 { os << ", " }
-                            emitExpr(os, &_mod.globalExprs, &emptyVars, ge.args.[gi])
-                            gi += 1
-                        }
-                    }
-                    os << "}"
-                } else {
-                    emitExpr(os, &_mod.globalExprs, &emptyVars, g.initExpr)
-                }
+                emitGlobalInitExpr(os, g.initExpr)
             }
             os << ";\n"
         }
@@ -2342,6 +2330,17 @@ pub class CEmitter {
                 os << ";\n"
             }
             case IrStmtTag.Eval => {
+                if st.isUnmanaged && st.lhs != NO_IR_ID && <u64>st.lhs < fn.exprs.size() {
+                    var ev = &fn.exprs.[<i32>st.lhs]
+                    if ev.tag == IrExprTag.Call && ev.lhs != NO_IR_ID && <u64>ev.lhs < fn.exprs.size() {
+                        var fnr = &fn.exprs.[<i32>ev.lhs]
+                        if fnr.tag == IrExprTag.FuncRef && fnr.funcId != NO_IR_ID &&
+                           <u64>fnr.funcId < _mod.funcs.size() &&
+                           _mod.funcs.[<i32>fnr.funcId].isAllZeroDefaults {
+                            return
+                        }
+                    }
+                }
                 os << "    "
                 _discardedCallExpr = st.lhs
                 emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
@@ -2682,7 +2681,20 @@ pub class CEmitter {
                 os << "(("
                 emitCType(os, e.typeId)
                 os << "){"
-                if e.fieldNamesLen > 0 {
+                var allZero = e.argsLen > 0 && sd.tag != IrTypeTag.UntaggedUnion
+                if allZero {
+                    var zi = 0.u32
+                    while zi < e.argsLen {
+                        if !isAllZeroExpr(exprs, e.args.[zi]) {
+                            allZero = false
+                            break
+                        }
+                        zi += 1
+                    }
+                }
+                if allZero {
+                    os << "0"
+                } else if e.fieldNamesLen > 0 {
                     var i = 0.u32
                     while i < e.argsLen && i < e.fieldNamesLen {
                         if i > 0 { os << ", " }
@@ -2815,10 +2827,29 @@ pub class CEmitter {
                 }
             }
             case IrExprTag.Binary => {
+                var isCmp = e.bop == IrBinaryOp.Eq || e.bop == IrBinaryOp.Neq ||
+                            e.bop == IrBinaryOp.Lt || e.bop == IrBinaryOp.Leq ||
+                            e.bop == IrBinaryOp.Gt || e.bop == IrBinaryOp.Geq
+                var lhsTag = (e.lhs != NO_IR_ID && <u64>e.lhs < exprs.size()) ? _types.get(exprs.[<i32>e.lhs].typeId).tag : IrTypeTag.Void
+                var rhsTag = (e.rhs != NO_IR_ID && <u64>e.rhs < exprs.size()) ? _types.get(exprs.[<i32>e.rhs].typeId).tag : IrTypeTag.Void
+                var lhsUnsigned = lhsTag == IrTypeTag.U8 || lhsTag == IrTypeTag.U16 || lhsTag == IrTypeTag.U32 || lhsTag == IrTypeTag.U64
+                var rhsUnsigned = rhsTag == IrTypeTag.U8 || rhsTag == IrTypeTag.U16 || rhsTag == IrTypeTag.U32 || rhsTag == IrTypeTag.U64
                 os << "(("
-                emitExpr(os, exprs, vars, e.lhs)
+                if isCmp && lhsTag == IrTypeTag.Char && rhsUnsigned {
+                    os << "(unsigned char)("
+                    emitExpr(os, exprs, vars, e.lhs)
+                    os << ")"
+                } else {
+                    emitExpr(os, exprs, vars, e.lhs)
+                }
                 os << ") " << binaryOpStr(e.bop) << " ("
-                emitExpr(os, exprs, vars, e.rhs)
+                if isCmp && rhsTag == IrTypeTag.Char && lhsUnsigned {
+                    os << "(unsigned char)("
+                    emitExpr(os, exprs, vars, e.rhs)
+                    os << ")"
+                } else {
+                    emitExpr(os, exprs, vars, e.rhs)
+                }
                 os << "))"
             }
             case IrExprTag.Call => {
@@ -3000,6 +3031,40 @@ pub class CEmitter {
             case IrExprTag.SimdOp => {
                 emitSimdOp(os, exprs, vars, e)
             }
+        }
+    }
+
+    @private
+    func isAllZeroExpr(exprs: &const Vector[IrExpr], id: IrExprId, depth: u32 = 0): bool {
+        if id == NO_IR_ID || <u64>id >= exprs.size() || depth > 8 { return false }
+        var e = &exprs.[<i32>id]
+        switch (e.tag) {
+            case IrExprTag.NullConst => return true
+            case IrExprTag.IntConst => return e.intVal == 0
+            case IrExprTag.UIntConst => return e.uintVal == 0
+            case IrExprTag.Int128Const, IrExprTag.UInt128Const => return e.intVal == 0 && e.uintVal == 0
+            case IrExprTag.BoolConst => return !e.boolVal
+            case IrExprTag.CharConst => return e.uintVal == 0
+            case IrExprTag.FloatConst => return e.floatVal == 0.0
+            case IrExprTag.Cast => return isAllZeroExpr(exprs, e.lhs, depth + 1)
+            case IrExprTag.StructConst => {
+                if _types.get(e.typeId).tag == IrTypeTag.UntaggedUnion { return false }
+                var i = 0.u32
+                while i < e.argsLen {
+                    if !isAllZeroExpr(exprs, e.args.[i], depth + 1) { return false }
+                    i += 1
+                }
+                return true
+            }
+            case IrExprTag.ArrayConst => {
+                var i = 0.u32
+                while i < e.argsLen {
+                    if !isAllZeroExpr(exprs, e.args.[i], depth + 1) { return false }
+                    i += 1
+                }
+                return true
+            }
+            ... => return false
         }
     }
 
@@ -3255,7 +3320,7 @@ pub class CEmitter {
             if !_withoutMm { os << "    __cxy_start_runtime();\n" }
             os << "    "
             emitCType(os, _mod.testArgsSliceType)
-            os << " __cxy_args = { (const char **)argv, (uint64_t)argc };\n"
+            os << " __cxy_args = { argv, (uint64_t)argc };\n"
             os << "    const char *__cxy_test_file = "
             emitEscapedStr(os, _mod.testFilePath)
             os << ";\n"
@@ -3283,7 +3348,7 @@ pub class CEmitter {
         if hasArgs {
             os << sp
             emitCType(os, fn.vars.[0].typeId)
-            os << " __cxy_args = {(const char **)argv, (uint64_t)argc};"
+            os << " __cxy_args = {argv, (uint64_t)argc};"
         } else {
             os << sp << "(void)argc; (void)argv;"
         }
@@ -3508,12 +3573,37 @@ pub class CEmitter {
     }
 
     @private
+    func emitGlobalInitExpr(os: &OutputStream, eid: IrExprId): void {
+        var emptyVars = Vector[IrVar]()
+        var ge = &_mod.globalExprs.[<i32>eid]
+        if ge.tag == IrExprTag.StructConst || ge.tag == IrExprTag.ArrayConst {
+            os << "{"
+            if ge.argsLen == 0 {
+                os << "0"
+            } else {
+                var gi = 0.u32
+                while gi < ge.argsLen {
+                    if gi > 0 { os << ", " }
+                    emitGlobalInitExpr(os, ge.args.[gi])
+                    gi += 1
+                }
+            }
+            os << "}"
+        } else {
+            emitExpr(os, &_mod.globalExprs, &emptyVars, eid)
+        }
+    }
+
+    @private
     func emitShardedFuncAndGlobalDecls(os: &OutputStream, pluginBlobNames: &const HashSet[Name]): void {
         _unshadowedVars.clear()
         var emittedExternFns = HashSet[Name]()
         for (const fn, _: _mod.funcs) {
             if !fn.isReachable || (fn.attrs & IR_FUNC_ATTR_PLUGIN_ONLY) != 0 { continue }
             if isDirectMain(&fn) { continue }
+            if !fn.isExtern && <u64>fn.id < _shardLocalFuncs.size() && _shardLocalFuncs.[<i32>fn.id] {
+                continue
+            }
             if fn.isExtern {
                 if fn.isHint || PROLOGUE_EXTERNS.contains(_names.lookup(fn.name)) { continue }
                 if emittedExternFns.contains(fn.name) { continue }
@@ -3562,24 +3652,7 @@ pub class CEmitter {
             emitFieldDecl(os, g.typeId, g.name, g.isExtern, true)
             if g.initExpr != NO_IR_ID {
                 os << " = "
-                var emptyVars = Vector[IrVar]()
-                var ge = &_mod.globalExprs.[<i32>g.initExpr]
-                if ge.tag == IrExprTag.StructConst {
-                    os << "{"
-                    if ge.argsLen == 0 {
-                        os << "0"
-                    } else {
-                        var gi = 0.u32
-                        while gi < ge.argsLen {
-                            if gi > 0 { os << ", " }
-                            emitExpr(os, &_mod.globalExprs, &emptyVars, ge.args.[gi])
-                            gi += 1
-                        }
-                    }
-                    os << "}"
-                } else {
-                    emitExpr(os, &_mod.globalExprs, &emptyVars, g.initExpr)
-                }
+                emitGlobalInitExpr(os, g.initExpr)
             }
             os << ";\n"
         }
@@ -3626,18 +3699,11 @@ pub class CEmitter {
         var buf = MemBufWriter(262144)
         var rtPluginBuf = MemBufWriter(4096)
         var pluginBlobNames = HashSet[Name]()
+        var commonPluginBuf = MemBufWriter(4096)
+        emitShardedPluginCode(&commonPluginBuf, &rtPluginBuf, &pluginBlobNames)
 
-        // 1. Emit common.h
-        emitPreamble(&buf, true)
-        emitTypes(&buf)
-        emitShardedPluginCode(&buf, &rtPluginBuf, &pluginBlobNames)
-        emitShardedFuncAndGlobalDecls(&buf, &pluginBlobNames)
-        emitShardedTraceDeclsInHeader(&buf)
-        var commonPath = f"{shardDir}/common.h"
-        var commonHashPath = f"{shardDir}/common.h.hash"
-        var commonHash = writeBufIfChanged(commonPath.view(), commonHashPath.view(), &buf)
-
-        // 2. Partition reachable functions across rt.c vs s0..s{nShards-1}.c
+        // 1. Partition reachable functions across rt.c vs s0..s{nShards-1}.c first
+        //    so we can keep shard-local functions `static` inside their owning shard (CG-13).
         var initName = symName(Sym.CxyInitGlobals)
         var finiName = symName(Sym.CxyFiniGlobals)
         var threadFiniName = symName(Sym.CxyFiniThreadGlobals)
@@ -3665,6 +3731,101 @@ pub class CEmitter {
             }
             fi += 1
         }
+
+        // Compute shard-local functions (referenced only within their own shard).
+        _shardLocalFuncs.clear()
+        fi = 0
+        while fi < nFuncs {
+            var fn = &_mod.funcs.[<i32>fi]
+            var canBeLocal = !_pluginMode &&
+                funcShard.[<i32>fi] < nShards &&
+                fn.linkage == 0 &&
+                fn.pluginTagSpec == 0 &&
+                fn.pluginTagKind == 0 &&
+                fi != <u64>_mod.entryFunc &&
+                fi != <u64>_mod.runTestsFunc &&
+                fi != <u64>_mod.panicExFunc &&
+                !(_debug && !isInternalCode(fn))
+            _shardLocalFuncs.push(canBeLocal)
+            fi += 1
+        }
+        // Any function referenced by globalExprs (vtables/inits in rt.c), type hooks
+        // (__ti_* / copy / dtor), or test entries must remain extern.
+        for (const ge, _: _mod.globalExprs) {
+            if ge.tag == IrExprTag.FuncRef && ge.funcId != NO_IR_ID && <u64>ge.funcId < nFuncs {
+                _shardLocalFuncs.[<i32>ge.funcId] = false
+            }
+        }
+        var ti0 = 0.u64
+        while ti0 < _types.size() {
+            var td = _types.get(<u32>ti0)
+            if td.dtorFunc != NO_IR_ID && <u64>td.dtorFunc < nFuncs { _shardLocalFuncs.[<i32>td.dtorFunc] = false }
+            if td.copyFunc != NO_IR_ID && <u64>td.copyFunc < nFuncs { _shardLocalFuncs.[<i32>td.copyFunc] = false }
+            if td.deinitFunc != NO_IR_ID && <u64>td.deinitFunc < nFuncs { _shardLocalFuncs.[<i32>td.deinitFunc] = false }
+            ti0 += 1
+        }
+        for (const te, _: _mod.testEntries) {
+            if te.funcId != NO_IR_ID && <u64>te.funcId < nFuncs { _shardLocalFuncs.[<i32>te.funcId] = false }
+        }
+        if rtPluginBuf.size() > 0 || commonPluginBuf.size() > 0 {
+            var pluginIdents = HashSet[strview]()
+            var scanSrc = rtPluginBuf.view()
+            var pi = 0.u64
+            while pi < scanSrc.size() {
+                var c = scanSrc.[pi]
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+                    var st = pi
+                    pi += 1
+                    while pi < scanSrc.size() {
+                        var c2 = scanSrc.[pi]
+                        if (c2 >= 'a' && c2 <= 'z') || (c2 >= 'A' && c2 <= 'Z') || (c2 >= '0' && c2 <= '9') || c2 == '_' {
+                            pi += 1
+                        } else {
+                            break
+                        }
+                    }
+                    pluginIdents.insert(scanSrc.substr(st, <i64>(pi - st)))
+                } else {
+                    pi += 1
+                }
+            }
+            fi = 0
+            while fi < nFuncs {
+                if _shardLocalFuncs.[<i32>fi] && pluginIdents.contains(_names.lookup(_mod.funcs.[<i32>fi].name)) {
+                    _shardLocalFuncs.[<i32>fi] = false
+                }
+                fi += 1
+            }
+        }
+        // Any function referenced from a different shard (or rt.c) must remain extern.
+        fi = 0
+        while fi < nFuncs {
+            var srcBucket = funcShard.[<i32>fi]
+            if srcBucket != SKIP_BUCKET {
+                var fn = &_mod.funcs.[<i32>fi]
+                for (const ex, _: fn.exprs) {
+                    if ex.tag == IrExprTag.FuncRef && ex.funcId != NO_IR_ID && <u64>ex.funcId < nFuncs {
+                        var tgt = ex.funcId
+                        if funcShard.[<i32>tgt] != srcBucket {
+                            _shardLocalFuncs.[<i32>tgt] = false
+                        }
+                    }
+                }
+            }
+            fi += 1
+        }
+
+        // 2. Emit common.h (excluding shard-local functions)
+        emitPreamble(&buf, true)
+        emitTypes(&buf)
+        if commonPluginBuf.size() > 0 {
+            buf << commonPluginBuf.view()
+        }
+        emitShardedFuncAndGlobalDecls(&buf, &pluginBlobNames)
+        emitShardedTraceDeclsInHeader(&buf)
+        var commonPath = f"{shardDir}/common.h"
+        var commonHashPath = f"{shardDir}/common.h.hash"
+        var commonHash = writeBufIfChanged(commonPath.view(), commonHashPath.view(), &buf)
 
         // 3. Emit rt.c
         buf.reset()
@@ -3728,6 +3889,15 @@ pub class CEmitter {
             buf.reset()
             buf << "#include \"common.h\"\n"
             _lastLineFile = 0
+            // Forward-declare shard-local static functions inside this TU (CG-13)
+            fi = 0
+            while fi < nFuncs {
+                if funcShard.[<i32>fi] == si && _shardLocalFuncs.[<i32>fi] {
+                    emitFuncSignature(&buf, &_mod.funcs.[<i32>fi], true)
+                    buf << ";\n"
+                }
+                fi += 1
+            }
             fi = 0
             while fi < nFuncs {
                 if funcShard.[<i32>fi] == si && isInternalCode(&_mod.funcs.[<i32>fi]) {

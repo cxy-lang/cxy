@@ -462,13 +462,28 @@ CXY_RT_EXPORT void *__mm_alloc_block(uint64_t size, uint32_t flags, const __Site
     return obj;
 }
 
+__attribute__((noinline, cold, noreturn)) static void rt_panic_oom(const char *name, uint64_t size)
+{
+    char buf[256];
+    int len = snprintf(buf,
+                       sizeof(buf),
+                       "cxy: out of memory allocating %s (%llu bytes)\n",
+                       name ? name : "<object>",
+                       (unsigned long long)size);
+    if (len > 0) {
+        size_t n = (size_t)len < sizeof(buf) ? (size_t)len : sizeof(buf) - 1;
+        (void)write(2, buf, n);
+    }
+    abort();
+}
+
 CXY_RT_EXPORT void *__mm_alloc(const __TypeInfo *type, const __Site *site)
 {
     if (type == NULL)
         return NULL;
     void *obj = rt_alloc_block_raw(type->size, 0);
-    if (obj == NULL)
-        return NULL;
+    if (__builtin_expect(obj == NULL, 0))
+        rt_panic_oom(type->name, type->size);
     if (type->size > 0)
         memset(obj, 0, (size_t)type->size);
     __atomic_store_n(&__MM_HEADER(obj)->type, type, __ATOMIC_RELEASE);

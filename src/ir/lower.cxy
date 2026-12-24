@@ -1320,6 +1320,7 @@ pub class IrLowerer : LowerCtx {
         }
 
         var slots = Vector[VirtualSlot]()
+        var allZeroDefaults = true
         var ci = chainDefs.size()
         while ci > 0 {
             ci -= 1
@@ -2620,12 +2621,16 @@ pub class IrLowerer : LowerCtx {
                 gFn.emitStmt(gEntry, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: 0})
                 var gCurBB = gEntry
                 lowerGlobalInit(pg.0, pg.1, gFn, &gCurBB)
-                if !gFn.blockHasTerminator(gCurBB) {
-                    gFn.emitStmt(gCurBB, IrStmt{tag: IrStmtTag.Branch, target: gExit})
+                if tryPromoteStaticGlobalInit(pg.1, gFn, gEntry, gCurBB) {
+                    gFn.isReachable = false
+                } else {
+                    if !gFn.blockHasTerminator(gCurBB) {
+                        gFn.emitStmt(gCurBB, IrStmt{tag: IrStmtTag.Branch, target: gExit})
+                    }
+                    gFn.emitStmt(gExit, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: 0})
+                    gFn.emitStmt(gExit, IrStmt{tag: IrStmtTag.Return})
+                    globalInits.push((pg.1, gFnId))
                 }
-                gFn.emitStmt(gExit, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: 0})
-                gFn.emitStmt(gExit, IrStmt{tag: IrStmtTag.Return})
-                globalInits.push((pg.1, gFnId))
             }
         }
         if !globalInits.empty() {
@@ -2746,6 +2751,165 @@ pub class IrLowerer : LowerCtx {
     }
 
     @private
+    func isAllZeroLowerExpr(exprs: &const Vector[IrExpr], id: IrExprId, depth: u32 = 0): bool {
+        if id == NO_IR_ID || <u64>id >= exprs.size() || depth > 8 { return false }
+        var e = &exprs.[<i32>id]
+        switch (e.tag) {
+            case IrExprTag.NullConst => return true
+            case IrExprTag.IntConst => return e.intVal == 0
+            case IrExprTag.UIntConst => return e.uintVal == 0
+            case IrExprTag.Int128Const, IrExprTag.UInt128Const => return e.intVal == 0 && e.uintVal == 0
+            case IrExprTag.BoolConst => return !e.boolVal
+            case IrExprTag.CharConst => return e.uintVal == 0
+            case IrExprTag.FloatConst => return e.floatVal == 0.0
+            case IrExprTag.Cast => return isAllZeroLowerExpr(exprs, e.lhs, depth + 1)
+            case IrExprTag.StructConst => {
+                if mod.types.get(e.typeId).tag == IrTypeTag.UntaggedUnion { return false }
+                var i = 0.u32
+                while i < e.argsLen {
+                    if !isAllZeroLowerExpr(exprs, e.args.[i], depth + 1) { return false }
+                    i += 1
+                }
+                return true
+            }
+            case IrExprTag.ArrayConst => {
+                var i = 0.u32
+                while i < e.argsLen {
+                    if !isAllZeroLowerExpr(exprs, e.args.[i], depth + 1) { return false }
+                    i += 1
+                }
+                return true
+            }
+            ... => return false
+        }
+    }
+
+    @private
+    func isPureStaticConstExpr(exprs: &const Vector[IrExpr], id: IrExprId, depth: u32 = 0): bool {
+        if id == NO_IR_ID || <u64>id >= exprs.size() || depth > 8 { return false }
+        var e = &exprs.[<i32>id]
+        switch (e.tag) {
+            case IrExprTag.IntConst, IrExprTag.UIntConst, IrExprTag.Int128Const,
+                 IrExprTag.UInt128Const, IrExprTag.FloatConst, IrExprTag.BoolConst,
+                 IrExprTag.CharConst, IrExprTag.StringConst, IrExprTag.NullConst,
+                 IrExprTag.FuncRef => return true
+            case IrExprTag.Cast => {
+                var dstT = mod.types.get(e.typeId).tag
+                if dstT == IrTypeTag.Struct || dstT == IrTypeTag.UntaggedUnion || dstT == IrTypeTag.Array || dstT == IrTypeTag.Simd {
+                    return false
+                }
+                return isPureStaticConstExpr(exprs, e.lhs, depth + 1)
+            }
+            case IrExprTag.Unary => {
+                if e.uop != IrUnaryOp.Neg && e.uop != IrUnaryOp.Pos &&
+                   e.uop != IrUnaryOp.BNot && e.uop != IrUnaryOp.LNot {
+                    return false
+                }
+                return isPureStaticConstExpr(exprs, e.lhs, depth + 1)
+            }
+            case IrExprTag.Binary => {
+                if e.bop != IrBinaryOp.Add && e.bop != IrBinaryOp.Sub && e.bop != IrBinaryOp.Mul &&
+                   e.bop != IrBinaryOp.BAnd && e.bop != IrBinaryOp.BOr && e.bop != IrBinaryOp.BXor &&
+                   e.bop != IrBinaryOp.Shl && e.bop != IrBinaryOp.Shr {
+                    return false
+                }
+                return isPureStaticConstExpr(exprs, e.lhs, depth + 1) && isPureStaticConstExpr(exprs, e.rhs, depth + 1)
+            }
+            case IrExprTag.StructConst => {
+                if e.fieldNamesLen > 0 || mod.types.get(e.typeId).tag == IrTypeTag.UntaggedUnion ||
+                   mod.types.get(e.typeId).tag == IrTypeTag.Simd {
+                    return false
+                }
+                var i = 0.u32
+                while i < e.argsLen {
+                    if !isPureStaticConstExpr(exprs, e.args.[i], depth + 1) { return false }
+                    i += 1
+                }
+                return true
+            }
+            case IrExprTag.ArrayConst => {
+                var i = 0.u32
+                while i < e.argsLen {
+                    if !isPureStaticConstExpr(exprs, e.args.[i], depth + 1) { return false }
+                    i += 1
+                }
+                return true
+            }
+            ... => return false
+        }
+    }
+
+    @private
+    func cloneExprToGlobal(exprs: &const Vector[IrExpr], id: IrExprId): IrExprId {
+        var src = exprs.[<i32>id]
+        var copy = IrExpr{
+            tag: src.tag,
+            typeId: src.typeId,
+            intVal: src.intVal,
+            uintVal: src.uintVal,
+            floatVal: src.floatVal,
+            boolVal: src.boolVal,
+            strVal: src.strVal,
+            uop: src.uop,
+            bop: src.bop,
+            varId: src.varId,
+            globalId: src.globalId,
+            funcId: src.funcId,
+            memberIdx: src.memberIdx,
+            memberName: src.memberName,
+            elemType: src.elemType,
+            locFile: src.locFile,
+            locLine: src.locLine
+        }
+        if src.lhs != NO_IR_ID { copy.lhs = cloneExprToGlobal(exprs, src.lhs) }
+        if src.rhs != NO_IR_ID { copy.rhs = cloneExprToGlobal(exprs, src.rhs) }
+        if src.argsLen > 0 {
+            var gArgs = Vector[IrExprId](<u64>src.argsLen)
+            var i = 0.u32
+            while i < src.argsLen {
+                gArgs.push(cloneExprToGlobal(exprs, src.args.[i]))
+                i += 1
+            }
+            var alloced = mod.allocGlobalArgs(&gArgs)
+            copy.args = alloced.0
+            copy.argsLen = alloced.1
+        }
+        return mod.emitGlobalExpr(copy)
+    }
+
+    @private
+    func tryPromoteStaticGlobalInit(gid: IrGlobalId, gFn: IrFunction, gEntry: IrBlockId, gCurBB: IrBlockId): bool {
+        var g = &mod.globals.[<i32>gid]
+        if g.isExtern || mod.types.isDestructible(g.typeId) { return false }
+        if gCurBB != gEntry || gFn.blocks.size() != 2 || !gFn.vars.empty() { return false }
+        var stmts = &gFn.blocks.[<i32>gEntry].stmts
+        var assignRhs = NO_IR_ID
+        var assignCount = 0.u32
+        for (const st, _: stmts) {
+            if st.tag == IrStmtTag.ScopeEnter || st.tag == IrStmtTag.ScopeExit { continue }
+            if st.tag == IrStmtTag.Assign && assignCount == 0 &&
+               st.lhs != NO_IR_ID && <u64>st.lhs < gFn.exprs.size() &&
+               gFn.exprs.[<i32>st.lhs].tag == IrExprTag.GlobalRef &&
+               gFn.exprs.[<i32>st.lhs].globalId == gid {
+                assignRhs = st.rhs
+                assignCount += 1
+            } else {
+                return false
+            }
+        }
+        if assignCount == 0 {
+            return true
+        }
+        if !isPureStaticConstExpr(&gFn.exprs, assignRhs) { return false }
+        var gExpr = cloneExprToGlobal(&gFn.exprs, assignRhs)
+        mod.globals.[<i32>gid].initExpr = gExpr
+        // Keep user globals non-const in C so taking `&g_FOO` for Cxy `&const T` params
+        // (emitted as `T *`) never triggers -Wincompatible-pointer-types-discards-qualifiers.
+        mod.globals.[<i32>gid].isConst = false
+        return true
+    }
+
+    @private
     func lowerDefaultsInit(defId: DefId, typeArgs: Vector[TypeId], aggId: IrTypeId, isClass: bool, irFuncId: IrFuncId): !void {
         var chainDefs = Vector[DefId]()
         var chainArgs = Vector[Vector[TypeId]]()
@@ -2786,6 +2950,7 @@ pub class IrLowerer : LowerCtx {
         loops.clear()
         closureCaptures.clear()
 
+        var allZeroDefaults = true
         var ci = chainDefs.size()
         while ci > 0 {
             ci -= 1
@@ -2841,6 +3006,9 @@ pub class IrLowerer : LowerCtx {
                     if initVal != NO_IR_ID {
                         var srcTy = resolveExprCxyType(initExpr.rawIndex(), lastExprCxyType)
                         initVal = wrapForExpected(initVal, srcTy, fTy, false)
+                        if b.bb != entryBB || fn.vars.size() > 1 || !isAllZeroLowerExpr(&b.fn.exprs, initVal) {
+                            allZeroDefaults = false
+                        }
                         var memLhs = b.fn.emitExpr(IrExpr{
                             tag: IrExprTag.Member,
                             typeId: fIr,
@@ -2857,6 +3025,9 @@ pub class IrLowerer : LowerCtx {
         }
         fn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: 0})
         fn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.Return})
+        if allZeroDefaults && b.bb == entryBB && fn.vars.size() <= 1 && fn.blocks.size() == 2 {
+            fn.isAllZeroDefaults = true
+        }
     }
 
     @private
@@ -4223,7 +4394,11 @@ pub class IrLowerer : LowerCtx {
                         var defInitId = ensureDefaultsInit(dd.defId, &dd.elems, dstIr, false)
                         if defInitId != NO_IR_ID {
                             var thisPtrD = b.addrOf(b.varRef(objVar, dstIr), mod.types.pointer(dstIr))
-                            b.eval(b.call1(defInitId, thisPtrD, mod.types.tVoid))
+                            b.fn.emitStmt(b.bb, IrStmt{
+                                tag: IrStmtTag.Eval,
+                                lhs: b.call1(defInitId, thisPtrD, mod.types.tVoid),
+                                isUnmanaged: true
+                            })
                         }
                         thisArg = b.addrOf(b.varRef(objVar, dstIr), mod.types.pointer(dstIr))
                     }
