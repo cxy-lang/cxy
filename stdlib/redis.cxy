@@ -18,6 +18,11 @@ import { Channel, yld } from "./coro.cxy"
 /// Error raised on Redis connection, protocol, or reply conversion failures.
 pub exception RedisError(msg: String) => msg.empty() ? "Redis error" : msg.str()
 
+const MAX_BULK_SIZE: u64 = 512`u64 * 1024`u64 * 1024`u64
+const MAX_LINE_LEN: u64 = 1024`u64 * 1024`u64
+const MAX_RESP_DEPTH: u32 = 64`u32
+const MAX_ARRAY_COUNT: i64 = 1048576`i64
+
 /// Connection and pool settings for `RedisDb`.
 /// Durations (`timeout`, `keepAlive`, `retryDelay`) are in milliseconds; `keepAlive == 0` disables connection pooling.
 pub struct RedisConfig {
@@ -42,6 +47,7 @@ enum RedisType {
     @str("#") Boolean,
     @str("$") String,
     @str("*") Array,
+    @str("_") Null,
     @str("[]") Special,
 }
 
@@ -53,22 +59,47 @@ struct ArgumentFormat[T] {
     }
 
     const func `str`(os: &OutputStream) {
-        var tmp: [char, 256] = []
-        var count = snprintf(tmp, 256, "%g", value as f64)
-        os << RedisType.String << count << "\r\n"
-           << strview(tmp !: string, count)
+        #if T.isBoolean {
+            const s = value ? "1".s : "0".s
+            os << RedisType.String << s.size() << "\r\n" << s
+        }
+        else #if T.isInteger {
+            var tmp = String()
+            #if T.isSigned {
+                tmp << <i64>value
+            }
+            else {
+                tmp << <u64>value
+            }
+            os << RedisType.String << tmp.size() << "\r\n" << tmp
+        }
+        else {
+            var tmp: [char, 256] = []
+            var count = snprintf(tmp !: ^char, 256, "%.17g", value as f64)
+            if count < 0 {
+                count = 0
+            }
+            os << RedisType.String << count << "\r\n"
+               << strview(tmp !: string, count !: u64)
+        }
     }
 }
 
 struct RedisCommand {
     os: String
-    func `init`(command: strview, ...args: auto) {
+    func `init`(command: strview, argCount: u64 = 0`u64) {
         os = String()
-        os << RedisType.Array << 1 + len!(args) << "\r\n"
+        os << RedisType.Array << (1`u64 + argCount) << "\r\n"
         addArgument(&command)
+    }
+
+    @static
+    func make(command: strview, ...args: auto): RedisCommand {
+        var cmd = RedisCommand(command, len!(args) !: u64)
         #for arg: args {
-            addArgument(&#{arg})
+            cmd.addArgument(&#{arg})
         }
+        return &&cmd
     }
 
     @inline
@@ -87,18 +118,21 @@ struct RedisCommand {
 
 struct Reply {
     _buffer: String = null
-    _data: strview
     _prefix: RedisType = .Value
 
-    func `init`(prefix: char, buffer: String, data: strview) {
+    func `init`(prefix: char, buffer: String) {
         _prefix = getPrefix(prefix)
         _buffer = &&buffer
-        _data = data
+    }
+
+    func `init`(prefix: RedisType, buffer: String) {
+        _prefix = prefix
+        _buffer = &&buffer
     }
 
     func `init`(prefix: RedisType, data: strview) {
         _prefix = prefix
-        _data = data
+        _buffer = String(data)
     }
 
     @[static]
@@ -111,80 +145,117 @@ struct Reply {
             '#' => return RedisType.Boolean
             '$' => return RedisType.String
             '*' => return RedisType.Array
+            '_' => return RedisType.Null
             ']', '[' => return RedisType.Special
             ... => return RedisType.Value
         }
     }
 
     const func `!!`() {
-        if _prefix == .Error {
+        if _prefix == .Error || _prefix == .Null {
             return false
         }
-        return (_prefix == .Array) || !_data.empty()
+        return (_prefix == .Array) || (_buffer != null && !_buffer.empty())
     }
 
     const func status(expect: strview) =>
-        (_prefix == .Value || _prefix == .String) && _data == expect
+        (_prefix == .Value || _prefix == .String) && asString() == expect
 
     @inline
     const func special() => _prefix == .Special
+    @inline
+    const func isNull() => _prefix == .Null
     @inline
     const func isNumber() => _prefix == .Integer || _prefix == .Double
     @inline
     const func isString() => _prefix == .Value || _prefix == .String
 
-    const func asString() => _data
+    @inline
+    const func asString(): strview => _buffer != null ? _buffer.s() : strview()
+
     const func asNumber(): !f64 {
-        if isNumber() && !_data.empty() {
-            return _data.tof[f64]()
+        if _prefix == .Null {
+            raise RedisError("null reply")
         }
-        raise RedisError(f"invalid number value: {_data}")
+        var data = asString()
+        if (_prefix == .Integer || _prefix == .Double || _prefix == .String) && !data.empty() {
+            return data.tof[f64]()
+        }
+        raise RedisError(f"invalid number value: {data}")
     }
 
     const func asBool(): !bool {
-        if _data.empty() {
+        if _prefix == .Null {
+            raise RedisError("null reply")
+        }
+        var data = asString()
+        if data.empty() {
             return false
         }
         if _prefix == .Boolean {
-            if 't' != _data.[0] && 'f' != _data.[0] {
-                raise RedisError(f"invalid boolean value: {_data}")
+            if data == "t".s {
+                return true
             }
-            return 't' == _data.[0]
+            if data == "f".s {
+                return false
+            }
+            raise RedisError(f"invalid boolean value: {data}")
         }
         if _prefix == .Integer {
-            if _data.[0] != '0' && _data.[0] != '1' {
-                raise RedisError(f"invalid boolean value: {_data}")
+            if data == "1".s {
+                return true
             }
-            return '1' == _data.[0]
+            if data == "0".s {
+                return false
+            }
+            raise RedisError(f"invalid boolean value: {data}")
         }
-        raise RedisError(f"invalid data type: {_data}")
+        raise RedisError(f"invalid data type: {data}")
     }
 
     func get[T](): !T {
-        #if T.isNumber {
-            return <T>asNumber()
-        }
-        else #if T.isBoolean {
-            return asBool()
-        }
-        else #if T.isString {
-            #if T.isStruct {
-                return _data
+        #if T.isOptional {
+            if _prefix == .Null {
+                return null
             }
-            else #if T.isClass {
-                if _buffer != _data.str() {
-                    // Copy the data into a new buffer
-                    _buffer = String(_data.data(), _data.size())
-                    _data = _buffer.s()
-                }
-                return _buffer
-            }
-            else {
-                error!("native string type is unsupported")
-            }
+            return get[#{T.targetType}]()
         }
         else {
-            error!("type {t} is unsupported", #T)
+            if _prefix == .Null {
+                raise RedisError("null reply")
+            }
+            #if T.isInteger {
+                var data = asString()
+                if (_prefix == .Integer || _prefix == .String) && !data.empty() {
+                    return data.toInteger[T](10) catch {
+                        raise RedisError(f"invalid integer value: {data}")
+                    }
+                }
+                raise RedisError(f"invalid integer value: {data}")
+            }
+            else #if T.isFloat {
+                return <T>asNumber()
+            }
+            else #if T.isBoolean {
+                return asBool()
+            }
+            else #if T.isString {
+                #if T.isStruct {
+                    return asString()
+                }
+                else #if T.isClass {
+                    if _buffer == null {
+                        _buffer = String()
+                    }
+                    return _buffer
+                }
+                else {
+                    error!("native string type is unsupported")
+                }
+            }
+            else {
+                error!("type {t} is unsupported", #T)
+            }
         }
     }
 
@@ -192,7 +263,6 @@ struct Reply {
 }
 
 struct Response {
-    buffer = String()
     entries = Vector[Reply]()
 
     func `init`() {}
@@ -201,8 +271,7 @@ struct Response {
         entries.push(&&reply)
     }
 
-    func `init`(buffer: String, entries: Vector[Reply]) {
-        this.buffer = &&buffer
+    func `init`(entries: Vector[Reply]) {
         this.entries = &&entries
     }
 
@@ -210,7 +279,7 @@ struct Response {
     const func `!!`() => entries != null && entries.size() > 0
 
     func get[T](idx: i32 = 0): !T {
-        if idx >= entries.size() {
+        if idx < 0 || (idx !: u64) >= entries.size() {
             raise RedisError("index out of range")
         }
         return entries.[idx].get[T]()
@@ -243,6 +312,7 @@ struct ServerInfo {
 pub class RedisClient {
     _sock: Socket = null
     _timeout: i64
+    _broken: bool = false
 
     /// Constructs a `RedisClient` taking ownership of `sock` (`&&`) with socket I/O `timeout` in milliseconds.
     func `init`(sock: Socket, timeout: i64) {
@@ -252,110 +322,209 @@ pub class RedisClient {
 
     /// Closes the underlying socket (or returns a pooled connection to `RedisDb`).
     virtual func close() {
-        _sock.close()
+        closeRaw()
+    }
+
+    /// Unconditionally closes the underlying socket without returning to any pool.
+    func closeRaw(): void {
+        if _sock != null {
+            _sock.close()
+        }
+    }
+
+    /// Returns `true` if the connection experienced an I/O or protocol error or its socket is closed.
+    @inline
+    const func isBroken(): bool => _broken || _sock == null || !_sock
+
+    @inline
+    const func _timeoutMs(): u64 => _timeout > 0 ? (_timeout !: u64) : 0`u64
+
+    func _sendAll(data: ^const void, size: u64): !void {
+        var offset = 0`u64
+        var base = data !: ^const u8
+        const timeout = _timeoutMs()
+        while offset < size {
+            var nsent = _sock.sendBuffer(ptroff!(base + offset) !: ^const void, size - offset, timeout)
+            if !nsent || *nsent == 0`u64 {
+                _broken = true
+                raise RedisError(f"send failed: {strerr()}")
+            }
+            offset += *nsent
+        }
+    }
+
+    func _receiveExact(dst: ^void, size: u64): !void {
+        var offset = 0`u64
+        var base = dst !: ^u8
+        const timeout = _timeoutMs()
+        while offset < size {
+            var nread = _sock.receive(ptroff!(base + offset) !: ^void, size - offset, timeout)
+            if !nread || *nread == 0`u64 {
+                _broken = true
+                raise RedisError(f"recv failed: {strerr()}")
+            }
+            offset += *nread
+        }
     }
 
     func _send(cmd: RedisCommand, nrps: u32 = 1): !Response {
-        var nsent = _sock.send(cmd.os, _timeout)
-        if *nsent != cmd.os.size() {
-            raise RedisError(f"send failed: {strerr()}")
-        }
+        _sendAll(cmd.os.data() !: ^const void, cmd.os.size())
 
         var resp = Response()
         while nrps > 0 {
-            _receive(&resp)
+            _receive(&resp, 0`u32)
             nrps -= 1
         }
 
         return &&resp
     }
 
-    func _receive(resp: &Response): !void {
+    func _receive(resp: &Response, depth: u32 = 0`u32): !void {
+        if depth > MAX_RESP_DEPTH {
+            _broken = true
+            raise RedisError("RESP array nesting depth exceeded")
+        }
+
         var prefix: [char, 1] = []
-        var nbytes = _sock.receive(prefix, 1, _timeout)
-        if nbytes && *nbytes != 1 {
+        var nbytes = _sock.receive(prefix !: ^void, 1`u64, _timeoutMs())
+        if !nbytes || *nbytes != 1`u64 {
+            _broken = true
             raise RedisError(f"recv failed: {strerr()}")
         }
 
-        var start = resp.buffer.size()
         switch prefix.[0] as wchar {
-            '+', '-', ':', '#' => {
-                _receiveLine(&resp.buffer)
-                var data = resp.buffer.substr(start)
+            '+', '-', ':', ',', '#' => {
+                var line = _receiveLine()
                 resp.entries.push(
-                    Reply(prefix.[0], resp.buffer, data)
+                    Reply(prefix.[0], &&line)
+                )
+            }
+            case '_' => {
+                var _ignored = _receiveLine()
+                resp.entries.push(
+                    Reply(RedisType.Null, String())
                 )
             }
             case '$' => {
                 var len = _receiveLen()
-                if len > 0 {
-                    var size = len + 2
-                    var tmp = String()
-                    tmp.reserve(size)
-                    var nread = _sock.receive(tmp.data() !: ^void, size, _timeout)
-                    if nread && *nread != size {
-                        raise RedisError(f"recv failed: {strerr()}")
-                    }
-                    tmp.resize(len)
-                    var data = tmp.s()
+                if len == -1`i64 {
                     resp.entries.push(
-                        Reply('$', &&tmp, data)
+                        Reply(RedisType.Null, String())
+                    )
+                }
+                else if len < -1`i64 {
+                    _broken = true
+                    raise RedisError(f"invalid RESP bulk length: {len}")
+                }
+                else if (len !: u64) > MAX_BULK_SIZE {
+                    _broken = true
+                    raise RedisError(f"RESP bulk length {len} exceeds maximum {MAX_BULK_SIZE}")
+                }
+                else if len == 0`i64 {
+                    var crlf: [char, 2] = []
+                    _receiveExact(crlf !: ^void, 2`u64)
+                    if crlf.[0] != '\r' || crlf.[1] != '\n' {
+                        _broken = true
+                        raise RedisError("invalid RESP bulk string terminator")
+                    }
+                    resp.entries.push(
+                        Reply(RedisType.String, String())
                     )
                 }
                 else {
-                    // This will just be an empty string reply
+                    const ulen = len !: u64
+                    const size = ulen + 2`u64
+                    var tmp = String()
+                    tmp.reserve(size)
+                    _receiveExact(tmp.data() !: ^void, size)
+                    const raw = tmp.data()
+                    if raw.[ulen !: i64] != '\r' || raw.[(ulen + 1`u64) !: i64] != '\n' {
+                        _broken = true
+                        raise RedisError("invalid RESP bulk string terminator")
+                    }
+                    tmp.resize(ulen)
                     resp.entries.push(
-                        Reply(RedisType.String, strview())
+                        Reply(RedisType.String, &&tmp)
                     )
                 }
             }
             case '*' => {
                 var count = _receiveLen()
-                for _ in 0..count {
-                    _receive(resp)
+                if count == -1`i64 {
+                    resp.entries.push(
+                        Reply(RedisType.Null, String())
+                    )
+                }
+                else if count < -1`i64 {
+                    _broken = true
+                    raise RedisError(f"invalid RESP array length: {count}")
+                }
+                else if count > MAX_ARRAY_COUNT {
+                    _broken = true
+                    raise RedisError(f"RESP array length {count} exceeds maximum {MAX_ARRAY_COUNT}")
+                }
+                else {
+                    if depth >= MAX_RESP_DEPTH {
+                        _broken = true
+                        raise RedisError("RESP array nesting depth exceeded")
+                    }
+                    for _ in 0..(count !: u64) {
+                        _receive(resp, depth + 1`u32)
+                    }
                 }
             }
-            ... =>
+            ... => {
+                _broken = true
                 raise RedisError(f"unsupported reply type: {prefix.[0]}")
+            }
         }
     }
 
-    func _receiveLine(buffer: &String): !void {
-        buffer.reserve(255)
-        var cap = buffer.capacity()
-        var p = ptrof buffer.data().[buffer.size()]
-
-        var bytes = 0 as u64
+    func _receiveLine(): !String {
+        var line = String()
+        var prevCR = false
+        var ch: char = '\0'
+        const timeout = _timeoutMs()
         while true {
-            if bytes >= cap {
-                cap *= 2
-                buffer.resize(bytes + buffer.size())
-                buffer.reserve(cap)
-                p = ptrof buffer.data().[buffer.size()]
-            }
-            var nbytes = _sock.receive(ptroff!(p + bytes), 1, _timeout)
-            if nbytes && *nbytes != 1 {
+            var nbytes = _sock.receive(ptrof ch !: ^void, 1`u64, timeout)
+            if !nbytes || *nbytes != 1`u64 {
+                _broken = true
                 raise RedisError(f"receive failed: {strerr()}")
             }
-            bytes += 1
-            if p.[bytes - 1] == '\r' {
-                nbytes = _sock.receive(ptroff!(p + bytes), 1, _timeout)
-                if nbytes && *nbytes != 1 {
-                    raise RedisError(f"receive failed: {strerr()}")
-                }
-                bytes += 1
-                if p.[bytes - 1] == '\n' {
+            if prevCR {
+                if ch == '\n' {
                     break
                 }
+                if line.size() + 1`u64 > MAX_LINE_LEN {
+                    _broken = true
+                    raise RedisError("RESP line exceeds maximum length")
+                }
+                line << '\r'
+                if ch == '\r' {
+                    continue
+                }
+                prevCR = false
             }
+            else if ch == '\r' {
+                prevCR = true
+                continue
+            }
+            if line.size() + 1`u64 > MAX_LINE_LEN {
+                _broken = true
+                raise RedisError("RESP line exceeds maximum length")
+            }
+            line << ch
         }
-        buffer.resize(buffer.size() + bytes - 2)
+        return &&line
     }
 
-    func _receiveLen(): !u64 {
-        var buffer = String()
-        _receiveLine(&buffer)
-        return buffer.s().toi[u64]()
+    func _receiveLen(): !i64 {
+        var line = _receiveLine()
+        var n = line.s().toInteger[i64](10) catch {
+            _broken = true
+            raise RedisError(f"invalid RESP length: {line}")
+        }
+        return n
     }
 
     /// Sends `INFO` and parses `key:value` pairs into a `ServerInfo` (`version` holds `redis_version`).
@@ -383,7 +552,7 @@ pub class RedisClient {
             }
             var pos = line.indexOf(':')
             if !pos {
-                raise RedisError("invalid info line: {line}")
+                raise RedisError(f"invalid info line: {line}")
             }
             var key = line.substr(0, (*pos) as i64)
             var value = line.substr(*pos+1)
@@ -401,7 +570,7 @@ pub class RedisClient {
     /// Encodes and sends an arbitrary Redis command with number, boolean, or string arguments and reads one RESP reply.
     /// Raises `RedisError` on socket I/O failure or unsupported RESP prefix.
     func send(cmd: strview, ...args: auto): !Response {
-        var command = RedisCommand(cmd, ...&&args)
+        var command = RedisCommand.make(cmd, ...&&args)
         return _send(command)
     }
 
@@ -452,17 +621,17 @@ pub class RedisClient {
         return resp.get[u64]()
     }
 
-    /// Sends `INCRBYFLOAT key value` and parses the reply as `f64`.
-    /// Raises `RedisError` on I/O error or if the reply is not a RESP numeric type (note: Redis replies with a bulk string `$`).
+    /// Sends `INCRBYFLOAT key value` and parses the bulk-string or numeric reply as `f64`.
+    /// Raises `RedisError` on I/O error or non-numeric reply.
     func incrbyfloat(key: strview, value: f64): !f64 {
         var resp = send("INCRBYFLOAT", key, value)
         return resp.get[f64]()
     }
 
-    /// Sends `DECRBYFLOAT key value` and parses the reply as `f64`.
-    /// Raises `RedisError` on I/O error or server error (standard Redis has no `DECRBYFLOAT` command).
+    /// Decrements the float stored at `key` by `value` via `INCRBYFLOAT key -value` and parses the reply as `f64`.
+    /// Raises `RedisError` on I/O error or non-numeric reply.
     func decrbyfloat(key: strview, value: f64): !f64 {
-        var resp = send("DECRBYFLOAT", key, value)
+        var resp = send("INCRBYFLOAT", key, -value)
         return resp.get[f64]()
     }
 
@@ -496,11 +665,11 @@ pub class RedisClient {
         return resp.status()
     }
 
-    /// Sends `DELETE key` and converts the reply to `bool` (note: standard Redis uses `DEL`).
-    /// Raises `RedisError` on I/O error or non-boolean reply.
+    /// Deletes `key` (`DEL`), returning `true` if the key was removed and `false` if it did not exist.
+    /// Raises `RedisError` on I/O error or non-integer reply.
     func del(key: strview): !bool {
-        var resp = send("DELETE", key)
-        return resp.get[bool]()
+        var resp = send("DEL", key)
+        return resp.get[i64]() > 0`i64
     }
 
     /// Returns all keys matching glob `pattern` (`KEYS`) as owned `String`s.
@@ -535,18 +704,18 @@ pub class RedisClient {
         return resp.get[i64]()
     }
 
-    /// Appends one or more elements to the tail of list `key` (`RPUSH`) and parses the reply as `bool`.
-    /// Raises `RedisError` on I/O error or if the returned list length does not start with `'0'` or `'1'`.
+    /// Appends one or more elements to the tail of list `key` (`RPUSH`), returning `true` if the resulting list is non-empty.
+    /// Raises `RedisError` on I/O error or non-integer reply.
     func rpush(key: strview, ...args: auto): !bool {
         var resp = send("RPUSH", key, ...&&args)
-        return resp.get[bool]()
+        return resp.get[i64]() > 0`i64
     }
 
-    /// Prepends one or more elements to the head of list `key` (`LPUSH`) and parses the reply as `bool`.
-    /// Raises `RedisError` on I/O error or if the returned list length does not start with `'0'` or `'1'`.
+    /// Prepends one or more elements to the head of list `key` (`LPUSH`), returning `true` if the resulting list is non-empty.
+    /// Raises `RedisError` on I/O error or non-integer reply.
     func lpush(key: strview, ...args: auto): !bool {
         var resp = send("LPUSH", key, ...&&args)
-        return resp.get[bool]()
+        return resp.get[i64]() > 0`i64
     }
 
     /// Returns elements `[start..end]` (inclusive; `-1` is end of list) of list `key` (`LRANGE`) converted to `T`.
@@ -563,11 +732,11 @@ pub class RedisClient {
         return &&values
     }
 
-    /// Trims list `key` to `[start..end]` (`LTRIM`) and parses the reply as `bool`.
-    /// Raises `RedisError` on I/O error or non-boolean reply (note: Redis replies `+OK`, which `get[bool]()` rejects).
+    /// Trims list `key` to `[start..end]` (`LTRIM`), returning `true` on `OK`.
+    /// Raises `RedisError` on I/O or protocol failure.
     func ltrim(key: strview, start: i64, end: i64): !bool {
         var resp = send("LTRIM", key, start, end)
-        return resp.get[bool]()
+        return resp.status()
     }
 
     /// Returns the element at `index` of list `key` (`LINDEX`) converted to `T`.
@@ -739,6 +908,7 @@ type Cache = LinkedList[CachedClient]
 
 /// RAII handle to a `RedisClient` returned by `RedisDb.connection()`.
 /// Dereferences to `RedisClient` via `&.` (e.g. `conn&.get("k")`) and calls `close()` (or returns to pool) in `deinit`.
+@nocopy
 pub struct RedisConnection {
     _client: RedisClient
     /// Wraps `client` (taking ownership via `&&`) so `client.close()` is automatically invoked on `deinit`.
@@ -760,7 +930,7 @@ pub struct RedisConnection {
     const func `&.`() { return &_client }
 
     /// Forwards `cmd` and `args` directly to the underlying `RedisClient` call operator, returning `!Response` (raises `RedisError` on I/O or protocol failure).
-    func `()`(cmd: strview, ...args: auto) => _client(cmd, ...&&args)
+    func `()`(cmd: strview, ...args: auto) => _client.send(cmd, ...&&args)
 }
 
 /// Redis connection factory and optional idle connection pool (enabled when `RedisConfig.keepAlive > 0`).
@@ -771,7 +941,8 @@ pub class RedisDb {
     _serverInfo = ServerInfo()
     _cache: Cache = null
     _notify = Channel[bool]()
-    _cleaning  = false
+    _cleaning = false
+    _closing = false
 
     /// Resolves `config.host`/`config.port` via `getRemoteAddress` (must run in a coroutine for hostnames), moves `config` (`&&`), and enables the idle pool when `keepAlive > 0`.
     func `init`(config: RedisConfig = RedisConfig{}) {
@@ -780,6 +951,32 @@ pub class RedisDb {
         if _config.keepAlive {
             _cache = Cache()
         }
+    }
+
+    func _stopCleanup(): void {
+        _closing = true
+        if _cleaning {
+            _notify.send(false, 100)
+            while _cleaning {
+                yld()
+            }
+        }
+    }
+
+    func _clearCache(): void {
+        if _cache != null {
+            while !_cache.empty() {
+                var cli = _cache.shift() catch { yield null as CachedClient }
+                if cli != null {
+                    cli.closeRaw()
+                }
+            }
+        }
+    }
+
+    func `deinit`() {
+        _stopCleanup()
+        _clearCache()
     }
 
     func _newConnection(): !RedisClient {
@@ -796,7 +993,10 @@ pub class RedisDb {
         var client = RedisClient(&&sock, _config.timeout)
 
         if _config.password {
-            client.auth(_config.password.s())
+            if !client.auth(_config.password.s()) {
+                client.closeRaw()
+                raise RedisError("authentication failed")
+            }
         }
         return client
     }
@@ -817,37 +1017,50 @@ pub class RedisDb {
         })
 
         if _config.password {
-            client.auth(_config.password.s())
+            if !client.auth(_config.password.s()) {
+                client.closeRaw()
+                raise RedisError("authentication failed")
+            }
         }
         return client
     }
 
     /// Acquires a `RedisConnection` (reusing a pooled connection if `keepAlive > 0`) and switches to `db` via `SELECT` if needed.
-    /// Raises `RedisError` if the address is unresolved, TCP connect fails, or `SELECT` fails.
+    /// Raises `RedisError` if the address is unresolved, TCP connect fails, `AUTH` fails, or `SELECT` fails.
     func connection(db: u64 = 0): !RedisConnection {
         var client: RedisClient = null
+        var cachedClient: CachedClient = null
         var selectDb = db != 0
-        if _config.keepAlive > 0 {
-            var cachedClient: CachedClient = null
-            if _cache.empty() {
+        if _config.keepAlive > 0 && _cache != null {
+            while !_cache.empty() {
+                var cand = _cache.shift()
+                if cand.isBroken() || !cand._sock.isConnected() {
+                    cand.closeRaw()
+                    continue
+                }
+                cachedClient = &&cand
+                break
+            }
+            if cachedClient == null {
                 cachedClient = _newCachedConnection()
-            } else {
-                cachedClient = _cache.shift()
             }
             cachedClient.handle = this
             selectDb = cachedClient.db != db
-            cachedClient.db = db
-            client = &&cachedClient
+            client = cachedClient
         }
         else {
             client = _newConnection()
         }
 
         if selectDb {
-            var resp = client("SELECT", db)
+            var resp = client.send("SELECT", db)
             if !resp.status() {
-                var msg = resp.get[strview]()
+                var msg = resp ? resp.[0].asString() : "empty reply".s
+                client.closeRaw()
                 raise RedisError(f"failed to select db {db}: {msg}")
+            }
+            if cachedClient != null {
+                cachedClient.db = db
             }
         }
         return RedisConnection(&&client)
@@ -865,12 +1078,19 @@ pub class RedisDb {
     }
 
     /// Merges fields from `cfg` into `_config` and initializes a fresh connection pool if `keepAlive > 0`.
-    /// Does not re-resolve `_addr` if `host`/`port` changed.
+    /// Stops any active cleanup coroutine before replacing the pool; does not re-resolve `_addr` if `host`/`port` changed.
     func setup[Cfg](cfg: Cfg) {
+        _stopCleanup()
+        _clearCache()
+        _notify = Channel[bool]()
+        _closing = false
         // Just update the configuration
         update(&_config, &&cfg)
         if _config.keepAlive > 0 {
             _cache = Cache()
+        }
+        else {
+            _cache = null
         }
     }
 
@@ -881,6 +1101,10 @@ pub class RedisDb {
 
     func _returnConnection(client: &CachedClient): void {
         client.handle = null
+        if _closing || _cache == null || client.isBroken() {
+            client.closeRaw()
+            return
+        }
         client.alive = timestamp() + _config.keepAlive
         _cache.push(@copy client)
         if !_cleaning {
@@ -891,12 +1115,12 @@ pub class RedisDb {
     /// Coroutine loop that evicts idle pooled connections expiring within 500 ms until the pool is empty or cancelled.
     /// Spawned automatically when pooled connections are returned; yields via `yld()` every 100 evictions and waits on `_notify`.
     func cleanup(): void {
-        if _cache.empty() {
+        if _closing || _cache == null || _cache.empty() {
             return
         }
 
         _cleaning = true
-        while !_cache.empty() {
+        while !_closing && _cache != null && !_cache.empty() {
                 var it = _cache.begin()
                 // We want to cleanup expired connections and that will expire
                 // in the near future, so we scan up to 500ms ahead to avoid
@@ -906,6 +1130,7 @@ pub class RedisDb {
                 while it != null {
                     var client = it.value()
                     if client.alive <= t {
+                        client.closeRaw()
                         _cache.erase(it)
                         it = _cache.begin()
                     }
@@ -918,20 +1143,204 @@ pub class RedisDb {
                     if ++prunned % 100 == 0 {
                         // Yield to avoid blocking the event loop for too long.
                         yld()
+                        if _closing {
+                            break
+                        }
                     }
                 }
 
-                if it != null {
-                    // Ensure that the cleanup routine will be rescheduled after at least 3 seconds
+                if !_closing && it != null {
                     var expires = it.value().alive - t
-                    var status = _notify.receive(expires)
-                    if !!status && !*status {
-                        // We we explicitly cancelled
-                        break
+                    if expires > 0 {
+                        var status = _notify.receive(expires)
+                        if _closing || (!!status && !*status) {
+                            // Explicitly cancelled
+                            break
+                        }
                     }
                 }
         }
 
         _cleaning = false
+    }
+}
+
+class _MockRedisSocket: Socket {
+    rxBuf: String
+    rxPos: u64 = 0`u64
+    maxChunk: u64 = 4096`u64
+    txBuf: String
+    failSend: bool = false
+
+    func `init`(incoming: strview, maxChunk: u64 = 4096`u64, failSend: bool = false, txLog: String = null) {
+        super(-1`i32, Address())
+        this.rxBuf = String(incoming)
+        this.maxChunk = maxChunk
+        this.txBuf = txLog != null ? txLog : String()
+        this.failSend = failSend
+    }
+
+    @override
+    func receive(buffer: ^void, size: u64, timeout: u64 = 0): u64? {
+        if rxPos >= rxBuf.size() {
+            return null
+        }
+        var avail = rxBuf.size() - rxPos
+        var n = size < avail ? size : avail
+        if n > maxChunk {
+            n = maxChunk
+        }
+        memcpy(buffer, ptroff!(rxBuf.data() + rxPos) !: ^const void, n)
+        rxPos += n
+        return n
+    }
+
+    @override
+    func sendBuffer(buffer: ^const void, size: u64, timeout: u64 = 0): u64? {
+        if failSend {
+            return null
+        }
+        txBuf.append(buffer !: string, size)
+        return size
+    }
+
+    @override
+    func sendFile(fd: i32, offset: u64, count: u64, timeout: u64 = 0): u64? {
+        return null
+    }
+}
+
+test "RedisCommand decimal integer formatting and DEL / INCRBYFLOAT commands" {
+    var cmd1 = RedisCommand.make("INCRBY", "counter".s, 1000000`i64)
+    ok!(cmd1.os.s() == "*3\r\n$6\r\nINCRBY\r\n$7\r\ncounter\r\n$7\r\n1000000\r\n".s)
+
+    var cmd2 = RedisCommand.make("SET", "big".s, 9007199254740993`i64)
+    ok!(cmd2.os.s() == "*3\r\n$3\r\nSET\r\n$3\r\nbig\r\n$16\r\n9007199254740993\r\n".s)
+
+    var cmd3 = RedisCommand.make("FLAG", true, false)
+    ok!(cmd3.os.s() == "*3\r\n$4\r\nFLAG\r\n$1\r\n1\r\n$1\r\n0\r\n".s)
+
+    // del() sends DEL (not DELETE), rpush() accepts length >= 2, ltrim() accepts +OK, decrbyfloat() sends INCRBYFLOAT with negated value
+    var txLog = String()
+    var sock = _MockRedisSocket(":1\r\n:0\r\n:5\r\n+OK\r\n$4\r\n7.50\r\n".s, 4096`u64, false, txLog)
+    var cli = RedisClient(&&sock, 1000)
+    ok!(cli.del("k1".s) == true)
+    ok!(cli.del("k2".s) == false)
+    ok!(cli.rpush("mylist".s, "a".s, "b".s) == true)
+    ok!(cli.ltrim("mylist".s, 0, 1) == true)
+    var dec = cli.decrbyfloat("score".s, 2.5)
+    ok!(dec > 7.49 && dec < 7.51)
+
+    ok!(txLog.s().startswith("*2\r\n$3\r\nDEL\r\n$2\r\nk1\r\n".s))
+    ok!(txLog.s().contains("$11\r\nINCRBYFLOAT\r\n$5\r\nscore\r\n$4\r\n-2.5\r\n".s))
+}
+
+test "RESP parser handles $-1 null bulk, $0 empty bulk without desync, *-1 null array, and partial reads" {
+    // 1. $-1 null bulk reply
+    {
+        var sock = _MockRedisSocket("$-1\r\n+PONG\r\n".s, 2`u64)
+        var cli = RedisClient(&&sock, 1000)
+        var r1 = cli.send("GET", "missing".s)
+        ok!(r1.[0].isNull())
+        ok!(!r1.[0])
+        var optVal = r1.get[String?]()
+        ok!(!optVal)
+        var nullErr = false
+        r1.get[String]() catch { nullErr = true }
+        ok!(nullErr)
+        // Stream stays synchronized for subsequent command
+        ok!(cli.ping())
+    }
+
+    // 2. $0\r\n\r\n empty bulk string consumes trailing CRLF cleanly
+    {
+        var sock = _MockRedisSocket("$0\r\n\r\n+PONG\r\n".s, 1`u64)
+        var cli = RedisClient(&&sock, 1000)
+        var emptyVal = cli.get("empty".s)
+        ok!(emptyVal.empty())
+        ok!(cli.ping())
+    }
+
+    // 3. *-1 null array reply
+    {
+        var sock = _MockRedisSocket("*-1\r\n+PONG\r\n".s, 2`u64)
+        var cli = RedisClient(&&sock, 1000)
+        var r = cli.send("BLPOP", "q".s, 1`i64)
+        ok!(r.[0].isNull())
+        ok!(cli.ping())
+    }
+
+    // 4. Multi-element array with partial 2-byte TCP reads and RESP3 double (no dangling strview UAF)
+    {
+        var wire = "*3\r\n$11\r\nhello world\r\n+a_very_long_status_string_that_would_reallocate_shared_buf\r\n,3.14\r\n"
+        var sock = _MockRedisSocket(strview(wire), 2`u64)
+        var cli = RedisClient(&&sock, 1000)
+        var r = cli.send("MGET", "a".s, "b".s, "c".s)
+        ok!(r.entries.size() == 3`u64)
+        ok!(r.get[strview](0) == "hello world".s)
+        ok!(r.get[strview](1) == "a_very_long_status_string_that_would_reallocate_shared_buf".s)
+        var d = r.get[f64](2)
+        ok!(d > 3.13 && d < 3.15)
+    }
+}
+
+test "RESP parser rejects oversized bulk, deep nested arrays, EOF/send failure, and invalid booleans" {
+    // Oversized bulk (> 512 MiB)
+    {
+        var sock = _MockRedisSocket("$999999999999\r\n".s)
+        var cli = RedisClient(&&sock, 1000)
+        var failed = false
+        cli.send("GET", "k".s) catch { failed = true }
+        ok!(failed)
+        ok!(cli.isBroken())
+    }
+
+    // Deep nested array (> MAX_RESP_DEPTH = 64)
+    {
+        var deep = String()
+        for _ in 0..70 {
+            deep << "*1\r\n"
+        }
+        deep << "+ok\r\n"
+        var sock = _MockRedisSocket(deep.s())
+        var cli = RedisClient(&&sock, 1000)
+        var failed = false
+        cli.send("EVAL", "deep".s) catch { failed = true }
+        ok!(failed)
+        ok!(cli.isBroken())
+    }
+
+    // EOF during receive must raise RedisError (no infinite loop / uninitialized memory)
+    {
+        var sock = _MockRedisSocket("$10\r\nabc".s)
+        var cli = RedisClient(&&sock, 1000)
+        var failed = false
+        cli.send("GET", "k".s) catch { failed = true }
+        ok!(failed)
+        ok!(cli.isBroken())
+    }
+
+    // Send failure (null optional) must raise RedisError without UB
+    {
+        var sock = _MockRedisSocket("".s, 4096`u64, true)
+        var cli = RedisClient(&&sock, 1000)
+        var failed = false
+        cli.send("PING") catch { failed = true }
+        ok!(failed)
+        ok!(cli.isBroken())
+    }
+
+    // Strict boolean parsing
+    {
+        var sock = _MockRedisSocket(":10\r\n#t\r\n#f\r\n#true\r\n".s)
+        var cli = RedisClient(&&sock, 1000)
+        var badIntBool = false
+        cli.send("X").get[bool]() catch { badIntBool = true }
+        ok!(badIntBool)
+        ok!(cli.send("X").get[bool]() == true)
+        ok!(cli.send("X").get[bool]() == false)
+        var badStrBool = false
+        cli.send("X").get[bool]() catch { badStrBool = true }
+        ok!(badStrBool)
     }
 }

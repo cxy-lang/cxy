@@ -70,7 +70,7 @@ typedef struct RegexCompileSink {
     int32_t (*emitInst)(void *ctx, uint8_t op, uint8_t flags, int32_t arg0, int32_t arg1);
     void (*patchInst)(void *ctx, int32_t pc, int32_t arg0, int32_t arg1);
     int32_t (*addClass)(void *ctx, const RegexCharClass *cls);
-    void (*addGroup)(void *ctx, const char *name, size_t nameLen);
+    bool (*addGroup)(void *ctx, const char *name, size_t nameLen);
     void (*onError)(void *ctx, size_t offset, const char *msg);
 } RegexCompileSink;
 

@@ -452,29 +452,35 @@ pub class Command {
         flags.[flag.name] = &&flag
     }
 
-    /// Convenience wrapper registering a local string flag; raises `ParseError` on duplicate name/shorthand. Note: forwards `(name, shorthand, def, help)` to `Flag(name, shorthand, usage, defaultValue)`, swapping `def` and `help`.
+    /// Convenience wrapper registering a local string flag with `name`, `shorthand`, `def` default value, and `help` usage text; raises `ParseError` on duplicate name/shorthand.
     @inline
     func addFlag(name: strview, shorthand: char, def: strview, help: strview): !void {
-        addFlag(Flag(name, shorthand, def, help))
+        addFlag(Flag(name, shorthand, help, def))
     }
 
-    /// Convenience wrapper registering a local string flag with `envVar`; raises `ParseError` on duplicate name/shorthand. Note: forwards `(name, shorthand, def, help, envVar)` to `Flag(name, shorthand, usage, defaultValue, envVar)`, swapping `def` and `help`.
+    /// Convenience wrapper registering a local string flag with `name`, `shorthand`, `def` default value, `help` usage text, and `envVar` fallback; raises `ParseError` on duplicate name/shorthand.
     @inline
     func addFlag(name: strview, shorthand: char, def: strview, help: strview, envVar: strview): !void {
-        addFlag(Flag(name, shorthand, def, help, envVar))
+        addFlag(Flag(name, shorthand, help, def, envVar))
     }
 
-    /// Registers a `Flag` configured from compile-time `opts` struct fields (`env: strview`, `required: bool`, `persistent: bool`, `shorthand`); only `T == Flag` is supported. Raises `ParseError` on duplicate name/shorthand.
+    /// Registers a `Flag` configured from compile-time `opts` struct fields (`env: strview`, `required: bool`, `persistent: bool`, `shorthand: char`); only `T == Flag` is supported. Raises `ParseError` on duplicate name/shorthand.
     @inline
     func add[T, Opts](name: strview, help: strview, def: strview, @unused opts: Opts): !void {
         require!(T.isStruct, "conf must be a struct")
         #if #T == #Flag {
             var flag = Flag(name, '\0', help, def)
-            #if (has_member!(#Opts, "shorthand", #strview)) {
+            #if (has_member!(#Opts, "shorthand", #char)) {
                 flag.shorthand = opts.shorthand
+            }
+            else #if (has_member!(#Opts, "shorthand", #wchar)) {
+                flag.shorthand = <char>opts.shorthand
             }
             #if (has_member!(#Opts, "env", #strview)) {
                 flag.envVar = opts.env
+            }
+            else #if (has_member!(#Opts, "env", #string)) {
+                flag.envVar = strview(opts.env)
             }
             #if (has_member!(#Opts, "required", #bool)) {
                 flag.required = opts.required
@@ -654,29 +660,41 @@ pub class Command {
         return s == "true" || s == "false" || s == "1" || s == "0"
     }
 
-    // Parse integer from string
+    // Parse integer from string with overflow and empty/bare-sign validation
     @private
     func parseInt(s: strview): i64? {
         if s.empty() { return null }
-
-        var result = 0`i64
-        var negative = false
-        var start = 0
-
-        if s.[0] == '-' {
-            negative = true
-            start = 1
+        var val = s.toInteger[i64](10) catch {
+            return null
         }
+        return val
+    }
 
-        for i : start..s.size() {
-            var c = s.[i]
-            if c < '0' || c > '9' {
-                return null
+    // Returns true if `arg` is `--` or matches a registered long or short flag token on this command
+    @private
+    func isRegisteredFlagToken(arg: strview): bool {
+        if arg == "--" {
+            return true
+        }
+        if arg.startswith("--") {
+            var rest = arg.substr(2)
+            var eqPos = rest.indexOf('=')
+            if eqPos {
+                rest = rest.substr(0, <i64>*eqPos)
             }
-            result = result * 10 + (c - '0')
+            var base = baseFlagName(rest)
+            return flags.contains(base) || persistentFlags.contains(base)
         }
-
-        return negative ? -result : result
+        if arg.size() > 1 && arg.[0] == '-' {
+            var shorthands = arg.substr(1)
+            for idx : 0..shorthands.size() {
+                if !findFlagByShorthand(shorthands.[idx]) {
+                    return false
+                }
+            }
+            return true
+        }
+        return false
     }
 
     /// Returns `true` if this command has any subcommands other than the built-in `"help"` subcommand (non-const).
@@ -697,6 +715,16 @@ pub class Command {
         var i = 0 as i64
         while (i < len!(argv)) {
             var arg = strview(argv.[i]);
+
+            // End-of-options separator: treat all remaining arguments as positional
+            if arg == "--" {
+                i++
+                while (i < len!(argv)) {
+                    args.push(strview(argv.[i]))
+                    i++
+                }
+                break
+            }
 
             // Check for subcommands before treating as positional args
             if !arg.startswith("-") {
@@ -801,50 +829,62 @@ pub class Command {
         var flagValue = strview()
         var hasValue = false
 
-        // Check if next arg is the value (not another flag)
+        // Check if next arg is the value for this flag
         if (index + 1 < len!(argv)) {
             var nextArg = strview(argv.[index + 1])
-            if !nextArg.startswith("-") {
-                // Only treat as value if this flag type requires a value.
-                // Look up by the base name, stripping any ":key" suffix
-                // used for map-valued flags (e.g. "params:a" -> "params").
-                var baseName = baseFlagName(flagName)
-                var flag = flags.[baseName]
-                if !flag {
-                    flag = persistentFlags.[baseName]
-                }
-                if flag {
-                    if flag&.isSecret {
-                        if !nextArg.startswith("-") {
-                            raise ParseError(f"flag '--{flagName}' is secret and cannot be passed on the command line")
-                        }
-                        flagValues.set(flagName, "".s)
-                        return index + 1
+            // Look up by the base name, stripping any ":key" suffix
+            // used for map-valued flags (e.g. "params:a" -> "params").
+            var baseName = baseFlagName(flagName)
+            var flag = flags.[baseName]
+            if !flag {
+                flag = persistentFlags.[baseName]
+            }
+            if flag {
+                if flag&.isSecret {
+                    if !isRegisteredFlagToken(nextArg) {
+                        raise ParseError(f"flag '--{flagName}' is secret and cannot be passed on the command line")
                     }
-                    if flag&.isMap {
-                        // Map entries (--name:key value) always consume
-                        // the next arg as a raw string value.
+                    flagValues.set(flagName, "".s)
+                    return index + 1
+                }
+                if flag&.isMap {
+                    // Map entries (--name:key value) consume next arg unless it is another registered flag or "--"
+                    if !isRegisteredFlagToken(nextArg) {
                         flagValue = nextArg
                         hasValue = true
                         parseLongFlag(flagName, flagValue, hasValue)
                         return index + 2
                     }
-                    match (flag&.defaultValue) {
-                        bool as _ => {
-                            // Check if next arg is a boolean value
-                            if isBooleanValue(nextArg) {
-                                flagValue = nextArg
-                                hasValue = true
-                                parseLongFlag(flagName, flagValue, hasValue)
-                                return index + 2  // Skip both flag and value
-                            } else {
-                                // Not a boolean, don't consume next arg
-                                parseLongFlag(flagName, flagValue, hasValue)
-                                return index + 1  // Just skip the flag
-                            }
+                    parseLongFlag(flagName, flagValue, hasValue)
+                    return index + 1
+                }
+                match (flag&.defaultValue) {
+                    bool as _ => {
+                        // Check if next arg is a boolean value
+                        if isBooleanValue(nextArg) {
+                            flagValue = nextArg
+                            hasValue = true
+                            parseLongFlag(flagName, flagValue, hasValue)
+                            return index + 2  // Skip both flag and value
+                        } else {
+                            // Not a boolean, don't consume next arg
+                            parseLongFlag(flagName, flagValue, hasValue)
+                            return index + 1  // Just skip the flag
                         }
-                        ... => {
-                            // String/int flags do consume next arg as value
+                    }
+                    i64 as _ => {
+                        // Allow negative numbers (e.g. -5) and non-flag values
+                        var isNegNum = nextArg.size() > 1 && nextArg.[0] == '-' && nextArg.[1] >= '0' && nextArg.[1] <= '9'
+                        if isNegNum || !isRegisteredFlagToken(nextArg) {
+                            flagValue = nextArg
+                            hasValue = true
+                            parseLongFlag(flagName, flagValue, hasValue)
+                            return index + 2
+                        }
+                    }
+                    ... => {
+                        // String/list flags consume next arg unless it is a registered flag token or "--"
+                        if !isRegisteredFlagToken(nextArg) {
                             flagValue = nextArg
                             hasValue = true
                             parseLongFlag(flagName, flagValue, hasValue)
@@ -912,7 +952,7 @@ pub class Command {
         if flag.isSecret {
             if (index + 1 < len!(argv)) {
                 var nextArg = strview(argv.[index + 1])
-                if !nextArg.startswith("-") {
+                if !isRegisteredFlagToken(nextArg) {
                     raise ParseError(f"flag '-{flag.shorthand}' is secret and cannot be passed on the command line")
                 }
             }
@@ -923,26 +963,35 @@ pub class Command {
         var flagValue = strview()
         var hasValue = false
 
-        // Check if next arg is the value (not another flag)
+        // Check if next arg is the value for this flag
         if (index + 1 < len!(argv)) {
             var nextArg = strview(argv.[index + 1])
-            if !nextArg.startswith("-") {
-                match (flag.defaultValue) {
-                    bool as _ => {
-                        // Check if next arg is a boolean value
-                        if isBooleanValue(nextArg) {
-                            flagValue = nextArg
-                            hasValue = true
-                            parseLongFlag(flag.name, flagValue, hasValue)
-                            return index + 2
-                        } else {
-                            // Not a boolean, don't consume next arg
-                            parseLongFlag(flag.name, flagValue, hasValue)
-                            return index + 1
-                        }
+            match (flag.defaultValue) {
+                bool as _ => {
+                    // Check if next arg is a boolean value
+                    if isBooleanValue(nextArg) {
+                        flagValue = nextArg
+                        hasValue = true
+                        parseLongFlag(flag.name, flagValue, hasValue)
+                        return index + 2
+                    } else {
+                        // Not a boolean, don't consume next arg
+                        parseLongFlag(flag.name, flagValue, hasValue)
+                        return index + 1
                     }
-                    ... => {
-                        // String/int flags do consume next arg as value
+                }
+                i64 as _ => {
+                    var isNegNum = nextArg.size() > 1 && nextArg.[0] == '-' && nextArg.[1] >= '0' && nextArg.[1] <= '9'
+                    if isNegNum || !isRegisteredFlagToken(nextArg) {
+                        flagValue = nextArg
+                        hasValue = true
+                        parseLongFlag(flag.name, flagValue, hasValue)
+                        return index + 2
+                    }
+                }
+                ... => {
+                    // String/list flags consume next arg unless it is a registered flag token or "--"
+                    if !isRegisteredFlagToken(nextArg) {
                         flagValue = nextArg
                         hasValue = true
                         parseLongFlag(flag.name, flagValue, hasValue)
@@ -1199,8 +1248,8 @@ pub class Command {
 
             // Find which flags in this group are set
             for flagName, _ : group.flags {
-                if flagValues.has(flagName.str()) {
-                    setFlags.push(flagName.str())
+                if flagValues.has(flagName) {
+                    setFlags.push(flagName)
                 }
             }
 
@@ -1214,8 +1263,8 @@ pub class Command {
                     if setFlags.size() > 0 && setFlags.size() != group.flags.size() {
                         var missing = Vector[strview]()
                         for flagName, _ : group.flags {
-                            if !flagValues.has(flagName.str()) {
-                                missing.push(flagName.str())
+                            if !flagValues.has(flagName) {
+                                missing.push(flagName)
                             }
                         }
                         raise ValidationError(f"flag group '{group.name}' requires all flags to be provided together, missing: {missing.[0]}")
@@ -1283,9 +1332,23 @@ pub class Command {
             return
         }
 
+        var requiredCount = 0 as u64
+        for arg, _ : positionalArgs {
+            if arg.required {
+                requiredCount++
+            }
+        }
+        // Leave missing required args for validatePositionalArgs to report
+        if args.size() < requiredCount {
+            return
+        }
+
         var i = 0 as u64
         for arg, _ : positionalArgs {
             if !arg.required && !arg.variadic && i >= args.size() && !arg.defaultValue.empty() {
+                while args.size() < i {
+                    args.push("".s)
+                }
                 args.push(arg.defaultValue)
             }
             i++
@@ -1393,7 +1456,8 @@ pub class Command {
         // Check local flags
         for (const _, flag: flags) {
             if !flag.envVar.empty() && !flagValues.has(flag.name) {
-                var envValue = getenv(flag.envVar.str(), "") catch strview()
+                var envKey = String(flag.envVar)
+                var envValue = getenv(envKey.str(), "") catch strview()
                 if !envValue.empty() {
                     parseEnvValue(&flag, envValue) catch discard
                 }
@@ -1403,7 +1467,8 @@ pub class Command {
         // Check persistent flags
         for (const _, flag: persistentFlags) {
             if !flag.envVar.empty() && !flagValues.has(flag.name) {
-                var envValue = getenv(flag.envVar.str(), "") catch strview()
+                var envKey = String(flag.envVar)
+                var envValue = getenv(envKey.str(), "") catch strview()
                 if !envValue.empty() {
                     parseEnvValue(&flag, envValue) catch discard
                 }
@@ -1431,7 +1496,7 @@ pub class Command {
                 }
                 flagValues.set(flag.name, *intVal)
             }
-            strview as _ => flagValues.set(flag.name, envValue)
+            strview as _ => flagValues.set(flag.name, String(envValue))
             ... => {}
         }
     }
@@ -1461,13 +1526,64 @@ pub class Command {
 
     @private
     @static
-    func emitZshEscaped(os: &OutputStream, s: strview): void {
+    func isSafeShellToken(s: strview): bool {
+        if s.empty() { return false }
+        for i : 0..s.size() {
+            var c = s.[i]
+            var okChar = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+            if !okChar { return false }
+        }
+        return true
+    }
+
+    @private
+    @static
+    func emitCommentSafe(os: &OutputStream, s: strview): void {
+        for i : 0..s.size() {
+            var c = s.[i]
+            if c == '\n' || c == '\r' { os << ' ' }
+            else { os << c }
+        }
+    }
+
+    @private
+    @static
+    func emitPosixSingleQuotedContent(os: &OutputStream, s: strview, stripNewlines: bool = false): void {
         for i : 0..s.size() {
             var c = s.[i]
             if c == '\'' { os << "'\\''" }
-            else if c == '\\' || c == '[' || c == ']' || c == ':' { os << '\\' << c }
-            else if c == '\n' || c == '\r' { os << ' ' }
+            else if stripNewlines && (c == '\n' || c == '\r') { os << ' ' }
             else { os << c }
+        }
+    }
+
+    @private
+    @static
+    func emitPosixWord(os: &OutputStream, s: strview): void {
+        if isSafeShellToken(s) {
+            os << s
+        } else {
+            os << '\''
+            emitPosixSingleQuotedContent(os, s, false)
+            os << '\''
+        }
+    }
+
+    @private
+    @static
+    func emitZshEscapedChar(os: &OutputStream, c: char): void {
+        if c == '\'' { os << "'\\''" }
+        else if c == '\\' || c == '[' || c == ']' || c == ':' { os << '\\' << c }
+        else if c == '\n' || c == '\r' { os << ' ' }
+        else { os << c }
+    }
+
+    @private
+    @static
+    func emitZshEscaped(os: &OutputStream, s: strview): void {
+        for i : 0..s.size() {
+            emitZshEscapedChar(os, s.[i])
         }
     }
 
@@ -1484,6 +1600,35 @@ pub class Command {
     }
 
     @private
+    @static
+    func emitFishWord(os: &OutputStream, s: strview): void {
+        if isSafeShellToken(s) {
+            os << s
+        } else {
+            os << '\''
+            emitFishEscaped(os, s)
+            os << '\''
+        }
+    }
+
+    @private
+    @static
+    func emitFishCharWord(os: &OutputStream, c: char): void {
+        var okChar = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                     (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+        if okChar {
+            os << c
+        } else {
+            os << '\''
+            if c == '\'' { os << "\\'" }
+            else if c == '\\' { os << "\\\\" }
+            else if c == '\n' || c == '\r' { os << ' ' }
+            else { os << c }
+            os << '\''
+        }
+    }
+
+    @private
     const func emitBashFunc(os: &OutputStream, fnName: strview, depth: u64): void {
         // Emit nested subcommand completion functions first
         for (const subName, subCmd: commands) {
@@ -1495,39 +1640,53 @@ pub class Command {
         os << fnName << "() {\n"
         os << "    local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
 
-        // Collect all flags (local + persistent)
-        os << "    local opts=\""
+        // Collect all flags (local + persistent) in a single-quoted string
+        os << "    local opts='"
         var firstOpt = true
         for (const _, flag: flags) {
             if !firstOpt { os << " " }
-            os << "--" << flag.name
+            os << "--"
+            emitPosixSingleQuotedContent(os, flag.name, true)
             firstOpt = false
-            if flag.shorthand != '\0' { os << " -" << flag.shorthand }
+            if flag.shorthand != '\0' {
+                os << " -"
+                if flag.shorthand == '\'' { os << "'\\''" }
+                else if flag.shorthand == '\n' || flag.shorthand == '\r' { os << ' ' }
+                else { os << flag.shorthand }
+            }
         }
         for (const _, flag: persistentFlags) {
             if flags.contains(flag.name) { continue }
             if !firstOpt { os << " " }
-            os << "--" << flag.name
+            os << "--"
+            emitPosixSingleQuotedContent(os, flag.name, true)
             firstOpt = false
-            if flag.shorthand != '\0' { os << " -" << flag.shorthand }
+            if flag.shorthand != '\0' {
+                os << " -"
+                if flag.shorthand == '\'' { os << "'\\''" }
+                else if flag.shorthand == '\n' || flag.shorthand == '\r' { os << ' ' }
+                else { os << flag.shorthand }
+            }
         }
-        os << "\"\n"
+        os << "'\n"
 
         if !commands.empty() {
-            os << "    local cmds=\""
+            os << "    local cmds='"
             var firstCmd = true
             for (const subName, _: commands) {
                 if !firstCmd { os << " " }
-                os << subName
+                emitPosixSingleQuotedContent(os, subName, true)
                 firstCmd = false
             }
-            os << "\"\n"
+            os << "'\n"
             os << "    local i\n"
             os << "    for ((i = " << depth << "; i < COMP_CWORD; i++)); do\n"
             os << "        case \"${COMP_WORDS[i]}\" in\n"
             for (const subName, _: commands) {
                 var subSan = sanitizeShellIdent(subName)
-                os << "            " << subName << ") " << fnName << "_" << subSan.view() << "; return ;;\n"
+                os << "            "
+                emitPosixWord(os, subName)
+                os << ") " << fnName << "_" << subSan.view() << "; return ;;\n"
             }
             os << "        esac\n"
             os << "    done\n"
@@ -1550,22 +1709,30 @@ pub class Command {
         var prog = progName.empty() ? name : progName
         var progSan = sanitizeShellIdent(prog)
         var rootFn = f"_{progSan.view()}_completions"
-        os << "# bash completion for " << prog << "\n\n"
+        os << "# bash completion for "
+        emitCommentSafe(os, prog)
+        os << "\n\n"
         emitBashFunc(os, rootFn.view(), 1)
-        os << "complete -F " << rootFn.view() << " " << prog << "\n"
+        os << "complete -F " << rootFn.view() << " "
+        emitPosixWord(os, prog)
+        os << "\n"
     }
 
     @private
     const func emitZshFlagSpec(os: &OutputStream, flag: &const Flag): void {
         var takesVal = !isBoolFlag(flag)
         if flag.shorthand != '\0' {
-            os << "        '-" << flag.shorthand << "["
+            os << "        '-"
+            emitZshEscapedChar(os, flag.shorthand)
+            os << "["
             emitZshEscaped(os, flag.usage)
             os << "]"
             if takesVal { os << ":value:" }
             os << "' \\\n"
         }
-        os << "        '--" << flag.name << "["
+        os << "        '--"
+        emitZshEscaped(os, flag.name)
+        os << "["
         emitZshEscaped(os, flag.usage)
         os << "]"
         if takesVal { os << ":value:" }
@@ -1600,7 +1767,9 @@ pub class Command {
             os << "        cmds)\n"
             os << "            commands=(\n"
             for (const subName, subCmd: commands) {
-                os << "                '" << subName << ":"
+                os << "                '"
+                emitZshEscaped(os, subName)
+                os << ":"
                 emitZshEscaped(os, subCmd.description)
                 os << "'\n"
             }
@@ -1611,7 +1780,9 @@ pub class Command {
             os << "            case \"$line[1]\" in\n"
             for (const subName, _: commands) {
                 var subSan = sanitizeShellIdent(subName)
-                os << "                " << subName << ") " << fnName << "_" << subSan.view() << " ;;\n"
+                os << "                "
+                emitPosixWord(os, subName)
+                os << ") " << fnName << "_" << subSan.view() << " ;;\n"
             }
             os << "            esac\n"
             os << "            ;;\n"
@@ -1627,27 +1798,53 @@ pub class Command {
         var prog = progName.empty() ? name : progName
         var progSan = sanitizeShellIdent(prog)
         var rootFn = f"_{progSan.view()}"
-        os << "#compdef " << prog << "\n\n"
+        os << "#compdef "
+        if isSafeShellToken(prog) {
+            os << prog
+        } else {
+            os << '\''
+            emitPosixSingleQuotedContent(os, prog, true)
+            os << '\''
+        }
+        os << "\n\n"
         emitZshFunc(os, rootFn.view())
         os << "if [ \"$funcstack[1]\" = \"" << rootFn.view() << "\" ]; then\n"
         os << "    " << rootFn.view() << " \"$@\"\n"
         os << "else\n"
-        os << "    compdef " << rootFn.view() << " " << prog << "\n"
+        os << "    compdef " << rootFn.view() << " "
+        emitPosixWord(os, prog)
+        os << "\n"
         os << "fi\n"
     }
 
     @private
     const func emitFishFlags(os: &OutputStream, prog: strview, cond: strview): void {
         for (const _, flag: flags) {
-            os << "complete -c " << prog << " -n '" << cond << "' -l " << flag.name
-            if flag.shorthand != '\0' { os << " -s " << flag.shorthand }
+            os << "complete -c "
+            emitFishWord(os, prog)
+            os << " -n '"
+            emitFishEscaped(os, cond)
+            os << "' -l "
+            emitFishWord(os, flag.name)
+            if flag.shorthand != '\0' {
+                os << " -s "
+                emitFishCharWord(os, flag.shorthand)
+            }
             if !isBoolFlag(&flag) { os << " -r" }
             os << " -d '"; emitFishEscaped(os, flag.usage); os << "'\n"
         }
         for (const _, flag: persistentFlags) {
             if flags.contains(flag.name) { continue }
-            os << "complete -c " << prog << " -n '" << cond << "' -l " << flag.name
-            if flag.shorthand != '\0' { os << " -s " << flag.shorthand }
+            os << "complete -c "
+            emitFishWord(os, prog)
+            os << " -n '"
+            emitFishEscaped(os, cond)
+            os << "' -l "
+            emitFishWord(os, flag.name)
+            if flag.shorthand != '\0' {
+                os << " -s "
+                emitFishCharWord(os, flag.shorthand)
+            }
             if !isBoolFlag(&flag) { os << " -r" }
             os << " -d '"; emitFishEscaped(os, flag.usage); os << "'\n"
         }
@@ -1660,20 +1857,31 @@ pub class Command {
         if !commands.empty() && parentCond != "__fish_use_subcommand".s {
             nodeCond << "; and not __fish_seen_subcommand_from"
             for (const subName, _: commands) {
-                nodeCond << " " << subName
+                nodeCond << " "
+                emitFishWord(&nodeCond, subName)
             }
         }
         emitFishFlags(os, prog, nodeCond.view())
         for (const subName, subCmd: commands) {
-            os << "complete -c " << prog << " -n '" << nodeCond.view()
-               << "' -f -a '" << subName << "' -d '"
+            os << "complete -c "
+            emitFishWord(os, prog)
+            os << " -n '"
+            emitFishEscaped(os, nodeCond.view())
+            os << "' -f -a '"
+            emitFishEscaped(os, subName)
+            os << "' -d '"
             emitFishEscaped(os, subCmd.description)
             os << "'\n"
         }
         for (const subName, subCmd: commands) {
-            var childCond = parentCond == "__fish_use_subcommand".s
-                ? f"__fish_seen_subcommand_from {subName}"
-                : f"{parentCond}; and __fish_seen_subcommand_from {subName}"
+            var childCond = String()
+            if parentCond == "__fish_use_subcommand".s {
+                childCond << "__fish_seen_subcommand_from "
+                emitFishWord(&childCond, subName)
+            } else {
+                childCond << parentCond << "; and __fish_seen_subcommand_from "
+                emitFishWord(&childCond, subName)
+            }
             subCmd.emitFishNode(os, prog, childCond.view())
         }
     }
@@ -1681,7 +1889,9 @@ pub class Command {
     /// Writes a fish completion script for this command tree to `os`, using `progName` (or `this.name` if empty) as the command name.
     const func generateFishCompletion(os: &OutputStream, progName: strview = "".s): void {
         var prog = progName.empty() ? name : progName
-        os << "# fish completion for " << prog << "\n\n"
+        os << "# fish completion for "
+        emitCommentSafe(os, prog)
+        os << "\n\n"
         emitFishNode(os, prog, "__fish_use_subcommand".s)
     }
 
@@ -2527,27 +2737,32 @@ test "Repeatable and map flag defaults are not eagerly filled in" {
 pub func createHelpCommand(rootCmd: &Command): void {
     var helpCmd = Command("help", "Show help for commands")
 
-    // Set the action that executes help logic
+    // Walk `cmd.parent` instead of capturing `rootCmd` by reference, and keep
+    // `currentCmd` as an owned `Command` reference so it never dangles.
     helpCmd.setAction((cmd: &Command) => {
+        if !cmd.parent {
+            return 0
+        }
+        var target: &Command = *cmd.parent
+        while target.parent {
+            target = *target.parent
+        }
+        var currentCmd: Command = @copy target
         var helpArgs = cmd.args
 
         if helpArgs.empty() {
-            // Show root command help
-            rootCmd.help(&stdout)
+            currentCmd.help(&stdout)
         } else {
-            // Navigate to the specified command
-            var currentCmd = rootCmd
             var found = true
 
             for subCmdName, _ : helpArgs {
-                var subCmd = currentCmd.findCommand(subCmdName.str())
+                var subCmd = currentCmd.findCommand(subCmdName)
                 if subCmd == null {
-                    // Error: command not found
                     stdout << "Error: command '" << subCmdName << "' not found\n"
                     found = false
                     break
                 }
-                currentCmd = &subCmd
+                currentCmd = &&subCmd
             }
 
             if found {
@@ -2557,7 +2772,7 @@ pub func createHelpCommand(rootCmd: &Command): void {
         return 0
     })
 
-    rootCmd.addCommand(helpCmd) catch discard
+    rootCmd.addCommand(&&helpCmd) catch discard
 }
 
 /// Creates a root `Command` preconfigured with a persistent terminal `--help`/`-h` flag and the built-in `help` subcommand.
@@ -2572,7 +2787,7 @@ pub func RootCommand(name: strview, description: strview): Command {
     // Add built-in help command
     createHelpCommand(&cmd)
 
-    return cmd
+    return &&cmd
 }
 
 test "Help generation validation" {
@@ -2965,4 +3180,150 @@ test "Shell completion generation (bash, zsh, fish)" {
     var dummy = String()
     root.generateCompletion("powershell".s, &dummy) catch { badShell = true }
     ok!(badShell)
+}
+
+test "RootCommand help subcommand executes safely for root and nested subcommands" {
+    var root = RootCommand("myapp", "Root app description")
+    var container = Command("container", "Manage containers")
+    var run = Command("run", "Run a container instance")
+    container.addCommand(&&run) catch discard
+    root.addCommand(&&container) catch discard
+
+    // Execute `help` (root)
+    var savedOut = @copy stdout
+    var cap1 = String()
+    stdout = @copy cap1
+    var h1, ok1 = root.parse(["help"]) catch (null as Command, false)
+    ok!(ok1 && h1 != null)
+    ok!(h1.execute() == 0)
+    stdout = @copy savedOut
+    ok!(cap1.view().contains("Root app description".s))
+
+    // Execute `help container run` (nested subcommand path)
+    var cap2 = String()
+    stdout = @copy cap2
+    var h2, ok2 = root.parse(["help", "container", "run"]) catch (null as Command, false)
+    ok!(ok2 && h2 != null)
+    ok!(h2.execute() == 0)
+    stdout = &&savedOut
+    ok!(cap2.view().contains("Run a container instance".s))
+}
+
+test "addFlag convenience overloads and Command.add preserve help, default, and char shorthand" {
+    var cmd = Command("app", "Test app")
+    cmd.addFlag("host", 'H', "127.0.0.1".s, "Bind address".s) catch discard
+    cmd.addFlag("mode", 'm', "dev".s, "Run mode".s, "APP_MODE".s) catch discard
+
+    cmd.add[Flag]("format", "Output format".s, "text".s, { shorthand: 'f', env: "APP_FMT".s }) catch discard
+
+    ok!(cmd.flags.["host"]&.usage == "Bind address")
+    ok!(cmd.flags.["mode"]&.usage == "Run mode")
+    ok!(cmd.flags.["mode"]&.envVar == "APP_MODE")
+    ok!(cmd.flags.["format"]&.shorthand == 'f')
+    ok!(cmd.flags.["format"]&.envVar == "APP_FMT")
+
+    var args: [string] = []
+    cmd.parse(args) catch discard
+    ok!(cmd.flagValues.getString("host") == "127.0.0.1")
+    ok!(cmd.flagValues.getString("mode") == "dev")
+    ok!(cmd.flagValues.getString("format") == "text")
+
+    var cmd2 = Command("app", "Test app")
+    cmd2.add[Flag]("format", "Output format".s, "text".s, { shorthand: 'f', env: "".s }) catch discard
+    cmd2.parse(["-f", "json"]) catch discard
+    ok!(cmd2.flagValues.getString("format") == "json")
+}
+
+test "End-of-options -- separator, dash-prefixed values, and parseInt edge cases" {
+    var cmd = Command("tool", "Tool")
+    cmd.addFlag(Flag("offset", 'n', "Offset", 0`i64)) catch discard
+    cmd.addFlag(Flag("output", 'o', "Output path", "".s)) catch discard
+    cmd.addFlag(Flag("verbose", 'v', "Verbose", false)) catch discard
+
+    // -- ends option parsing so subsequent --flags become positional args
+    var _, ok1 = cmd.parse(["-v", "--offset", "-5", "--output", "-", "--", "--not-a-flag", "-x"]) catch (null as Command, false)
+    ok!(ok1)
+    ok!(cmd.flagValues.getBool("verbose"))
+    ok!(cmd.flagValues.getInt("offset") == -5)
+    ok!(cmd.flagValues.getString("output") == "-")
+    ok!(cmd.args.size() == 2)
+    ok!(cmd.args.[0] == "--not-a-flag")
+    ok!(cmd.args.[1] == "-x")
+
+    // Short flag negative integer and INT64_MIN
+    var cmd2 = Command("tool", "Tool")
+    cmd2.addFlag(Flag("offset", 'n', "Offset", 0`i64)) catch discard
+    var _, ok2 = cmd2.parse(["-n", "-9223372036854775808"]) catch (null as Command, false)
+    ok!(ok2)
+    ok!(cmd2.flagValues.getInt("offset") == (-9223372036854775807`i64 - 1))
+
+    // Bare "-" and integer overflow must fail
+    var cmd3 = Command("tool", "Tool")
+    cmd3.addFlag(Flag("offset", 'n', "Offset", 0`i64)) catch discard
+    var badDash = false
+    cmd3.parse(["--offset", "-"]) catch { badDash = true }
+    ok!(badDash)
+
+    var badOverflow = false
+    cmd3.parse(["--offset", "9223372036854775808"]) catch { badOverflow = true }
+    ok!(badOverflow)
+}
+
+test "applyEnvVars handles non-NUL-terminated strview slices" {
+    var backing = "PREFIX_CXY_SLICE_ENV_SUFFIX".s
+    var envSlice = backing.substr(7, 13) // "CXY_SLICE_ENV" (not NUL-terminated at end of slice)
+    ok!(envSlice == "CXY_SLICE_ENV")
+
+    var cmd = Command("tool", "Tool")
+    cmd.addFlag(Flag("val", "Value", "default".s, envSlice)) catch discard
+
+    setenv("CXY_SLICE_ENV", "from-env", true) catch discard
+    var args: [string] = []
+    cmd.parse(args) catch discard
+    unsetenv("CXY_SLICE_ENV") catch discard
+
+    ok!(cmd.flagValues.getString("val") == "from-env")
+}
+
+test "Shell completion escapes metacharacters in progName, subcommands, and flags" {
+    var root = Command("safe", "Root")
+    root.addFlag(Flag("f'$(id)", "Flag desc", "".s)) catch discard
+    var sub = Command("s;rm -rf /", "Sub desc")
+    sub.addFlag(Flag("subflag", "Sub flag", false)) catch discard
+    root.addCommand(&&sub) catch discard
+
+    var evilProg = "app';$(whoami)\nrm -rf /".s
+
+    var bashOut = String()
+    root.generateBashCompletion(&bashOut, evilProg)
+    // progName must be single-quoted in `complete -F` and comment must not contain raw newline injection
+    ok!(bashOut.view().contains("complete -F _app____whoami__rm__rf___completions 'app'\\''".s))
+    ok!(!bashOut.view().contains("\nrm -rf /\n".s))
+    ok!(bashOut.view().contains("local opts='--f'\\''$(id)'".s))
+    ok!(bashOut.view().contains("'s;rm -rf /')".s))
+
+    var zshOut = String()
+    root.generateZshCompletion(&zshOut, evilProg)
+    ok!(zshOut.view().contains("compdef _app____whoami__rm__rf__ 'app'\\''".s))
+    ok!(zshOut.view().contains("'--f'\\''$(id)[Flag desc]:value:'".s))
+    ok!(zshOut.view().contains("'s;rm -rf /')".s))
+
+    var fishOut = String()
+    root.generateFishCompletion(&fishOut, evilProg)
+    ok!(fishOut.view().contains("complete -c 'app\\';$(whoami) rm -rf /'".s))
+    ok!(fishOut.view().contains("-l 'f\\'$(id)'".s))
+    ok!(fishOut.view().contains("__fish_seen_subcommand_from \\'s;rm -rf /\\'".s))
+}
+
+test "Optional positional arg defaults preserve positional index when earlier optional has empty default" {
+    var cmd = Command("tool", "Tool")
+    cmd.addArg(PositionalArg("first", "Optional first", "".s)) catch discard
+    cmd.addArg(PositionalArg("second", "Optional second", "out".s)) catch discard
+
+    var args: [string] = []
+    cmd.parse(args) catch discard
+
+    ok!(cmd.args.size() == 2)
+    ok!(cmd.args.[0] == "")
+    ok!(cmd.args.[1] == "out")
 }

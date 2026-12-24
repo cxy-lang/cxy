@@ -7,6 +7,7 @@
 #include <string.h>
 
 #define REGEX_MAX_INSTS 65536
+#define REGEX_MAX_NODES 131072
 #define REGEX_MAX_REPEAT 1024
 #define REGEX_MAX_DEPTH 256
 #define REGEX_MAX_GROUPS 256
@@ -110,6 +111,10 @@ static void setError(ParserState *p, size_t offset, const char *fmt, ...)
 
 static RegexAst *newAst(ParserState *p, AstKind kind)
 {
+    if (p->nodeCount >= REGEX_MAX_NODES) {
+        setError(p, p->pos, "regex AST node limit exceeded");
+        return NULL;
+    }
     RegexAst *node = p->alloc.calloc(p->alloc.ctx, 1, sizeof(RegexAst));
     if (!node) {
         setError(p, p->pos, "out of memory");
@@ -146,9 +151,13 @@ static int32_t allocGroup(ParserState *p, const char *name, size_t nameLen)
         setError(p, p->pos, "too many capture groups (max %d)", REGEX_MAX_GROUPS);
         return -1;
     }
+    if (p->sink->addGroup) {
+        if (!p->sink->addGroup(p->sink->ctx, name, nameLen)) {
+            setError(p, p->pos, "out of memory");
+            return -1;
+        }
+    }
     size_t idx = ++p->groupCount;
-    if (p->sink->addGroup)
-        p->sink->addGroup(p->sink->ctx, name, nameLen);
     return (int32_t)idx;
 }
 
@@ -680,6 +689,7 @@ static RegexAst *parseQuantified(ParserState *p, uint32_t *optsRef)
     if (p->pos >= p->len)
         return atom;
 
+    size_t quantPos = p->pos;
     char q = p->pat[p->pos];
     int32_t minRep = 0;
     int32_t maxRep = 0;
@@ -739,8 +749,13 @@ static RegexAst *parseQuantified(ParserState *p, uint32_t *optsRef)
     if (!hasQuant)
         return atom;
 
+    if (atom->kind == AST_EMPTY) {
+        setError(p, quantPos, "nothing to repeat");
+        return NULL;
+    }
+
     if (atom->kind == AST_ASSERT) {
-        setError(p, p->pos - 1, "cannot quantify zero-width assertion");
+        setError(p, quantPos, "cannot quantify zero-width assertion");
         return NULL;
     }
 
@@ -832,117 +847,363 @@ static int32_t emitInst(ParserState *p, uint8_t op, uint8_t flags,
     return pc;
 }
 
-static bool compileAst(ParserState *p, const RegexAst *node)
-{
-    if (!node || p->hasError)
-        return false;
+typedef enum CompileStage {
+    CSTAGE_VISIT = 0,
+    CSTAGE_ALT_RIGHT,
+    CSTAGE_ALT_END,
+    CSTAGE_GROUP_END,
+    CSTAGE_REPEAT_MIN,
+    CSTAGE_REPEAT_UNBOUNDED_END,
+    CSTAGE_REPEAT_OPT,
+    CSTAGE_REPEAT_OPT_END
+} CompileStage;
 
-    switch (node->kind) {
-    case AST_EMPTY:
-        return true;
-    case AST_BYTE:
-        return emitInst(p, REG_OP_BYTE, node->flags, node->byte, 0) >= 0;
-    case AST_ANY:
-        return emitInst(p, REG_OP_ANY, node->flags, 0, 0) >= 0;
-    case AST_CLASS:
-        return emitInst(p, REG_OP_CLASS, node->flags, node->classIdx, 0) >= 0;
-    case AST_ASSERT:
-        return emitInst(p, REG_OP_ASSERT, node->flags, node->assertKind, 0) >= 0;
-    case AST_CONCAT:
-        return compileAst(p, node->left) && compileAst(p, node->right);
-    case AST_ALT: {
-        int32_t splitPc = emitInst(p, REG_OP_SPLIT, 0, 0, 0);
-        if (splitPc < 0)
+typedef struct CompileFrame {
+    CompileStage stage;
+    const RegexAst *node;
+    int32_t a;
+    int32_t b;
+    int32_t c;
+    int32_t d;
+} CompileFrame;
+
+static bool pushCompileFrame(ParserState *p, CompileFrame **stack,
+                             size_t *len, size_t *cap, CompileFrame f)
+{
+    if (*len == *cap) {
+        size_t nextCap = *cap ? (*cap * 2) : 64;
+        CompileFrame *next = p->alloc.realloc(
+            p->alloc.ctx, *stack, nextCap * sizeof(CompileFrame));
+        if (!next) {
+            setError(p, p->pos, "out of memory");
             return false;
-        int32_t l1 = p->instCount;
-        if (!compileAst(p, node->left))
-            return false;
-        int32_t jmpPc = emitInst(p, REG_OP_JUMP, 0, 0, 0);
-        if (jmpPc < 0)
-            return false;
-        int32_t l2 = p->instCount;
-        if (!compileAst(p, node->right))
-            return false;
-        int32_t lend = p->instCount;
-        p->sink->patchInst(p->sink->ctx, splitPc, l1, l2);
-        p->sink->patchInst(p->sink->ctx, jmpPc, lend, 0);
-        return true;
-    }
-    case AST_GROUP: {
-        int32_t openSlot = node->groupIdx * 2;
-        int32_t closeSlot = openSlot + 1;
-        if (emitInst(p, REG_OP_SAVE, 0, openSlot, 0) < 0)
-            return false;
-        if (!compileAst(p, node->left))
-            return false;
-        return emitInst(p, REG_OP_SAVE, 0, closeSlot, 0) >= 0;
-    }
-    case AST_REPEAT: {
-        for (int32_t i = 0; i < node->minRep; i++) {
-            if (!compileAst(p, node->left))
-                return false;
         }
-        if (node->maxRep < 0) {
-            int32_t loopPc = p->instCount;
-            int32_t splitPc = emitInst(p, REG_OP_SPLIT, 0, 0, 0);
-            if (splitPc < 0)
-                return false;
-            int32_t bodyPc = p->instCount;
-            if (!compileAst(p, node->left))
-                return false;
-            if (emitInst(p, REG_OP_JUMP, 0, loopPc, 0) < 0)
-                return false;
-            int32_t outPc = p->instCount;
-            if (node->greedy)
-                p->sink->patchInst(p->sink->ctx, splitPc, bodyPc, outPc);
-            else
-                p->sink->patchInst(p->sink->ctx, splitPc, outPc, bodyPc);
-        } else {
-            int32_t optCount = node->maxRep - node->minRep;
-            for (int32_t i = 0; i < optCount; i++) {
-                int32_t splitPc = emitInst(p, REG_OP_SPLIT, 0, 0, 0);
-                if (splitPc < 0)
-                    return false;
-                int32_t bodyPc = p->instCount;
-                if (!compileAst(p, node->left))
-                    return false;
-                int32_t outPc = p->instCount;
-                if (node->greedy)
-                    p->sink->patchInst(p->sink->ctx, splitPc, bodyPc, outPc);
-                else
-                    p->sink->patchInst(p->sink->ctx, splitPc, outPc, bodyPc);
-            }
-        }
-        return true;
+        *stack = next;
+        *cap = nextCap;
     }
-    }
-    return false;
+    (*stack)[(*len)++] = f;
+    return true;
 }
 
-static int16_t extractPrefixByte(const RegexAst *node)
+static bool compileAst(ParserState *p, const RegexAst *root)
 {
-    if (!node)
-        return -1;
-    switch (node->kind) {
-    case AST_BYTE:
-        if ((node->flags & REG_IFLAG_ICASE) &&
-            isalpha((unsigned char)node->byte))
-            return -1;
-        return (int16_t)node->byte;
-    case AST_GROUP:
-        return extractPrefixByte(node->left);
-    case AST_CONCAT:
-        return extractPrefixByte(node->left);
-    case AST_REPEAT:
-        return (node->minRep > 0) ? extractPrefixByte(node->left) : -1;
-    case AST_ALT: {
-        int16_t l = extractPrefixByte(node->left);
-        int16_t r = extractPrefixByte(node->right);
-        return (l >= 0 && l == r) ? l : -1;
+    if (!root || p->hasError)
+        return false;
+
+    CompileFrame *stack = NULL;
+    size_t sp = 0;
+    size_t cap = 0;
+    bool ok = pushCompileFrame(p, &stack, &sp, &cap,
+                               (CompileFrame){.stage = CSTAGE_VISIT, .node = root});
+
+    while (ok && sp > 0) {
+        if (p->hasError) {
+            ok = false;
+            break;
+        }
+        CompileFrame f = stack[--sp];
+        switch (f.stage) {
+        case CSTAGE_VISIT: {
+            const RegexAst *node = f.node;
+            if (!node) {
+                ok = false;
+                break;
+            }
+            switch (node->kind) {
+            case AST_EMPTY:
+                break;
+            case AST_BYTE:
+                if (emitInst(p, REG_OP_BYTE, node->flags, node->byte, 0) < 0)
+                    ok = false;
+                break;
+            case AST_ANY:
+                if (emitInst(p, REG_OP_ANY, node->flags, 0, 0) < 0)
+                    ok = false;
+                break;
+            case AST_CLASS:
+                if (emitInst(p, REG_OP_CLASS, node->flags, node->classIdx, 0) < 0)
+                    ok = false;
+                break;
+            case AST_ASSERT:
+                if (emitInst(p, REG_OP_ASSERT, node->flags, node->assertKind, 0) < 0)
+                    ok = false;
+                break;
+            case AST_CONCAT:
+                if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_VISIT, .node = node->right}) ||
+                    !pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_VISIT, .node = node->left})) {
+                    ok = false;
+                }
+                break;
+            case AST_ALT: {
+                int32_t splitPc = emitInst(p, REG_OP_SPLIT, 0, 0, 0);
+                if (splitPc < 0) {
+                    ok = false;
+                    break;
+                }
+                int32_t l1 = p->instCount;
+                if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_ALT_RIGHT,
+                                                     .node = node->right,
+                                                     .a = splitPc,
+                                                     .b = l1}) ||
+                    !pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_VISIT,
+                                                     .node = node->left})) {
+                    ok = false;
+                }
+                break;
+            }
+            case AST_GROUP: {
+                int32_t openSlot = node->groupIdx * 2;
+                int32_t closeSlot = openSlot + 1;
+                if (emitInst(p, REG_OP_SAVE, 0, openSlot, 0) < 0) {
+                    ok = false;
+                    break;
+                }
+                if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_GROUP_END,
+                                                     .a = closeSlot}) ||
+                    !pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_VISIT,
+                                                     .node = node->left})) {
+                    ok = false;
+                }
+                break;
+            }
+            case AST_REPEAT: {
+                if (node->maxRep < 0) {
+                    if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                          (CompileFrame){.stage = CSTAGE_REPEAT_MIN,
+                                                         .node = node,
+                                                         .a = node->minRep,
+                                                         .b = -1})) {
+                        ok = false;
+                    }
+                } else {
+                    int32_t optCount = node->maxRep - node->minRep;
+                    if (optCount > 0) {
+                        if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                              (CompileFrame){.stage = CSTAGE_REPEAT_OPT,
+                                                             .node = node,
+                                                             .a = optCount})) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (node->minRep > 0) {
+                        if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                              (CompileFrame){.stage = CSTAGE_REPEAT_MIN,
+                                                             .node = node,
+                                                             .a = node->minRep,
+                                                             .b = 0})) {
+                            ok = false;
+                        }
+                    }
+                }
+                break;
+            }
+            }
+            break;
+        }
+        case CSTAGE_ALT_RIGHT: {
+            int32_t jmpPc = emitInst(p, REG_OP_JUMP, 0, 0, 0);
+            if (jmpPc < 0) {
+                ok = false;
+                break;
+            }
+            int32_t l2 = p->instCount;
+            if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                  (CompileFrame){.stage = CSTAGE_ALT_END,
+                                                 .a = f.a,
+                                                 .b = f.b,
+                                                 .c = jmpPc,
+                                                 .d = l2}) ||
+                !pushCompileFrame(p, &stack, &sp, &cap,
+                                  (CompileFrame){.stage = CSTAGE_VISIT,
+                                                 .node = f.node})) {
+                ok = false;
+            }
+            break;
+        }
+        case CSTAGE_ALT_END: {
+            int32_t lend = p->instCount;
+            p->sink->patchInst(p->sink->ctx, f.a, f.b, f.d);
+            p->sink->patchInst(p->sink->ctx, f.c, lend, 0);
+            break;
+        }
+        case CSTAGE_GROUP_END:
+            if (emitInst(p, REG_OP_SAVE, 0, f.a, 0) < 0)
+                ok = false;
+            break;
+        case CSTAGE_REPEAT_MIN: {
+            const RegexAst *node = f.node;
+            if (f.a > 0) {
+                if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_REPEAT_MIN,
+                                                     .node = node,
+                                                     .a = f.a - 1,
+                                                     .b = f.b}) ||
+                    !pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_VISIT,
+                                                     .node = node->left})) {
+                    ok = false;
+                }
+            } else if (f.b < 0) {
+                int32_t loopPc = p->instCount;
+                int32_t splitPc = emitInst(p, REG_OP_SPLIT, 0, 0, 0);
+                if (splitPc < 0) {
+                    ok = false;
+                    break;
+                }
+                int32_t bodyPc = p->instCount;
+                if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_REPEAT_UNBOUNDED_END,
+                                                     .a = splitPc,
+                                                     .b = bodyPc,
+                                                     .c = loopPc,
+                                                     .d = node->greedy ? 1 : 0}) ||
+                    !pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_VISIT,
+                                                     .node = node->left})) {
+                    ok = false;
+                }
+            }
+            break;
+        }
+        case CSTAGE_REPEAT_UNBOUNDED_END: {
+            if (emitInst(p, REG_OP_JUMP, 0, f.c, 0) < 0) {
+                ok = false;
+                break;
+            }
+            int32_t outPc = p->instCount;
+            if (f.d)
+                p->sink->patchInst(p->sink->ctx, f.a, f.b, outPc);
+            else
+                p->sink->patchInst(p->sink->ctx, f.a, outPc, f.b);
+            break;
+        }
+        case CSTAGE_REPEAT_OPT: {
+            const RegexAst *node = f.node;
+            if (f.a <= 0)
+                break;
+            int32_t splitPc = emitInst(p, REG_OP_SPLIT, 0, 0, 0);
+            if (splitPc < 0) {
+                ok = false;
+                break;
+            }
+            int32_t bodyPc = p->instCount;
+            if (f.a > 1) {
+                if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                      (CompileFrame){.stage = CSTAGE_REPEAT_OPT,
+                                                     .node = node,
+                                                     .a = f.a - 1})) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!pushCompileFrame(p, &stack, &sp, &cap,
+                                  (CompileFrame){.stage = CSTAGE_REPEAT_OPT_END,
+                                                 .a = splitPc,
+                                                 .b = bodyPc,
+                                                 .d = node->greedy ? 1 : 0}) ||
+                !pushCompileFrame(p, &stack, &sp, &cap,
+                                  (CompileFrame){.stage = CSTAGE_VISIT,
+                                                 .node = node->left})) {
+                ok = false;
+            }
+            break;
+        }
+        case CSTAGE_REPEAT_OPT_END: {
+            int32_t outPc = p->instCount;
+            if (f.d)
+                p->sink->patchInst(p->sink->ctx, f.a, f.b, outPc);
+            else
+                p->sink->patchInst(p->sink->ctx, f.a, outPc, f.b);
+            break;
+        }
+        }
     }
-    default:
+
+    p->alloc.free(p->alloc.ctx, stack);
+    return ok && !p->hasError;
+}
+
+static int16_t extractPrefixByte(ParserState *p, const RegexAst *root)
+{
+    if (!root)
         return -1;
+
+    const RegexAst **stack = NULL;
+    size_t sp = 0;
+    size_t cap = 64;
+    stack = p->alloc.alloc(p->alloc.ctx, cap * sizeof(const RegexAst *));
+    if (!stack)
+        return -1;
+
+    stack[sp++] = root;
+    int16_t prefix = -2;
+    int16_t result = -1;
+
+    while (sp > 0) {
+        const RegexAst *node = stack[--sp];
+        while (node) {
+            switch (node->kind) {
+            case AST_BYTE: {
+                if ((node->flags & REG_IFLAG_ICASE) &&
+                    isalpha((unsigned char)node->byte)) {
+                    result = -1;
+                    goto done;
+                }
+                int16_t b = (int16_t)node->byte;
+                if (prefix == -2)
+                    prefix = b;
+                else if (prefix != b) {
+                    result = -1;
+                    goto done;
+                }
+                node = NULL;
+                break;
+            }
+            case AST_GROUP:
+            case AST_CONCAT:
+                node = node->left;
+                break;
+            case AST_REPEAT:
+                if (node->minRep > 0) {
+                    node = node->left;
+                } else {
+                    result = -1;
+                    goto done;
+                }
+                break;
+            case AST_ALT:
+                if (sp == cap) {
+                    size_t nextCap = cap * 2;
+                    const RegexAst **next = p->alloc.realloc(
+                        p->alloc.ctx, stack, nextCap * sizeof(const RegexAst *));
+                    if (!next) {
+                        result = -1;
+                        goto done;
+                    }
+                    stack = next;
+                    cap = nextCap;
+                }
+                stack[sp++] = node->right;
+                node = node->left;
+                break;
+            default:
+                result = -1;
+                goto done;
+            }
+        }
     }
+
+    result = (prefix >= 0) ? prefix : -1;
+done:
+    p->alloc.free(p->alloc.ctx, stack);
+    return result;
 }
 
 RegexCompileStatus regexCompileWithSink(
@@ -975,7 +1236,7 @@ RegexCompileStatus regexCompileWithSink(
             emitInst(&p, REG_OP_MATCH, 0, 0, 0) >= 0) {
             status.ok = true;
             status.groupCount = p.groupCount;
-            status.prefixByte = extractPrefixByte(root);
+            status.prefixByte = extractPrefixByte(&p, root);
         }
     }
 
@@ -1039,30 +1300,32 @@ static int32_t resultAddClass(void *ctx, const RegexCharClass *cls)
     return (int32_t)(r->classCount++);
 }
 
-static void resultAddGroup(void *ctx, const char *name, size_t nameLen)
+static bool resultAddGroup(void *ctx, const char *name, size_t nameLen)
 {
     ResultSinkCtx *sc = ctx;
     RegexCompileResult *r = sc->res;
-    size_t idx = ++r->groupCount;
+    size_t idx = r->groupCount + 1;
     if (idx >= sc->groupCap) {
         size_t nextCap = sc->groupCap ? sc->groupCap * 2 : 16;
         while (nextCap <= idx)
             nextCap *= 2;
         char **next = realloc(r->groupNames, nextCap * sizeof(char *));
         if (!next)
-            return;
+            return false;
         memset(next + sc->groupCap, 0, (nextCap - sc->groupCap) * sizeof(char *));
         r->groupNames = next;
         sc->groupCap = nextCap;
     }
     if (name && nameLen > 0) {
         char *copy = malloc(nameLen + 1);
-        if (copy) {
-            memcpy(copy, name, nameLen);
-            copy[nameLen] = '\0';
-            r->groupNames[idx] = copy;
-        }
+        if (!copy)
+            return false;
+        memcpy(copy, name, nameLen);
+        copy[nameLen] = '\0';
+        r->groupNames[idx] = copy;
     }
+    r->groupCount = idx;
+    return true;
 }
 
 static void resultOnError(void *ctx, size_t offset, const char *msg)
@@ -1080,6 +1343,11 @@ RegexCompileResult regexCompile(const char *pattern, size_t len, uint32_t option
     memset(&out, 0, sizeof(out));
     out.prefixByte = -1;
     out.groupNames = calloc(1, sizeof(char *));
+    if (!out.groupNames) {
+        out.ok = false;
+        out.errorMsg = strdup("out of memory");
+        return out;
+    }
 
     ResultSinkCtx sc = {
         .res = &out,

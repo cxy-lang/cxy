@@ -5,7 +5,7 @@ module yaml_parser
 // is decided by comparing the column of the next content with the enclosing indent,
 // and whoever opens a construct closes it.
 
-import { Value } from "stdlib/value.cxy"
+import { Value, Null } from "stdlib/value.cxy"
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { YamlError } from "./common.cxy"
@@ -59,13 +59,22 @@ pub class YamlParser {
     _contIndent: i64 = -1       // continuation lines of the flow/quoted node need a larger indent
     _implicitPos: i64 = -1      // cache of _isImplicitKey()
     _implicitResult = false
+    _depth: u32 = 0
+    _maxDepth: u32 = 128
+    _aliasExpansions: u32 = 0
+    _maxAliasExpansions: u32 = 1000
+    _nodeCount: u64 = 0
+    _maxNodes: u64 = 100000
 
     /// Constructs a `YamlParser` over `input`, stripping a leading UTF-8 BOM and normalizing CR/CRLF line endings into an internal buffer only when CR is present.
     /// When `input` contains no CR bytes, it is borrowed in place and must outlive the parser.
-    func `init`(input: strview) {
+    func `init`(input: strview, maxDepth: u32 = 128, maxAliasExpansions: u32 = 1000, maxNodes: u64 = 100000) {
         _text = String()
         _pendingTag = String()
         _noTag = String()
+        _maxDepth = maxDepth
+        _maxAliasExpansions = maxAliasExpansions
+        _maxNodes = maxNodes
         var n = input.size()
         var i = 0`u64
         if n >= 3 {
@@ -77,29 +86,32 @@ pub class YamlParser {
             }
         }
 
-        // Parse in place; start copying only at the first CR
+        // Parse in place; start copying only at the first CR and bulk-append non-CR runs
         var start = i
+        var runStart = i
         var copying = false
         while i < n {
-            var c = input.[i]
-            if c == '\r' {
-                if !copying {
-                    copying = true
-                    _text << input.substr(start, <i64>(i - start))
+            if input.[i] == '\r' {
+                copying = true
+                if i > runStart {
+                    _text << input.substr(runStart, <i64>(i - runStart))
                 }
                 // CRLF and a lone CR are both one line break
                 if i + 1 < n && input.[i + 1] == '\n' {
-                    i += 1
+                    runStart = i + 1
+                    i += 2
                     continue
                 }
                 _text << '\n'
-            } else if copying {
-                _text << c
+                runStart = i + 1
             }
             i += 1
         }
 
         if copying {
+            if n > runStart {
+                _text << input.substr(runStart, <i64>(n - runStart))
+            }
             _src = _text.s()
         } else {
             _src = input.substr(start)
@@ -145,6 +157,7 @@ pub class YamlParser {
     func _parseDocument(): !Value {
         // anchors and tag handles do not cross documents
         _anchors = HashMap[String, Value]()
+        defer _anchors = HashMap[String, Value]()
         _tagHandles = HashMap[String, String]()
         _sawYaml = false
 
@@ -422,11 +435,74 @@ pub class YamlParser {
 
     // --------------------------------------------------------------------- nodes
 
+    func _enterDepth(): !void {
+        if _depth >= _maxDepth {
+            raise YamlError("Maximum nesting depth exceeded", _line, _col)
+        }
+        _depth += 1
+    }
+
+    func _countNode(): !void {
+        _nodeCount += 1
+        if _nodeCount > _maxNodes {
+            raise YamlError("Maximum YAML node count exceeded", _line, _col)
+        }
+    }
+
+    func _deepCopyValue(src: &const Value, depth: u32 = 0): !Value {
+        if depth >= _maxDepth {
+            raise YamlError("Maximum nesting depth exceeded", _line, _col)
+        }
+        _countNode()
+        var out = Value()
+        match src.raw() {
+            Null as _ => {
+                out = Value()
+            }
+            bool as b => {
+                out = Value(b)
+            }
+            i64 as i => {
+                out = Value(i)
+            }
+            f64 as f => {
+                out = Value(f)
+            }
+            String as s => {
+                out = Value(String(s.s()))
+            }
+            Vector[Value] as arr => {
+                var copyArr = Value.Array()
+                for item, _ in arr {
+                    var cloned = _deepCopyValue(item, depth + 1)
+                    copyArr.push(&&cloned)
+                }
+                out = &&copyArr
+            }
+            HashMap[String, Value] as obj => {
+                var copyObj = Value.Object()
+                for k, v in obj {
+                    var cloned = _deepCopyValue(&v, depth + 1)
+                    copyObj.[String(k.s())] = &&cloned
+                }
+                out = &&copyObj
+            }
+        }
+        var t = src.tag()
+        if t {
+            out.setTag(String((*t).s()))
+        }
+        return &&out
+    }
+
     // Parses the node that starts at the current position. `indent` is the column
     // of the node, `parentIndent` the indent of the enclosing block collection (-1
     // at the root). `sameLine` is set when the node follows an indicator on the
     // same line (`key: ...`), where block collections cannot start.
     func _parseNodeAt(indent: i64, parentIndent: i64, sameLine: bool, seqAtParent: bool = false): !Value {
+        _enterDepth()
+        defer _depth -= 1
+        _countNode()
         var c = _peek()
         if c != '&' && c != '!' {
             return _parseNodeContent(indent, parentIndent, sameLine)
@@ -510,18 +586,31 @@ pub class YamlParser {
     }
 
     // Consumes the anchor and tag of a node, returns the anchor name
-    func _readProps(tag: &String): String {
+    func _readProps(tag: &String): !String {
         var anchor = String()
+        var hasAnchor = false
+        var hasTag = false
         while true {
             var c = _peek()
             if c == '&' {
+                if hasAnchor {
+                    raise YamlError("A node can only have one anchor", _line, _col)
+                }
                 _adv()
                 anchor = _readAnchorName()
+                if anchor.size() == 0 {
+                    raise YamlError("Empty anchor name", _line, _col)
+                }
+                hasAnchor = true
             } else if c == '!' {
+                if hasTag {
+                    raise YamlError("A node can only have one tag", _line, _col)
+                }
                 var len = _tagTokenLength(0)
                 tag.clear()
                 tag << _src.substr(_pos, <i64>len)
                 _skipInLine(len)
+                hasTag = true
             } else {
                 break
             }
@@ -871,13 +960,19 @@ pub class YamlParser {
         if !anchored {
             raise YamlError(f"Undefined alias '*{name}'", _line, _col)
         }
-        var tmp = *anchored
-        return @copy tmp
+        _aliasExpansions += 1
+        if _aliasExpansions > _maxAliasExpansions {
+            raise YamlError("Maximum alias expansions exceeded", _line, _col)
+        }
+        var anchoredVal = *anchored
+        return _deepCopyValue(&anchoredVal, 0)
     }
 
     // ------------------------------------------------------------ block sequences
 
     func _parseBlockSequence(n: i64): !Value {
+        _enterDepth()
+        defer _depth -= 1
         var arr = Value.Array()
         while true {
             _adv()  // '-'
@@ -935,6 +1030,10 @@ pub class YamlParser {
                 return 0
             }
             if quote == '"' && d == '\\' {
+                var nextCh = _peek(i + 1)
+                if nextCh == '\n' || nextCh == '\0' {
+                    return 0
+                }
                 i += 2
                 continue
             }
@@ -1014,6 +1113,8 @@ pub class YamlParser {
     }
 
     func _parseBlockMapping(n: i64): !Value {
+        _enterDepth()
+        defer _depth -= 1
         var obj = Value.Object()
         var merges = Value.Array()
         while true {
@@ -1112,6 +1213,7 @@ pub class YamlParser {
 
     // Adds an entry to a mapping: `<<` collects merge sources, duplicate keys are errors
     func _addEntry(obj: &Value, merges: &Value, key: String, plain: bool, value: Value, line: u64, col: u64): !void {
+        _countNode()
         if plain && key == "<<" && (value.isObject() || value.isArray()) {
             merges.push(&&value)
             return
@@ -1265,6 +1367,19 @@ pub class YamlParser {
 
     // ------------------------------------------------------------ quoted scalars
 
+    func _appendUnicodeEscape(out: &String, digits: u32): !void {
+        var result = readHexEscape(_src, _pos, digits) catch {
+            raise YamlError("Invalid hex escape sequence", _line, _col)
+        }
+        var cp = result.0
+        if (cp >= 0xD800`u32 && cp <= 0xDFFF`u32) || cp > 0x10FFFF`u32 {
+            raise YamlError("Invalid Unicode code point in escape sequence", _line, _col)
+        }
+        out << (cp as wchar)
+        _pos = result.1
+        _col += <u64>digits
+    }
+
     // Appends the escape sequence of a double quoted scalar, `e` is the
     // character after the backslash (already consumed)
     func _appendEscape(out: &String, e: char): !void {
@@ -1282,24 +1397,9 @@ pub class YamlParser {
             '"' => out << '"'
             '/' => out << '/'
             '\\' => out << '\\'
-            'x' => {
-                var result = readHexEscape(_src, _pos, 2)
-                out << <char>result.0
-                _pos = result.1
-                _col += 2
-            }
-            'u' => {
-                var result = readHexEscape(_src, _pos, 4)
-                out << (result.0 as wchar)
-                _pos = result.1
-                _col += 4
-            }
-            'U' => {
-                var result = readHexEscape(_src, _pos, 8)
-                out << (result.0 as wchar)
-                _pos = result.1
-                _col += 8
-            }
+            'x' => _appendUnicodeEscape(out, 2)
+            'u' => _appendUnicodeEscape(out, 4)
+            'U' => _appendUnicodeEscape(out, 8)
             'N' => out << (0x85`u32 as wchar)
             '_' => out << (0xA0`u32 as wchar)
             'L' => out << (0x2028`u32 as wchar)
@@ -1408,19 +1508,27 @@ pub class YamlParser {
         _adv()
         var chomp = 'c'
         var explicit: i64 = 0
-        var i = 0
-        while i < 2 {
+        var sawChomp = false
+        var sawIndent = false
+        while true {
             var c = _peek()
             if c == '-' || c == '+' {
+                if sawChomp {
+                    raise YamlError("Duplicate chomping indicator in block scalar header", _line, _col)
+                }
                 chomp = c
+                sawChomp = true
                 _adv()
             } else if c >= '1' && c <= '9' {
+                if sawIndent {
+                    raise YamlError("Duplicate indentation indicator in block scalar header", _line, _col)
+                }
                 explicit = <i64>(c - '0')
+                sawIndent = true
                 _adv()
             } else {
                 break
             }
-            i += 1
         }
         _skipSpaces()
         if _peek() == '#' && _commentAllowed() {
@@ -1435,7 +1543,8 @@ pub class YamlParser {
 
         var blockIndent: i64 = -1
         if explicit > 0 {
-            blockIndent = parentIndent + explicit
+            var baseIndent = parentIndent < 0 ? 0`i64 : parentIndent
+            blockIndent = baseIndent + explicit
         }
 
         var out = String()
@@ -1574,6 +1683,9 @@ pub class YamlParser {
     }
 
     func _parseFlowNode(): !Value {
+        _enterDepth()
+        defer _depth -= 1
+        _countNode()
         _skipFlowSpace()
         var c = _peek()
         if c == '&' || c == '!' {
@@ -1640,6 +1752,8 @@ pub class YamlParser {
     }
 
     func _parseFlowSeq(): !Value {
+        _enterDepth()
+        defer _depth -= 1
         _adv()  // '['
         var arr = Value.Array()
         while true {
@@ -1676,6 +1790,7 @@ pub class YamlParser {
 
     // A sequence entry, or a single `key: value` pair which is a one entry mapping
     func _parseFlowSeqEntry(): !Value {
+        _countNode()
         var c = _peek()
         if c == '?' && _isBlankOrEol(_peek(1)) {
             return _parseFlowExplicitPair()
@@ -1770,6 +1885,8 @@ pub class YamlParser {
     }
 
     func _parseFlowMap(): !Value {
+        _enterDepth()
+        defer _depth -= 1
         _adv()  // '{'
         var obj = Value.Object()
         var merges = Value.Array()
@@ -2016,7 +2133,14 @@ pub class YamlParser {
                 if r.0 {
                     return Value(r.1)
                 }
-                return Value(s.tof[f64]())
+                var fbase = <f64>base
+                var acc = 0.0
+                var j = 2`u64
+                while j < s.size() {
+                    acc = acc * fbase + <f64>_hexValue(s.[j])
+                    j += 1
+                }
+                return Value(acc)
             }
             .PosInf => { return Value(1.0 / zero) }
             .NegInf => { return Value(-1.0 / zero) }
@@ -2119,7 +2243,8 @@ test "Parser - dash item with nested mapping value then sibling key" {
     ok!(!!item1Env && item1Env&.isObject())
     ok!(!!item1Env&.get("NAME") && item1Env&.get("NAME")&.asString() == "cleanup")
     ok!(!!item1&.get("run"))
-    assertEq!(item1&.get("run")&.asString(), "echo \"Cleaning up from $NAME\"")
+    var run1 = item1&.get("run")&.asString()
+    assertEq!(run1, "echo \"Cleaning up from $NAME\"")
 }
 
 test "Parser - mixed single-key and multi-key dash items" {
@@ -2637,4 +2762,193 @@ dev:
     // Should have overridden port
     var port = dev&.get("port")
     ok!(!!port && port&.asInt() == 3000)
+}
+
+test "Parser - deep nesting rejected (DATA-025)" {
+    var deepFlow = String()
+    for i: 0..200 {
+        deepFlow << '['
+    }
+    for i: 0..200 {
+        deepFlow << ']'
+    }
+    var parser = YamlParser(deepFlow.s())
+    var failed = false
+    var _ = parser.parse() catch as ex {
+        failed = true
+        ok!(strview(ex!.what()).contains("Maximum nesting depth exceeded"))
+        yield Value()
+    }
+    ok!(failed)
+
+    var deepBlock = String()
+    for i: 0..140 {
+        for j: 0..i {
+            deepBlock << "  "
+        }
+        deepBlock << "- \n"
+    }
+    var parser2 = YamlParser(deepBlock.s())
+    var failed2 = false
+    var _ = parser2.parse() catch as ex {
+        failed2 = true
+        ok!(strview(ex!.what()).contains("Maximum nesting depth exceeded"))
+        yield Value()
+    }
+    ok!(failed2)
+}
+
+test "Parser - billion laughs alias bomb rejected (DATA-026)" {
+    var bomb = """a: &a [1, 1, 1, 1, 1, 1, 1, 1, 1]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
+g: *f
+"""
+    var parser = YamlParser(bomb)
+    var failed = false
+    var _ = parser.parse() catch as ex {
+        failed = true
+        ok!(strview(ex!.what()).contains("Maximum"))
+        yield Value()
+    }
+    ok!(failed)
+
+    // Also test alias expansion count limit (> maxAliasExpansions)
+    var many = String("a: &a 1\nb: [")
+    for i: 0..1005 {
+        if i > 0 { many << ", " }
+        many << "*a"
+    }
+    many << "]"
+    var failedMany = false
+    var _ = YamlParser(many.s()).parse() catch as ex {
+        failedMany = true
+        ok!(strview(ex!.what()).contains("Maximum alias expansions exceeded"))
+        yield Value()
+    }
+    ok!(failedMany)
+}
+
+test "Parser - alias deep-copy mutation isolation (DATA-026)" {
+    var input = """orig: &o
+  items: [1, 2]
+  name: hello
+alias: *o
+"""
+    var parser = YamlParser(input)
+    var root = parser.parse()
+    var aliasObj = root.["alias"]
+    ok!(!!aliasObj && aliasObj&.isObject())
+    var aliasItems = aliasObj&.get("items")
+    ok!(!!aliasItems && aliasItems&.isArray())
+    aliasItems&.push(Value(99`i64))
+    aliasObj&.set("name".S, Value("mutated".S))
+
+    var origObj = root.["orig"]
+    ok!(!!origObj && origObj&.isObject())
+    var origItems = origObj&.get("items")
+    ok!(!!origItems && origItems&.size() == 2)
+    var origName = origObj&.get("name")&.asString()
+    ok!(origName == "hello")
+}
+
+test "Parser - double-quoted escapes UTF-8 and invalid code points (DATA-027)" {
+    // \x80 -> UTF-8 C2 80
+    var p1 = YamlParser("a: \"\\x80\\xff\"")
+    var v1 = p1.parse()
+    var s1 = v1.["a"]&.asString()
+    ok!(s1.size() == 4)
+    ok!(<u8>s1.s().[0] == 0xC2`u8 && <u8>s1.s().[1] == 0x80`u8)
+    ok!(<u8>s1.s().[2] == 0xC3`u8 && <u8>s1.s().[3] == 0xBF`u8)
+
+    // UTF-16 surrogate rejected as YamlError
+    var p2 = YamlParser("a: \"\\uD800\"")
+    var failed2 = false
+    var _ = p2.parse() catch as ex {
+        failed2 = ex is YamlError
+        yield Value()
+    }
+    ok!(failed2)
+
+    // Code point > 0x10FFFF rejected as YamlError
+    var p3 = YamlParser("a: \"\\U00110000\"")
+    var failed3 = false
+    var _ = p3.parse() catch as ex {
+        failed3 = ex is YamlError
+        yield Value()
+    }
+    ok!(failed3)
+
+    // Invalid hex digits raise YamlError (not InvalidArgumentError)
+    var p4 = YamlParser("a: \"\\xZZ\"")
+    var failed4 = false
+    var _ = p4.parse() catch as ex {
+        failed4 = ex is YamlError
+        yield Value()
+    }
+    ok!(failed4)
+}
+
+test "Parser - overflowing octal and hex literals (DATA-028)" {
+    // 0o1000000000000000000000 == 2^63 == 9223372036854775808.0
+    const expected = <f64>(1`u64 << 63)
+    var p1 = YamlParser("a: 0o1000000000000000000000\nb: 0x8000000000000000")
+    var v1 = p1.parse()
+    var a = v1.["a"]
+    ok!(!!a && a&.isFloat() && a&.asFloat() == expected)
+    var b = v1.["b"]
+    ok!(!!b && b&.isFloat() && b&.asFloat() == expected)
+
+    // Under !!int, overflowing octal must fail
+    var p2 = YamlParser("a: !!int 0o1000000000000000000000")
+    var failed = false
+    var _ = p2.parse() catch {
+        failed = true
+        yield Value()
+    }
+    ok!(failed)
+}
+
+test "Parser - spec edge cases: duplicate/empty props, root block scalar indent, escaped newline key (DATA-029)" {
+    // Duplicate anchor
+    var f1 = false
+    var _ = YamlParser("a: &x &y 1").parse() catch { f1 = true; yield Value() }
+    ok!(f1)
+
+    // Duplicate tag
+    var f2 = false
+    var _ = YamlParser("a: !t1 !t2 1").parse() catch { f2 = true; yield Value() }
+    ok!(f2)
+
+    // Empty anchor
+    var f3 = false
+    var _ = YamlParser("a: & 1").parse() catch { f3 = true; yield Value() }
+    ok!(f3)
+
+    // Root block scalar with explicit indent indicator |2
+    var vRoot = YamlParser("|2\n  hi\n").parse()
+    ok!(vRoot.isString() && vRoot.asString() == "hi\n")
+
+    // Duplicate block scalar header indicators rejected
+    var f4 = false
+    var _ = YamlParser("a: |--\n  hi\n").parse() catch { f4 = true; yield Value() }
+    ok!(f4)
+    var f5 = false
+    var _ = YamlParser("a: |23\n  hi\n").parse() catch { f5 = true; yield Value() }
+    ok!(f5)
+
+    // Multi-line double-quoted scalar with escaped newline is not a single-line implicit key
+    var vEsc = YamlParser("\"a\\\n  b: c\"").parse()
+    ok!(vEsc.isString() && vEsc.asString() == "ab: c")
+}
+
+test "Parser - CRLF and lone CR bulk normalization (DATA-030)" {
+    var v1 = YamlParser("\xEF\xBB\xBFa: 1\r\nb: 2\rc: 3\r\n\r\nd: 4\r\n").parse()
+    ok!(v1.["a"]&.asInt() == 1)
+    ok!(v1.["b"]&.asInt() == 2)
+    ok!(v1.["c"]&.asInt() == 3)
+    ok!(v1.["d"]&.asInt() == 4)
 }

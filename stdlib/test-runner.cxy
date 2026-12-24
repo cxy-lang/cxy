@@ -5,9 +5,10 @@
 module test_runner
 
 import "stdio.h" as cstdio
-import "sys/time.h" as systime
+import "time.h" as ctime
 import "stdlib.h" as cstdlib
 import { Vector } from "./vector.cxy"
+import test "./testing.cxy"
 
 /// Lifecycle interface for pluggable test reporters.
 pub interface TestReporter {
@@ -32,11 +33,15 @@ pub class BaseTestReporter :: TestReporter {
 }
 
 func monotonicNowMs(): u64 {
-    var tv = systime.timeval{}
-    if systime.gettimeofday(ptrof tv, null) == 0 {
-        return (<u64>tv.tv_sec) * 1000.u64 + (<u64>tv.tv_usec) / 1000.u64
+    var ts = ctime.timespec{}
+    if ctime.clock_gettime(<ctime.clockid_t>(CLOCK_MONOTONIC!), ptrof ts) == 0 {
+        return (<u64>ts.tv_sec) * 1000.u64 + (<u64>ts.tv_nsec) / 1000000.u64
     }
     return 0.u64
+}
+
+func elapsedMs(startMs: u64, endMs: u64): u64 {
+    return endMs >= startMs ? endMs - startMs : 0.u64
 }
 
 func useAnsiColor(): bool {
@@ -120,10 +125,11 @@ func writeQuotedString(os: &OutputStream, s: strview): void {
     os << '"'
 }
 
-func writeXmlEscaped(os: &OutputStream, s: strview): void {
+func writeXmlEscaped(os: &OutputStream, s: strview, inAttr: bool = false): void {
     var i = 0.u64
     while i < s.size() {
         var c = s.[i]
+        var b = <u8>c
         if c == '&' {
             os << "&amp;"
         } else if c == '<' {
@@ -134,6 +140,14 @@ func writeXmlEscaped(os: &OutputStream, s: strview): void {
             os << "&quot;"
         } else if c == '\'' {
             os << "&apos;"
+        } else if b == 0x09 {
+            if inAttr { os << "&#9;" } else { os << c }
+        } else if b == 0x0A {
+            if inAttr { os << "&#10;" } else { os << c }
+        } else if b == 0x0D {
+            if inAttr { os << "&#13;" } else { os << c }
+        } else if b < 0x20 {
+            // Strip illegal XML 1.0 control characters (0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F)
         } else {
             os << c
         }
@@ -157,6 +171,7 @@ func writeDurationSeconds(os: &OutputStream, ms: u64): void {
 /// Human-readable default reporter matching the built-in test runner style.
 pub class DefaultReporter : BaseTestReporter {
     useColor: bool = false;
+    - _fixtureFailed: bool = false;
 
     func `init`() {
         super()
@@ -164,6 +179,7 @@ pub class DefaultReporter : BaseTestReporter {
     }
 
     @override func onSuiteStart(file: strview, total: u64): void {
+        _fixtureFailed = false
         if total == 0 {
             stdout << "0 tests defined in " << file << "\n"
             return
@@ -201,6 +217,7 @@ pub class DefaultReporter : BaseTestReporter {
     }
 
     @override func onFixtureFail(phase: strview, errorName: strview, errorMsg: strview): void {
+        _fixtureFailed = true
         if useColor {
             stdout << RED("b") << "\xE2\x9C\x98 " << DEF << "fixture " << phase << " failed: "
                    << errorName << ": " << errorMsg << "\n"
@@ -211,15 +228,24 @@ pub class DefaultReporter : BaseTestReporter {
     }
 
     @override func onSuiteEnd(file: strview, passed: u64, failed: u64, total: u64, durationMs: u64): void {
-        if total == 0 && failed == 0 { return }
-        if failed > 0 {
+        if total == 0 && failed == 0 && !_fixtureFailed { return }
+        if failed > 0 || _fixtureFailed {
             if useColor {
-                stdout << RED("b") << "\xE2\x9C\x98 FAILED - "
-                       << failed << "/" << total << " tests failed!"
-                       << DEF << "\n"
+                if failed > 0 {
+                    stdout << RED("b") << "\xE2\x9C\x98 FAILED - "
+                           << failed << "/" << total << " tests failed!"
+                           << DEF << "\n"
+                } else {
+                    stdout << RED("b") << "\xE2\x9C\x98 FAILED - fixture failed!"
+                           << DEF << "\n"
+                }
             } else {
-                stdout << "\xE2\x9C\x98 FAILED - "
-                       << failed << "/" << total << " tests failed!\n"
+                if failed > 0 {
+                    stdout << "\xE2\x9C\x98 FAILED - "
+                           << failed << "/" << total << " tests failed!\n"
+                } else {
+                    stdout << "\xE2\x9C\x98 FAILED - fixture failed!\n"
+                }
             }
         } else {
             if useColor {
@@ -241,9 +267,19 @@ pub class TapReporter : BaseTestReporter {
         super()
     }
 
+    func `deinit`() {
+        if _savedOut != null {
+            stdout = &&_savedOut
+            _savedOut = null
+            _capOut = null
+        }
+    }
+
     @override func onSuiteStart(file: strview, total: u64): void {
         _file = String(file)
-        _savedOut = @copy stdout
+        if _savedOut == null {
+            _savedOut = @copy stdout
+        }
         _capOut = String()
         stdout = @copy _capOut
 
@@ -322,9 +358,19 @@ pub class NdjsonReporter : BaseTestReporter {
         super()
     }
 
+    func `deinit`() {
+        if _savedOut != null {
+            stdout = &&_savedOut
+            _savedOut = null
+            _capOut = null
+        }
+    }
+
     @override func onSuiteStart(file: strview, total: u64): void {
         _file = String(file)
-        _savedOut = @copy stdout
+        if _savedOut == null {
+            _savedOut = @copy stdout
+        }
         _capOut = String()
         stdout = @copy _capOut
 
@@ -409,13 +455,16 @@ struct RecordedCase {
     errorMsg: String = String("")
 }
 
+struct RecordedFixtureFailure {
+    phase: String = String("")
+    errorName: String = String("")
+    errorMsg: String = String("")
+}
+
 /// JSON reporter emitting a single valid JSON suite object on stdout.
 pub class JsonReporter : BaseTestReporter {
     - _cases = Vector[RecordedCase]();
-    - _fixtureFailed: bool = false;
-    - _fixturePhase: String = String("");
-    - _fixtureError: String = String("");
-    - _fixtureMsg: String = String("");
+    - _fixtureFailures = Vector[RecordedFixtureFailure]();
     - _savedOut: OutputStream = null;
     - _capOut: String = null;
 
@@ -423,10 +472,20 @@ pub class JsonReporter : BaseTestReporter {
         super()
     }
 
+    func `deinit`() {
+        if _savedOut != null {
+            stdout = &&_savedOut
+            _savedOut = null
+            _capOut = null
+        }
+    }
+
     @override func onSuiteStart(file: strview, total: u64): void {
         _cases.clear()
-        _fixtureFailed = false
-        _savedOut = @copy stdout
+        _fixtureFailures.clear()
+        if _savedOut == null {
+            _savedOut = @copy stdout
+        }
         _capOut = String()
         stdout = @copy _capOut
     }
@@ -456,10 +515,11 @@ pub class JsonReporter : BaseTestReporter {
     }
 
     @override func onFixtureFail(phase: strview, errorName: strview, errorMsg: strview): void {
-        _fixtureFailed = true
-        _fixturePhase = String(phase)
-        _fixtureError = String(errorName)
-        _fixtureMsg = String(errorMsg)
+        _fixtureFailures.push(RecordedFixtureFailure{
+            phase: String(phase),
+            errorName: String(errorName),
+            errorMsg: String(errorMsg)
+        })
     }
 
     @override func onSuiteEnd(file: strview, passed: u64, failed: u64, total: u64, durationMs: u64): void {
@@ -469,8 +529,9 @@ pub class JsonReporter : BaseTestReporter {
             _capOut = null
         }
 
-        var effFailed = _fixtureFailed && failed == 0 ? 1.u64 : failed
-        var effTotal = _fixtureFailed && total == 0 ? 1.u64 : total
+        var fixtureCount = _fixtureFailures.size()
+        var effFailed = failed + fixtureCount
+        var effTotal = total + fixtureCount
 
         stdout << "{\"file\":"
         writeQuotedString(&stdout, file)
@@ -498,14 +559,32 @@ pub class JsonReporter : BaseTestReporter {
             i += 1
         }
         stdout << "]"
-        if _fixtureFailed {
+        if fixtureCount > 0 {
+            var first = &_fixtureFailures.[0]
             stdout << ",\"fixture_error\":{\"phase\":"
-            writeQuotedString(&stdout, _fixturePhase.view())
+            writeQuotedString(&stdout, first.phase.view())
             stdout << ",\"error\":"
-            writeQuotedString(&stdout, _fixtureError.view())
+            writeQuotedString(&stdout, first.errorName.view())
             stdout << ",\"message\":"
-            writeQuotedString(&stdout, _fixtureMsg.view())
+            writeQuotedString(&stdout, first.errorMsg.view())
             stdout << "}"
+            if fixtureCount > 1 {
+                stdout << ",\"fixture_errors\":["
+                var fi = 0.u64
+                while fi < fixtureCount {
+                    if fi > 0 { stdout << "," }
+                    var ff = &_fixtureFailures.[<i32>fi]
+                    stdout << "{\"phase\":"
+                    writeQuotedString(&stdout, ff.phase.view())
+                    stdout << ",\"error\":"
+                    writeQuotedString(&stdout, ff.errorName.view())
+                    stdout << ",\"message\":"
+                    writeQuotedString(&stdout, ff.errorMsg.view())
+                    stdout << "}"
+                    fi += 1
+                }
+                stdout << "]"
+            }
         }
         stdout << "}\n"
     }
@@ -514,10 +593,7 @@ pub class JsonReporter : BaseTestReporter {
 /// JUnit XML reporter emitting a valid `<testsuite>` XML document on stdout.
 pub class JunitReporter : BaseTestReporter {
     - _cases = Vector[RecordedCase]();
-    - _fixtureFailed: bool = false;
-    - _fixturePhase: String = String("");
-    - _fixtureError: String = String("");
-    - _fixtureMsg: String = String("");
+    - _fixtureFailures = Vector[RecordedFixtureFailure]();
     - _savedOut: OutputStream = null;
     - _capOut: String = null;
 
@@ -525,10 +601,20 @@ pub class JunitReporter : BaseTestReporter {
         super()
     }
 
+    func `deinit`() {
+        if _savedOut != null {
+            stdout = &&_savedOut
+            _savedOut = null
+            _capOut = null
+        }
+    }
+
     @override func onSuiteStart(file: strview, total: u64): void {
         _cases.clear()
-        _fixtureFailed = false
-        _savedOut = @copy stdout
+        _fixtureFailures.clear()
+        if _savedOut == null {
+            _savedOut = @copy stdout
+        }
         _capOut = String()
         stdout = @copy _capOut
     }
@@ -558,10 +644,11 @@ pub class JunitReporter : BaseTestReporter {
     }
 
     @override func onFixtureFail(phase: strview, errorName: strview, errorMsg: strview): void {
-        _fixtureFailed = true
-        _fixturePhase = String(phase)
-        _fixtureError = String(errorName)
-        _fixtureMsg = String(errorMsg)
+        _fixtureFailures.push(RecordedFixtureFailure{
+            phase: String(phase),
+            errorName: String(errorName),
+            errorMsg: String(errorMsg)
+        })
     }
 
     @override func onSuiteEnd(file: strview, passed: u64, failed: u64, total: u64, durationMs: u64): void {
@@ -571,11 +658,12 @@ pub class JunitReporter : BaseTestReporter {
             _capOut = null
         }
 
-        var effTests = total + (_fixtureFailed ? 1.u64 : 0.u64)
-        var effFailures = failed + (_fixtureFailed ? 1.u64 : 0.u64)
+        var fixtureCount = _fixtureFailures.size()
+        var effTests = total + fixtureCount
+        var effFailures = failed + fixtureCount
 
         stdout << "<testsuite name=\""
-        writeXmlEscaped(&stdout, file)
+        writeXmlEscaped(&stdout, file, true)
         stdout << "\" tests=\"" << effTests
                << "\" failures=\"" << effFailures
                << "\" time=\""
@@ -586,9 +674,9 @@ pub class JunitReporter : BaseTestReporter {
         while i < _cases.size() {
             var c = &_cases.[<i32>i]
             stdout << "  <testcase classname=\""
-            writeXmlEscaped(&stdout, file)
+            writeXmlEscaped(&stdout, file, true)
             stdout << "\" name=\""
-            writeXmlEscaped(&stdout, c.name.view())
+            writeXmlEscaped(&stdout, c.name.view(), true)
             stdout << "\" time=\""
             writeDurationSeconds(&stdout, c.durationMs)
             if c.passed {
@@ -596,9 +684,9 @@ pub class JunitReporter : BaseTestReporter {
             } else {
                 stdout << "\">\n"
                 stdout << "    <failure type=\""
-                writeXmlEscaped(&stdout, c.errorName.view())
+                writeXmlEscaped(&stdout, c.errorName.view(), true)
                 stdout << "\" message=\""
-                writeXmlEscaped(&stdout, c.errorMsg.view())
+                writeXmlEscaped(&stdout, c.errorMsg.view(), true)
                 stdout << "\">"
                 writeXmlEscaped(&stdout, c.errorName.view())
                 if !c.errorMsg.empty() {
@@ -611,24 +699,27 @@ pub class JunitReporter : BaseTestReporter {
             i += 1
         }
 
-        if _fixtureFailed {
+        var fi = 0.u64
+        while fi < fixtureCount {
+            var ff = &_fixtureFailures.[<i32>fi]
             stdout << "  <testcase classname=\""
-            writeXmlEscaped(&stdout, file)
+            writeXmlEscaped(&stdout, file, true)
             stdout << "\" name=\"fixture:"
-            writeXmlEscaped(&stdout, _fixturePhase.view())
+            writeXmlEscaped(&stdout, ff.phase.view(), true)
             stdout << "\" time=\"0.000\">\n"
             stdout << "    <failure type=\""
-            writeXmlEscaped(&stdout, _fixtureError.view())
+            writeXmlEscaped(&stdout, ff.errorName.view(), true)
             stdout << "\" message=\""
-            writeXmlEscaped(&stdout, _fixtureMsg.view())
+            writeXmlEscaped(&stdout, ff.errorMsg.view(), true)
             stdout << "\">"
-            writeXmlEscaped(&stdout, _fixtureError.view())
-            if !_fixtureMsg.empty() {
+            writeXmlEscaped(&stdout, ff.errorName.view())
+            if !ff.errorMsg.empty() {
                 stdout << ": "
-                writeXmlEscaped(&stdout, _fixtureMsg.view())
+                writeXmlEscaped(&stdout, ff.errorMsg.view())
             }
             stdout << "</failure>\n"
             stdout << "  </testcase>\n"
+            fi += 1
         }
 
         stdout << "</testsuite>\n"
@@ -655,7 +746,7 @@ pub func runTestsWith[R](
     reporter.onSuiteStart(fileView, total)
 
     if len!(tests) == 0 {
-        reporter.onSuiteEnd(fileView, 0.u64, 0.u64, 0.u64, monotonicNowMs() - suiteStart)
+        reporter.onSuiteEnd(fileView, 0.u64, 0.u64, 0.u64, elapsedMs(suiteStart, monotonicNowMs()))
         return 0
     }
 
@@ -699,7 +790,7 @@ pub func runTestsWith[R](
                     errMsg = String("test failed")
                 }
             }
-            var elapsed = monotonicNowMs() - t0
+            var elapsed = elapsedMs(t0, monotonicNowMs())
             if okFlag {
                 passed += 1
                 reporter.onCasePass(caseIdx, caseName, elapsed)
@@ -722,7 +813,7 @@ pub func runTestsWith[R](
         }
     }
 
-    var suiteElapsed = monotonicNowMs() - suiteStart
+    var suiteElapsed = elapsedMs(suiteStart, monotonicNowMs())
     reporter.onSuiteEnd(fileView, passed, failed, total, suiteElapsed)
     return (failed == 0 && !fixtureFailed) ? 0 : -1
 }
@@ -753,4 +844,92 @@ pub func runTests(
     }
     var r = DefaultReporter()
     return runTestsWith(args, testFile, tests, r)
+}
+
+test "DefaultReporter reports FAILED instead of PASSED when a fixture fails" {
+    var savedOut = @copy stdout
+    var cap = String()
+    stdout = @copy cap
+
+    var r = DefaultReporter()
+    r.useColor = false
+    r.onSuiteStart("suite.cxy".s, 2.u64)
+    r.onCasePass(1.u64, "t1".s, 1.u64)
+    r.onCasePass(2.u64, "t2".s, 1.u64)
+    r.onFixtureFail("after-all".s, "Error".s, "teardown broke".s)
+    r.onSuiteEnd("suite.cxy".s, 2.u64, 0.u64, 2.u64, 5.u64)
+
+    stdout = &&savedOut
+
+    ok!(cap.view().contains("FAILED".s))
+    ok!(!cap.view().contains("PASSED".s))
+}
+
+test "JsonReporter and JunitReporter keep totals consistent and preserve multiple fixture failures" {
+    var savedOut = @copy stdout
+
+    // JsonReporter: after-all fails after 2 passing tests -> passed=2, failed=1, total=3
+    var jsonCap = String()
+    stdout = @copy jsonCap
+    var jr = JsonReporter()
+    jr.onSuiteStart("suite.cxy".s, 2.u64)
+    jr.onCasePass(1.u64, "t1".s, 1.u64)
+    jr.onCasePass(2.u64, "t2".s, 1.u64)
+    jr.onFixtureFail("after-all".s, "Error".s, "teardown broke".s)
+    jr.onSuiteEnd("suite.cxy".s, 2.u64, 0.u64, 2.u64, 5.u64)
+
+    ok!(jsonCap.view().contains("\"passed\":2,\"failed\":1,\"total\":3".s))
+    ok!(jsonCap.view().contains("\"fixture_error\":{\"phase\":\"after-all\"".s))
+
+    // Multiple fixture failures preserve first root-cause before-all and record both
+    var jsonMulti = String()
+    stdout = @copy jsonMulti
+    jr.onSuiteStart("suite.cxy".s, 2.u64)
+    jr.onFixtureFail("before-all".s, "InitError".s, "init failed".s)
+    jr.onFixtureFail("after-all".s, "CleanupError".s, "cleanup failed".s)
+    jr.onSuiteEnd("suite.cxy".s, 0.u64, 0.u64, 2.u64, 5.u64)
+
+    ok!(jsonMulti.view().contains("\"passed\":0,\"failed\":2,\"total\":4".s))
+    ok!(jsonMulti.view().contains("\"fixture_error\":{\"phase\":\"before-all\"".s))
+    ok!(jsonMulti.view().contains("\"fixture_errors\":[{\"phase\":\"before-all\"".s))
+    ok!(jsonMulti.view().contains("{\"phase\":\"after-all\"".s))
+
+    // JunitReporter preserves both fixture failures and strips illegal XML control chars
+    var junitCap = String()
+    stdout = @copy junitCap
+    var xr = JunitReporter()
+    xr.onSuiteStart("suite.cxy".s, 1.u64)
+    xr.onFixtureFail("before-all".s, "InitError".s, "bad\x1b[31m\x00line1\nline2\t!".s)
+    xr.onFixtureFail("after-all".s, "CleanupError".s, "cleanup".s)
+    xr.onSuiteEnd("suite.cxy".s, 0.u64, 0.u64, 1.u64, 5.u64)
+
+    stdout = &&savedOut
+
+    ok!(junitCap.view().contains("tests=\"3\" failures=\"2\"".s))
+    ok!(junitCap.view().contains("name=\"fixture:before-all\"".s))
+    ok!(junitCap.view().contains("name=\"fixture:after-all\"".s))
+    ok!(!junitCap.view().contains("\x1b".s))
+    ok!(junitCap.view().contains("message=\"bad[31mline1&#10;line2&#9;!\"".s))
+}
+
+test "elapsedMs clamps backward deltas and monotonicNowMs is non-decreasing" {
+    ok!(elapsedMs(100.u64, 150.u64) == 50.u64)
+    ok!(elapsedMs(200.u64, 150.u64) == 0.u64)
+    var t1 = monotonicNowMs()
+    var t2 = monotonicNowMs()
+    ok!(t2 >= t1)
+}
+
+test "Reporters restore stdout on deinit if suite ends early" {
+    var savedOut = @copy stdout
+    var probe = String()
+    stdout = @copy probe;
+    if true {
+        var r = JsonReporter()
+        r.onSuiteStart("early.cxy".s, 1.u64)
+        // Drop `r` without calling onSuiteEnd
+    }
+    stdout << "restored"
+    stdout = &&savedOut
+    ok!(probe.view() == "restored".s)
 }

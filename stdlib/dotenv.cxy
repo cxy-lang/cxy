@@ -37,6 +37,9 @@ pub class DotEnv {
             }
 
             var lineLen = idx - lineStart
+            if lineLen > 0 && str.[lineStart + lineLen - 1] == '\r'`char {
+                lineLen--
+            }
             if lineLen > 0 {
                 var line = str.substr(lineStart, <i64>lineLen)
                 parseLine(line, lineNum)
@@ -70,107 +73,185 @@ pub class DotEnv {
             raise DotEnvError(f"Missing '=' on line {lineNum}")
         }
         var key = line.substr(idx, <i64>(*equal - idx)).trim()
-        var value = line.substr(*equal + 1).trim()
-
-        var quoteChar = '\0' as char
-        if value.size() > 0 && (value.[0] == '"' || value.[0] == '\'') {
-            quoteChar = value.[0]
-
-            // Strip opening quote
-            value = value.substr(1)
-
-            // Strip closing quote if present
-            if value.size() > 0 && value.[value.size() - 1] == quoteChar {
-                value = value.substr(0, <i64>(value.size() - 1))
+        if key.empty() {
+            raise DotEnvError(f"Empty key on line {lineNum}")
+        }
+        for (const k: 0`u64..key.size()) {
+            var kc = key.[k]
+            if (kc == ' ' || kc == '\t' || kc == '#' || kc == '"' || kc == '\'' || (kc as u8) < 0x20) {
+                raise DotEnvError(f"Invalid key '{key}' on line {lineNum}")
             }
         }
 
-        // Expand variables if double quoted or unquoted
+        var rawVal = line.substr(*equal + 1)
+        var vStart = 0`u64
+        while vStart < rawVal.size() && (rawVal.[vStart] == ' ' || rawVal.[vStart] == '\t') {
+            vStart++
+        }
+        rawVal = rawVal.substr(vStart)
+
         var finalValue: String = null
-        if quoteChar == '\'' {
-            // Single quoted - literal
-            finalValue = String(value)
+        if rawVal.size() > 0 && rawVal.[0] == '\'' {
+            // Single quoted - literal, no escapes or variable expansion
+            var closePos: u64? = null
+            var j = 1`u64
+            while j < rawVal.size() {
+                if rawVal.[j] == '\'' {
+                    closePos = j
+                    break
+                }
+                j++
+            }
+            if !closePos {
+                raise DotEnvError(f"Unterminated single quote on line {lineNum}")
+            }
+            var trail = rawVal.substr(*closePos + 1).trim()
+            if !trail.empty() && trail.[0] != '#' {
+                raise DotEnvError(f"Unexpected trailing characters after quote on line {lineNum}")
+            }
+            finalValue = String(rawVal.substr(1, <i64>(*closePos - 1)))
+        } else if rawVal.size() > 0 && rawVal.[0] == '"' {
+            // Double quoted - supports escapes and variable expansion
+            var closePos: u64? = null
+            var j = 1`u64
+            while j < rawVal.size() {
+                if rawVal.[j] == '\\' && j + 1 < rawVal.size() {
+                    j += 2
+                    continue
+                }
+                if rawVal.[j] == '"' {
+                    closePos = j
+                    break
+                }
+                j++
+            }
+            if !closePos {
+                raise DotEnvError(f"Unterminated double quote on line {lineNum}")
+            }
+            var trail = rawVal.substr(*closePos + 1).trim()
+            if !trail.empty() && trail.[0] != '#' {
+                raise DotEnvError(f"Unexpected trailing characters after quote on line {lineNum}")
+            }
+            var inner = rawVal.substr(1, <i64>(*closePos - 1))
+            finalValue = _expandVariables(inner, true)
         } else {
-            // Expand variables
-            finalValue = _expandVariables(value)
+            // Unquoted - strip inline # comments preceded by whitespace, then trim and expand
+            var unquotedEnd = rawVal.size()
+            if vStart > 0 && rawVal.size() > 0 && rawVal.[0] == '#' {
+                unquotedEnd = 0
+            } else {
+                var j = 1`u64
+                while j < rawVal.size() {
+                    if rawVal.[j] == '#' && (rawVal.[j - 1] == ' ' || rawVal.[j - 1] == '\t') {
+                        unquotedEnd = j
+                        break
+                    }
+                    j++
+                }
+            }
+            var valView = rawVal.substr(0, <i64>unquotedEnd).trim()
+            finalValue = _expandVariables(valView, false)
         }
 
         vars.insert(String(key), &&finalValue)
     }
 
-    func _expandVariables(value: strview): String {
+    func _expandVariables(value: strview, processEscapes: bool = false, depth: u32 = 0): String {
+        if depth >= 32 {
+            return String(value)
+        }
         var result = String()
         var i = 0`u64
         var len = value.size()
 
         while i < len {
+            if processEscapes && value.[i] == '\\' && i + 1 < len {
+                var esc = value.[i + 1]
+                switch esc {
+                    case 'n'`char => { result << '\n'; i += 2; continue }
+                    case 'r'`char => { result << '\r'; i += 2; continue }
+                    case 't'`char => { result << '\t'; i += 2; continue }
+                    case '"'`char => { result << '"'; i += 2; continue }
+                    case '\\'`char => { result << '\\'; i += 2; continue }
+                    case '$'`char => { result << '$'; i += 2; continue }
+                    default => {
+                        result << '\\'
+                        result << esc
+                        i += 2
+                        continue
+                    }
+                }
+            }
+
             if value.[i] == '$' && i + 1 < len && value.[i + 1] == '{' {
-                // Found ${...}
+                // Found ${...} (supports nested ${A:-${B}})
                 var start = i + 2
-                var end = start
+                var pos = start
+                var braceDepth = 1`u32
                 var hasDefault = false
                 var defaultStart = 0`u64
+                var closeBrace = 0`u64
+                var foundClose = false
 
-                // Find closing } or :-
-                while end < len && value.[end] != '}' {
-                    if value.[end] == ':' && end + 1 < len && value.[end + 1] == '-' {
-                        hasDefault = true
-                        defaultStart = end + 2
-                        break
+                while pos < len {
+                    if processEscapes && value.[pos] == '\\' && pos + 1 < len {
+                        pos += 2
+                        continue
                     }
-                    end++
+                    if value.[pos] == '$' && pos + 1 < len && value.[pos + 1] == '{' {
+                        braceDepth++
+                        pos += 2
+                        continue
+                    }
+                    if !hasDefault && braceDepth == 1 &&
+                       value.[pos] == ':' && pos + 1 < len && value.[pos + 1] == '-' {
+                        hasDefault = true
+                        defaultStart = pos + 2
+                        pos += 2
+                        continue
+                    }
+                    if value.[pos] == '}' {
+                        braceDepth--
+                        if braceDepth == 0 {
+                            closeBrace = pos
+                            foundClose = true
+                            break
+                        }
+                    }
+                    pos++
+                }
+
+                if !foundClose {
+                    // Malformed - just copy literal
+                    result << '$'
+                    i++
+                    continue
                 }
 
                 if hasDefault {
-                    // Find actual closing }
-                    var defaultEnd = defaultStart
-                    while defaultEnd < len && value.[defaultEnd] != '}'`char {
-                        defaultEnd++
-                    }
-
-                    if defaultEnd >= len {
-                        // Malformed - just copy literal
-                        result << '$'
-                        i++
-                        continue
-                    }
-
-                    // Extract variable name
+                    // Extract variable name and default value
                     var varNameLen = defaultStart - start - 2
                     var varNameStr = value.substr(start, <i64>varNameLen)
-
-                    // Extract default value
-                    var defaultLen = defaultEnd - defaultStart
+                    var defaultLen = closeBrace - defaultStart
                     var defaultStr = value.substr(defaultStart, <i64>defaultLen)
 
-                    // Look up variable
-                    var varValue = _lookupVariable(varNameStr.str())
+                    // Look up variable using the exact bounded strview
+                    var varValue = _lookupVariable(varNameStr)
                     if !varValue.empty() {
                         result << varValue
                     } else {
-                        result << defaultStr
+                        result << _expandVariables(defaultStr, processEscapes, depth + 1)
                     }
-
-                    i = defaultEnd + 1
                 } else {
-                    // No default - just ${VAR}
-                    if end >= len {
-                        // Malformed - just copy literal
-                        result << '$'
-                        i++
-                        continue
-                    }
-
-                    var varNameLen = end - start
+                    var varNameLen = closeBrace - start
                     var varNameStr = value.substr(start, <i64>varNameLen)
-
                     var varValue = _lookupVariable(varNameStr)
                     if !varValue.empty() {
                         result << varValue
                     }
-
-                    i = end + 1
                 }
+
+                i = closeBrace + 1
             } else {
                 result << value.[i]
                 i++
@@ -181,6 +262,9 @@ pub class DotEnv {
     }
 
     func _lookupVariable(name: strview): strview {
+        if name.empty() {
+            return strview()
+        }
         // First check in current vars
         var key = String(name)
         var varValue = vars.[key]
@@ -192,9 +276,12 @@ pub class DotEnv {
         return getenv(key.str(), null) catch strview()
     }
 
-    /// Returns `key` parsed as `T` (`string`, `strview`, `String`, `bool`, integer, or float), or `null` if absent in both loaded entries and OS env.
+    /// Returns `key` parsed as `T` (`string`, `strview`, `String`, `bool`, integer, or float), or `null` if absent in both loaded entries and OS env (or if integer/float parsing fails).
     /// Mutates `this` by caching OS env fallbacks into `vars`; `string`/`strview` results borrow internal storage while `String` returns an owned copy.
     func get[T](key: string): T? {
+        if key == null || key.[0] == '\0' {
+            return null
+        }
         if !vars.contains(key) {
             var val = getenv(key) catch {
                 return null
@@ -204,7 +291,7 @@ pub class DotEnv {
         var value = vars.[key]
         #if T.isString {
             #if #T == #string {
-                return value&.str()
+                return value&.empty() ? "" : value&.str()
             }
             else #if T.isStruct {
                 return value&.s()
@@ -218,10 +305,16 @@ pub class DotEnv {
             return v.iequals("true".s) || v == "1".s || v.iequals("yes".s) || v.iequals("on".s)
         }
         else #if T.isInteger {
-            return value&.s().toi[i64]() as T
+            var parsed = value&.s().trim().toInteger[T](10) catch {
+                return null
+            }
+            return parsed
         }
         else #if T.isFloat {
-            return value&.s().tof[f64]() as T
+            var parsed = value&.s().trim().toFloat[T]() catch {
+                return null
+            }
+            return parsed
         }
         else {
             error!("Unsupported type for dotenv get: {t}", #T)
@@ -466,4 +559,79 @@ test "DotEnv complex expansion" {
     var dbUrl = env.get[strview]("DATABASE_URL")
     ok!(!!dbUrl)
     ok!(*dbUrl == "postgres://admin@localhost:5432/myapp")
+}
+
+test "DATA-021: ${VAR:-default} resolves defined vars without reading past strview" {
+    // Defined variable must NOT fall back to default
+    var content = "HOST=localhost\nURL=${HOST:-fallback}".s
+    var env = DotEnv.fromString(content)
+    var url = env.get[strview]("URL")
+    ok!(!!url && *url == "localhost")
+
+    // Non-NUL-terminated sub-slice strview (trailing garbage after slice)
+    var full = String("A=hello\nB=${A:-world}\nTRAILING_GARBAGE")
+    var slice = full.s().substr(0, 21) // "A=hello\nB=${A:-world}"
+    var env2 = DotEnv.fromString(slice)
+    var bVal = env2.get[strview]("B")
+    ok!(!!bVal && *bVal == "hello")
+}
+
+test "DATA-022: empty variable expansion and empty string value safety" {
+    var content = "A=${}\nB=${:-fallback}\nEMPTY=\"\"".s
+    var env = DotEnv.fromString(content)
+
+    var aVal = env.get[strview]("A")
+    ok!(!!aVal && (*aVal).empty())
+
+    var bVal = env.get[strview]("B")
+    ok!(!!bVal && *bVal == "fallback")
+
+    var emptyCStr = env.get[string]("EMPTY")
+    ok!(!!emptyCStr && strcmp(*emptyCStr, "") == 0)
+}
+
+test "DATA-023: strict keys, quotes, escapes, inline comments, and nested defaults" {
+    // Reject empty key
+    var threw = false
+    DotEnv.fromString("=value".s) catch { threw = true }
+    ok!(threw)
+
+    threw = false
+    DotEnv.fromString("   =value".s) catch { threw = true }
+    ok!(threw)
+
+    // Reject unterminated quotes
+    threw = false
+    DotEnv.fromString("KEY=\"abc".s) catch { threw = true }
+    ok!(threw)
+
+    threw = false
+    DotEnv.fromString("KEY='abc".s) catch { threw = true }
+    ok!(threw)
+
+    // Double-quoted escapes, escaped \$, inline comments, and nested defaults
+    var content = "BASE=ok\r\nESC=\"line1\\nline2\\t\\\"q\\\"\\\\\\${BASE}\"\r\nQCOMMENT=\"abc\" # note\r\nUCOMMENT=val # inline\r\nHASHVAL=#ff0000\r\nNEST1=${UNDEF_A:-${BASE}}\r\nNEST2=${UNDEF_A:-${UNDEF_B:-deep}}".s
+    var env = DotEnv.fromString(content)
+
+    ok!(*env.get[strview]("ESC") == "line1\nline2\t\"q\"\\${BASE}")
+    ok!(*env.get[strview]("QCOMMENT") == "abc")
+    ok!(*env.get[strview]("UCOMMENT") == "val")
+    ok!(*env.get[strview]("HASHVAL") == "#ff0000")
+    ok!(*env.get[strview]("NEST1") == "ok")
+    ok!(*env.get[strview]("NEST2") == "deep")
+}
+
+test "DATA-024: strict base-10 integer and float parsing in get[T]" {
+    var content = "OCTLIKE=0100\nZEROEIGHT=0800\nBADINT=notanumber\nBIG=9999999999999\nNEG=-5\nBYTE=255\nOVERBYTE=256\nFLT=3.25\nBADFLT=xyz".s
+    var env = DotEnv.fromString(content)
+
+    ok!(*env.get[i32]("OCTLIKE") == 100)
+    ok!(*env.get[i32]("ZEROEIGHT") == 800)
+    ok!(!env.get[i32]("BADINT"))
+    ok!(!env.get[i32]("BIG"))
+    ok!(!env.get[u32]("NEG"))
+    ok!(*env.get[u8]("BYTE") == 255`u8)
+    ok!(!env.get[u8]("OVERBYTE"))
+    ok!(*env.get[f64]("FLT") == 3.25)
+    ok!(!env.get[f64]("BADFLT"))
 }
