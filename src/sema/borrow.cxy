@@ -1,0 +1,1488 @@
+module sema_borrow
+
+// Scoped borrow, local exclusivity, and @weak cycle checker (Phase 1).
+//
+// Runs after BodyChecker resolves expression types and symbol resolutions so
+// every check uses exact types rather than syntactic guesses.
+//
+// Diagnostics emitted (warnings in Phase 1 before graduating to errors):
+//   W0707 - Mutating, reassigning, or moving a local while a borrow/view of it is live
+//   W0708 - Conflicting borrows of the same local in a single call (aliasing exclusivity)
+//   W0709 - Returning a borrow/view of a local variable that dies on function return
+//   W0710 - Escaping borrow (&local, local strview, or struct &this) in async/launch/closure
+//   W0711 - Closure stored on `this` strongly captures `this` (reference cycle; use @weak or [&this])
+//   W0712 - Strong class reference cycle or unchecked `&This` back-pointer (use @weak)
+
+import { Vector } from "stdlib/vector.cxy"
+import { HashMap } from "stdlib/hash.cxy"
+import { Name, Sym, symName, asSym, Interner } from "@cxy-core/src/base/interner.cxy"
+import { TextRange } from "@cxy-core/src/base/text.cxy"
+import { Diagnostics } from "@cxy-core/src/base/diagnostics.cxy"
+import { SyntaxKind } from "@cxy-core/src/syntax/kinds.cxy"
+import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
+import {
+    SyntaxNode, Expr, Stmt, BlockStmt, VarDecl, ExprStmt, AssignExpr,
+    CallExpr, MemberExpr, PathExpr, IndexExpr, PrefixExpr, BinaryExpr, ParenExpr,
+    TernaryExpr, CatchExpr, IfStmt, WhileStmt, ForStmt, ReturnStmt,
+    SwitchStmt, MatchStmt, CaseClause, ClosureExpr, AsyncExpr, LaunchExpr,
+    MacroCallExpr, FuncDecl, StructExpr
+} from "@cxy-core/src/syntax/ast.cxy"
+import { DefId, NO_DEF, DefKind, DefTable, ItemSpans } from "./items.cxy"
+import { TypeId, NO_TYPE, TypeKind, TypeTable } from "./types.cxy"
+import { ModuleSignatures, FuncSig, TypeDefSig, FieldSig } from "./signatures.cxy"
+import { BodyResult } from "./bodies.cxy"
+
+struct LocalVarMeta {
+    name: Name = 0
+    typeId: TypeId = NO_TYPE
+    isParam: bool = false
+    isThis: bool = false
+    isStructThis: bool = false
+    isClassThis: bool = false
+    declStart: u32 = 0
+    isWeak: bool = false
+}
+
+struct BorrowOrigin {
+    owner: Name = 0
+    field: Name = 0
+    ownerIsLocal: bool = false
+    isMut: bool = false
+}
+
+struct BorrowBinding {
+    borrowVar: Name = 0
+    owner: Name = 0
+    field: Name = 0
+    ownerIsLocal: bool = false
+    isMut: bool = false
+    isLoopBorrow: bool = false
+    loopEnd: u32 = 0
+    bindPos: u32 = 0
+}
+
+struct CallBorrowAccess {
+    owner: Name = 0
+    field: Name = 0
+    isMut: bool = false
+    span: TextRange = TextRange{start: 0, end: 0}
+}
+
+struct LoopUseSpan {
+    loopStart: u32 = 0
+    loopEnd: u32 = 0
+}
+
+class LocalBorrowChecker {
+    - _tree: SyntaxTree;
+    - _body: BodyResult;
+    - _sigs: ModuleSignatures;
+    - _defs: DefTable;
+    - _types: TypeTable;
+    - _names: Interner;
+    - _lookupExtFunc: func(defId: DefId) -> FuncSig?;
+    - _ownerDef: DefId = NO_DEF;
+    - _ownerIsClass: bool = false;
+    - _ownerIsStruct: bool = false;
+    - _ownerFieldNames = HashMap[Name, bool]();
+
+    - _locals = HashMap[Name, LocalVarMeta]();
+    - _borrows = HashMap[Name, BorrowBinding]();
+    - _usePositions = HashMap[Name, Vector[u32]]();
+    - _rebindPositions = HashMap[Name, Vector[u32]]();
+    - _loopUses = HashMap[Name, Vector[LoopUseSpan]]();
+    - _curTerminatorEnd: u32 = 0;
+    - _excludedUseRanges = Vector[TextRange]();
+
+    func `init`(
+        tree: SyntaxTree,
+        body: BodyResult,
+        sigs: ModuleSignatures,
+        defs: DefTable,
+        types: TypeTable,
+        names: Interner,
+        lookupExtFunc: func(defId: DefId) -> FuncSig?,
+        ownerDef: DefId,
+        ownerIsClass: bool,
+        ownerIsStruct: bool
+    ) {
+        _tree = tree
+        _body = body
+        _sigs = sigs
+        _defs = defs
+        _types = types
+        _names = names
+        _lookupExtFunc = lookupExtFunc
+        _ownerDef = ownerDef
+        _ownerIsClass = ownerIsClass
+        _ownerIsStruct = ownerIsStruct
+        if ownerDef != NO_DEF {
+            var tdOpt = sigs.getTypeDef(ownerDef)
+            if tdOpt {
+                for (const f, _: (*tdOpt).fields) {
+                    if !f.isStatic { _ownerFieldNames.insert(f.name, true) }
+                }
+            }
+        }
+    }
+
+    - func lookupFuncSig(id: DefId): FuncSig? {
+        var f = _sigs.getFunc(id)
+        if f { return f }
+        return _lookupExtFunc(id)
+    }
+
+    // ---- Type classification helpers
+
+    - func isStrviewType(ty: TypeId): bool {
+        if ty == NO_TYPE { return false }
+        var u = _types.stripRef(ty)
+        var d = _types.get(u)
+        if d.kind != TypeKind.Nominal { return false }
+        var info = _defs.info(d.defId)
+        if !info { return false }
+        return asSym((*info).name) == Sym.Strview
+    }
+
+    - func isBufferOrContainerType(ty: TypeId): bool {
+        if ty == NO_TYPE { return false }
+        var u = _types.stripRef(ty)
+        var d = _types.get(u)
+        if d.kind == TypeKind.Array || d.kind == TypeKind.Slice { return true }
+        if d.kind != TypeKind.Nominal { return false }
+        var info = _defs.info(d.defId)
+        if !info { return false }
+        var sym = asSym((*info).name)
+        if sym == Sym.String || sym == Sym.Strview || sym == Sym.Vector ||
+           sym == Sym.HashMap || sym == Sym.HashSet {
+            return true
+        }
+        var nm = _names.lookup((*info).name)
+        return nm == "Buffer".s || nm == "Bytes".s || nm == "Deque".s
+    }
+
+    - func isBorrowLikeType(ty: TypeId): bool {
+        if ty == NO_TYPE || ty == _types.tError || ty == _types.tVoid { return false }
+        var d = _types.get(ty)
+        if d.kind == TypeKind.Reference || d.kind == TypeKind.Slice { return true }
+        if d.kind == TypeKind.Optional || d.kind == TypeKind.Result {
+            return isBorrowLikeType(d.inner)
+        }
+        return isStrviewType(ty)
+    }
+
+    - func isViewReturningMethodName(nm: strview): bool =>
+        nm == "view".s || nm == "str".s || nm == "s".s ||
+        nm == "substr".s || nm == "trim".s || nm == "trimLeft".s || nm == "trimRight".s ||
+        nm == "slice".s || nm == "data".s
+
+    - func unwrapParensAndCatch(e: Expr): Expr {
+        var cur = e
+        while true {
+            if cur.kind() == SyntaxKind.ParenExpr {
+                var pe = *cur.to[ParenExpr]()
+                if !pe.expr() { break }
+                cur = *pe.expr()
+                continue
+            }
+            if cur.kind() == SyntaxKind.CatchExpr {
+                var ce = *cur.to[CatchExpr]()
+                if !ce.expr() { break }
+                cur = *ce.expr()
+                continue
+            }
+            break
+        }
+        return cur
+    }
+
+    - func extractRootAndField(e: Expr): (Name, Name) {
+        var cur = unwrapParensAndCatch(e)
+        var lastField: Name = 0
+        while true {
+            if cur.kind() == SyntaxKind.PathExpr {
+                var segs = (*cur.to[PathExpr]()).segments()
+                if segs.size() >= 1 && segs.[0].name() {
+                    var tok = *segs.[0].name()
+                    var root = (tok.kind() == SyntaxKind.KwThis || tok.kind() == SyntaxKind.KwSuper)
+                        ? symName(Sym.KwThis)
+                        : _names.intern(tok.text())
+                    if segs.size() >= 2 && segs.[1].name() {
+                        return (root, _names.intern((*segs.[1].name()).text()))
+                    }
+                    return (root, lastField)
+                }
+                return (0.u32, 0.u32)
+            }
+            if cur.kind() == SyntaxKind.MemberExpr {
+                var me = *cur.to[MemberExpr]()
+                if !me.base() { return (0.u32, 0.u32) }
+                if me.member() { lastField = _names.intern((*me.member()).text()) }
+                cur = unwrapParensAndCatch(*me.base())
+                continue
+            }
+            if cur.kind() == SyntaxKind.IndexExpr {
+                var ix = *cur.to[IndexExpr]()
+                if !ix.base() { return (0.u32, 0.u32) }
+                cur = unwrapParensAndCatch(*ix.base())
+                continue
+            }
+            if cur.kind() == SyntaxKind.PrefixExpr {
+                var px = *cur.to[PrefixExpr]()
+                if px.op() && px.operand() {
+                    var ok = (*px.op()).kind()
+                    if ok == SyntaxKind.Mult || ok == SyntaxKind.BAnd {
+                        cur = unwrapParensAndCatch(*px.operand())
+                        continue
+                    }
+                }
+            }
+            return (0.u32, 0.u32)
+        }
+        return (0.u32, 0.u32)
+    }
+
+    - func extractRootIdent(e: Expr): Name => extractRootAndField(e).0
+
+    - func fieldsConflict(f1: Name, f2: Name): bool =>
+        f1 == 0 || f2 == 0 || f1 == f2
+
+    - func extractSimpleIdent(e: Expr): Name {
+        var cur = unwrapParensAndCatch(e)
+        if cur.kind() == SyntaxKind.PathExpr {
+            var segs = (*cur.to[PathExpr]()).segments()
+            if segs.size() == 1 && segs.[0].name() {
+                var tok = *segs.[0].name()
+                if tok.kind() == SyntaxKind.KwThis { return symName(Sym.KwThis) }
+                return _names.intern(tok.text())
+            }
+        }
+        return 0
+    }
+
+    - func isLocalNonParam(nm: Name): bool {
+        var m = _locals.[nm]
+        return !!m && !(*m).isParam && !(*m).isThis
+    }
+
+    - func originFromIdent(nm: Name, isMut: bool, field: Name = 0): BorrowOrigin {
+        if nm == 0 { return BorrowOrigin{} }
+        var existing = _borrows.[nm]
+        if existing {
+            return BorrowOrigin{
+                owner: (*existing).owner,
+                field: (*existing).field != 0 ? (*existing).field : field,
+                ownerIsLocal: (*existing).ownerIsLocal,
+                isMut: isMut || (*existing).isMut
+            }
+        }
+        var loc = _locals.[nm]
+        if loc {
+            // A local of borrow/view type (`strview`, `&T`, `[T]`) whose owner is not a tracked
+            // local variable views external memory (param / `this` / static), not its own stack slot.
+            if isBorrowLikeType((*loc).typeId) {
+                return BorrowOrigin{}
+            }
+            return BorrowOrigin{
+                owner: nm,
+                field: field,
+                ownerIsLocal: !(*loc).isParam && !(*loc).isThis,
+                isMut: isMut
+            }
+        }
+        return BorrowOrigin{}
+    }
+
+    - func extractBorrowOrigin(e: Expr): BorrowOrigin {
+        var cur = unwrapParensAndCatch(e)
+        var k = cur.kind()
+
+        // String/numeric/bool literals are 'static, never local borrows
+        if k == SyntaxKind.Literal { return BorrowOrigin{} }
+
+        // `&expr` explicit reference
+        if k == SyntaxKind.PrefixExpr {
+            var px = *cur.to[PrefixExpr]()
+            if px.op() && px.operand() && (*px.op()).kind() == SyntaxKind.BAnd {
+                var exprTy = _body.typeOf(cur.rawIndex()) ?? NO_TYPE
+                var isConstRef = exprTy != NO_TYPE && _types.get(exprTy).kind == TypeKind.Reference && _types.get(exprTy).flag
+                var rf = extractRootAndField(*px.operand())
+                return originFromIdent(rf.0, !isConstRef, rf.1)
+            }
+            return BorrowOrigin{}
+        }
+
+        // `slice!(arr, ...)` — only borrows a stack local when `arr` is an Array, not a raw pointer `^T`
+        if k == SyntaxKind.MacroCallExpr {
+            var mc = *cur.to[MacroCallExpr]()
+            if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+                var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+                if segs.size() == 1 && segs.[0].name() &&
+                   (*segs.[0].name()).interned(_names) == symName(Sym.SliceMacro) && mc.args() {
+                    for (const a0, _: (*mc.args()).args()) {
+                        var a0Ty = _body.typeOf(a0.rawIndex()) ?? NO_TYPE
+                        if a0Ty != NO_TYPE && _types.get(_types.stripRef(a0Ty)).kind == TypeKind.Array {
+                            var root = extractRootIdent(a0)
+                            return originFromIdent(root, false)
+                        }
+                        return BorrowOrigin{}
+                    }
+                }
+            }
+            return BorrowOrigin{}
+        }
+
+        // `container.[idx]` returning &T / &const T
+        if k == SyntaxKind.IndexExpr {
+            var exprTy = _body.typeOf(cur.rawIndex()) ?? NO_TYPE
+            if isBorrowLikeType(exprTy) {
+                var ix = *cur.to[IndexExpr]()
+                if ix.base() {
+                    var isConstRef = _types.get(exprTy).kind == TypeKind.Reference && _types.get(exprTy).flag
+                    var rf = extractRootAndField(*ix.base())
+                    return originFromIdent(rf.0, !isConstRef, rf.1)
+                }
+            }
+            return BorrowOrigin{}
+        }
+
+        // `recv.method(...)` returning &T / &const T / strview / [T] / string (.str())
+        if k == SyntaxKind.CallExpr {
+            var ce = *cur.to[CallExpr]()
+            var retTy = _body.typeOf(cur.rawIndex()) ?? NO_TYPE
+            if ce.callee() {
+                var cal = *ce.callee()
+                var recvExpr: Expr? = null
+                var memName = "".s
+                if cal.kind() == SyntaxKind.MemberExpr {
+                    var me = *cal.to[MemberExpr]()
+                    if me.base() && me.member() {
+                        recvExpr = *me.base()
+                        memName = (*me.member()).text()
+                    }
+                } else if cal.kind() == SyntaxKind.PathExpr {
+                    var segs = (*cal.to[PathExpr]()).segments()
+                    if segs.size() == 2 && segs.[0].name() && segs.[1].name() {
+                        // Static calls on types (`String.foo`) are not receiver borrows
+                        var rootNm = _names.intern((*segs.[0].name()).text())
+                        if !!_locals.[rootNm] {
+                            memName = (*segs.[1].name()).text()
+                            var retIsRef = retTy != NO_TYPE && (
+                                _types.get(retTy).kind == TypeKind.Reference ||
+                                ((_types.get(retTy).kind == TypeKind.Optional || _types.get(retTy).kind == TypeKind.Result) &&
+                                 _types.get(_types.get(retTy).inner).kind == TypeKind.Reference)
+                            )
+                            var locTy = (*_locals.[rootNm]).typeId
+                            if retIsRef {
+                                var isConstRef = _types.get(retTy).kind == TypeKind.Reference && _types.get(retTy).flag
+                                return originFromIdent(rootNm, !isConstRef)
+                            }
+                            if (isBorrowLikeType(retTy) || isViewReturningMethodName(memName)) && isBufferOrContainerType(locTy) {
+                                return originFromIdent(rootNm, false)
+                            }
+                        }
+                    }
+                }
+                if recvExpr {
+                    var rUnwrap = unwrapParensAndCatch(*recvExpr)
+                    if rUnwrap.kind() == SyntaxKind.Literal { return BorrowOrigin{} }
+                    var recvTy = _body.typeOf((*recvExpr).rawIndex()) ?? NO_TYPE
+                    var retIsRef = retTy != NO_TYPE && (
+                        _types.get(retTy).kind == TypeKind.Reference ||
+                        ((_types.get(retTy).kind == TypeKind.Optional || _types.get(retTy).kind == TypeKind.Result) &&
+                         _types.get(_types.get(retTy).inner).kind == TypeKind.Reference)
+                    )
+                    if retIsRef {
+                        var isConstRef = _types.get(retTy).kind == TypeKind.Reference && _types.get(retTy).flag
+                        var root = extractRootIdent(*recvExpr)
+                        return originFromIdent(root, !isConstRef)
+                    }
+                    if (isBorrowLikeType(retTy) || isViewReturningMethodName(memName)) && isBufferOrContainerType(recvTy) {
+                        var root = extractRootIdent(*recvExpr)
+                        return originFromIdent(root, false)
+                    }
+                }
+            }
+            return BorrowOrigin{}
+        }
+
+        // `x.s` / `x.view` property access on buffer/string
+        if k == SyntaxKind.MemberExpr {
+            var me = *cur.to[MemberExpr]()
+            if me.base() && me.member() {
+                var bUnwrap = unwrapParensAndCatch(*me.base())
+                if bUnwrap.kind() == SyntaxKind.Literal { return BorrowOrigin{} }
+                var memName = (*me.member()).text()
+                var baseTy = _body.typeOf((*me.base()).rawIndex()) ?? NO_TYPE
+                if isViewReturningMethodName(memName) && isBufferOrContainerType(baseTy) {
+                    var root = extractRootIdent(*me.base())
+                    return originFromIdent(root, false)
+                }
+            }
+            return BorrowOrigin{}
+        }
+
+        // Simple identifier or `x.s` 2-segment path
+        if k == SyntaxKind.PathExpr {
+            var segs = (*cur.to[PathExpr]()).segments()
+            if segs.size() == 1 && segs.[0].name() {
+                var nm = _names.intern((*segs.[0].name()).text())
+                var b = _borrows.[nm]
+                if b {
+                    return BorrowOrigin{owner: (*b).owner, field: (*b).field, ownerIsLocal: (*b).ownerIsLocal, isMut: (*b).isMut}
+                }
+            } else if segs.size() == 2 && segs.[0].name() && segs.[1].name() {
+                var rootNm = _names.intern((*segs.[0].name()).text())
+                var memName = (*segs.[1].name()).text()
+                var loc = _locals.[rootNm]
+                if loc && isViewReturningMethodName(memName) && isBufferOrContainerType((*loc).typeId) {
+                    return originFromIdent(rootNm, false)
+                }
+            }
+            return BorrowOrigin{}
+        }
+
+        // Ternary `c ? a : b`: if either arm borrows a local, propagate it
+        if k == SyntaxKind.TernaryExpr {
+            var tx = *cur.to[TernaryExpr]()
+            if tx.thenExpr() {
+                var o1 = extractBorrowOrigin(*tx.thenExpr())
+                if o1.owner != 0 && o1.ownerIsLocal { return o1 }
+            }
+            if tx.elseExpr() {
+                var o2 = extractBorrowOrigin(*tx.elseExpr())
+                if o2.owner != 0 && o2.ownerIsLocal { return o2 }
+            }
+        }
+        return BorrowOrigin{}
+    }
+
+    // ---- Non-lexical use & rebind pre-pass
+
+    - func recordUse(nm: Name, endPos: u32, loopStart: u32, loopEnd: u32): void {
+        if nm == 0 { return }
+        var v = _usePositions.[nm]
+        if v {
+            (*v).push(endPos)
+        } else {
+            var nv = Vector[u32]()
+            nv.push(endPos)
+            _usePositions.insert(nm, &&nv)
+        }
+        if loopEnd != 0 {
+            var lv = _loopUses.[nm]
+            if lv {
+                (*lv).push(LoopUseSpan{loopStart: loopStart, loopEnd: loopEnd})
+            } else {
+                var nlv = Vector[LoopUseSpan]()
+                nlv.push(LoopUseSpan{loopStart: loopStart, loopEnd: loopEnd})
+                _loopUses.insert(nm, &&nlv)
+            }
+        }
+    }
+
+    - func recordRebind(nm: Name, startPos: u32): void {
+        if nm == 0 { return }
+        var v = _rebindPositions.[nm]
+        if v {
+            (*v).push(startPos)
+        } else {
+            var nv = Vector[u32]()
+            nv.push(startPos)
+            _rebindPositions.insert(nm, &&nv)
+        }
+    }
+
+    - func scanUses(nodeIdx: u32, outerLoopStart: u32, outerLoopEnd: u32): void {
+        if nodeIdx == NO_ELEMENT || _tree.isToken(nodeIdx) { return }
+        var k = _tree.kind(nodeIdx)
+        if k == SyntaxKind.FuncDecl { return }
+
+        if k == SyntaxKind.WhileStmt || k == SyntaxKind.ForStmt {
+            var sp = _tree.span(nodeIdx)
+            var nextStart = outerLoopEnd != 0 ? outerLoopStart : sp.start
+            var nextEnd = sp.end > outerLoopEnd ? sp.end : outerLoopEnd
+            var c = _tree.firstChild(nodeIdx)
+            while c != NO_ELEMENT {
+                scanUses(c, nextStart, nextEnd)
+                c = _tree.nextSibling(c)
+            }
+            return
+        }
+
+        if k == SyntaxKind.AssignExpr {
+            var ax = *AssignExpr.cast(_tree, nodeIdx)
+            if ax.lhs() && ax.op() && (*ax.op()).kind() == SyntaxKind.Assign {
+                var lhsId = extractSimpleIdent(*ax.lhs())
+                if lhsId != 0 {
+                    recordRebind(lhsId, (*ax.lhs()).span().start)
+                    if ax.rhs() { scanUses((*ax.rhs()).rawIndex(), outerLoopStart, outerLoopEnd) }
+                    return
+                }
+            }
+        }
+
+        if k == SyntaxKind.PathExpr {
+            var pe = *PathExpr.cast(_tree, nodeIdx)
+            var segs = pe.segments()
+            if segs.size() >= 1 && segs.[0].name() {
+                var tok = *segs.[0].name()
+                var nm = tok.kind() == SyntaxKind.KwThis ? symName(Sym.KwThis) : _names.intern(tok.text())
+                recordUse(nm, pe.span().end, outerLoopStart, outerLoopEnd)
+            }
+        }
+
+        var c = _tree.firstChild(nodeIdx)
+        while c != NO_ELEMENT {
+            scanUses(c, outerLoopStart, outerLoopEnd)
+            c = _tree.nextSibling(c)
+        }
+    }
+
+    - func isPosExcluded(pos: u32): bool {
+        for (const r, _: _excludedUseRanges) {
+            if pos >= r.start && pos <= r.end { return true }
+        }
+        return false
+    }
+
+    - func isBorrowLiveAt(b: &const BorrowBinding, pos: u32): bool {
+        // Inside a `return`/`raise` statement, execution exits immediately after the statement,
+        // so only uses strictly within the same `return`/`raise` statement remain reachable.
+        if _curTerminatorEnd != 0 {
+            var uses = _usePositions.[b.borrowVar]
+            if !uses { return false }
+            for (const up, _: *uses) {
+                if up > pos && up <= _curTerminatorEnd && !isPosExcluded(up) {
+                    return true
+                }
+            }
+            return false
+        }
+        if b.isLoopBorrow {
+            return pos < b.loopEnd
+        }
+        // Only extend a borrow's liveness to a loop's end if the borrow was bound OUTSIDE
+        // that loop (before `loopStart`) and is read inside it.
+        var lUses = _loopUses.[b.borrowVar]
+        if lUses {
+            for (const lu, _: *lUses) {
+                if b.bindPos < lu.loopStart && pos < lu.loopEnd {
+                    return true
+                }
+            }
+        }
+        // Find earliest rebind strictly after `b.bindPos` (if any); a use strictly
+        // between `pos` and that rebind proves `b` is still read after `pos`.
+        var nextRebind = 0xFFFFFFFF.u32
+        var rbs = _rebindPositions.[b.borrowVar]
+        if rbs {
+            for (const rp, _: *rbs) {
+                if rp > b.bindPos && rp < nextRebind && !isPosExcluded(rp) {
+                    nextRebind = rp
+                }
+            }
+        }
+        if nextRebind <= pos { return false }
+        var uses = _usePositions.[b.borrowVar]
+        if !uses { return false }
+        for (const up, _: *uses) {
+            if up > pos && up < nextRebind && !isPosExcluded(up) {
+                return true
+            }
+        }
+        return false
+    }
+
+    - func checkMutationAgainstActiveBorrows(
+        owner: Name,
+        span: TextRange,
+        action: strview,
+        skipW0705Span: bool = false,
+        field: Name = 0,
+        viaVar: Name = 0
+    ): void {
+        if owner == 0 { return }
+        for (const _, b: _borrows) {
+            if b.owner != owner { continue }
+            // Accessing/mutating through borrow `viaVar` itself does not conflict with `viaVar`.
+            if viaVar != 0 && b.borrowVar == viaVar { continue }
+            if !fieldsConflict(b.field, field) { continue }
+            if isBorrowLiveAt(&b, span.end) {
+                if skipW0705Span && !b.isLoopBorrow {
+                    // W0705 already warns on `s = ... s.view() ...` when the view is used in RHS
+                    continue
+                }
+                var bStr = _names.lookup(b.borrowVar)
+                var oStr = _names.lookup(owner)
+                if b.isLoopBorrow {
+                    _body.diags.warning(
+                        span,
+                        f"cannot {action} `{oStr}` while iterating over it (loop binding `{bStr}` borrows `{oStr}`)",
+                        "W0707".s
+                    )
+                } else {
+                    _body.diags.warning(
+                        span,
+                        f"cannot {action} `{oStr}` while borrow `{bStr}` is still in use",
+                        "W0707".s
+                    )
+                }
+                return
+            }
+        }
+    }
+
+    // ---- Escaping closure / async / launch checks (W0710, W0711)
+
+    - func collectExplicitRefOrWeakCaptures(
+        cl: ClosureExpr,
+        refCaps: &HashMap[Name, TextRange],
+        hasDefaultRef: &bool,
+        hasWeakThis: &bool
+    ): void {
+        if !cl.captures() { return }
+        for (const cp, _: (*cl.captures()).captures()) {
+            if cp.name() {
+                var tok = *cp.name()
+                var nm = tok.kind() == SyntaxKind.KwThis ? symName(Sym.KwThis) : _names.intern(tok.text())
+                if cp.isRef() {
+                    refCaps.insert(nm, cp.span())
+                }
+                if cp.value() {
+                    var vTy = _body.typeOf((*cp.value()).rawIndex()) ?? NO_TYPE
+                    if vTy != NO_TYPE && _types.get(_types.stripRef(vTy)).kind == TypeKind.Weak {
+                        if nm == symName(Sym.KwThis) { hasWeakThis = true }
+                    }
+                } else {
+                    var loc = _locals.[nm]
+                    if loc && (*loc).isWeak && nm == symName(Sym.KwThis) { hasWeakThis = true }
+                }
+            } else if cp.isRef() {
+                hasDefaultRef = true
+            }
+        }
+    }
+
+    - func scanEscapingBody(
+        nodeIdx: u32,
+        shadowed: &HashMap[Name, bool],
+        kindLabel: strview,
+        warnStructThis: bool,
+        checkClassThisCycle: bool,
+        foundClassThis: &bool,
+        reported: &HashMap[Name, bool]
+    ): void {
+        if nodeIdx == NO_ELEMENT || _tree.isToken(nodeIdx) { return }
+        var k = _tree.kind(nodeIdx)
+        if k == SyntaxKind.FuncDecl || k == SyntaxKind.TypeinfoExpr { return }
+
+        if k == SyntaxKind.VarDecl {
+            var vd = *VarDecl.cast(_tree, nodeIdx)
+            if vd.init() {
+                scanEscapingBody((*vd.init()).rawIndex(), shadowed, kindLabel, warnStructThis, checkClassThisCycle, foundClassThis, reported)
+            }
+            if vd.names() {
+                for (const idTok, _: (*vd.names()).idents()) {
+                    shadowed.insert(_names.intern(idTok.text()), true)
+                }
+            }
+            return
+        }
+
+        if k == SyntaxKind.BlockStmt || k == SyntaxKind.ClosureExpr {
+            var innerShadow = HashMap[Name, bool]()
+            for (const sk, sv: shadowed) { innerShadow.insert(sk, sv) }
+            if k == SyntaxKind.ClosureExpr {
+                var nested = *ClosureExpr.cast(_tree, nodeIdx)
+                if nested.params() {
+                    for (const p, _: (*nested.params()).params()) {
+                        if p.name() { innerShadow.insert(_names.intern((*p.name()).text()), true) }
+                    }
+                }
+            }
+            var c = _tree.firstChild(nodeIdx)
+            while c != NO_ELEMENT {
+                scanEscapingBody(c, &innerShadow, kindLabel, warnStructThis, checkClassThisCycle, foundClassThis, reported)
+                c = _tree.nextSibling(c)
+            }
+            return
+        }
+
+        if k == SyntaxKind.PathExpr {
+            var pe = *PathExpr.cast(_tree, nodeIdx)
+            var segs = pe.segments()
+            if segs.size() >= 1 && segs.[0].name() {
+                var tok0 = *segs.[0].name()
+                var isThisTok = tok0.kind() == SyntaxKind.KwThis || tok0.kind() == SyntaxKind.KwSuper
+                var nm0 = isThisTok ? symName(Sym.KwThis) : _names.intern(tok0.text())
+                if !shadowed.[nm0] {
+                    if isThisTok || (_ownerFieldNames.[nm0] && !_locals.[nm0]) {
+                        if checkClassThisCycle && _ownerIsClass {
+                            foundClassThis = true
+                        }
+                        if warnStructThis && _ownerIsStruct && !reported.[symName(Sym.KwThis)] {
+                            reported.insert(symName(Sym.KwThis), true)
+                            _body.diags.warning(
+                                pe.span(),
+                                f"{kindLabel} in struct method captures `&this` by raw pointer, which may dangle if the struct moves or goes out of scope",
+                                "W0710".s
+                            )
+                        }
+                    } else {
+                        var loc = _locals.[nm0]
+                        if loc && !reported.[nm0] {
+                            var td = _types.get((*loc).typeId)
+                            var isNonClassRef = td.kind == TypeKind.Reference && !isClassNominal(td.inner)
+                            var bOpt = _borrows.[nm0]
+                            var isLocalBorrow = !!bOpt && (*bOpt).ownerIsLocal
+                            if isNonClassRef || isLocalBorrow {
+                                reported.insert(nm0, true)
+                                _body.diags.warning(
+                                    pe.span(),
+                                    f"{kindLabel} captures borrowed local `{_names.lookup(nm0)}`, which may outlive its owner",
+                                    "W0710".s
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        var c = _tree.firstChild(nodeIdx)
+        while c != NO_ELEMENT {
+            scanEscapingBody(c, shadowed, kindLabel, warnStructThis, checkClassThisCycle, foundClassThis, reported)
+            c = _tree.nextSibling(c)
+        }
+    }
+
+    - func isClassNominal(ty: TypeId): bool {
+        if ty == NO_TYPE { return false }
+        var d = _types.get(_types.stripRef(ty))
+        if d.kind != TypeKind.Nominal { return false }
+        var info = _defs.info(d.defId)
+        return !!info && ((*info).kind == DefKind.Class || (*info).kind == DefKind.Exception)
+    }
+
+    - func checkEscapingClosure(cl: ClosureExpr, kindLabel: strview, storedOnThis: bool): void {
+        var refCaps = HashMap[Name, TextRange]()
+        var hasDefaultRef = false
+        var hasWeakThis = false
+        collectExplicitRefOrWeakCaptures(cl, &refCaps, &hasDefaultRef, &hasWeakThis)
+
+        // Flag explicit `[&local]` captures in escaping closures / async
+        for (const rnm, rsp: refCaps) {
+            if rnm == symName(Sym.KwThis) {
+                if _ownerIsStruct {
+                    _body.diags.warning(
+                        rsp,
+                        f"{kindLabel} in struct method captures `&this` by raw pointer, which may dangle if the struct moves or goes out of scope",
+                        "W0710".s
+                    )
+                }
+            } else if isLocalNonParam(rnm) {
+                _body.diags.warning(
+                    rsp,
+                    f"{kindLabel} captures local `{_names.lookup(rnm)}` by reference (`&`), which dangles once the enclosing scope exits",
+                    "W0710".s
+                )
+            }
+        }
+
+        var shadowed = HashMap[Name, bool]()
+        if cl.params() {
+            for (const p, _: (*cl.params()).params()) {
+                if p.name() { shadowed.insert(_names.intern((*p.name()).text()), true) }
+            }
+        }
+        var foundClassThis = false
+        var reported = HashMap[Name, bool]()
+        if cl.body() {
+            scanEscapingBody((*cl.body()).rawIndex(), &shadowed, kindLabel, _ownerIsStruct, storedOnThis, &foundClassThis, &reported)
+        }
+
+        if storedOnThis && _ownerIsClass && foundClassThis && !hasDefaultRef && !refCaps.[symName(Sym.KwThis)] && !hasWeakThis {
+            _body.diags.warning(
+                cl.span(),
+                String("closure stored on `this` strongly captures `this`, creating a reference cycle; capture a `@weak` alias or use `|&this|` if `this` strictly outlives the closure"),
+                "W0711".s
+            )
+        }
+    }
+
+    - func isThisFieldTarget(e: Expr): bool {
+        var cur = unwrapParensAndCatch(e)
+        if cur.kind() == SyntaxKind.MemberExpr {
+            var me = *cur.to[MemberExpr]()
+            if me.base() {
+                return extractSimpleIdent(*me.base()) == symName(Sym.KwThis)
+            }
+        }
+        if cur.kind() == SyntaxKind.PathExpr {
+            var segs = (*cur.to[PathExpr]()).segments()
+            if segs.size() == 1 && segs.[0].name() {
+                var nm = _names.intern((*segs.[0].name()).text())
+                return _ownerFieldNames.[nm] && !_locals.[nm]
+            }
+            if segs.size() == 2 && segs.[0].name() && (*segs.[0].name()).kind() == SyntaxKind.KwThis {
+                return true
+            }
+        }
+        return false
+    }
+
+    // ---- Statement & expression traversal
+
+    - func checkCallExclusivity(ce: CallExpr): void {
+        var accesses = Vector[CallBorrowAccess]()
+        var calleeDefOpt = _body.resolutionOf(ce.rawIndex())
+        if !calleeDefOpt && ce.callee() {
+            calleeDefOpt = _body.resolutionOf((*ce.callee()).rawIndex())
+        }
+        var fsOpt = calleeDefOpt ? lookupFuncSig(*calleeDefOpt) : null
+        var isMutMethod = !!fsOpt && !(*fsOpt).isConst
+
+        // Check receiver mutation & receiver borrow access
+        var recvName: Name = 0
+        var recvIsThisField = false
+        var methodNmStr = "".s
+        if ce.callee() {
+            var cal = *ce.callee()
+            if cal.kind() == SyntaxKind.MemberExpr {
+                var me = *cal.to[MemberExpr]()
+                if me.base() && me.member() {
+                    methodNmStr = (*me.member()).text()
+                    recvIsThisField = isThisFieldTarget(*me.base())
+                    var rIdent = extractSimpleIdent(*me.base())
+                    if rIdent != 0 {
+                        recvName = rIdent
+                    }
+                }
+            } else if cal.kind() == SyntaxKind.PathExpr {
+                var segs = (*cal.to[PathExpr]()).segments()
+                if segs.size() == 2 && segs.[0].name() && segs.[1].name() {
+                    var rNm = _names.intern((*segs.[0].name()).text())
+                    if !!_locals.[rNm] {
+                        recvName = rNm
+                        methodNmStr = (*segs.[1].name()).text()
+                    } else if _ownerFieldNames.[rNm] {
+                        recvIsThisField = true
+                        methodNmStr = (*segs.[1].name()).text()
+                    }
+                }
+            }
+        }
+
+        if recvName != 0 && fsOpt && (*fsOpt).isMethod {
+            var orig = originFromIdent(recvName, isMutMethod)
+            if orig.owner != 0 {
+                accesses.push(CallBorrowAccess{owner: orig.owner, field: orig.field, isMut: isMutMethod, span: ce.span()})
+                if isMutMethod {
+                    checkMutationAgainstActiveBorrows(orig.owner, ce.span(), "mutate".s, false, orig.field, recvName)
+                }
+            }
+        }
+
+        if ce.args() {
+            var ai = 0.u64
+            for (const arg, _: (*ce.args()).args()) {
+                var aExpr = arg
+                var pIsMutRef = false
+                var pIsRef = false
+                var pIsEscaping = false
+                if fsOpt && ai < (*fsOpt).params.size() {
+                    var p = &(*fsOpt).params.[<i32>ai]
+                    var pd = _types.get(p.typeId)
+                    if pd.kind == TypeKind.Reference {
+                        pIsRef = true
+                        pIsMutRef = !pd.flag
+                    }
+                    pIsEscaping = p.isEscaping
+                }
+
+                // Check escaping closure passed to @escaping param or stored into `this.field.push(cl)`
+                var aUnwrap = unwrapParensAndCatch(aExpr)
+                if aUnwrap.kind() == SyntaxKind.ClosureExpr {
+                    var storeOnThis = recvIsThisField && (
+                        methodNmStr == "push".s || methodNmStr == "insert".s ||
+                        methodNmStr == "set".s || methodNmStr == "add".s ||
+                        methodNmStr == "on".s || methodNmStr == "register".s
+                    )
+                    if pIsEscaping || storeOnThis {
+                        checkEscapingClosure(*aUnwrap.to[ClosureExpr](), "escaping closure".s, storeOnThis)
+                    }
+                }
+
+                // Check argument borrow access
+                var orig = extractBorrowOrigin(aExpr)
+                var argViaVar = extractRootIdent(aExpr)
+                if orig.owner == 0 && pIsRef {
+                    var rf = extractRootAndField(aExpr)
+                    orig = originFromIdent(rf.0, pIsMutRef, rf.1)
+                }
+                if orig.owner != 0 {
+                    // When we know the callee's parameter type, use its actual `&` vs `&const`
+                    // mutability (passing `&host` to `&const strview` is read-only).
+                    var isMut = pIsRef ? pIsMutRef : (!!fsOpt ? false : orig.isMut)
+                    // Taking `&v` of a view/strview local only borrows the view header, not
+                    // mutating the underlying buffer that `v` points into.
+                    if isMut && aUnwrap.kind() == SyntaxKind.PrefixExpr {
+                        var pxA = *aUnwrap.to[PrefixExpr]()
+                        if pxA.op() && pxA.operand() && (*pxA.op()).kind() == SyntaxKind.BAnd {
+                            var innerNm = extractSimpleIdent(*pxA.operand())
+                            if innerNm != 0 && innerNm != orig.owner {
+                                var innerLoc = _locals.[innerNm]
+                                if innerLoc && isStrviewType((*innerLoc).typeId) {
+                                    isMut = false
+                                }
+                            }
+                        }
+                    }
+                    accesses.push(CallBorrowAccess{owner: orig.owner, field: orig.field, isMut: isMut, span: aExpr.span()})
+                    if isMut {
+                        checkMutationAgainstActiveBorrows(orig.owner, aExpr.span(), "mutably borrow".s, false, orig.field, argViaVar)
+                    }
+                }
+                ai += 1
+            }
+        }
+
+        // Pairwise aliasing exclusivity check (W0708)
+        var i = 0.u64
+        while i < accesses.size() {
+            var j = i + 1
+            while j < accesses.size() {
+                if accesses.[<i32>i].owner == accesses.[<i32>j].owner &&
+                   fieldsConflict(accesses.[<i32>i].field, accesses.[<i32>j].field) &&
+                   (accesses.[<i32>i].isMut || accesses.[<i32>j].isMut) {
+                    var oStr = _names.lookup(accesses.[<i32>i].owner)
+                    _body.diags.warning(
+                        ce.span(),
+                        f"conflicting borrows of `{oStr}` in call: mutable access overlaps with another borrow of `{oStr}`",
+                        "W0708".s
+                    )
+                    return
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+
+    - func walkNode(nodeIdx: u32): void {
+        if nodeIdx == NO_ELEMENT || _tree.isToken(nodeIdx) { return }
+        var k = _tree.kind(nodeIdx)
+        if k == SyntaxKind.FuncDecl || k == SyntaxKind.TypeinfoExpr { return }
+
+        switch (k) {
+            case SyntaxKind.BlockStmt => {
+                var savedBorrows = HashMap[Name, BorrowBinding]()
+                for (const bk, bv: _borrows) { savedBorrows.insert(bk, @copy bv) }
+                var c0 = _tree.firstChild(nodeIdx)
+                while c0 != NO_ELEMENT {
+                    walkNode(c0)
+                    c0 = _tree.nextSibling(c0)
+                }
+                // Remove block-local borrow bindings on scope exit while keeping updates to outer vars
+                var toRemove = Vector[Name]()
+                for (const bk, _: _borrows) {
+                    if !savedBorrows.[bk] { toRemove.push(bk) }
+                }
+                for (const rk, _: toRemove) { _borrows.remove(rk) }
+                return
+            }
+
+            case SyntaxKind.VarDecl => {
+                var vd = *VarDecl.cast(_tree, nodeIdx)
+                if vd.init() {
+                    walkNode((*vd.init()).rawIndex())
+                }
+                if vd.names() {
+                    var idents = (*vd.names()).idents()
+                    if idents.size() == 1 {
+                        var idTok = idents.[0]
+                        var nm = _names.intern(idTok.text())
+                        if idTok.text() != "_".s {
+                            var ty = _body.typeOf(idTok.rawIndex()) ?? (vd.init() ? (_body.typeOf((*vd.init()).rawIndex()) ?? NO_TYPE) : NO_TYPE)
+                            var isWk = ty != NO_TYPE && _types.get(_types.stripRef(ty)).kind == TypeKind.Weak
+                            _locals.insert(nm, LocalVarMeta{
+                                name: nm,
+                                typeId: ty,
+                                isParam: false,
+                                isThis: false,
+                                declStart: vd.span().start,
+                                isWeak: isWk
+                            })
+                            if vd.init() {
+                                var orig = extractBorrowOrigin(*vd.init())
+                                if orig.owner != 0 {
+                                    _borrows.insert(nm, BorrowBinding{
+                                        borrowVar: nm,
+                                        owner: orig.owner,
+                                        field: orig.field,
+                                        ownerIsLocal: orig.ownerIsLocal,
+                                        isMut: orig.isMut,
+                                        isLoopBorrow: false,
+                                        loopEnd: 0,
+                                        bindPos: vd.span().end
+                                    })
+                                } else {
+                                    _borrows.remove(nm)
+                                }
+                            }
+                        }
+                    } else {
+                        for (const idTok, _: idents) {
+                            if idTok.text() != "_".s {
+                                var nm = _names.intern(idTok.text())
+                                var ty = _body.typeOf(idTok.rawIndex()) ?? NO_TYPE
+                                _locals.insert(nm, LocalVarMeta{
+                                    name: nm,
+                                    typeId: ty,
+                                    isParam: false,
+                                    isThis: false,
+                                    declStart: vd.span().start
+                                })
+                            }
+                        }
+                    }
+                }
+                return
+            }
+
+            case SyntaxKind.IfStmt => {
+                var ifs = *IfStmt.cast(_tree, nodeIdx)
+                if ifs.cond() { walkNode((*ifs.cond()).rawIndex()) }
+                if ifs.thenBranch() {
+                    if ifs.elseBranch() {
+                        _excludedUseRanges.push((*ifs.elseBranch()).span())
+                        walkNode((*ifs.thenBranch()).rawIndex())
+                        _excludedUseRanges.pop()
+                    } else {
+                        walkNode((*ifs.thenBranch()).rawIndex())
+                    }
+                }
+                if ifs.elseBranch() {
+                    walkNode((*ifs.elseBranch()).rawIndex())
+                }
+                return
+            }
+
+            case SyntaxKind.ForStmt => {
+                var fs = *ForStmt.cast(_tree, nodeIdx)
+                if fs.iter() { walkNode((*fs.iter()).rawIndex()) }
+                var loopBorrowVar: Name = 0
+                if fs.iter() && fs.binding() {
+                    var iterRoot = extractSimpleIdent(*fs.iter())
+                    var iterTy = _body.typeOf((*fs.iter()).rawIndex()) ?? NO_TYPE
+                    var names = (*fs.binding()).names()
+                    if iterRoot != 0 && isBufferOrContainerType(iterTy) && !names.empty() {
+                        var bTok = names.[0]
+                        if bTok.text() != "_".s {
+                            loopBorrowVar = _names.intern(bTok.text())
+                            var orig = originFromIdent(iterRoot, false)
+                            if orig.owner != 0 {
+                                _borrows.insert(loopBorrowVar, BorrowBinding{
+                                    borrowVar: loopBorrowVar,
+                                    owner: orig.owner,
+                                    ownerIsLocal: orig.ownerIsLocal,
+                                    isMut: false,
+                                    isLoopBorrow: true,
+                                    loopEnd: fs.span().end,
+                                    bindPos: fs.span().start
+                                })
+                            }
+                        }
+                    }
+                    for (const bTok, _: names) {
+                        if bTok.text() != "_".s {
+                            var nm = _names.intern(bTok.text())
+                            var bTy = _body.typeOf(bTok.rawIndex()) ?? NO_TYPE
+                            _locals.insert(nm, LocalVarMeta{name: nm, typeId: bTy, declStart: bTok.span().start})
+                        }
+                    }
+                }
+                if fs.cond() { walkNode((*fs.cond()).rawIndex()) }
+                if fs.body() { walkNode((*fs.body()).rawIndex()) }
+                if loopBorrowVar != 0 { _borrows.remove(loopBorrowVar) }
+                return
+            }
+
+            case SyntaxKind.AssignExpr => {
+                var ax = *AssignExpr.cast(_tree, nodeIdx)
+                if ax.rhs() { walkNode((*ax.rhs()).rawIndex()) }
+                if ax.lhs() {
+                    var lhsExpr = *ax.lhs()
+                    var lhsId = extractSimpleIdent(lhsExpr)
+                    if lhsId != 0 {
+                        // Avoid duplicating W0705 when rhs directly uses a view of lhsId
+                        var rhsUsesSelfView = ax.rhs() && (extractBorrowOrigin(*ax.rhs()).owner == lhsId)
+                        checkMutationAgainstActiveBorrows(lhsId, ax.span(), "reassign".s, rhsUsesSelfView)
+                        if ax.op() && (*ax.op()).kind() == SyntaxKind.Assign && ax.rhs() {
+                            var orig = extractBorrowOrigin(*ax.rhs())
+                            if orig.owner != 0 {
+                                _borrows.insert(lhsId, BorrowBinding{
+                                    borrowVar: lhsId,
+                                    owner: orig.owner,
+                                    field: orig.field,
+                                    ownerIsLocal: orig.ownerIsLocal,
+                                    isMut: orig.isMut,
+                                    isLoopBorrow: false,
+                                    loopEnd: 0,
+                                    bindPos: ax.span().end
+                                })
+                            } else {
+                                _borrows.remove(lhsId)
+                            }
+                        }
+                    } else {
+                        var rf = extractRootAndField(lhsExpr)
+                        if rf.0 != 0 && rf.0 != symName(Sym.KwThis) {
+                            var lhsOrig = originFromIdent(rf.0, true, rf.1)
+                            if lhsOrig.owner != 0 {
+                                checkMutationAgainstActiveBorrows(lhsOrig.owner, ax.span(), "mutate".s, false, lhsOrig.field, rf.0)
+                            }
+                        }
+                        walkNode(lhsExpr.rawIndex())
+                    }
+
+                    // Check `this.field = closureExpr` strong-capture cycle (W0711)
+                    if ax.rhs() && isThisFieldTarget(lhsExpr) {
+                        var rUnwrap = unwrapParensAndCatch(*ax.rhs())
+                        if rUnwrap.kind() == SyntaxKind.ClosureExpr {
+                            checkEscapingClosure(*rUnwrap.to[ClosureExpr](), "escaping closure".s, true)
+                        }
+                    }
+                }
+                return
+            }
+
+            case SyntaxKind.PrefixExpr => {
+                var px = *PrefixExpr.cast(_tree, nodeIdx)
+                if px.op() && px.operand() && (*px.op()).kind() == SyntaxKind.LAnd {
+                    var movedId = extractSimpleIdent(*px.operand())
+                    if movedId != 0 {
+                        checkMutationAgainstActiveBorrows(movedId, px.span(), "move (`&&`)".s)
+                    }
+                }
+            }
+
+            case SyntaxKind.BinaryExpr => {
+                var bx = *BinaryExpr.cast(_tree, nodeIdx)
+                if bx.lhs() && bx.rhs() && bx.op() && (*bx.op()).kind() == SyntaxKind.Shl {
+                    var lhsExpr = *bx.lhs()
+                    var rhsExpr = *bx.rhs()
+                    var lhsTy = _body.typeOf(lhsExpr.rawIndex()) ?? NO_TYPE
+                    if lhsTy != NO_TYPE && isBufferOrContainerType(lhsTy) {
+                        var lrf = extractRootAndField(lhsExpr)
+                        if lrf.0 != 0 {
+                            var lOrig = originFromIdent(lrf.0, true, lrf.1)
+                            if lOrig.owner != 0 {
+                                checkMutationAgainstActiveBorrows(lOrig.owner, bx.span(), "mutate".s, false, lOrig.field, lrf.0)
+                                var rOrig = extractBorrowOrigin(rhsExpr)
+                                if rOrig.owner == lOrig.owner && fieldsConflict(lOrig.field, rOrig.field) {
+                                    var oStr = _names.lookup(lOrig.owner)
+                                    _body.diags.warning(
+                                        bx.span(),
+                                        f"conflicting borrows of `{oStr}` in `<<`: appending a view of `{oStr}` into itself may invalidate its buffer",
+                                        "W0708".s
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            case SyntaxKind.CallExpr => {
+                var ce = *CallExpr.cast(_tree, nodeIdx)
+                checkCallExclusivity(ce)
+            }
+
+            case SyntaxKind.ReturnStmt => {
+                var rs = *ReturnStmt.cast(_tree, nodeIdx)
+                if rs.expr() {
+                    var rExpr = *rs.expr()
+                    var prevTerm = _curTerminatorEnd
+                    _curTerminatorEnd = rs.span().end
+                    walkNode(rExpr.rawIndex())
+                    _curTerminatorEnd = prevTerm
+                    var rUnwrap = unwrapParensAndCatch(rExpr)
+                    if rUnwrap.kind() == SyntaxKind.ClosureExpr {
+                        checkEscapingClosure(*rUnwrap.to[ClosureExpr](), "returned closure".s, false)
+                    }
+                    var rTy = _body.typeOf(rExpr.rawIndex()) ?? NO_TYPE
+                    if isBorrowLikeType(rTy) {
+                        var orig = extractBorrowOrigin(rExpr)
+                        if orig.owner != 0 && orig.ownerIsLocal {
+                            var oLoc = _locals.[orig.owner]
+                            var isHeapNonBufClass = !!oLoc && isClassNominal((*oLoc).typeId) && !isBufferOrContainerType((*oLoc).typeId)
+                            var isRawPtrLocal = !!oLoc && (*oLoc).typeId != NO_TYPE && _types.get(_types.stripRef((*oLoc).typeId)).kind == TypeKind.Pointer
+                            if !isHeapNonBufClass && !isRawPtrLocal {
+                                _body.diags.warning(
+                                    rExpr.span(),
+                                    f"returning a borrow/view of local variable `{_names.lookup(orig.owner)}`, which is destroyed when this function returns",
+                                    "W0709".s
+                                )
+                            }
+                        }
+                    }
+                }
+                return
+            }
+
+            case SyntaxKind.RaiseStmt => {
+                var prevTerm = _curTerminatorEnd
+                _curTerminatorEnd = _tree.span(nodeIdx).end
+                var c1 = _tree.firstChild(nodeIdx)
+                while c1 != NO_ELEMENT {
+                    walkNode(c1)
+                    c1 = _tree.nextSibling(c1)
+                }
+                _curTerminatorEnd = prevTerm
+                return
+            }
+
+            case SyntaxKind.AsyncExpr => {
+                var ae = *AsyncExpr.cast(_tree, nodeIdx)
+                if ae.body() {
+                    var shadowed = HashMap[Name, bool]()
+                    var foundClassThis = false
+                    var reported = HashMap[Name, bool]()
+                    scanEscapingBody((*ae.body()).rawIndex(), &shadowed, "`async` block".s, _ownerIsStruct, false, &foundClassThis, &reported)
+                }
+                return
+            }
+
+            case SyntaxKind.LaunchExpr => {
+                var le = *LaunchExpr.cast(_tree, nodeIdx)
+                var shadowed = HashMap[Name, bool]()
+                if le.captures() {
+                    for (const cp, _: (*le.captures()).captures()) {
+                        if cp.name() {
+                            var tok = *cp.name()
+                            var nm = tok.kind() == SyntaxKind.KwThis ? symName(Sym.KwThis) : _names.intern(tok.text())
+                            if cp.isRef() && (isLocalNonParam(nm) || (nm == symName(Sym.KwThis) && _ownerIsStruct)) {
+                                _body.diags.warning(
+                                    cp.span(),
+                                    f"`launch` block captures `{_names.lookup(nm)}` by reference (`&`), which may dangle across threads",
+                                    "W0710".s
+                                )
+                            }
+                            if cp.value() { shadowed.insert(nm, true) }
+                        }
+                    }
+                }
+                if le.body() {
+                    var foundClassThis = false
+                    var reported = HashMap[Name, bool]()
+                    scanEscapingBody((*le.body()).rawIndex(), &shadowed, "`launch` block".s, _ownerIsStruct, false, &foundClassThis, &reported)
+                }
+                return
+            }
+
+            case SyntaxKind.ClosureExpr => {
+                // Non-escaping closures passed inline to non-@escaping helpers are allowed to borrow;
+                // escaping closures are checked at ReturnStmt, AssignExpr, and @escaping CallExpr sites.
+                return
+            }
+
+            ... => {}
+        }
+
+        var c = _tree.firstChild(nodeIdx)
+        while c != NO_ELEMENT {
+            walkNode(c)
+            c = _tree.nextSibling(c)
+        }
+    }
+
+    func run(fn: FuncDecl, sig: &const FuncSig): void {
+        // Seed `this` and parameters
+        if sig.isMethod {
+            _locals.insert(symName(Sym.KwThis), LocalVarMeta{
+                name: symName(Sym.KwThis),
+                typeId: NO_TYPE,
+                isParam: true,
+                isThis: true,
+                isStructThis: _ownerIsStruct,
+                isClassThis: _ownerIsClass
+            })
+        }
+        for (const p, _: sig.params) {
+            if p.name != 0 {
+                var isWk = p.typeId != NO_TYPE && _types.get(_types.stripRef(p.typeId)).kind == TypeKind.Weak
+                _locals.insert(p.name, LocalVarMeta{
+                    name: p.name,
+                    typeId: p.typeId,
+                    isParam: true,
+                    isThis: false,
+                    isWeak: isWk
+                })
+            }
+        }
+
+        if fn.bodyBlock() {
+            var bIdx = (*fn.bodyBlock()).rawIndex()
+            scanUses(bIdx, 0, 0)
+            walkNode(bIdx)
+        } else if fn.bodyExpr() {
+            var eNode = *fn.bodyExpr()
+            var eIdx = eNode.rawIndex()
+            scanUses(eIdx, 0, 0)
+            walkNode(eIdx)
+            var rUnwrap = unwrapParensAndCatch(eNode)
+            if rUnwrap.kind() == SyntaxKind.ClosureExpr {
+                checkEscapingClosure(*rUnwrap.to[ClosureExpr](), "returned closure".s, false)
+            }
+        }
+    }
+}
+
+pub func checkFunctionBorrows(
+    tree: SyntaxTree,
+    body: BodyResult,
+    sigs: ModuleSignatures,
+    defs: DefTable,
+    types: TypeTable,
+    names: Interner,
+    lookupExtFunc: func(defId: DefId) -> FuncSig?,
+    fn: FuncDecl,
+    sig: &const FuncSig,
+    ownerDef: DefId,
+    ownerKind: DefKind
+): void {
+    if body.diags.hasErrors() { return }
+    var isClass = ownerDef != NO_DEF && (ownerKind == DefKind.Class || ownerKind == DefKind.Exception)
+    var isStruct = ownerDef != NO_DEF && ownerKind == DefKind.Struct
+    var checker = LocalBorrowChecker(tree, body, sigs, defs, types, names, lookupExtFunc, ownerDef, isClass, isStruct)
+    checker.run(fn, sig)
+}
+
+// ---- Module-level @weak cycle & back-reference enforcement (W0712)
+
+func collectStrongClassTargets(
+    ty: TypeId,
+    types: TypeTable,
+    defs: DefTable,
+    out: &Vector[DefId],
+    depth: u32 = 0
+): void {
+    if ty == NO_TYPE || depth > 6 { return }
+    var d = types.get(ty)
+    switch (d.kind) {
+        case TypeKind.Weak, TypeKind.Reference, TypeKind.Pointer, TypeKind.Primitive, TypeKind.Error => return
+        case TypeKind.Optional, TypeKind.Result, TypeKind.Array, TypeKind.Slice => {
+            collectStrongClassTargets(d.inner, types, defs, out, depth + 1)
+        }
+        case TypeKind.Tuple, TypeKind.Union => {
+            for (const el, _: d.elems) {
+                collectStrongClassTargets(el, types, defs, out, depth + 1)
+            }
+        }
+        case TypeKind.Nominal => {
+            var info = defs.info(d.defId)
+            if !info { return }
+            var sym = asSym((*info).name)
+            if sym == Sym.Weak { return }
+            if sym == Sym.Vector || sym == Sym.HashSet || sym == Sym.HashMap {
+                for (const el, _: d.elems) {
+                    collectStrongClassTargets(el, types, defs, out, depth + 1)
+                }
+                return
+            }
+            if (*info).kind == DefKind.Class {
+                out.push(d.defId)
+            }
+        }
+        ... => {}
+    }
+}
+
+func unwrapRefClassTarget(ty: TypeId, types: TypeTable, defs: DefTable): DefId {
+    if ty == NO_TYPE { return NO_DEF }
+    var d = types.get(ty)
+    if d.kind == TypeKind.Optional {
+        d = types.get(d.inner)
+    }
+    if d.kind != TypeKind.Reference { return NO_DEF }
+    var innerD = types.get(d.inner)
+    if innerD.kind != TypeKind.Nominal { return NO_DEF }
+    var info = defs.info(innerD.defId)
+    if info && (*info).kind == DefKind.Class { return innerD.defId }
+    return NO_DEF
+}
+
+pub func checkModuleCycles(
+    sigs: ModuleSignatures,
+    spans: ItemSpans,
+    defs: DefTable,
+    types: TypeTable,
+    names: Interner,
+    diags: &Diagnostics,
+    lookupExternalTypeDef: func(defId: DefId) -> TypeDefSig?
+): void {
+    for (const defId, td: sigs.typeDefs) {
+        if td.kind != DefKind.Class { continue }
+        var aName = names.lookup(td.name)
+        var reportedPeers = HashMap[DefId, bool]()
+        for (const f, _: td.fields) {
+            if f.isStatic { continue }
+            var fSpanOpt = spans.getDef(f.defId)
+            var fSpan = fSpanOpt ? (*fSpanOpt).fullSpan : TextRange{}
+
+            // 1. Self back-pointer `&This` / `&This?` on a class -> suggest `@weak`
+            var refTarget = unwrapRefClassTarget(f.typeId, types, defs)
+            if refTarget == defId {
+                diags.warning(
+                    fSpan,
+                    f"class field `{aName}.{names.lookup(f.name)}` uses unchecked `&{aName}` back-reference; use `@weak {aName}` for memory-safe weak ownership",
+                    "W0712".s
+                )
+                continue
+            }
+
+            // 2. Mutual strong reference cycle `class A <-> class B`
+            var targets = Vector[DefId]()
+            collectStrongClassTargets(f.typeId, types, defs, &targets)
+            for (const bDef, _: targets) {
+                if bDef == NO_DEF || bDef == defId || reportedPeers.[bDef] { continue }
+                var bTdOpt = sigs.getTypeDef(bDef)
+                if !bTdOpt {
+                    bTdOpt = lookupExternalTypeDef(bDef)
+                }
+                if !bTdOpt || (*bTdOpt).kind != DefKind.Class { continue }
+                // Only warn once when both A and B are in the same file (lower DefId reports),
+                // or always when B is in another file.
+                var bInfo = defs.info(bDef)
+                var aInfo = defs.info(defId)
+                if aInfo && bInfo && (*aInfo).file == (*bInfo).file && defId > bDef { continue }
+
+                var backField: Name = 0
+                for (const bf, _: (*bTdOpt).fields) {
+                    if bf.isStatic { continue }
+                    var backTargets = Vector[DefId]()
+                    collectStrongClassTargets(bf.typeId, types, defs, &backTargets)
+                    for (const t, _: backTargets) {
+                        if t == defId {
+                            backField = bf.name
+                            break
+                        }
+                    }
+                    if backField != 0 { break }
+                }
+                if backField != 0 {
+                    reportedPeers.insert(bDef, true)
+                    var bName = names.lookup((*bTdOpt).name)
+                    diags.warning(
+                        fSpan,
+                        f"strong reference cycle between `{aName}.{names.lookup(f.name)}` and `{bName}.{names.lookup(backField)}`; mark one back-reference `@weak` to prevent memory leaks",
+                        "W0712".s
+                    )
+                }
+            }
+        }
+    }
+}

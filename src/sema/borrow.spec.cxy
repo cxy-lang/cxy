@@ -1,0 +1,297 @@
+module sema_borrow_spec
+
+// Unit tests for scoped borrows, local exclusivity (W0707-W0710),
+// @weak cycle enforcement (W0711-W0712), and constructor first-init lowering.
+
+import { Vector } from "stdlib/vector.cxy"
+import { execvp } from "stdlib/os.cxy"
+import "unistd.h" as unistd
+import { CompilerDb } from "../engine/db.cxy"
+import { Durability } from "../engine/query.cxy"
+import { lowerProgram } from "../ir/lower.cxy"
+import { verifyIrMemory } from "../ir/mem.cxy"
+import { CEmitter, CCompileOptions, compileCToBinary } from "../codegen/c.cxy"
+
+func hasDiagCode(src: String, code: strview, path: strview = "/borrow_test/t.cxy".s): !bool {
+    var db = CompilerDb()
+    db.setStdlibDir(".".s)
+    var fid = db.setFileText(path, &&src, Durability.Low)
+    var diags = db.checkFile(fid)
+    var i = 0.u64
+    while i < diags.size() {
+        if diags.[<i32>i].code == code {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+test "W0707: local exclusivity catches mutation while borrow or loop-borrow is live, respects NLL and disjoint fields" {
+    // 1. Mutating String while strview is still read later -> W0707
+    ok!(hasDiagCode(String("""
+func bad(): void {
+    var s = String("hello")
+    var v = s.view()
+    s << "!"
+    println(v)
+}
+"""), "W0707".s) catch false)
+
+    // 2. NLL: mutating String AFTER last use of strview -> OK (no W0707)
+    ok!(!(hasDiagCode(String("""
+func good(): void {
+    var s = String("hello")
+    var v = s.view()
+    println(v)
+    s << "!"
+}
+"""), "W0707".s) catch true))
+
+    // 3. Mutating Vector while iterating over it -> W0707
+    ok!(hasDiagCode(String("""
+import { Vector } from "stdlib/vector.cxy"
+func badLoop(): void {
+    var v = Vector[i32]()
+    v.push(1)
+    for (const x, _: v) {
+        v.push(x + 1)
+    }
+}
+"""), "W0707".s) catch false)
+
+    // 4. Disjoint struct fields: mutating `p.b` while borrowing `p.a` -> OK (no W0707)
+    ok!(!(hasDiagCode(String("""
+import { Vector } from "stdlib/vector.cxy"
+struct Pair {
+    a: Vector[i32] = Vector[i32]()
+    b: i32 = 0
+}
+func goodDisjoint(): i32 {
+    var p = Pair{}
+    p.a.push(10)
+    var first = &p.a.[0]
+    p.b = 42
+    return *first + p.b
+}
+"""), "W0707".s) catch true))
+
+    // 5. Mutually exclusive if/else branches: mutating in `if !opt` when `else` uses `*opt` -> OK
+    ok!(!(hasDiagCode(String("""
+import { HashMap } from "stdlib/hash.cxy"
+func goodIfElse(): void {
+    var m = HashMap[i32, i32]()
+    var hit = m.get(1)
+    if !hit {
+        m.insert(1, 99)
+    } else {
+        println(*hit)
+    }
+}
+"""), "W0707".s) catch true))
+}
+
+test "W0708: conflicting borrows in a single call" {
+    // Same local passed mutably twice -> W0708
+    ok!(hasDiagCode(String("""
+func swapTwo(a: &i32, b: &i32): void {
+    var t = a
+    a = b
+    b = t
+}
+func bad(): void {
+    var x = 1
+    swapTwo(&x, &x)
+}
+"""), "W0708".s) catch false)
+
+    // Appending a String's own view into itself (`s << s.view()`) -> W0708
+    ok!(hasDiagCode(String("""
+func badSelfAppend(): void {
+    var s = String("abc")
+    s << s.view()
+}
+"""), "W0708".s) catch false)
+
+    // Disjoint fields passed mutably -> OK (no W0708)
+    ok!(!(hasDiagCode(String("""
+struct Pair { x: i32 = 1; y: i32 = 2 }
+func swapTwo(a: &i32, b: &i32): void {
+    var t = a
+    a = b
+    b = t
+}
+func good(): void {
+    var p = Pair{}
+    swapTwo(&p.x, &p.y)
+}
+"""), "W0708".s) catch true))
+}
+
+test "W0709: returning a borrow or view of a local variable" {
+    ok!(hasDiagCode(String("""
+func bad(): strview {
+    var s = String("local")
+    return s.view()
+}
+"""), "W0709".s) catch false)
+
+    // Returning a view of a parameter is allowed (no W0709)
+    ok!(!(hasDiagCode(String("""
+func good(s: &const String): strview {
+    return s.view()
+}
+"""), "W0709".s) catch true))
+
+    // Returning a static string literal strview is allowed (no W0709)
+    ok!(!(hasDiagCode(String("""
+func goodLit(): strview {
+    return "hello".s
+}
+"""), "W0709".s) catch true))
+}
+
+test "W0710: escaping borrow or struct &this in async / returned closure" {
+    // Struct method capturing &this in async -> W0710
+    ok!(hasDiagCode(String("""
+import "stdlib/coro.cxy"
+struct Counter {
+    n: i32 = 0
+    func spawnBad(): void {
+        async {
+            println(this.n)
+        }
+    }
+}
+"""), "W0710".s) catch false)
+
+    // Returned closure capturing &local -> W0710
+    ok!(hasDiagCode(String("""
+func makeBad(): func() -> i32 {
+    var x = 10
+    return |&x|() => x
+}
+"""), "W0710".s) catch false)
+}
+
+test "W0711 & W0712: @weak cycle enforcement for closures on this and mutual class fields" {
+    // 1. Closure stored on `this` strongly capturing `this` -> W0711
+    ok!(hasDiagCode(String("""
+class Timer {
+    ticks: i32 = 0
+    cb: func() -> void = null
+    func arm(): void {
+        this.cb = () => { this.ticks += 1 }
+    }
+}
+"""), "W0711".s) catch false)
+
+    // 2. Using |&this| breaks the strong capture -> no W0711
+    ok!(!(hasDiagCode(String("""
+class Timer {
+    ticks: i32 = 0
+    cb: func() -> void = null
+    func arm(): void {
+        this.cb = |&this|() => { this.ticks += 1 }
+    }
+}
+"""), "W0711".s) catch true))
+
+    // 3. Mutual strong class cycle Parent <-> Child -> W0712
+    ok!(hasDiagCode(String("""
+import { Vector } from "stdlib/vector.cxy"
+class Parent {
+    children: Vector[Child] = Vector[Child]()
+}
+class Child {
+    parent: Parent = null
+}
+"""), "W0712".s) catch false)
+
+    // 4. Breaking the cycle with `@weak` -> no W0712
+    ok!(!(hasDiagCode(String("""
+import { Vector } from "stdlib/vector.cxy"
+class Parent {
+    children: Vector[Child] = Vector[Child]()
+}
+class Child {
+    parent: @weak Parent = null
+}
+"""), "W0712".s) catch true))
+
+    // 5. Unchecked `&This?` self back-reference -> W0712
+    ok!(hasDiagCode(String("""
+class Node {
+    parent: &This? = null
+}
+"""), "W0712".s) catch false)
+}
+
+test "Constructor first-init skips uninitialized field destructor while still dropping default-initialized and overwritten fields" {
+    var src = String("""
+var deinitLog = String("")
+
+@nocopy
+struct Handle {
+    id: i32;
+    func `init`(id: i32) { this.id = id }
+    func `deinit`() {
+        deinitLog << "drop(" << id << ");"
+    }
+}
+
+class Holder {
+    h: Handle;
+    defH: Handle = Handle(99);
+    func `init`(a: Handle, b: Handle, overwrite: bool) {
+        h = &&a
+        if overwrite {
+            h = &&b
+        } else {
+            defH = &&b
+        }
+    }
+}
+
+func main(): i32 {
+    {
+        // Case 1: first-init of `h` must NOT drop Handle(0)!
+        // Overwriting `defH` MUST drop Handle(99) before taking Handle(2).
+        var x = Holder(Handle(1), Handle(2), false)
+        deinitLog << "|"
+    }
+    deinitLog << "/"
+    {
+        // Case 2: first-init of `h` does NOT drop Handle(0),
+        // second assign to `h` MUST drop Handle(1) before taking Handle(4).
+        var y = Holder(Handle(3), Handle(4), true)
+        deinitLog << "|"
+    }
+    println(deinitLog)
+    return 0
+}
+""")
+    var db = CompilerDb()
+    db.setStdlibDir(".".s)
+    var fid = db.setFileText("/ctor_init/t.cxy".s, &&src, Durability.Low)
+    var diags = db.checkFile(fid)
+    ok!(!diags.hasErrors())
+    var mod = lowerProgram(db, fid)
+    var memErrs = verifyIrMemory(mod)
+    ok!(memErrs.empty())
+    var emitter = CEmitter(mod)
+    var cSrc = emitter.emit()
+    var cOpts = CCompileOptions{}
+    compileCToBinary(cSrc.view(), "/tmp/cxy_ctor_init.c".s, "/tmp/cxy_ctor_init".s, &mod.linkLibs, &mod.nativeSources, "cc".s, &cOpts)
+    var argv: [string, 2] = ["/tmp/cxy_ctor_init", null]
+    var proc = execvp("/tmp/cxy_ctor_init", slice!(argv, 2))
+    var out = proc.stdout().readAsync() catch String("")
+    var code = proc.wait()
+    unistd.unlink("/tmp/cxy_ctor_init.c" !: ^const char)
+    unistd.unlink("/tmp/cxy_ctor_init" !: ^const char)
+    ok!(code == 0)
+    // Expect NO `drop(0)` anywhere!
+    // Case 1: defH=b drops 99, then |, then x drops h(1) and defH(2)
+    // Case 2: h=b drops 3, then |, then y drops h(4) and defH(99)
+    ok!(out == "drop(99);|drop(1);drop(2);/drop(3);|drop(4);drop(99);\n")
+}

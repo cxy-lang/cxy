@@ -526,7 +526,7 @@ static inline void *__mm_check_live(void *obj, const char *file, uint64_t line)
         return obj;
     __ObjHeader *h = __MM_HEADER(obj);
     uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
-    if (unlikely((wf & __MM_CANARY_MASK) != __MM_CANARY))
+    if (unlikely((wf & __MM_CANARY_MASK) != __MM_CANARY || (wf & __MM_F_DYING) != 0))
         __mm_dangling(obj, file, line);
     return obj;
 }
