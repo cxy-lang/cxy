@@ -17,7 +17,7 @@ import { parseCxyInt } from "@cxy-core/src/base/strings.cxy"
 import { fileExists, dirExists, mkdirp } from "./glob.cxy"
 import {
     PackageError, PackageMetadata, PackageDependency,
-    loadCxyfileFromDir, writeCxyfile
+    loadCxyfileFromDir, writeCxyfile, updateCxyfileVersion
 } from "./cxyfile.cxy"
 import {
     SemanticVersion, parseSemver, formatSemver, bumpSemver,
@@ -431,11 +431,16 @@ pub class RegistryClient {
         var resp = HttpResponse{}
         var fullUrl = f"{baseUrl.view()}/api/v1{apiPath}"
 
+        var insecureEnv = getenv("CXY_REGISTRY_INSECURE", "") catch "".s
+        var insecure = insecureEnv == "1".s || insecureEnv == "true".s
+
         var args = Vector[String]()
         args.push(String("curl"))
         args.push(String("-sS"))
-        args.push(String("--connect-timeout")); args.push(String("10"))
-        args.push(String("--max-time")); args.push(String("30"))
+        args.push(String("-L"))
+        if insecure { args.push(String("-k")) }
+        args.push(String("--connect-timeout")); args.push(String("30"))
+        args.push(String("--max-time")); args.push(String("60"))
         args.push(String("-w")); args.push(String("\n%{http_code}"))
         args.push(String("-X")); args.push(String(method))
         args.push(String("-H")); args.push(String("Accept: application/json"))
@@ -792,6 +797,22 @@ func gitInDir(dir: strview, a1: strview, a2: strview = "".s, a3: strview = "".s,
     return runProc(&args)
 }
 
+func promptYesNo(question: strview, defaultYes: bool): bool {
+    var suffix = defaultYes ? " [Y/n] ".s : " [y/N] ".s
+    var prompt = f"{question}{suffix}"
+    var raw = readPrompt(prompt.view(), false) catch String("")
+    var trimmed = raw.view().trim()
+    if trimmed.empty() { return defaultYes }
+    return trimmed.[0] == 'y' || trimmed.[0] == 'Y'
+}
+
+func promptConfirmString(label: strview, proposed: strview): String {
+    var prompt = f"{label} [{proposed}]: "
+    var raw = readPrompt(prompt.view(), false) catch String("")
+    var trimmed = raw.view().trim()
+    return trimmed.empty() ? String(proposed) : String(trimmed)
+}
+
 pub func runPackagePublish(
     packageDir: strview,
     bumpArg: strview,
@@ -826,32 +847,54 @@ pub func runPackagePublish(
         didBump = true
     }
 
-    // Resolve repository URL (Cxyfile.yaml or git origin)
-    var repoUrl = String(meta.repository.view())
-    if repoUrl.empty() {
-        var rem = gitInDir(packageDir, "remote".s, "get-url".s, "origin".s)
-        if rem.rc == 0 {
-            repoUrl = String(rem.out.view().trim())
-        }
+    // Resolve repository URL (prefer git origin like Stage 0; fall back to Cxyfile.yaml)
+    var repoUrl = String("")
+    var rem = gitInDir(packageDir, "remote".s, "get-url".s, "origin".s)
+    if rem.rc == 0 && !rem.out.view().trim().empty() {
+        repoUrl = String(rem.out.view().trim())
+    } else {
+        repoUrl = String(meta.repository.view())
     }
     if repoUrl.empty() {
-        raise PackageError(String("no repository URL found in Cxyfile.yaml or git remote 'origin'"))
+        raise PackageError(String("no repository URL found in git remote 'origin' or Cxyfile.yaml"))
     }
 
     var tagName = tagArg.empty() ? f"v{newVersion.view()}" : String(tagArg)
-    var tagMsg = messageArg.empty() ? f"Release {meta.name.view()} {tagName.view()}" : String(messageArg)
+    var tagMsg = messageArg.empty() ? f"{meta.name.view()} {tagName.view()}" : String(messageArg)
 
-    // Check working tree cleanliness (unless dry-run)
-    var statusOut = gitInDir(packageDir, "status".s, "--porcelain".s)
-    if !dryRun && statusOut.rc == 0 && !statusOut.out.view().trim().empty() {
-        raise PackageError(String("git working tree has uncommitted changes; commit or stash before publishing"))
+    // Check working tree cleanliness (matching Stage 0: error without --bump, confirm with --bump)
+    var hasDirtyTree = false
+    var isTty = unistd.isatty(0) != 0
+    if !dryRun {
+        var statusOut = gitInDir(packageDir, "status".s, "--porcelain".s)
+        if statusOut.rc != 0 {
+            raise PackageError(String("failed to check git working tree status"))
+        }
+        hasDirtyTree = !statusOut.out.view().trim().empty()
+        if hasDirtyTree {
+            if !didBump {
+                raise PackageError(String("working tree has uncommitted changes; commit or stash them before publishing"))
+            }
+            if !quiet {
+                println("\nWarning: Your working tree has uncommitted changes.")
+                println("         They will be included in the version bump commit.\n")
+            }
+            if !isTty || !promptYesNo("Continue?".s, false) {
+                raise PackageError(String("publish aborted by user"))
+            }
+        }
     }
 
     if dryRun {
-        println("[dry-run] Would publish '", meta.name, "' version ", newVersion)
+        println("\nDry run — no changes will be made\n")
+        println("  Package   : ", meta.name)
+        println("  Version   : ", newVersion)
+        if didBump { println("  Bump      : ", meta.version, " -> ", newVersion) }
+        println("  Tag       : ", tagName)
+        println("  Message   : ", tagMsg)
         println("  Repository: ", repoUrl)
-        println("  Tag:        ", tagName)
-        if didBump { println("  Bump:       ", meta.version, " -> ", newVersion) }
+        println("  Registry  : ", registryFile.empty() ? "(default)".s : registryFile)
+        println("")
         return 0
     }
 
@@ -861,15 +904,30 @@ pub func runPackagePublish(
     }
 
     if didBump {
+        var defaultCommitMsg = f"Bump version to {newVersion.view()}"
+        var commitMsg = String(defaultCommitMsg.view())
+        if !quiet && isTty {
+            println("\nBumping version: ", meta.version, " -> ", newVersion)
+            commitMsg = promptConfirmString("Commit message".s, defaultCommitMsg.view())
+            println("")
+            if !promptYesNo("Proceed with commit?".s, true) {
+                raise PackageError(String("publish aborted by user"))
+            }
+        }
         meta.version = String(newVersion.view())
         var cxyPath = joinPath(packageDir, "Cxyfile.yaml".s)
-        writeCxyfile(cxyPath.view(), &meta)
-        gitInDir(packageDir, "add".s, "Cxyfile.yaml".s)
-        var commitMsg = f"chore: bump version to {newVersion.view()}"
+        updateCxyfileVersion(cxyPath.view(), newVersion.view())
+        var addRes = hasDirtyTree
+            ? gitInDir(packageDir, "add".s, "-A".s)
+            : gitInDir(packageDir, "add".s, "Cxyfile.yaml".s)
+        if addRes.rc != 0 {
+            raise PackageError(f"failed to stage files for version bump: {addRes.err.view()}")
+        }
         var cm = gitInDir(packageDir, "commit".s, "-m".s, commitMsg.view())
         if cm.rc != 0 {
-            raise PackageError(String("failed to commit bumped Cxyfile.yaml"))
+            raise PackageError(f"failed to commit bumped Cxyfile.yaml: {cm.err.view()}")
         }
+        if !quiet { println("✔ Committed version bump: ", newVersion) }
     }
 
     // Create annotated git tag if it doesn't already exist
