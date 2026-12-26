@@ -154,7 +154,7 @@ Patterns are valid Cxy snippets extended with metavariables:
 | `prefer-discard-var` | `info` (`strict`/`sugar`: `warn`) | CST | Unused `@unused var _x = expr` → fix `var _ = expr` |
 | `prefer-optional-index` | `info` (`strict`/`sugar`: `warn`) | CST | Ternary `opt ? (*opt).[i] : null` → fix `opt?.[i]` |
 | `prefer-is-variant` | `info` (`strict`/`sugar`: `warn`) | CST | Boolean 2-arm `match`/`switch` on `.Variant` → fix `x is .Variant` |
-| `prefer-expr-if` | `off` (`strict`/`sugar`: `warn`) | CST | `var x: T; if c { x = a } else { x = b }` → fix `var x: T = if c { a } else { b }` |
+| `prefer-expr-if` | `off` (`strict`/`sugar`: `warn`) | CST | `var x: T; if c { x = a } else { x = b }` → fix `var x: T = if c { yield a } else { yield b }` |
 | `prefer-destructuring` | `off` (`strict`/`sugar`: `warn`) | CST | Sequential `var a = t.0; var b = t.1` → `var (a, b) = t`, or `var x = s.x; var y = s.y` → `var { x, y } = s` |
 | `prefer-catch-match` | `off` (`strict`/`sugar`: `warn`) | CST | Manual `match ex!` / `if ex! is Err` inside `catch { ... }` → suggest typed `catch match { ... }` |
 | `prefer-err-defer` | `off` (`strict`/`sugar`: `warn`) | CST | `catch { cleanup(); raise }` purely cleaning up on error → suggest `defer!` |
