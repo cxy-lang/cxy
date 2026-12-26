@@ -161,7 +161,7 @@ Patterns are valid Cxy snippets extended with metavariables:
 | `prefer-string-suffix` | `info` (`strict`/`sugar`: `warn`) | CST | `String("...")` → `"..." .S` and `strview("...")` → `"..." .s` (auto-fixable) |
 | `prefer-inferred-type` | `off` (`strict`/`sugar`: `warn`) | CST | Redundant explicit type on fields and `var`/`const` with unambiguous defaults (`maxRequests: u64 = 100` → `maxRequests = 100.u64`, `name: String = "x".S` → `name = "x".S`, `s: strview = "hi"` → `s = "hi".s`) |
 | `prefer-coalesce-assign` | `off` (`strict`/`sugar`: `warn`) | Semantic | `if !opt { opt = rhs }` or `if opt == null { opt = rhs }` on `Optional` → fix `opt ??= rhs` |
-| `prefer-if-let` | `off` (`strict`/`sugar`: `warn`) | Semantic | `var x = expr; if x { ... *x ... }` or `if opt { ... *opt ... }` on `Optional` → suggest `if var x = ...` |
+| `prefer-if-let` | `off` (`strict`/`sugar`: `warn`) | Semantic | `var x = expr; if x { ... *x ... }` (when `x` is unused after the `if`) → suggest `if var x = expr` to scope `x` to the `if` |
 
 **Presets**:
 - `recommended`: core bug/hygiene rules + zero-noise CST sugar hints (`info`), stays CST-only (no typecheck overhead).
