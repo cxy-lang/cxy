@@ -1,0 +1,552 @@
+module pkg_lockfile
+
+// Cxyfile.lock reading, writing, validation, and integrity verification.
+// Matches Stage 0's `dependencies:` / `devDependencies:` schema while also
+// gracefully reading legacy `packages:` lockfiles.
+
+import { Vector } from "stdlib/vector.cxy"
+import { Value } from "stdlib/value.cxy"
+import { parse as parseYaml } from "stdlib/yaml.cxy"
+import { readAll, execvp } from "stdlib/os.cxy"
+import { absolute as pathAbsolute } from "stdlib/path.cxy"
+import { joinPath } from "../engine/vfs.cxy"
+import { BufferedFileWriter } from "../codegen/c.cxy"
+import { fileExists, dirExists } from "./glob.cxy"
+import {
+    PackageError, PackageMetadata, PackageDependency, loadCxyfileFromDir
+} from "./cxyfile.cxy"
+import {
+    parseSemver, formatSemver, parseConstraint, satisfiesConstraint
+} from "./semver.cxy"
+import { computeGitArchiveSha256 } from "./registry.cxy"
+
+pub struct LockedPackage {
+    name: String = String("")
+    repository: String = String("")
+    path: String = String("")
+    version: String = String("")
+    tag: String = String("")
+    commit: String = String("")
+    checksum: String = String("")
+    isDev: bool = false
+}
+
+pub func cloneLockedPackage(lp: &const LockedPackage): LockedPackage {
+    return LockedPackage{
+        name: String(lp.name.view()),
+        repository: String(lp.repository.view()),
+        path: String(lp.path.view()),
+        version: String(lp.version.view()),
+        tag: String(lp.tag.view()),
+        commit: String(lp.commit.view()),
+        checksum: String(lp.checksum.view()),
+        isDev: lp.isDev
+    }
+}
+
+pub func findLockedPackage(locked: &const Vector[LockedPackage], name: strview): i32 {
+    var i = 0.i32
+    while <u64>i < locked.size() {
+        if locked.[i].name.view() == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+func lfValStr(v: &const Value): String {
+    var s = v.getString()
+    if s { return String(s&.view()) }
+    var iv = v.getInt()
+    if iv {
+        var out = String()
+        out << *iv
+        return &&out
+    }
+    var fv = v.getFloat()
+    if fv {
+        var out = String()
+        out << *fv
+        return &&out
+    }
+    var bv = v.getBool()
+    if bv { return *bv ? String("true") : String("false") }
+    return String("")
+}
+
+func lfFieldStr(obj: &const Value, key: strview): String {
+    var opt = obj.get(String(key))
+    if !opt { return String("") }
+    return lfValStr(&(*opt))
+}
+
+func parseLockedList(val: &const Value, isDev: bool, out: &Vector[LockedPackage]): void {
+    var arr = val.getArray()
+    if arr == null { return }
+    for (const item, _: arr) {
+        if !item.isObject() { continue }
+        var name = lfFieldStr(&item, "name".s)
+        if name.empty() { continue }
+        var lp = LockedPackage{
+            name: &&name,
+            repository: lfFieldStr(&item, "repository".s),
+            path: lfFieldStr(&item, "path".s),
+            version: lfFieldStr(&item, "version".s),
+            tag: lfFieldStr(&item, "tag".s),
+            commit: lfFieldStr(&item, "commit".s),
+            checksum: lfFieldStr(&item, "checksum".s),
+            isDev: isDev
+        }
+        // Legacy `cxy-cxy` v1 lockfile compatibility (`source:` instead of `repository:`/`path:`)
+        if lp.repository.empty() && lp.path.empty() {
+            var src = lfFieldStr(&item, "source".s)
+            if !src.empty() {
+                var sv = src.view()
+                var looksRemote = sv.contains("://".s) || sv.startswith("git@".s) ||
+                                  sv.startswith("github:".s) || sv.startswith("gitlab:".s) ||
+                                  sv.startswith("bitbucket:".s)
+                if looksRemote {
+                    lp.repository = &&src
+                } else {
+                    lp.path = &&src
+                }
+            }
+        }
+        out.push(&&lp)
+    }
+}
+
+pub func parseLockfile(content: strview): !Vector[LockedPackage] {
+    var root = parseYaml(content) catch {
+        raise PackageError(f"failed to parse Cxyfile.lock: {ex!.what()}")
+    }
+    var out = Vector[LockedPackage]()
+    if !root.isObject() {
+        return &&out
+    }
+    var hasModern = false
+    var depsOpt = root.get(String("dependencies"))
+    if depsOpt {
+        hasModern = true
+        parseLockedList(&(*depsOpt), false, &out)
+    }
+    var devOpt = root.get(String("devDependencies"))
+    if devOpt {
+        hasModern = true
+        parseLockedList(&(*devOpt), true, &out)
+    }
+    var devDashOpt = root.get(String("dev-dependencies"))
+    if devDashOpt {
+        hasModern = true
+        parseLockedList(&(*devDashOpt), true, &out)
+    }
+    if !hasModern {
+        var legacyOpt = root.get(String("packages"))
+        if legacyOpt {
+            parseLockedList(&(*legacyOpt), false, &out)
+        }
+    }
+    return &&out
+}
+
+pub func loadLockfile(lockPath: strview): !Vector[LockedPackage] {
+    var owned = String(lockPath)
+    var content = readAll(owned.str()) catch {
+        raise PackageError(f"failed to read lockfile '{lockPath}': {ex!.what()}")
+    }
+    return parseLockfile(content.view())
+}
+
+func emitLockScalar(os: &OutputStream, s: strview): void {
+    var needQuote = s.empty()
+    if !needQuote {
+        var first = s.[0]
+        if first == ' ' || first == '\t' || first == '-' || first == '?' ||
+           first == ':' || first == '#' || first == '"' || first == '\'' ||
+           first == '[' || first == ']' || first == '{' || first == '}' ||
+           first == '*' || first == '&' || first == '!' || first == '|' ||
+           first == '>' || first == '%' || first == '@' || first == '`' {
+            needQuote = true
+        }
+        var i = 0.u64
+        while !needQuote && i < s.size() {
+            var c = s.[i]
+            if c == '\n' || c == '\r' || c == '"' || c == '#' || c == '\t' {
+                needQuote = true
+            }
+            if c == ':' && i + 1 < s.size() && s.[i + 1] == ' ' {
+                needQuote = true
+            }
+            i += 1
+        }
+    }
+    if !needQuote {
+        os << s
+        return
+    }
+    os << '"'
+    var i = 0.u64
+    while i < s.size() {
+        var c = s.[i]
+        if c == '"' { os << "\\\"" }
+        else if c == '\\' { os << "\\\\" }
+        else if c == '\n' { os << "\\n" }
+        else { os << c }
+        i += 1
+    }
+    os << '"'
+}
+
+func emitLockedEntry(os: &OutputStream, lp: &const LockedPackage): void {
+    os << "  - name: "; emitLockScalar(os, lp.name.view()); os << "\n"
+    if !lp.repository.empty() {
+        os << "    repository: "; emitLockScalar(os, lp.repository.view()); os << "\n"
+    }
+    if !lp.path.empty() {
+        os << "    path: "; emitLockScalar(os, lp.path.view()); os << "\n"
+    }
+    var verStr = lp.version.empty() ? "0.0.0".s : lp.version.view()
+    os << "    version: "; emitLockScalar(os, verStr); os << "\n"
+    if !lp.tag.empty() {
+        os << "    tag: "; emitLockScalar(os, lp.tag.view()); os << "\n"
+    }
+    if !lp.commit.empty() {
+        os << "    commit: "; emitLockScalar(os, lp.commit.view()); os << "\n"
+    }
+    if !lp.checksum.empty() {
+        os << "    checksum: "; emitLockScalar(os, lp.checksum.view()); os << "\n"
+    }
+}
+
+pub func formatLockfile(locked: &const Vector[LockedPackage]): String {
+    var os = String()
+    var hasDeps = false
+    var hasDevDeps = false
+    for (const lp, _: locked) {
+        if lp.isDev { hasDevDeps = true } else { hasDeps = true }
+    }
+    if !hasDeps {
+        os << "dependencies: []\n"
+    } else {
+        os << "dependencies:\n"
+        for (const lp, _: locked) {
+            if !lp.isDev { emitLockedEntry(&os, &lp) }
+        }
+    }
+    if hasDevDeps {
+        os << "devDependencies:\n"
+        for (const lp, _: locked) {
+            if lp.isDev { emitLockedEntry(&os, &lp) }
+        }
+    }
+    return &&os
+}
+
+pub func writeLockfile(lockPath: strview, locked: &const Vector[LockedPackage]): !void {
+    var content = formatLockfile(locked)
+    var owned = String(lockPath)
+    var bw = BufferedFileWriter.open(owned.str())
+    bw << content.view()
+    bw.flush()
+}
+
+func resolvePathUnder(baseDir: strview, sub: strview): String {
+    if !sub.empty() && sub.[0] == '/' {
+        return String(sub)
+    }
+    return joinPath(baseDir, sub)
+}
+
+pub func lockfileEntryMatchesDep(
+    entry: &const LockedPackage,
+    dep: &const PackageDependency,
+    rootDir: strview
+): bool {
+    if !dep.path.empty() {
+        if entry.path.empty() { return false }
+        if entry.path.view() == dep.path.view() { return true }
+        var depResolved = resolvePathUnder(rootDir, dep.path.view())
+        var depAbs = pathAbsolute(String(depResolved.view())) catch String(depResolved.view())
+        var entResolved = resolvePathUnder(rootDir, entry.path.view())
+        var entAbs = pathAbsolute(String(entResolved.view())) catch String(entResolved.view())
+        return depAbs.view() == entAbs.view()
+    }
+    if !dep.repository.empty() {
+        if entry.repository.empty() || entry.repository.view() != dep.repository.view() {
+            return false
+        }
+        if !dep.tag.empty() && entry.tag.view() != dep.tag.view() {
+            return false
+        }
+        if dep.tag.empty() && dep.branch.empty() && !dep.version.empty() {
+            var trimmed = dep.version.view().trim()
+            if trimmed != "*".s && trimmed != "latest".s {
+                var vcOpt = parseConstraint(trimmed)
+                if vcOpt {
+                    var svOpt = parseSemver(entry.version.view())
+                    if !svOpt && !entry.tag.empty() {
+                        svOpt = parseSemver(entry.tag.view())
+                    }
+                    if svOpt {
+                        if !satisfiesConstraint(&(*svOpt), &(*vcOpt)) {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    return true
+}
+
+pub func validateLockfile(
+    locked: &const Vector[LockedPackage],
+    meta: &const PackageMetadata,
+    rootDir: strview,
+    includeDev: bool
+): (bool, String) {
+    for (const dep, _: meta.dependencies) {
+        var idx = findLockedPackage(locked, dep.name.view())
+        if idx < 0 {
+            return (false, f"dependency '{dep.name}' is missing from Cxyfile.lock")
+        }
+        if !lockfileEntryMatchesDep(&locked.[idx], &dep, rootDir) {
+            return (false, f"dependency '{dep.name}' in Cxyfile.lock does not match Cxyfile.yaml")
+        }
+    }
+    if includeDev {
+        for (const dep, _: meta.devDependencies) {
+            var idx = findLockedPackage(locked, dep.name.view())
+            if idx < 0 {
+                return (false, f"dev-dependency '{dep.name}' is missing from Cxyfile.lock")
+            }
+            if !lockfileEntryMatchesDep(&locked.[idx], &dep, rootDir) {
+                return (false, f"dev-dependency '{dep.name}' in Cxyfile.lock does not match Cxyfile.yaml")
+            }
+        }
+    }
+    return (true, String(""))
+}
+
+pub func gitGetCurrentCommit(dir: strview): String {
+    var args = Vector[String]()
+    args.push(String("git"))
+    args.push(String("-C"))
+    args.push(String(dir))
+    args.push(String("rev-parse"))
+    args.push(String("HEAD"))
+    var argv = Vector[string]()
+    for (const a, _: args) { argv.push(a.str()) }
+    argv.push(null)
+    var proc = execvp(args.[0].str(), slice!(argv.data(), argv.size())) catch {
+        return String("")
+    }
+    var out = proc.stdout().readAsync() catch String("")
+    var _ = proc.stderr().readAsync() catch String("")
+    var rc = proc.wait() catch -1
+    if rc != 0 { return String("") }
+    return String(out.view().trim())
+}
+
+// Resolve a concrete semantic version string for a lockfile entry:
+// 1. If `tag` parses as semver (e.g. "v0.2.5" -> "0.2.5"), use it.
+// 2. Else if `<pkgDir>/Cxyfile.yaml` has a valid `package.version`, use it.
+// 3. Else fall back to "0.0.0" (matching Stage 0).
+pub func resolvePackageSemverString(pkgDir: strview, tag: strview): String {
+    if !tag.empty() {
+        var sv = parseSemver(tag)
+        if sv {
+            return formatSemver(&(*sv))
+        }
+    }
+    var cxyPath = joinPath(pkgDir, "Cxyfile.yaml".s)
+    if fileExists(cxyPath.view()) {
+        var meta = loadCxyfileFromDir(pkgDir) catch PackageMetadata{}
+        if !meta.version.empty() {
+            var sv = parseSemver(meta.version.view())
+            if sv {
+                return formatSemver(&(*sv))
+            }
+        }
+    }
+    return String("0.0.0")
+}
+
+pub func verifyLockfile(
+    lockPath: strview,
+    packagesDir: strview,
+    includeDev: bool,
+    quiet: bool
+): !i32 {
+    if !fileExists(lockPath) {
+        raise PackageError(f"lockfile not found: '{lockPath}'")
+    }
+    var locked = loadLockfile(lockPath)
+    if locked.empty() {
+        if !quiet { println("No dependencies to verify.") }
+        return 0
+    }
+
+    var verifiedCount = 0.u64
+    var failedCount = 0.u64
+
+    for (const lp, _: locked) {
+        var pkgPath = joinPath(packagesDir, lp.name.view())
+        // Skip uninstalled dev-dependencies when --dev was not requested
+        if lp.isDev && !includeDev && !dirExists(pkgPath.view()) {
+            continue
+        }
+
+        var okEntry = true
+        if !dirExists(pkgPath.view()) {
+            stderr << "error: package '" << lp.name << "' not found in " << packagesDir << "\n"
+            okEntry = false
+        } else {
+            var cxyPath = joinPath(pkgPath.view(), "Cxyfile.yaml".s)
+            if !fileExists(cxyPath.view()) {
+                stderr << "error: package '" << lp.name << "' is missing Cxyfile.yaml\n"
+                okEntry = false
+            }
+            if okEntry && !lp.repository.empty() {
+                if !lp.commit.empty() {
+                    var actualCommit = gitGetCurrentCommit(pkgPath.view())
+                    if actualCommit.empty() {
+                        stderr << "error: could not determine git commit for package '" << lp.name << "'\n"
+                        okEntry = false
+                    } else if actualCommit.view() != lp.commit.view() {
+                        stderr << "error: package '" << lp.name << "' commit mismatch:\n"
+                               << "  Expected: " << lp.commit << "\n"
+                               << "  Actual:   " << actualCommit << "\n"
+                        okEntry = false
+                    }
+                }
+                if !lp.checksum.empty() {
+                    var actualSum = computeGitArchiveSha256(pkgPath.view(), "HEAD".s)
+                    if actualSum.view() != lp.checksum.view() {
+                        stderr << "error: package '" << lp.name << "' checksum mismatch:\n"
+                               << "  Expected: " << lp.checksum << "\n"
+                               << "  Actual:   " << actualSum << "\n"
+                        okEntry = false
+                    }
+                }
+            }
+        }
+
+        if okEntry {
+            verifiedCount += 1
+            if !quiet {
+                var ver = lp.version.empty() ? "0.0.0".s : lp.version.view()
+                println("  ✓ Verified '", lp.name, "' (v", ver, ")")
+            }
+        } else {
+            failedCount += 1
+        }
+    }
+
+    if failedCount > 0 {
+        stderr << "error: lockfile verification failed (" << verifiedCount
+               << " verified, " << failedCount << " failed)\n"
+        return 1
+    }
+    if !quiet {
+        println("✔ All ", verifiedCount, " package(s) verified successfully.")
+    }
+    return 0
+}
+
+// ====================================================================== tests
+
+test "Cxyfile.lock Stage 0 schema round-trip and legacy compatibility" {
+    var entries = Vector[LockedPackage]()
+    entries.push(LockedPackage{
+        name: String("cxyml"),
+        repository: String("https://github.com/cxy-lang/cxyml.git"),
+        version: String("0.2.5"),
+        tag: String("v0.2.5"),
+        commit: String("9ea16b712345678901234567890123456789abcd"),
+        checksum: String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        isDev: false
+    })
+    entries.push(LockedPackage{
+        name: String("local-lib"),
+        path: String("../local-lib"),
+        version: String("0.0.0"),
+        isDev: false
+    })
+    entries.push(LockedPackage{
+        name: String("js-test"),
+        repository: String("https://github.com/cxy-lang/js-test.git"),
+        version: String("0.1.4"),
+        tag: String("v0.1.4"),
+        commit: String("db79a2812345678901234567890123456789abcd"),
+        checksum: String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        isDev: true
+    })
+
+    var yaml = formatLockfile(&entries)
+    ok!(yaml.view().contains("dependencies:".s))
+    ok!(yaml.view().contains("devDependencies:".s))
+    ok!(yaml.view().contains("checksum: aaaa".s))
+
+    var parsed = parseLockfile(yaml.view())
+    ok!(parsed.size() == 3)
+    ok!(parsed.[0].name.view() == "cxyml".s && !parsed.[0].isDev)
+    ok!(parsed.[0].version.view() == "0.2.5".s)
+    ok!(parsed.[0].tag.view() == "v0.2.5".s)
+    ok!(parsed.[0].checksum.view().size() == 64)
+    ok!(parsed.[1].name.view() == "local-lib".s && parsed.[1].path.view() == "../local-lib".s)
+    ok!(parsed.[2].name.view() == "js-test".s && parsed.[2].isDev)
+
+    // Legacy v1 `packages:` lockfile still loads cleanly
+    var legacy = """version: 1
+packages:
+  - name: foo
+    source: https://github.com/example/foo.git
+    version: "*"
+    tag: v1.2.3
+    commit: abcdef1234567890abcdef1234567890abcdef12
+""".s
+    var legParsed = parseLockfile(legacy)
+    ok!(legParsed.size() == 1)
+    ok!(legParsed.[0].name.view() == "foo".s)
+    ok!(legParsed.[0].repository.view() == "https://github.com/example/foo.git".s)
+    ok!(legParsed.[0].tag.view() == "v1.2.3".s)
+}
+
+test "validateLockfile detects missing deps and constraint mismatches" {
+    var meta = PackageMetadata{name: String("app"), version: String("0.1.0")}
+    meta.dependencies.push(PackageDependency{
+        name: String("foo"),
+        repository: String("https://github.com/example/foo.git"),
+        version: String("^1.0.0")
+    })
+    meta.devDependencies.push(PackageDependency{
+        name: String("devtool"),
+        repository: String("https://github.com/example/devtool.git"),
+        version: String("^0.1.0"),
+        isDev: true
+    })
+
+    var locked = Vector[LockedPackage]()
+    locked.push(LockedPackage{
+        name: String("foo"),
+        repository: String("https://github.com/example/foo.git"),
+        version: String("1.4.2"),
+        tag: String("v1.4.2"),
+        commit: String("1111111111111111111111111111111111111111"),
+        isDev: false
+    })
+
+    // Valid without dev
+    var v1 = validateLockfile(&locked, &meta, ".".s, false)
+    ok!(v1.0)
+
+    // Out of sync when --dev is requested because devtool is missing
+    var v2 = validateLockfile(&locked, &meta, ".".s, true)
+    ok!(!v2.0)
+
+    // Out of sync if constraint in Cxyfile.yaml changed to ^2.0.0
+    meta.dependencies.[0].version = String("^2.0.0")
+    var v3 = validateLockfile(&locked, &meta, ".".s, false)
+    ok!(!v3.0)
+}

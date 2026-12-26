@@ -269,3 +269,103 @@ printf 'package:\\n  name: consumer\\n  version: 0.1.0\\ndependencies:\\n  - nam
     var installedYaml = readAll(installedPath.str()) catch String("")
     ok!(installedYaml.view().contains("version: 0.2.4".s), f"expected v0.2.4 to be installed, got:\n{installedYaml}")
 }
+
+test "Cxyfile.lock pins resolved versions, supports --frozen-lockfile, --verify, update, and remove" {
+    var selfPid = unistd.getpid()
+    var base = f"/tmp/cxy_pkg_lock_{selfPid}"
+    var remoteDir = f"{base}/remote"
+    var appDir = f"{base}/app"
+    var setupCmd = f"""
+set -e
+rm -rf "{base}"
+mkdir -p "{remoteDir}" "{appDir}"
+git -C "{remoteDir}" init -q
+git -C "{remoteDir}" config user.name test
+git -C "{remoteDir}" config user.email test@example.com
+printf 'package:\\n  name: demo-dep\\n  version: 0.2.4\\n' > "{remoteDir}/Cxyfile.yaml"
+git -C "{remoteDir}" add Cxyfile.yaml
+git -C "{remoteDir}" commit -q -m "0.2.4"
+git -C "{remoteDir}" tag v0.2.4
+printf 'package:\\n  name: consumer\\n  version: 0.1.0\\ndependencies:\\n  - name: demo-dep\\n    repository: {remoteDir}\\n    version: "^0.2.0"\\n' > "{appDir}/Cxyfile.yaml"
+"""
+    var runSh = (cmdText: strview): i32 => {
+        var args = Vector[String]()
+        args.push(String("sh")); args.push(String("-c")); args.push(String(cmdText))
+        var argv = Vector[string]()
+        for const s, _ in args { argv.push(s.str()) }
+        argv.push(null)
+        var p = execvp(args.[0].str(), slice!(argv.data(), argv.size())) catch { return -1`i32 }
+        var st = 0`i32
+        syswait.waitpid(p.pid(), ptrof st, 0)
+        return ((st >> 8) & 0xff`i32)
+    }
+
+    ok!(runSh(setupCmd.view()) == 0, "fixture setup failed")
+    defer {
+        var rmCmd = f"rm -rf \"{base}\""
+        runSh(rmCmd.view())
+    }
+
+    // 1. Fresh install without Cxyfile.lock pins resolved version/tag/commit/checksum
+    var inst1 = f".cxy/build/cxy package install --cxyfile \"{appDir}/Cxyfile.yaml\""
+    ok!(runSh(inst1.view()) == 0, "initial install failed")
+
+    var lockPath = f"{appDir}/Cxyfile.lock"
+    var lock1 = readAll(lockPath.str()) catch String("")
+    ok!(lock1.view().contains("dependencies:".s), f"expected Stage 0 dependencies: key in lockfile:\n{lock1}")
+    ok!(lock1.view().contains("version: 0.2.4".s), f"expected pinned concrete version 0.2.4:\n{lock1}")
+    ok!(lock1.view().contains("tag: v0.2.4".s), f"expected tag v0.2.4:\n{lock1}")
+    ok!(lock1.view().contains("commit: ".s), f"expected commit in lockfile:\n{lock1}")
+    ok!(lock1.view().contains("checksum: ".s), f"expected checksum in lockfile:\n{lock1}")
+
+    // 2. Push newer v0.2.5 to remote, delete .cxy/packages, reinstall -> MUST still install locked v0.2.4!
+    var bumpRemote = f"""
+set -e
+printf 'package:\\n  name: demo-dep\\n  version: 0.2.5\\n' > "{remoteDir}/Cxyfile.yaml"
+git -C "{remoteDir}" add Cxyfile.yaml
+git -C "{remoteDir}" commit -q -m "0.2.5"
+git -C "{remoteDir}" tag v0.2.5
+rm -rf "{appDir}/.cxy/packages"
+"""
+    ok!(runSh(bumpRemote.view()) == 0, "remote bump failed")
+
+    var inst2 = f".cxy/build/cxy package install --frozen-lockfile --cxyfile \"{appDir}/Cxyfile.yaml\""
+    ok!(runSh(inst2.view()) == 0, "frozen-lockfile reinstall failed")
+
+    var installedPath = f"{appDir}/.cxy/packages/demo-dep/Cxyfile.yaml"
+    var depYaml2 = readAll(installedPath.str()) catch String("")
+    ok!(depYaml2.view().contains("version: 0.2.4".s), f"expected locked v0.2.4 after reinstall, got:\n{depYaml2}")
+
+    // 3. --verify passes on valid checkout, fails on tampered checksum
+    var verOk = f".cxy/build/cxy package install --verify --cxyfile \"{appDir}/Cxyfile.yaml\""
+    ok!(runSh(verOk.view()) == 0, "install --verify should succeed on clean checkout")
+
+    var tamperCmd = f"sed -i.bak 's/checksum: .*/checksum: 0000000000000000000000000000000000000000000000000000000000000000/' \"{lockPath}\""
+    ok!(runSh(tamperCmd.view()) == 0, "tamper sed failed")
+    ok!(runSh(verOk.view()) != 0, "install --verify must fail on checksum mismatch")
+    var restoreLock = f"mv \"{lockPath}.bak\" \"{lockPath}\""
+    ok!(runSh(restoreLock.view()) == 0, "restore lock failed")
+
+    // 4. --frozen-lockfile fails if Cxyfile.yaml constraint changes out of sync with Cxyfile.lock
+    var desyncCmd = f"sed -i.bak 's/\\^0.2.0/^1.0.0/' \"{appDir}/Cxyfile.yaml\""
+    ok!(runSh(desyncCmd.view()) == 0, "desync sed failed")
+    ok!(runSh(inst2.view()) != 0, "--frozen-lockfile must fail when Cxyfile.yaml is out of sync")
+    var resyncCmd = f"mv \"{appDir}/Cxyfile.yaml.bak\" \"{appDir}/Cxyfile.yaml\""
+    ok!(runSh(resyncCmd.view()) == 0, "resync failed")
+
+    // 5. `cxy package update` bumps demo-dep from v0.2.4 -> v0.2.5 and updates Cxyfile.lock
+    var updCmd = f".cxy/build/cxy package update --cxyfile \"{appDir}/Cxyfile.yaml\""
+    ok!(runSh(updCmd.view()) == 0, "cxy package update failed")
+    var depYaml3 = readAll(installedPath.str()) catch String("")
+    ok!(depYaml3.view().contains("version: 0.2.5".s), f"expected v0.2.5 after update, got:\n{depYaml3}")
+    var lock3 = readAll(lockPath.str()) catch String("")
+    ok!(lock3.view().contains("version: 0.2.5".s), f"expected lockfile updated to 0.2.5:\n{lock3}")
+    ok!(lock3.view().contains("tag: v0.2.5".s), f"expected lockfile tag v0.2.5:\n{lock3}")
+    ok!(runSh(verOk.view()) == 0, "install --verify should pass after update")
+
+    // 6. `cxy package remove` updates both Cxyfile.yaml and Cxyfile.lock
+    var remCmd = f".cxy/build/cxy package remove --cxyfile \"{appDir}/Cxyfile.yaml\" demo-dep"
+    ok!(runSh(remCmd.view()) == 0, "cxy package remove failed")
+    var lock4 = readAll(lockPath.str()) catch String("")
+    ok!(!lock4.view().contains("demo-dep".s), f"expected demo-dep removed from Cxyfile.lock:\n{lock4}")
+}

@@ -21,6 +21,11 @@ import {
     parseConstraint, satisfiesConstraint
 } from "./semver.cxy"
 import {
+    LockedPackage, loadLockfile, writeLockfile, findLockedPackage,
+    gitGetCurrentCommit, resolvePackageSemverString
+} from "./lockfile.cxy"
+import { computeGitArchiveSha256 } from "./registry.cxy"
+import {
     findSystemPackage, emitSystemPackageFlags,
     emitSystemPackageJson, emitSystemPackageYaml
 } from "./system.cxy"
@@ -279,23 +284,27 @@ pub func addDependencyEntry(
 
     if !localPath.empty() {
         dep.path = String(localPath)
+        var absLocal = localPath.[0] == '/'
+            ? String(localPath)
+            : joinPath(packageDir, localPath)
+        var subCxy = joinPath(absLocal.view(), "Cxyfile.yaml".s)
+        if !dirExists(absLocal.view()) || !fileExists(subCxy.view()) {
+            raise PackageError(f"local path '{localPath}' does not contain a valid Cxy package (missing Cxyfile.yaml)")
+        }
         if !explicitName.empty() {
             dep.name = String(explicitName)
         } else {
             // Try reading Cxyfile.yaml inside the local path for its package name
-            var absLocal = localPath.[0] == '/'
-                ? String(localPath)
-                : joinPath(packageDir, localPath)
-            var subCxy = joinPath(absLocal.view(), "Cxyfile.yaml".s)
-            if fileExists(subCxy.view()) {
-                var subMeta = loadCxyfileFromDir(absLocal.view()) catch PackageMetadata{}
-                if !subMeta.name.empty() { dep.name = String(subMeta.name.view()) }
-            }
+            var subMeta = loadCxyfileFromDir(absLocal.view()) catch PackageMetadata{}
+            if !subMeta.name.empty() { dep.name = String(subMeta.name.view()) }
             if dep.name.empty() {
                 dep.name = derivePackageNameFromRepo(localPath)
             }
         }
     } else {
+        if !tag.empty() && !branch.empty() {
+            raise PackageError(String("cannot specify both --tag and --branch"))
+        }
         if repoOrName.empty() {
             raise PackageError(String("specify a repository URL, package name, or --path <dir>"))
         }
@@ -397,6 +406,33 @@ pub func runPackageRemove(
     var cxyPath = joinPath(packageDir, "Cxyfile.yaml".s)
     writeCxyfile(cxyPath.view(), &meta)
 
+    // Update Cxyfile.lock to remove entries for removed dependencies
+    var lockPath = joinPath(packageDir, "Cxyfile.lock".s)
+    if fileExists(lockPath.view()) {
+        var existingLock = loadLockfile(lockPath.view()) catch Vector[LockedPackage]()
+        var keptLock = Vector[LockedPackage]()
+        for (const lp, _: existingLock) {
+            var wasRemoved = false
+            for (const r, _: removed) {
+                if lp.name.view() == r.view() { wasRemoved = true; break }
+            }
+            if !wasRemoved {
+                keptLock.push(LockedPackage{
+                    name: String(lp.name.view()),
+                    repository: String(lp.repository.view()),
+                    path: String(lp.path.view()),
+                    version: String(lp.version.view()),
+                    tag: String(lp.tag.view()),
+                    commit: String(lp.commit.view()),
+                    checksum: String(lp.checksum.view()),
+                    isDev: lp.isDev
+                })
+            }
+        }
+        writeLockfile(lockPath.view(), &keptLock) catch discard
+        if !quiet { println("  Updated Cxyfile.lock") }
+    }
+
     for (const r, _: removed) {
         var pkgPath = joinPath(packagesDir, r.view())
         if pathExists(pkgPath.view()) {
@@ -459,13 +495,19 @@ func fetchRemoteSemverTags(repo: strview, out: &Vector[GitTagEntry]): bool {
 
 func pickBestTag(tags: &const Vector[GitTagEntry], constraintRaw: strview, latest: bool): i32 {
     if tags.empty() { return -1 }
-    var useConstraint = !latest && !constraintRaw.empty()
-    var constraintOpt = useConstraint ? parseConstraint(constraintRaw) : null
+    var trimmed = constraintRaw.trim()
+    var useAny = latest || trimmed.empty() || trimmed == "*".s || trimmed == "latest".s
+    var constraintOpt = useAny ? null : parseConstraint(trimmed)
 
     var bestIdx = -1.i32
     var i = 0.i32
     while <u64>i < tags.size() {
-        if useConstraint && constraintOpt {
+        if useAny {
+            if !tags.[i].version.prerelease.empty() {
+                i += 1
+                continue
+            }
+        } else if constraintOpt {
             if !satisfiesConstraint(&tags.[i].version, &(*constraintOpt)) {
                 i += 1
                 continue
@@ -487,6 +529,25 @@ func matchesFilterList(name: strview, filter: &const Vector[strview]): bool {
     return false
 }
 
+func gitDescribeExactTagLocal(dir: strview): String {
+    var args = Vector[String]()
+    args.push(String("git")); args.push(String("-C")); args.push(String(dir))
+    args.push(String("describe")); args.push(String("--tags"))
+    args.push(String("--exact-match")); args.push(String("HEAD"))
+    var res = runSubproc(&args)
+    if res.rc != 0 { return String("") }
+    return String(res.out.view().trim())
+}
+
+func upsertLockedEntry(locked: &Vector[LockedPackage], entry: LockedPackage): void {
+    var idx = findLockedPackage(locked, entry.name.view())
+    if idx >= 0 {
+        locked.[idx] = &&entry
+    } else {
+        locked.push(&&entry)
+    }
+}
+
 pub func runPackageUpdate(
     packageDir: strview,
     packagesDir: strview,
@@ -494,7 +555,8 @@ pub func runPackageUpdate(
     latest: bool,
     dryRun: bool,
     includeDev: bool,
-    quiet: bool
+    quiet: bool,
+    updatedNamesOut: &Vector[String]
 ): !i32 {
     var meta = loadCxyfileFromDir(packageDir)
     var targets = Vector[PackageDependency]()
@@ -511,7 +573,8 @@ pub func runPackageUpdate(
             })
         }
     }
-    if includeDev {
+    // Include dev-dependencies when --dev is set OR explicitly named on the command line
+    if includeDev || !filterNames.empty() {
         for (const d, _: meta.devDependencies) {
             if matchesFilterList(d.name.view(), filterNames) {
                 targets.push(PackageDependency{
@@ -527,10 +590,27 @@ pub func runPackageUpdate(
         }
     }
 
+    if !filterNames.empty() {
+        for (const fn, _: filterNames) {
+            var found = false
+            for (const t, _: targets) {
+                if t.name.view() == fn { found = true; break }
+            }
+            if !found {
+                stderr << "warning: dependency '" << fn << "' not found in Cxyfile.yaml\n"
+            }
+        }
+    }
+
     if targets.empty() {
         if !quiet { println("No matching dependencies to update.") }
         return 0
     }
+
+    var lockPath = joinPath(packageDir, "Cxyfile.lock".s)
+    var locked = fileExists(lockPath.view())
+        ? (loadLockfile(lockPath.view()) catch Vector[LockedPackage]())
+        : Vector[LockedPackage]()
 
     if !dryRun { mkdirp(packagesDir) }
     var updatedCount = 0.u64
@@ -545,16 +625,39 @@ pub func runPackageUpdate(
             continue
         }
 
+        var dest = joinPath(packagesDir, dep.name.view())
+        var lockIdx = findLockedPackage(&locked, dep.name.view())
+        var curTag = lockIdx >= 0 ? String(locked.[lockIdx].tag.view()) : String("")
+        var curCommit = lockIdx >= 0 ? String(locked.[lockIdx].commit.view()) : String("")
+        if curTag.empty() && dirExists(dest.view()) {
+            curTag = gitDescribeExactTagLocal(dest.view())
+        }
+        if curCommit.empty() && dirExists(dest.view()) {
+            curCommit = gitGetCurrentCommit(dest.view())
+        }
+
         var tags = Vector[GitTagEntry]()
         var hasTags = fetchRemoteSemverTags(dep.repository.view(), &tags)
-        var bestIdx = hasTags ? pickBestTag(&tags, dep.version.view(), latest) : -1.i32
-        var dest = joinPath(packagesDir, dep.name.view())
+        var effectiveConstraint = dep.version.view()
+        if effectiveConstraint.empty() && !dep.tag.empty() && !latest {
+            // Explicitly tag-pinned dep: keep tag unless --latest is passed
+            effectiveConstraint = dep.tag.view()
+        }
+        var bestIdx = hasTags ? pickBestTag(&tags, effectiveConstraint, latest) : -1.i32
 
         if bestIdx >= 0 {
             var chosen = &tags.[bestIdx]
             var verStr = formatSemver(&chosen.version)
+            if dirExists(dest.view()) && !curTag.empty() && curTag.view() == chosen.tag.view() {
+                if !quiet { println("  · '", dep.name, "' is up to date (", curTag, ")") }
+                continue
+            }
             if dryRun {
-                println("  [dry-run] Would update '", dep.name, "' to ", chosen.tag, " (", verStr, ")")
+                if !curTag.empty() {
+                    println("  [dry-run] Would update '", dep.name, "': ", curTag, " -> ", chosen.tag)
+                } else {
+                    println("  [dry-run] Would update '", dep.name, "' -> ", chosen.tag, " (", verStr, ")")
+                }
                 updatedCount += 1
                 continue
             }
@@ -568,7 +671,25 @@ pub func runPackageUpdate(
             if cr.rc != 0 {
                 raise PackageError(f"failed to update '{dep.name}' to tag '{chosen.tag}'")
             }
-            if !quiet { println("  Updated '", dep.name, "' -> ", chosen.tag, " (", verStr, ")") }
+            var newCommit = gitGetCurrentCommit(dest.view())
+            var newChecksum = !newCommit.empty() ? computeGitArchiveSha256(dest.view(), "HEAD".s) : String("")
+            upsertLockedEntry(&locked, LockedPackage{
+                name: String(dep.name.view()),
+                repository: String(dep.repository.view()),
+                version: String(verStr.view()),
+                tag: String(chosen.tag.view()),
+                commit: &&newCommit,
+                checksum: &&newChecksum,
+                isDev: dep.isDev
+            })
+            if !quiet {
+                if !curTag.empty() {
+                    println("  ✓ Updated '", dep.name, "': ", curTag, " -> ", chosen.tag)
+                } else {
+                    println("  ✓ Updated '", dep.name, "' -> ", chosen.tag, " (", verStr, ")")
+                }
+            }
+            updatedNamesOut.push(String(dep.name.view()))
             updatedCount += 1
         } else if dirExists(dest.view()) {
             if dryRun {
@@ -583,7 +704,25 @@ pub func runPackageUpdate(
             if pr.rc != 0 {
                 raise PackageError(f"git pull failed for '{dep.name}'")
             }
-            if !quiet { println("  Updated '", dep.name, "' (git pull)") }
+            var newCommit = gitGetCurrentCommit(dest.view())
+            if !curCommit.empty() && newCommit.view() == curCommit.view() {
+                if !quiet { println("  · '", dep.name, "' is up to date") }
+                continue
+            }
+            var newTag = gitDescribeExactTagLocal(dest.view())
+            var newVer = resolvePackageSemverString(dest.view(), newTag.view())
+            var newChecksum = !newCommit.empty() ? computeGitArchiveSha256(dest.view(), "HEAD".s) : String("")
+            upsertLockedEntry(&locked, LockedPackage{
+                name: String(dep.name.view()),
+                repository: String(dep.repository.view()),
+                version: &&newVer,
+                tag: &&newTag,
+                commit: &&newCommit,
+                checksum: &&newChecksum,
+                isDev: dep.isDev
+            })
+            if !quiet { println("  ✓ Updated '", dep.name, "' (git pull)") }
+            updatedNamesOut.push(String(dep.name.view()))
             updatedCount += 1
         } else {
             if dryRun {
@@ -601,16 +740,38 @@ pub func runPackageUpdate(
             if runSubproc(&cloneArgs).rc != 0 {
                 raise PackageError(f"git clone failed for '{dep.name}'")
             }
-            if !quiet { println("  Installed '", dep.name, "' from ", dep.repository) }
+            var newTag = gitDescribeExactTagLocal(dest.view())
+            var newCommit = gitGetCurrentCommit(dest.view())
+            var newVer = resolvePackageSemverString(dest.view(), newTag.view())
+            var newChecksum = !newCommit.empty() ? computeGitArchiveSha256(dest.view(), "HEAD".s) : String("")
+            upsertLockedEntry(&locked, LockedPackage{
+                name: String(dep.name.view()),
+                repository: String(dep.repository.view()),
+                version: &&newVer,
+                tag: &&newTag,
+                commit: &&newCommit,
+                checksum: &&newChecksum,
+                isDev: dep.isDev
+            })
+            if !quiet { println("  ✓ Installed '", dep.name, "' from ", dep.repository) }
+            updatedNamesOut.push(String(dep.name.view()))
             updatedCount += 1
+        }
+    }
+
+    if !dryRun && updatedCount > 0 {
+        writeLockfile(lockPath.view(), &locked) catch as ex {
+            stderr << "warning: failed to update Cxyfile.lock: " << ex.what() << "\n"
         }
     }
 
     if !quiet {
         if dryRun {
             println("Dry run complete: ", updatedCount, " package(s) would be updated.")
+        } else if updatedCount == 0 {
+            println("✔ All specified packages are up to date.")
         } else {
-            println("Updated ", updatedCount, " package(s).")
+            println("✔ Updated ", updatedCount, " package(s) and updated Cxyfile.lock.")
         }
     }
     return 0
