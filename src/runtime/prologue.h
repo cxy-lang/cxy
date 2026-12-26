@@ -432,11 +432,13 @@ __CXY_COLD_LINK void __cxy_dump_unhandled_exception(const char *name,
         char buf[256];
         for (uint64_t i = 0; i < st->size; i++) {
             __cxy_call_trace *c = &st->calls[i];
+            const char *prefix = (c->cls && c->cls[0]) ? c->cls : ((c->mod && c->mod[0]) ? c->mod : "");
+            const char *fn = (c->fun && c->fun[0]) ? c->fun : "<unknown>";
             int len = snprintf(buf, sizeof(buf), "  [%llu] %s%s%s @ %s:%llu\n",
                                (unsigned long long)i,
-                               c->cls ? c->cls : "",
-                               (c->cls && c->fun) ? "." : "",
-                               c->fun ? c->fun : (c->mod ? c->mod : "<unknown>"),
+                               prefix,
+                               prefix[0] ? "." : "",
+                               fn,
                                c->path ? c->path : "<unknown>",
                                (unsigned long long)c->line);
             if (len > 0) {
