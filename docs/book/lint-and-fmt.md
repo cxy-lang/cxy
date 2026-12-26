@@ -266,7 +266,7 @@ or editor integrations:
 | `prefer-enum-shorthand` | `off` | `warn` | Yes | Rewrites `Enum.Variant` inside an enum `switch` or payload-enum `match` arm to `.Variant`. |
 | `avoid-temp-string-stream` | `off` | `warn` | Partial | Flags `os << f"..."` (auto-fixable) and temporary `String` allocations created solely to stream into `<<`. |
 | `prefer-coalesce-assign` | `off` | `warn` | Yes | Rewrites `if !opt { opt = rhs }` or `if opt == null { opt = rhs }` on optionals to `opt ??= rhs`. |
-| `prefer-if-let` | `off` | `warn` | — | Suggests `if var x = expr` when `var x = expr; if x { ... }` only uses optional `x` inside the `if` branch (`x` remains `T?` and is still dereferenced as `*x` or `x&`). |
+| `prefer-if-let` | `off` | `warn` | yes | Suggests `if var x = expr` when `var x = expr; if x { ... }` only uses optional `x` inside the `if` branch (`x` remains `T?` and is still dereferenced as `*x` or `x&`). |
 
 ---
 
