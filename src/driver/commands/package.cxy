@@ -51,6 +51,9 @@ import {
     runPackageListRemote, runPackageInfoRemote
 } from "../../package/registry.cxy"
 import {
+    SemanticVersion, parseSemver, compareSemver, parseConstraint, satisfiesConstraint
+} from "../../package/semver.cxy"
+import {
     PackageDepGraph, TransitiveDeps, TestCache, GitChangeSet, AffectedPlan,
     resolveAbsPath, makeRelDisplay, loadTestCache, saveTestCache,
     detectGitChanges, computeGlobalTestHash, planAffectedTests, recordTestCacheOutcome
@@ -1931,6 +1934,64 @@ func symlinkMatchesTarget(linkPath: strview, expectedTarget: strview): bool {
     return actual.view() == expectedTarget
 }
 
+func resolveGitTagForVersion(repoUrl: strview, constraintStr: strview): String? {
+    var trimmedC = constraintStr.trim()
+    if trimmedC.empty() { return null }
+    var useAny = trimmedC == "*".s || trimmedC == "latest".s
+    var constraintOpt = useAny ? null : parseConstraint(trimmedC)
+    if !useAny && !constraintOpt {
+        return null
+    }
+    var cmd = Vector[String]()
+    cmd.push(String("git"))
+    cmd.push(String("ls-remote"))
+    cmd.push(String("--tags"))
+    cmd.push(String("--refs"))
+    cmd.push(String(repoUrl))
+    var out = captureExec(&cmd)
+    if out.rc != 0 { return null }
+
+    var hasBest = false
+    var bestSv = SemanticVersion{}
+    var bestTag = String("")
+
+    var text = out.out.view()
+    var pos = 0.u64
+    var n = text.size()
+    while pos < n {
+        var eol = pos
+        while eol < n && text.[eol] != '\n' { eol += 1 }
+        var line = text.substr(pos, <i64>(eol - pos)).trim()
+        pos = eol + 1
+        var tab = -1.i64
+        var ti = 0.u64
+        while ti < line.size() {
+            if line.[ti] == '\t' { tab = <i64>ti; break }
+            ti += 1
+        }
+        if tab < 0 { continue }
+        var refName = line.substr(<u64>(tab + 1))
+        var prefix = "refs/tags/".s
+        if !refName.startswith(prefix) { continue }
+        var tagName = refName.substr(prefix.size())
+        var svOpt = parseSemver(tagName)
+        if !svOpt { continue }
+        var sv = *svOpt
+        if useAny {
+            if !sv.prerelease.empty() { continue }
+        } else if !satisfiesConstraint(&sv, &(*constraintOpt)) {
+            continue
+        }
+        if !hasBest || compareSemver(&sv, &bestSv) > 0 {
+            hasBest = true
+            bestSv = &&sv
+            bestTag = String(tagName)
+        }
+    }
+    if !hasBest { return null }
+    return &&bestTag
+}
+
 func installOneDep(
     depArg: &const PackageDependency,
     parentDirArg: strview,
@@ -2002,21 +2063,33 @@ func installOneDep(
         } else if offline {
             raise PackageError(f"dependency '{dep.name}' not cached and --offline is set")
         } else {
+            var resolvedTag = String("")
+            if !dep.tag.empty() {
+                resolvedTag = String(dep.tag.view())
+            } else if dep.branch.empty() && !dep.version.empty() {
+                var tagOpt = resolveGitTagForVersion(dep.repository.view(), dep.version.view())
+                if tagOpt {
+                    resolvedTag = &&(*tagOpt)
+                    lock.tag = String(resolvedTag.view())
+                }
+            }
             var cmd = Vector[String]()
             cmd.push(String("git"))
             cmd.push(String("clone"))
             cmd.push(String("--depth"))
             cmd.push(String("1"))
-            if !dep.tag.empty() {
+            if !resolvedTag.empty() {
                 cmd.push(String("--branch"))
-                cmd.push(String(dep.tag.view()))
+                cmd.push(String(resolvedTag.view()))
             } else if !dep.branch.empty() {
                 cmd.push(String("--branch"))
                 cmd.push(String(dep.branch.view()))
             }
             cmd.push(String(dep.repository.view()))
             cmd.push(String(dest.view()))
-            var cloneLabel = f"Cloning '{dep.name}' from {dep.repository}"
+            var cloneLabel = !resolvedTag.empty()
+                ? f"Cloning '{dep.name}' ({resolvedTag}) from {dep.repository}"
+                : f"Cloning '{dep.name}' from {dep.repository}"
             if !isAiMode() && !ui.showSpinner {
                 if verbose {
                     var fullClone = formatArgvCommand(&cmd)
@@ -2224,9 +2297,9 @@ func runInstallScriptsList(
                     ui.ok(stepLabel.view(), elapsed, true)
                 }
             } else {
-                if verbose && !aiInstall {
-                    var skipMsg = f"· {stepLabel} (skipping C plugin)"
-                    ui.dim(skipMsg.view())
+                if !aiInstall {
+                    var skipMsg = f"{stepLabel}: skipping legacy Stage 0 C plugin '{entrySub}' (cxy-cxy only builds native .cxy plugins)"
+                    ui.warn(skipMsg.view())
                 }
             }
             continue
