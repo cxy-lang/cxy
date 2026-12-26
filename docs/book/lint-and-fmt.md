@@ -251,7 +251,7 @@ or editor integrations:
 | `prefer-optional-index` | `info` | `warn` | Yes | Rewrites `opt ? (*opt).[i] : null` to `opt?.[i]`. |
 | `prefer-is-variant` | `info` | `warn` | Yes | Rewrites boolean 2-arm `match`/`switch` on `.Variant` to `x is .Variant`. |
 | `prefer-string-suffix` | `info` | `warn` | Yes | Rewrites `String("...")` to `"..." .S` and `strview("...")` to `"..." .s`. |
-| `prefer-expr-if` | `off` | `warn` | Yes | Suggests `var x: T = if c { yield a } else { yield b }` instead of declaring `x` and assigning in both branches. |
+| `prefer-expr-if` | `off` | `warn` | Yes | Suggests `var x: T = if c { a } else { b }` instead of declaring `x` and assigning in both branches. |
 | `prefer-destructuring` | `off` | `warn` | Yes | Suggests `var (a, b) = t` or `var { x, y } = s` instead of sequential field/tuple bindings. |
 | `prefer-catch-match` | `off` | `warn` | — | Suggests typed `catch match { ... }` instead of manually matching `ex!` inside `catch`. |
 | `prefer-err-defer` | `off` | `warn` | — | Suggests `defer!` for `catch { cleanup(); raise }` blocks that only clean up on error. |
