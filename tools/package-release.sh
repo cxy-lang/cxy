@@ -48,16 +48,28 @@ mkdir -p \
     "$STAGE_DIR/lib/cxy/std" \
     "$STAGE_DIR/share/cxy"
 
-echo "[1/6] Building shared runtime library..."
+echo "[1/6] Building shared runtime and trace libraries..."
 UNAME_S="$(uname -s)"
+cc -std=gnu11 -O2 -g -fPIC -c "$STDLIB_ROOT/stdlib/trace/coro.c" -o "$TMP_DIR/trace_coro.o"
+cc -std=gnu11 -O2 -g -fPIC -c "$STDLIB_ROOT/stdlib/trace/mem.c" -o "$TMP_DIR/trace_mem.o"
+ar rcs "$STAGE_DIR/lib/libcxy-trace.a" "$TMP_DIR/trace_coro.o" "$TMP_DIR/trace_mem.o"
+
 if [ "$UNAME_S" = "Darwin" ]; then
     cc -O2 -shared -fPIC -Wall -Wextra src/runtime/cxy_rt.c \
         -Wl,-install_name,@rpath/libcxy-rt.dylib \
         -o "$STAGE_DIR/lib/libcxy-rt.dylib"
+    cc -O2 -g -shared -fPIC -DENABLE_MEMORY_TRACE -Wall -Wextra src/runtime/cxy_rt.c \
+        -Wl,-force_load,"$STAGE_DIR/lib/libcxy-trace.a" -Wl,-undefined,dynamic_lookup \
+        -Wl,-install_name,@rpath/libcxy-rt-trace.dylib \
+        -o "$STAGE_DIR/lib/libcxy-rt-trace.dylib"
 else
     cc -O2 -shared -fPIC -Wall -Wextra src/runtime/cxy_rt.c \
         -Wl,-soname,libcxy-rt.so \
         -o "$STAGE_DIR/lib/libcxy-rt.so"
+    cc -O2 -g -shared -fPIC -DENABLE_MEMORY_TRACE -Wall -Wextra src/runtime/cxy_rt.c \
+        -Wl,--whole-archive "$STAGE_DIR/lib/libcxy-trace.a" -Wl,--no-whole-archive \
+        -Wl,-soname,libcxy-rt-trace.so \
+        -o "$STAGE_DIR/lib/libcxy-rt-trace.so"
 fi
 
 echo "[2/6] Building self-hosted stage2 (-O2) -> stage3 (-O2, --shared-rt) release compiler..."
@@ -68,7 +80,7 @@ echo "[3/6] Building cxy-lsp (-O2) and compiler plugins..."
 CXY_RT_LIB_DIR="$STAGE_DIR/lib" "$STAGE_DIR/bin/cxy" build -O 2 --shared-rt -o "$STAGE_DIR/bin/cxy-lsp" tools/cxy-lsp.cxy
 CXY_RT_LIB_DIR="$STAGE_DIR/lib" "$STAGE_DIR/bin/cxy" build --plugin plugins/regex.cxy -o "$STAGE_DIR/lib/cxy/plugins/regex"
 CXY_RT_LIB_DIR="$STAGE_DIR/lib" "$STAGE_DIR/bin/cxy" build --plugin plugins/jsonrpc.cxy -o "$STAGE_DIR/lib/cxy/plugins/jsonrpc"
-rm -f "$STAGE_DIR/bin/"*.c "$STAGE_DIR/lib/cxy/plugins/"*.c
+rm -rf "$STAGE_DIR/bin/"*.c "$STAGE_DIR/bin/"*.shards "$STAGE_DIR/lib/cxy/plugins/"*.c "$STAGE_DIR/lib/cxy/plugins/"*.shards
 
 echo "[4/6] Staging stdlib, LLDB helper, and docs..."
 cp -R "$STDLIB_ROOT/stdlib" "$STAGE_DIR/lib/cxy/std/stdlib"
@@ -129,6 +141,7 @@ cc "${CC_FLAGS[@]}" \
     "$STDLIB_ROOT/stdlib/native/evloop/ae.c" \
     "$STDLIB_ROOT/stdlib/native/nos.c" \
     "$STDLIB_ROOT/stdlib/native/sysinfo.c" \
+    "$STDLIB_ROOT/stdlib/native/regex/compiler.c" \
     "${LD_FLAGS[@]}" \
     -o "$SMOKE_DIR/cxy-seed-smoke"
 "$SMOKE_DIR/cxy-seed-smoke" --help >/dev/null

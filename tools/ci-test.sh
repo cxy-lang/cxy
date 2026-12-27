@@ -44,6 +44,9 @@ echo "=== 5. Unit test suites ==="
 for spec in \
     src/ir/mem.cxy \
     src/package/cxyfile.cxy \
+    src/package/lockfile.cxy \
+    src/package/semver.cxy \
+    src/package/registry.cxy \
     src/ai/packages.cxy \
     src/ai/scan.cxy \
     src/driver/log.cxy \
@@ -67,11 +70,11 @@ echo "=== 6. Snapshot test suite (tests/) ==="
 .cxy/build/snap-test --cxy "$STAGE1" --stdlib "$CXY_STDLIB_DIR" -j 4
 
 echo "=== 7. Differential test suite (when Stage 0 is available) ==="
-if command -v cxy >/dev/null 2>&1; then
-    cxy package build diff-test
+if command -v cxy0 >/dev/null 2>&1; then
+    cxy0 package build diff-test
     .cxy/build/diff-test
 else
-    echo "Skipping diff-test (no Stage 0 'cxy' on PATH; bootstrapped from C seed)"
+    echo "Skipping diff-test (no Stage 0 'cxy0' on PATH; bootstrapped from C seed)"
 fi
 
 echo "=== ALL CI CHECKS PASSED ==="

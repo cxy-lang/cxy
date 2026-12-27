@@ -3,21 +3,28 @@ set -euo pipefail
 
 # Bootstrap cxy-cxy into .cxy/build/cxy.
 #
-# Strategy (controlled by BOOTSTRAP_MODE=auto|seed|stage0, default: auto):
-#   1. Try downloading the latest release C seed (cxy-*-<target>.c.gz) from
-#      SEED_REPO (or use local SEED_FILE if set), compile it with plain `cc`
-#      (no LLVM / Stage 0 needed), and build stage1 .cxy/build/cxy.
-#   2. Fall back to Stage 0 (`cxy` on PATH, cached in STAGE0_CACHE_DIR, or built
-#      from STAGE0_DIR via CMake) when no seed is available yet.
+# Strategy (controlled by BOOTSTRAP_MODE=seed|auto|stage0, default: seed):
+#   1. Download the latest release C seed (cxy-*-<target>.c.gz) from SEED_REPO
+#      (or use local SEED_FILE / explicit SEED_TAG if set), compile it with plain
+#      `cc` (no LLVM / Stage 0 needed), and build stage1 .cxy/build/cxy.
+#   2. Only when BOOTSTRAP_MODE=auto|stage0, fall back to Stage 0 (`cxy0` / `cxy`
+#      on PATH, cached in STAGE0_CACHE_DIR, or built from STAGE0_DIR via CMake).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 
-BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-auto}"
-SEED_REPO="${SEED_REPO:-${GITHUB_REPOSITORY:-cxy-lang/cxy-cxy}}"
+BOOTSTRAP_MODE="${BOOTSTRAP_MODE:-seed}"
+SEED_REPO="${SEED_REPO:-${GITHUB_REPOSITORY:-cxy-lang/cxy}}"
+SEED_TAG="${SEED_TAG:-}"
 SEED_FILE="${SEED_FILE:-}"
-STAGE0_DIR="${STAGE0_DIR:-../cxy}"
+if [ -z "${STAGE0_DIR:-}" ]; then
+    if [ -d "../cxy-stage0" ]; then
+        STAGE0_DIR="../cxy-stage0"
+    else
+        STAGE0_DIR="../cxy"
+    fi
+fi
 STAGE0_CACHE_DIR="${STAGE0_CACHE_DIR:-}"
 BUILD_DIR="${BUILD_DIR:-.cxy/build}"
 
@@ -124,6 +131,7 @@ EOF
         mm "src/runtime/mm.h" \
         mm_trace "src/runtime/mm_trace.h" \
         epilogue "src/runtime/epilogue.h" \
+        crash "src/runtime/crash.c" \
         shared_rt_h "src/runtime/cxy_rt.h" \
         ai_guide "docs/ai-guide.yaml"
     rm -rf "$tmp_dir"
@@ -132,14 +140,27 @@ EOF
 build_rt_lib() {
     local uname_s
     uname_s="$(uname -s)"
+    cc -std=gnu11 -O2 -g -fPIC -c stdlib/trace/coro.c -o "$BUILD_DIR/trace_coro.o"
+    cc -std=gnu11 -O2 -g -fPIC -c stdlib/trace/mem.c -o "$BUILD_DIR/trace_mem.o"
+    ar rcs "$BUILD_DIR/libcxy-trace.a" "$BUILD_DIR/trace_coro.o" "$BUILD_DIR/trace_mem.o"
+    rm -f "$BUILD_DIR/trace_coro.o" "$BUILD_DIR/trace_mem.o"
+
     if [ "$uname_s" = "Darwin" ]; then
         cc -O2 -shared -fPIC -Wall -Wextra src/runtime/cxy_rt.c \
             -Wl,-install_name,@rpath/libcxy-rt.dylib \
             -o "$BUILD_DIR/libcxy-rt.dylib"
+        cc -O2 -g -shared -fPIC -DENABLE_MEMORY_TRACE -Wall -Wextra src/runtime/cxy_rt.c \
+            -Wl,-force_load,"$BUILD_DIR/libcxy-trace.a" -Wl,-undefined,dynamic_lookup \
+            -Wl,-install_name,@rpath/libcxy-rt-trace.dylib \
+            -o "$BUILD_DIR/libcxy-rt-trace.dylib"
     else
         cc -O2 -shared -fPIC -Wall -Wextra src/runtime/cxy_rt.c \
             -Wl,-soname,libcxy-rt.so \
             -o "$BUILD_DIR/libcxy-rt.so"
+        cc -O2 -g -shared -fPIC -DENABLE_MEMORY_TRACE -Wall -Wextra src/runtime/cxy_rt.c \
+            -Wl,--whole-archive "$BUILD_DIR/libcxy-trace.a" -Wl,--no-whole-archive \
+            -Wl,-soname,libcxy-rt-trace.so \
+            -o "$BUILD_DIR/libcxy-rt-trace.so"
     fi
 }
 
@@ -160,26 +181,46 @@ download_latest_seed() {
         return 1
     fi
 
-    local api_url="https://api.github.com/repos/${SEED_REPO}/releases/latest"
     local auth_args=()
     if [ -n "${GITHUB_TOKEN:-}" ]; then
         auth_args=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
     fi
 
-    local release_json
-    if ! release_json="$(curl -fsSL -H "Accept: application/vnd.github+json" "${auth_args[@]}" "$api_url" 2>/dev/null)"; then
-        echo "bootstrap: no published release found at ${SEED_REPO} (will fall back to Stage 0)"
-        return 1
+    local asset_url=""
+    local release_json=""
+    if [ -n "$SEED_TAG" ]; then
+        local tag_url="https://api.github.com/repos/${SEED_REPO}/releases/tags/${SEED_TAG}"
+        release_json="$(curl -fsSL -H "Accept: application/vnd.github+json" "${auth_args[@]}" "$tag_url" 2>/dev/null || true)"
+        if [ -n "$release_json" ]; then
+            asset_url="$(printf '%s\n' "$release_json" \
+                | grep -Eo '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*'"${TARGET}"'\.c\.gz"' \
+                | head -n 1 \
+                | sed -E 's/.*"([^"]+)"$/\1/')"
+        fi
+    else
+        # Try latest stable release first, then recent releases (including prereleases such as v0.1.0-seed).
+        local latest_url="https://api.github.com/repos/${SEED_REPO}/releases/latest"
+        release_json="$(curl -fsSL -H "Accept: application/vnd.github+json" "${auth_args[@]}" "$latest_url" 2>/dev/null || true)"
+        if [ -n "$release_json" ]; then
+            asset_url="$(printf '%s\n' "$release_json" \
+                | grep -Eo '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*'"${TARGET}"'\.c\.gz"' \
+                | head -n 1 \
+                | sed -E 's/.*"([^"]+)"$/\1/')"
+        fi
+        if [ -z "$asset_url" ]; then
+            local list_url="https://api.github.com/repos/${SEED_REPO}/releases?per_page=10"
+            release_json="$(curl -fsSL -H "Accept: application/vnd.github+json" "${auth_args[@]}" "$list_url" 2>/dev/null || true)"
+            if [ -n "$release_json" ]; then
+                asset_url="$(printf '%s\n' "$release_json" \
+                    | grep -Eo '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*'"${TARGET}"'\.c\.gz"' \
+                    | head -n 1 \
+                    | sed -E 's/.*"([^"]+)"$/\1/')"
+            fi
+        fi
     fi
 
-    local asset_url
-    asset_url="$(printf '%s\n' "$release_json" \
-        | grep -Eo '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*'"${TARGET}"'\.c\.gz"' \
-        | head -n 1 \
-        | sed -E 's/.*"([^"]+)"$/\1/')"
-
     if [ -z "$asset_url" ]; then
-        echo "bootstrap: latest release has no *-${TARGET}.c.gz seed (will fall back to Stage 0)"
+        echo "bootstrap: no *-${TARGET}.c.gz seed found in releases of ${SEED_REPO}${SEED_TAG:+ (tag $SEED_TAG)}" >&2
         return 1
     fi
 
@@ -216,6 +257,7 @@ try_seed_bootstrap() {
         stdlib/native/evloop/ae.c \
         stdlib/native/nos.c \
         stdlib/native/sysinfo.c \
+        stdlib/native/regex/compiler.c \
         "${ld_flags[@]}" \
         -o "$BUILD_DIR/cxy-seed"
 
