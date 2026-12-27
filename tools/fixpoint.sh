@@ -6,6 +6,10 @@ set -euo pipefail
 #   stage2 compiles main.cxy -> stage3 + stage3.c
 #   Asserts stage2.c == stage3.c byte-for-byte (0 bytes diff) and smoke-tests stage3.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+export CXY_STDLIB_DIR="${CXY_STDLIB_DIR:-$ROOT_DIR}"
+
 STAGE1="${1:-.cxy/build/cxy}"
 ENTRY="${2:-main.cxy}"
 
