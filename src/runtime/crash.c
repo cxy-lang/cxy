@@ -38,7 +38,12 @@
 #endif
 
 #include <signal.h>
+#if defined(__APPLE__) || defined(__GLIBC__)
+#define CXY_HAVE_EXECINFO 1
 #include <execinfo.h>
+#else
+#define CXY_HAVE_EXECINFO 0
+#endif
 #include <dlfcn.h>
 #include <sys/wait.h>
 
@@ -891,7 +896,15 @@ static void cr_print_symbolize_hint(__CxyCrBuf *b, void *const *frames, int coun
 static void cr_print_backtrace_impl(__CxyCrBuf *b, int skip, const void *faultPc)
 {
     void *frames[CXY_CR_MAX_FRAMES];
+#if CXY_HAVE_EXECINFO
     int n = backtrace(frames, CXY_CR_MAX_FRAMES);
+#else
+    int n = 0;
+    if (faultPc) {
+        frames[n++] = (void *)faultPc;
+    }
+    skip = 0;
+#endif
     if (skip < 0)
         skip = 0;
     if (skip > n)
@@ -1212,9 +1225,11 @@ __attribute__((constructor)) static void __cxy_crash_init(void)
     }
 #endif
 
+#if CXY_HAVE_EXECINFO
     /* Pre-warm libunwind / backtrace() outside signal context so it never dlopens on crash. */
     void *warm[4];
     (void)backtrace(warm, 4);
+#endif
 
     /* Install alternate signal stack so stack overflows can still run our handler. */
     stack_t ss;
