@@ -1885,6 +1885,102 @@ class DbSigEnv {
     }
 }
 
+func validateNamedImports(
+    db: &CompilerDb,
+    file: u32,
+    it: ItemTree,
+    spans: ItemSpans,
+    sigs: ModuleSignatures
+): void {
+    var impIdx = 0.u64
+    while impIdx < it.imports.size() {
+        var imp = &it.imports.[<i32>impIdx]
+        if imp.isPlugin || imp.entities.empty() || (imp.isTest && !db.isTestMode()) {
+            impIdx += 1
+            continue
+        }
+        var specView = db.names.lookup(imp.spec)
+        if isCHeaderSpec(specView) {
+            impIdx += 1
+            continue
+        }
+        var targetOpt = db.resolveImport(file, specView)
+        if !targetOpt || *targetOpt == file {
+            impIdx += 1
+            continue
+        }
+        var target = *targetOpt
+        var texOpt: ModuleExports? = tryExports(db, target) catch null
+        if !texOpt {
+            impIdx += 1
+            continue
+        }
+        var tex = *texOpt
+
+        var hasSpan = impIdx < spans.imports.size()
+        var macsLoaded = false
+        var transMacs = HashMap[Name, ScopeBinding]()
+        var targetItLoaded = false
+        var targetItOpt: ItemTree? = null
+
+        var ei = 0.u64
+        while ei < imp.entities.size() {
+            var ent = &imp.entities.[<i32>ei]
+            if ent.name != 0 && !tex.get(ent.name) && !tex.getMacro(ent.name) {
+                if !macsLoaded {
+                    macsLoaded = true
+                    var vis = HashMap[u32, bool]()
+                    var ov = HashMap[Name, ScopeBinding]()
+                    collectTransitiveOverridesAndMacros(db, target, &vis, &ov, &transMacs)
+                }
+                if !transMacs.[ent.name] {
+                    var entSpan = TextRange{}
+                    if hasSpan {
+                        var impSp = &spans.imports.[<i32>impIdx]
+                        if ei < impSp.entityNameSpans.size() &&
+                           impSp.entityNameSpans.[<i32>ei].end > impSp.entityNameSpans.[<i32>ei].start {
+                            entSpan = impSp.entityNameSpans.[<i32>ei]
+                        } else {
+                            entSpan = impSp.pathSpan
+                        }
+                    }
+                    var symName = db.names.lookup(ent.name)
+                    var isPrivateInTarget = false
+                    if !targetItLoaded {
+                        targetItLoaded = true
+                        targetItOpt = tryItems(db, target) catch null
+                    }
+                    if targetItOpt {
+                        var tit = *targetItOpt
+                        for (const tidx, _: tit.topItems) {
+                            var te = &tit.items.[<i32>tidx]
+                            if te.name == ent.name && !te.isPub {
+                                isPrivateInTarget = true
+                                break
+                            }
+                        }
+                    }
+                    if isPrivateInTarget {
+                        sigs.diags.error(
+                            entSpan,
+                            f"symbol '{symName}' in module '{specView}' is not exported (missing 'pub')",
+                            "E0403".s
+                        )
+                    } else {
+                        sigs.diags.error(
+                            entSpan,
+                            f"module '{specView}' has no exported symbol '{symName}'",
+                            "E0403".s
+                        )
+                    }
+                }
+            }
+            ei += 1
+        }
+        impIdx += 1
+    }
+}
+
 func computeSignatures(db: &CompilerDb, file: u32): !ModuleSignatures {
     var tree = db.parse(file)
     var it = db.items(file)
@@ -1894,7 +1990,9 @@ func computeSignatures(db: &CompilerDb, file: u32): !ModuleSignatures {
     var definesCopy = @copy db.defines
     var isBuiltins = db.vfs.pathOf(file).endswith("__builtins.cxy".s)
     var builder = SignatureBuilder[DbSigEnv](file, tree, it, spans, db.names, db.types, sc, &&env, &&definesCopy, isBuiltins)
-    return builder.build()
+    var sigs = builder.build()
+    validateNamedImports(db, file, it, spans, sigs)
+    return sigs
 }
 
 struct SemaLocalLookupCtx {
@@ -2197,4 +2295,30 @@ test "bodies(fn) type-checks generics by substitution, locals, and diagnostics" 
     )
     var diagsBad = db.checkFile(badId) catch { ok!(false); return }
     ok!(diagsBad.size() == 2)
+}
+
+test "signatures(M) reports unresolved and non-exported named imports" {
+    var db = CompilerDb()
+    db.setFileText(
+        "/imp/lib.cxy".s,
+        String("module lib\npub struct PubOk {}\nstruct PrivOnly {}\nmacro helper!(x) => x!\n"),
+        Durability.Low
+    )
+    var okUse = db.setFileText(
+        "/imp/ok.cxy".s,
+        String("import { PubOk, helper } from \"./lib.cxy\"\nfunc f(a: PubOk) {}\n"),
+        Durability.Low
+    )
+    var okSig = db.signatures(okUse) catch { ok!(false); return }
+    ok!(okSig.diags.empty())
+
+    var badUse = db.setFileText(
+        "/imp/bad.cxy".s,
+        String("import { PubOk, Missing, PrivOnly } from \"./lib.cxy\"\n"),
+        Durability.Low
+    )
+    var badSig = db.signatures(badUse) catch { ok!(false); return }
+    ok!(badSig.diags.size() == 2)
+    ok!(badSig.diags.[0].message.view().contains("has no exported symbol 'Missing'".s))
+    ok!(badSig.diags.[1].message.view().contains("symbol 'PrivOnly' in module './lib.cxy' is not exported".s))
 }
