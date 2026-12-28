@@ -2138,6 +2138,15 @@ func installOneDep(
                     needClone = true
                 }
             }
+        } else if !needClone && !resolvedTag.empty() {
+            var curTag = gitDescribeExactTag(dest.view())
+            if curTag.view() != resolvedTag.view() {
+                if offline {
+                    raise PackageError(f"cached dependency '{dep.name}' is at '{curTag}' instead of required '{resolvedTag}' and --offline is set")
+                }
+                removeDirRecursive(dest.view())
+                needClone = true
+            }
         }
 
         if !needClone {
@@ -2533,7 +2542,8 @@ func executeAllInstallScripts(
     clean: bool,
     verbose: bool,
     ui: &const PkgUi,
-    flagsOut: &Vector[String]
+    flagsOut: &Vector[String],
+    forceCleanDeps: Vector[String] = null
 ): !bool {
     var ai = isAiMode()
     var ranAnyInstall = false
@@ -2546,6 +2556,16 @@ func executeAllInstallScripts(
         var depMeta = loadCxyfileFromDir(idep.dir.view())
         var hasDepDevPlugins = includeDev && hasPluginInstallEntry(&depMeta.installDev)
         if depMeta.install.empty() && !hasDepDevPlugins { continue }
+
+        var depClean = clean
+        if !depClean && forceCleanDeps != null {
+            for (const fc, _: forceCleanDeps) {
+                if fc.view() == idep.name.view() {
+                    depClean = true
+                    break
+                }
+            }
+        }
 
         ranAnyInstall = true
         if !ai {
@@ -2563,7 +2583,7 @@ func executeAllInstallScripts(
         applyScriptEnv(&depMeta.scriptEnv, &depBuiltins)
         unistd.chdir(idep.dir.str() !: ^const char)
         if !depMeta.install.empty() {
-            runInstallScriptsList(&depMeta.install, &depMeta, idep.dir.view(), &depBuiltins, clean, verbose, false, ui, flagsOut) catch as ex {
+            runInstallScriptsList(&depMeta.install, &depMeta, idep.dir.view(), &depBuiltins, depClean, verbose, false, ui, flagsOut) catch as ex {
                 unistd.chdir(origDir.str() !: ^const char)
                 clearScriptEnv(&depMeta.scriptEnv, &depBuiltins)
                 popSelfBinPath(&oldPath)
@@ -2571,7 +2591,7 @@ func executeAllInstallScripts(
             }
         }
         if hasDepDevPlugins {
-            runInstallScriptsList(&depMeta.installDev, &depMeta, idep.dir.view(), &depBuiltins, clean, verbose, true, ui, flagsOut) catch as ex {
+            runInstallScriptsList(&depMeta.installDev, &depMeta, idep.dir.view(), &depBuiltins, depClean, verbose, true, ui, flagsOut) catch as ex {
                 unistd.chdir(origDir.str() !: ^const char)
                 clearScriptEnv(&depMeta.scriptEnv, &depBuiltins)
                 popSelfBinPath(&oldPath)
@@ -2613,6 +2633,11 @@ func executeAllInstallScripts(
             }
             var installDevYaml = joinPath(buildDir, ".install.dev.yaml".s)
             writeInstallYaml(installDevYaml.view(), flagsOut)
+        } else if meta.installDev.empty() {
+            var installDevYaml = joinPath(buildDir, ".install.dev.yaml".s)
+            if fileExists(installDevYaml.view()) {
+                writeInstallYaml(installDevYaml.view(), flagsOut)
+            }
         }
 
         unistd.chdir(origDir.str() !: ^const char)
@@ -2623,6 +2648,11 @@ func executeAllInstallScripts(
         if includeDev {
             var installDevYaml = joinPath(buildDir, ".install.dev.yaml".s)
             writeInstallYaml(installDevYaml.view(), flagsOut)
+        } else {
+            var installDevYaml = joinPath(buildDir, ".install.dev.yaml".s)
+            if fileExists(installDevYaml.view()) {
+                writeInstallYaml(installDevYaml.view(), flagsOut)
+            }
         }
     }
 
@@ -3381,7 +3411,10 @@ pub func registerPackageCommand(root: &Command): void {
             &updatedNames
         ) catch { stderr << "error: " << ex!.what() << "\n"; return 1 }
 
-        // Re-run install scripts (e.g. plugin rebuilds) for updated dependencies
+        // Resolve any newly added/updated transitive dependencies, sync Cxyfile.lock,
+        // and re-run install scripts across all installed dependencies so `.install.yaml`
+        // keeps unchanged packages' compiler/linker flags intact while cleanly rebuilding
+        // updated packages' plugins/scripts.
         if rc == 0 && !dryRun && !updatedNames.empty() {
             var meta = loadCxyfileFromDir(pkgDir.view()) catch {
                 stderr << "error: " << ex!.what() << "\n"
@@ -3391,17 +3424,63 @@ pub func registerPackageCommand(root: &Command): void {
                 ? joinPath(pkgDir.view(), ".cxy/build".s)
                 : resolveDirUnder(pkgDir.view(), buildDirFlag)
             mkdirp(buildDir.view())
-            var updatedDeps = Vector[InstalledDep]()
-            for (const un, _: updatedNames) {
-                var depDir = joinPath(pkgsDir.view(), un.view())
-                var absDep = pathAbsolute(String(depDir.view())) catch String(depDir.view())
-                updatedDeps.push(InstalledDep{name: String(un.view()), dir: &&absDep})
-            }
+            var lockPath = joinPath(pkgDir.view(), "Cxyfile.lock".s)
+            var existingLock = fileExists(lockPath.view())
+                ? (loadLockfile(lockPath.view()) catch Vector[LockedPackage]())
+                : Vector[LockedPackage]()
+
             var ui = PkgUi.create(quiet, verbose)
+            var visited = HashMap[String, bool]()
+            var syncedLock = Vector[LockedPackage]()
+            var allInstalledDeps = Vector[InstalledDep]()
+
+            for (const dep, _: meta.dependencies) {
+                installOneDep(
+                    &dep, pkgDir.view(), pkgDir.view(),
+                    &meta.dependencies, &meta.devDependencies,
+                    includeDev, false, &existingLock, pkgsDir.view(),
+                    false, false, verbose, &ui, &visited, &syncedLock, &allInstalledDeps
+                ) catch { stderr << "error: " << ex!.what() << "\n"; return 1 }
+            }
+            for (const dep, _: meta.devDependencies) {
+                var wasUpdated = false
+                for (const un, _: updatedNames) {
+                    if un.view() == dep.name.view() { wasUpdated = true; break }
+                }
+                if includeDev || wasUpdated {
+                    installOneDep(
+                        &dep, pkgDir.view(), pkgDir.view(),
+                        &meta.dependencies, &meta.devDependencies,
+                        includeDev, true, &existingLock, pkgsDir.view(),
+                        false, false, verbose, &ui, &visited, &syncedLock, &allInstalledDeps
+                    ) catch { stderr << "error: " << ex!.what() << "\n"; return 1 }
+                }
+            }
+
+            // Retain still-declared devDependencies from existing lockfile when not updating all dev deps
+            if !includeDev && !existingLock.empty() {
+                for (const prev, _: existingLock) {
+                    if !prev.isDev { continue }
+                    if findLockedPackage(&syncedLock, prev.name.view()) >= 0 { continue }
+                    var stillDeclared = false
+                    for (const dd, _: meta.devDependencies) {
+                        if dd.name.view() == prev.name.view() { stillDeclared = true; break }
+                    }
+                    if stillDeclared {
+                        syncedLock.push(cloneLockedPackage(&prev))
+                    }
+                }
+            }
+            if !syncedLock.empty() {
+                writeLockfile(lockPath.view(), &syncedLock) catch as ex {
+                    stderr << "warning: failed to update Cxyfile.lock: " << ex.what() << "\n"
+                }
+            }
+
             var flags = Vector[String]()
             var _ = executeAllInstallScripts(
                 &meta, pkgDir.view(), pkgsDir.view(), buildDir.view(),
-                &updatedDeps, includeDev, true, verbose, &ui, &flags
+                &allInstalledDeps, includeDev, false, verbose, &ui, &flags, updatedNames
             ) catch { stderr << "error: " << ex!.what() << "\n"; return 1 }
         }
         return rc

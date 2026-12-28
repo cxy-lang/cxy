@@ -369,3 +369,114 @@ rm -rf "{appDir}/.cxy/packages"
     var lock4 = readAll(lockPath.str()) catch String("")
     ok!(!lock4.view().contains("demo-dep".s), f"expected demo-dep removed from Cxyfile.lock:\n{lock4}")
 }
+
+test "cxy package update installs new/upgraded transitive deps and preserves all install flags" {
+    var selfPid = unistd.getpid()
+    var base = f"/tmp/cxy_pkg_upd_trans_{selfPid}"
+    var depADir = f"{base}/dep-a"
+    var depBDir = f"{base}/dep-b"
+    var depTDir = f"{base}/dep-t"
+    var appDir = f"{base}/app"
+
+    var runSh = (cmdText: strview): i32 => {
+        var args = Vector[String]()
+        args.push(String("sh")); args.push(String("-c")); args.push(String(cmdText))
+        var argv = Vector[string]()
+        for const s, _ in args { argv.push(s.str()) }
+        argv.push(null)
+        var p = execvp(args.[0].str(), slice!(argv.data(), argv.size())) catch { return -1`i32 }
+        var st = 0`i32
+        syswait.waitpid(p.pid(), ptrof st, 0)
+        return ((st >> 8) & 0xff`i32)
+    }
+
+    var setupCmd = f"""
+set -e
+rm -rf "{base}"
+mkdir -p "{depADir}" "{depBDir}" "{depTDir}" "{appDir}"
+
+git -C "{depTDir}" init -q
+git -C "{depTDir}" config user.name test
+git -C "{depTDir}" config user.email test@example.com
+printf 'package:\\n  name: dep-t\\n  version: 0.1.0\\n' > "{depTDir}/Cxyfile.yaml"
+git -C "{depTDir}" add Cxyfile.yaml
+git -C "{depTDir}" commit -q -m "0.1.0"
+git -C "{depTDir}" tag v0.1.0
+
+git -C "{depBDir}" init -q
+git -C "{depBDir}" config user.name test
+git -C "{depBDir}" config user.email test@example.com
+printf 'package:\\n  name: dep-b\\n  version: 0.1.0\\ninstall:\\n  - name: flags-b\\n    script: echo --c-header-dir=/fake/dep-b/include\\n    required: true\\n' > "{depBDir}/Cxyfile.yaml"
+git -C "{depBDir}" add Cxyfile.yaml
+git -C "{depBDir}" commit -q -m "0.1.0"
+git -C "{depBDir}" tag v0.1.0
+
+git -C "{depADir}" init -q
+git -C "{depADir}" config user.name test
+git -C "{depADir}" config user.email test@example.com
+printf 'package:\\n  name: dep-a\\n  version: 0.1.0\\n' > "{depADir}/Cxyfile.yaml"
+git -C "{depADir}" add Cxyfile.yaml
+git -C "{depADir}" commit -q -m "0.1.0"
+git -C "{depADir}" tag v0.1.0
+
+printf 'package:\\n  name: consumer\\n  version: 0.1.0\\ndependencies:\\n  - name: dep-a\\n    repository: {depADir}\\n    version: "*"\\n  - name: dep-b\\n    repository: {depBDir}\\n    version: "*"\\n' > "{appDir}/Cxyfile.yaml"
+"""
+    ok!(runSh(setupCmd.view()) == 0, "fixture setup failed")
+    defer {
+        var rmCmd = f"rm -rf \"{base}\""
+        runSh(rmCmd.view())
+    }
+
+    // 1. Initial install records dep-b's flag in .install.yaml
+    var instCmd = f".cxy/build/cxy package install --cxyfile \"{appDir}/Cxyfile.yaml\""
+    ok!(runSh(instCmd.view()) == 0, "initial install failed")
+    var installYamlPath = f"{appDir}/.cxy/build/.install.yaml"
+    var flags1 = readAll(installYamlPath.str()) catch String("")
+    ok!(flags1.view().contains("--c-header-dir=/fake/dep-b/include".s), f"missing dep-b flag:\n{flags1}")
+
+    // 2. Release dep-a v0.2.0 adding transitive dep-t v0.1.0 + install script requiring dep-t
+    var bumpA1 = f"""
+set -e
+printf 'package:\\n  name: dep-a\\n  version: 0.2.0\\ndependencies:\\n  - name: dep-t\\n    repository: {depTDir}\\n    version: "^0.1.0"\\ninstall:\\n  - name: check-t\\n    script: |\\n      test -f "${{CXY_PACKAGES_DIR}}/dep-t/Cxyfile.yaml"\\n      echo --c-header-dir=/fake/dep-a/include\\n    required: true\\n' > "{depADir}/Cxyfile.yaml"
+git -C "{depADir}" add Cxyfile.yaml
+git -C "{depADir}" commit -q -m "0.2.0"
+git -C "{depADir}" tag v0.2.0
+"""
+    ok!(runSh(bumpA1.view()) == 0, "bump dep-a 0.2.0 failed")
+
+    // Partial update of ONLY dep-a must clone new transitive dep-t BEFORE running dep-a's install script,
+    // lock dep-t in Cxyfile.lock, AND preserve unchanged dep-b's flags in .install.yaml!
+    var updA = f".cxy/build/cxy package update --cxyfile \"{appDir}/Cxyfile.yaml\" dep-a"
+    ok!(runSh(updA.view()) == 0, "partial update dep-a (0.2.0) failed")
+
+    var depTPath = f"{appDir}/.cxy/packages/dep-t/Cxyfile.yaml"
+    var depTYaml1 = readAll(depTPath.str()) catch String("")
+    ok!(depTYaml1.view().contains("version: 0.1.0".s), f"expected transitive dep-t 0.1.0 installed, got:\n{depTYaml1}")
+    var lockPath = f"{appDir}/Cxyfile.lock"
+    var lock1 = readAll(lockPath.str()) catch String("")
+    ok!(lock1.view().contains("name: dep-t".s), f"expected dep-t in Cxyfile.lock:\n{lock1}")
+    var flags2 = readAll(installYamlPath.str()) catch String("")
+    ok!(flags2.view().contains("--c-header-dir=/fake/dep-b/include".s), f"dep-b flag wiped by partial update:\n{flags2}")
+    ok!(flags2.view().contains("--c-header-dir=/fake/dep-a/include".s), f"missing dep-a flag:\n{flags2}")
+
+    // 3. Release dep-t v0.1.2 and dep-a v0.2.1 tightening constraint to ^0.1.2 -> update dep-a must upgrade dep-t on disk!
+    var bumpA2 = f"""
+set -e
+printf 'package:\\n  name: dep-t\\n  version: 0.1.2\\n' > "{depTDir}/Cxyfile.yaml"
+git -C "{depTDir}" add Cxyfile.yaml
+git -C "{depTDir}" commit -q -m "0.1.2"
+git -C "{depTDir}" tag v0.1.2
+
+printf 'package:\\n  name: dep-a\\n  version: 0.2.1\\ndependencies:\\n  - name: dep-t\\n    repository: {depTDir}\\n    version: "^0.1.2"\\ninstall:\\n  - name: check-t\\n    script: |\\n      grep -q "version: 0.1.2" "${{CXY_PACKAGES_DIR}}/dep-t/Cxyfile.yaml"\\n      echo --c-header-dir=/fake/dep-a/include\\n    required: true\\n' > "{depADir}/Cxyfile.yaml"
+git -C "{depADir}" add Cxyfile.yaml
+git -C "{depADir}" commit -q -m "0.2.1"
+git -C "{depADir}" tag v0.2.1
+"""
+    ok!(runSh(bumpA2.view()) == 0, "bump dep-t 0.1.2 / dep-a 0.2.1 failed")
+    ok!(runSh(updA.view()) == 0, "partial update dep-a (0.2.1) failed")
+
+    var depTYaml2 = readAll(depTPath.str()) catch String("")
+    ok!(depTYaml2.view().contains("version: 0.1.2".s), f"expected transitive dep-t upgraded to 0.1.2, got:\n{depTYaml2}")
+    var flags3 = readAll(installYamlPath.str()) catch String("")
+    ok!(flags3.view().contains("--c-header-dir=/fake/dep-b/include".s), f"dep-b flag wiped after second update:\n{flags3}")
+}
