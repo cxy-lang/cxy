@@ -728,3 +728,154 @@ func demo(flag: bool, existing: i32?): i32 {
     ok!(fixed.0.view().contains("    if const copt = maybe(flag) {\n        total += *copt\n    }".s))
     ok!(fixed.0.view().contains("// keep this comment".s))
 }
+
+test "Wave 1 sugar preset upgrades and safety fixes" {
+    // 1. Preset reset leak: applying `none` or `minimal` after `sugar` resets `preferIfLet` & all sugar rules
+    var pCfg = LintConfig{}
+    applyPreset(&pCfg, "sugar".s)
+    ok!(pCfg.builtin.preferIfLet == LintSeverity.Warn)
+    ok!(pCfg.builtin.preferDivergingCatch == LintSeverity.Warn)
+    ok!(pCfg.builtin.redundantYield == LintSeverity.Warn)
+    ok!(pCfg.builtin.preferCoalesce == LintSeverity.Warn)
+    ok!(pCfg.builtin.preferOptionalChain == LintSeverity.Warn)
+    ok!(pCfg.builtin.preferOptionalTruthy == LintSeverity.Warn)
+    ok!(pCfg.builtin.preferDivergingCoalesce == LintSeverity.Warn)
+    applyPreset(&pCfg, "none".s)
+    ok!(pCfg.builtin.preferIfLet == LintSeverity.Off)
+    ok!(!configNeedsSemantics(&pCfg))
+    applyPreset(&pCfg, "sugar".s)
+    applyPreset(&pCfg, "minimal".s)
+    ok!(pCfg.builtin.preferIfLet == LintSeverity.Off)
+    ok!(pCfg.builtin.preferCoalesce == LintSeverity.Off)
+    ok!(!configNeedsSemantics(&pCfg))
+
+    // 2. Partial unused-import auto-fix + plugin-safe skip
+    var uiCfg = LintConfig{}
+    applyPreset(&uiCfg, "minimal".s)
+    var partialSrc = """
+import { Used, Dead, AlsoUsed } from "stdlib/os.cxy"
+func f() { var _ = Used; var _ = AlsoUsed }
+"""
+    var uiDiags = lintSourceText(partialSrc, "/ws/ui_partial.cxy".s, "ui_partial.cxy".s, &uiCfg)
+    ok!(uiDiags.size() == 1 && uiDiags.[0].hasFix)
+    var uiFixed = applyNonOverlappingEdits(partialSrc, &uiDiags)
+    ok!(uiFixed.0.view().contains("import { Used, AlsoUsed } from \"stdlib/os.cxy\"".s))
+
+    var pluginSrc = """
+import plugin "cxyml" as cxyml
+import { Styles } from "./styles.cxy"
+func render() { cxyml::render("<Styles />") }
+"""
+    var plDiags = lintSourceText(pluginSrc, "/ws/ui_plugin.cxy".s, "ui_plugin.cxy".s, &uiCfg)
+    ok!(plDiags.empty())
+
+    // 3. New CST + semantic sugar rules & safety fixes under `--preset sugar`
+    var sugarCfg = LintConfig{}
+    applyPreset(&sugarCfg, "sugar".s)
+    sugarCfg.builtin.redundantElseReturn = LintSeverity.Warn
+    var src = """
+import "stdlib/os.cxy" as osMod
+struct Cfg { port: i32 }
+func loadCfg(okFlag: bool): Cfg? => okFlag ? Cfg{ port: 8080 } : null
+func mayFail(): !i32 => 1
+
+func demo(flag: bool, ptr: ^Cfg, opt: i32?, copt: Cfg?): i32 {
+    // prefer-diverging-catch
+    var v = mayFail() catch { return 0 }
+
+    // redundant-yield + redundant-else-return must NOT flag expr `if`
+    var g = if flag {
+        yield 1
+    } else {
+        yield 2
+    }
+    var e = if flag { return 0 } else { 3 }
+
+    // prefer-coalesce
+    var n = opt ? *opt : 42
+
+    // prefer-optional-chain
+    var p = copt ? copt&.port : null
+
+    // prefer-optional-truthy
+    var t = 0
+    if opt != null { t += 1 }
+    if opt == null { t += 2 }
+
+    // prefer-diverging-coalesce
+    var tmp = loadCfg(flag)
+    if !tmp { return -1 }
+    var cfg = *tmp
+
+    // prefer-if-let with &. member borrow
+    var c2 = loadCfg(flag)
+    if c2 {
+        t += c2&.port
+    }
+
+    // prefer-destructuring must NOT fire on module alias or raw pointer
+    var port = ptr.port
+    var other = ptr.port
+    var a = osMod.a
+    var b = osMod.b
+
+    // prefer-expr-if must NOT rewrite self-referencing switch
+    var s = 1
+    switch s {
+        1 => s = 2
+        2 => s = 3
+    }
+
+    return v + g + e + n + (p ?? 0) + t + cfg.port + port + other + s
+}
+"""
+    var db = CompilerDb()
+    var diags = lintSourceText(src, "/ws/wave1_sugar.cxy".s, "wave1_sugar.cxy".s, &sugarCfg, db, true)
+
+    var sawDivCatch = false
+    var sawRedYield = false
+    var sawCoalesce = false
+    var sawOptChain = false
+    var sawOptTruthy = 0.i32
+    var sawDivCoal = false
+    var sawIfLetBorrow = false
+    var sawBadElseRet = false
+    var sawBadDestruct = false
+    var sawBadSelfSwitch = false
+
+    for (const d, _: diags) {
+        var id = d.ruleId.view()
+        if id == "prefer-diverging-catch".s { sawDivCatch = true }
+        else if id == "redundant-yield".s { sawRedYield = true }
+        else if id == "prefer-coalesce".s { sawCoalesce = true }
+        else if id == "prefer-optional-chain".s { sawOptChain = true }
+        else if id == "prefer-optional-truthy".s { sawOptTruthy += 1 }
+        else if id == "prefer-diverging-coalesce".s { sawDivCoal = true }
+        else if id == "prefer-if-let".s { sawIfLetBorrow = true }
+        else if id == "redundant-else-return".s { sawBadElseRet = true }
+        else if id == "prefer-destructuring".s { sawBadDestruct = true }
+        else if id == "prefer-expr-if".s { sawBadSelfSwitch = true }
+    }
+
+    ok!(sawDivCatch)
+    ok!(sawRedYield)
+    ok!(sawCoalesce)
+    ok!(sawOptChain)
+    ok!(sawOptTruthy == 2)
+    ok!(sawDivCoal)
+    ok!(sawIfLetBorrow)
+    ok!(!sawBadElseRet)
+    ok!(!sawBadDestruct)
+    ok!(!sawBadSelfSwitch)
+
+    var fixed = applyNonOverlappingEdits(src, &diags)
+    ok!(fixed.0.view().contains("mayFail() catch return 0".s))
+    ok!(fixed.0.view().contains("var n = opt ?? 42".s))
+    ok!(fixed.0.view().contains("var p = copt?.port".s))
+    ok!(fixed.0.view().contains("if opt { t += 1 }".s))
+    ok!(fixed.0.view().contains("if !opt { t += 2 }".s))
+    ok!(fixed.0.view().contains("var cfg = loadCfg(flag) ?? return -1".s))
+    ok!(fixed.0.view().contains("if var c2 = loadCfg(flag)".s))
+    ok!(!fixed.0.view().contains("yield 1".s))
+    ok!(!fixed.0.view().contains("yield 2".s))
+}

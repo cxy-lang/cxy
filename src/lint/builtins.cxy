@@ -1,14 +1,15 @@
 module lint_builtins
 
-// Fast CST built-in lint rules (`docs/lint-fmt.md` §2.4):
-// - unused-import (with safe auto-fix)
-// - empty-block
-// - self-comparison
-// - redundant-else-return
-// - max-func-lines
-// - max-params
-// - naming-convention (files, types, funcs, consts)
-// - require-pub-doc
+// Fast CST built-in lint rules (`docs/internals/lint-fmt.md` §2.4):
+// - Correctness & style: unused-import, empty-block, self-comparison,
+//   redundant-else-return, max-func-lines, max-params, naming-convention,
+//   require-pub-doc, unnecessary-control-parens, redundant-case-keyword,
+//   no-catch-reformat-reraise
+// - Syntactic sugar: prefer-field-punning, redundant-double-bang,
+//   prefer-in-operator, prefer-discard-var, prefer-expr-if,
+//   prefer-optional-index, prefer-is-variant, prefer-destructuring,
+//   prefer-catch-match, prefer-err-defer, prefer-string-suffix,
+//   prefer-inferred-type, prefer-diverging-catch, redundant-yield
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashSet } from "stdlib/hash.cxy"
@@ -228,6 +229,25 @@ func importIsReexport(tree: SyntaxTree, impIdx: u32): bool {
     return false
 }
 
+func treeHasPluginsOrIncludes(tree: SyntaxTree): bool {
+    var i = 0.u32
+    var n = tree.size()
+    while i < n {
+        var k = tree.kind(i)
+        if k == SyntaxKind.PluginActionExpr || k == SyntaxKind.KwInclude {
+            return true
+        }
+        if k == SyntaxKind.ImportDecl {
+            var impOpt = ImportDecl.cast(tree, i)
+            if impOpt && (*impOpt).isPlugin() {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
 func checkUnusedImports(
     tree: SyntaxTree,
     filePath: strview,
@@ -235,6 +255,10 @@ func checkUnusedImports(
     sev: LintSeverity,
     out: &Vector[LintDiagnostic]
 ): void {
+    // Imports in files using parse plugins (e.g. `cxyml::render(...)`) or `include`
+    // may be referenced inside expanded code that is not visible in the raw CST.
+    if treeHasPluginsOrIncludes(tree) { return }
+
     // 1. Collect all `Ident` tokens occurring outside any `ImportDecl`
     var usedIdents = HashSet[strview]()
     var i = 0.u32
@@ -320,8 +344,33 @@ func checkUnusedImports(
                     uPos == 0, delStart, delEnd, String("")
                 )
             }
-        } else {
-            for (const ui, _: unusedIdxs) {
+        } else if !unusedIdxs.empty() {
+            // Partial unused list: rebuild `{ kept... }` cleanly when there are no comments inside
+            var listIdx = (*entListOpt).rawIndex()
+            var listEnd = tree.element(listIdx).subtreeEnd
+            var canFixPartial = !spanContainsComment(tree, listIdx, listEnd > 0 ? listEnd - 1 : listIdx)
+            var listSp = trimmedNodeSpan(tree, listIdx)
+            var partialFix = String("")
+            if canFixPartial && listSp.1 > listSp.0 {
+                partialFix << "{ "
+                var keptCount = 0.u64
+                var ki = 0.i32
+                for (const ent, _: entities) {
+                    var isUnused = false
+                    for (const ui, _: unusedIdxs) {
+                        if ui == ki { isUnused = true; break }
+                    }
+                    if !isUnused {
+                        if keptCount > 0 { partialFix << ", " }
+                        partialFix << trimmedTextOf(tree, ent.rawIndex())
+                        keptCount += 1
+                    }
+                    ki += 1
+                }
+                partialFix << " }"
+                if keptCount == 0 { canFixPartial = false }
+            }
+            for (const ui, uPos: unusedIdxs) {
                 var ent = entities.[ui]
                 var bTok = ent.alias() ? ent.alias() : ent.name()
                 var nm = bTok ? (*bTok).text() : "".s
@@ -329,7 +378,10 @@ func checkUnusedImports(
                 emitDiag(
                     out, filePath, li, esp.0, esp.1,
                     "unused-import".s, sev,
-                    f"unused import `{nm}`"
+                    f"unused import `{nm}`",
+                    canFixPartial && uPos == 0,
+                    listSp.0, listSp.1,
+                    canFixPartial && uPos == 0 ? String(partialFix.view()) : String("")
                 )
             }
         }
@@ -464,6 +516,47 @@ func blockEndsWithTerminator(tree: SyntaxTree, blkIdx: u32): bool {
            lk == SyntaxKind.BreakStmt || lk == SyntaxKind.ContinueStmt
 }
 
+func isControlFlowExprPosition(tree: SyntaxTree, nodeIdx: u32): bool {
+    var par = tree.parent(nodeIdx)
+    if par == NO_ELEMENT { return false }
+    var pk = tree.kind(par)
+    if pk == SyntaxKind.BlockStmt || pk == SyntaxKind.SourceFile || pk == SyntaxKind.CaseClause {
+        return false
+    }
+    if pk == SyntaxKind.IfStmt {
+        return isControlFlowExprPosition(tree, par)
+    }
+    if pk == SyntaxKind.ExprStmt {
+        // An ExprStmt might itself be a tail expression in an expression block arm
+        var gp = tree.parent(par)
+        if gp != NO_ELEMENT && tree.kind(gp) == SyntaxKind.BlockStmt {
+            var ggp = tree.parent(gp)
+            if ggp != NO_ELEMENT &&
+               (tree.kind(ggp) == SyntaxKind.IfStmt ||
+                tree.kind(ggp) == SyntaxKind.CaseClause) {
+                // Only if this ExprStmt is the last node child of gp
+                var lastN = NO_ELEMENT
+                var ch = tree.firstChild(gp)
+                while ch != NO_ELEMENT {
+                    if isNode(tree.kind(ch)) { lastN = ch }
+                    ch = tree.nextSibling(ch)
+                }
+                if lastN == par {
+                    if tree.kind(ggp) == SyntaxKind.IfStmt {
+                        return isControlFlowExprPosition(tree, ggp)
+                    }
+                    var swp = tree.parent(ggp)
+                    if swp != NO_ELEMENT {
+                        return isControlFlowExprPosition(tree, swp)
+                    }
+                }
+            }
+        }
+        return false
+    }
+    return true
+}
+
 func checkRedundantElseReturn(
     tree: SyntaxTree,
     filePath: strview,
@@ -474,7 +567,7 @@ func checkRedundantElseReturn(
     var i = 0.u32
     var n = tree.size()
     while i < n {
-        if tree.kind(i) == SyntaxKind.IfStmt {
+        if tree.kind(i) == SyntaxKind.IfStmt && !isControlFlowExprPosition(tree, i) {
             // Find `else` keyword child & then-block
             var thenBlk = NO_ELEMENT
             var elseTok = NO_ELEMENT
@@ -1347,22 +1440,32 @@ func checkPreferInOperator(
 }
 
 // 4. prefer-discard-var: `@unused var _x = expr` -> `var _ = expr` when `_x` is never used
-func varDeclHasUnusedAttr(tree: SyntaxTree, vdIdx: u32): bool {
+func varDeclHasOnlyUnusedAttr(tree: SyntaxTree, vdIdx: u32): bool {
+    var attrCount = 0.u32
+    var hasUnused = false
     var c = tree.firstChild(vdIdx)
     while c != NO_ELEMENT {
         if tree.kind(c) == SyntaxKind.AttributeList {
-            var end = tree.element(c).subtreeEnd
-            var j = c
-            while j < end {
-                if tree.kind(j) == SyntaxKind.Ident && tree.textOf(j) == "unused".s {
-                    return true
+            var ac = tree.firstChild(c)
+            while ac != NO_ELEMENT {
+                if tree.kind(ac) == SyntaxKind.Attribute {
+                    attrCount += 1
+                    var end = tree.element(ac).subtreeEnd
+                    var j = ac
+                    while j < end {
+                        if tree.kind(j) == SyntaxKind.Ident && tree.textOf(j) == "unused".s {
+                            hasUnused = true
+                            break
+                        }
+                        j += 1
+                    }
                 }
-                j += 1
+                ac = tree.nextSibling(ac)
             }
         }
         c = tree.nextSibling(c)
     }
-    return false
+    return hasUnused && attrCount == 1
 }
 
 func checkPreferDiscardVar(
@@ -1377,7 +1480,7 @@ func checkPreferDiscardVar(
     while i < n {
         if tree.kind(i) == SyntaxKind.VarDecl {
             var par = tree.parent(i)
-            if par != NO_ELEMENT && tree.kind(par) == SyntaxKind.BlockStmt && varDeclHasUnusedAttr(tree, i) {
+            if par != NO_ELEMENT && tree.kind(par) == SyntaxKind.BlockStmt && varDeclHasOnlyUnusedAttr(tree, i) {
                 var vdOpt = VarDecl.cast(tree, i)
                 if vdOpt && (*vdOpt).names() && (*vdOpt).init() && !(*vdOpt).typeNode() && !(*vdOpt).isComptime() {
                     var ids = (*(*vdOpt).names()).idents()
@@ -1399,12 +1502,13 @@ func checkPreferDiscardVar(
                             if !used && !spanContainsComment(tree, i, vdEnd > 0 ? vdEnd - 1 : i) {
                                 var sp = trimmedNodeSpan(tree, i)
                                 var initTxt = trimmedTextOf(tree, (*(*vdOpt).init()).rawIndex())
+                                var kw = (*vdOpt).isConst() ? "const".s : "var".s
                                 if !initTxt.empty() {
-                                    var fix = f"var _ = {initTxt}"
+                                    var fix = f"{kw} _ = {initTxt}"
                                     emitDiag(
                                         out, filePath, li, sp.0, sp.1,
                                         "prefer-discard-var".s, sev,
-                                        f"use discard binding `var _ = ...` instead of `@unused var {nm} = ...`",
+                                        f"use discard binding `{kw} _ = ...` instead of `@unused {kw} {nm} = ...`",
                                         true, sp.0, sp.1, &&fix
                                     )
                                 }
@@ -1416,6 +1520,39 @@ func checkPreferDiscardVar(
         }
         i += 1
     }
+}
+
+func subtreeHasIdentText(tree: SyntaxTree, rootIdx: u32, name: strview): bool {
+    if rootIdx == NO_ELEMENT { return false }
+    var end = tree.element(rootIdx).subtreeEnd
+    var i = rootIdx
+    while i < end {
+        if tree.kind(i) == SyntaxKind.Ident && tree.textOf(i) == name {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Conservative side-effect-free check for default initializers moved into an `else` / `... =>` arm.
+func isPureDefaultExpr(tree: SyntaxTree, exprIdx: u32): bool {
+    var u = unwrapParenIdx(tree, exprIdx)
+    if u == NO_ELEMENT { return false }
+    var k = tree.kind(u)
+    if k == SyntaxKind.Literal || k == SyntaxKind.PathExpr || k == SyntaxKind.SuffixExpr {
+        return true
+    }
+    if k == SyntaxKind.PrefixExpr {
+        var pxOpt = PrefixExpr.cast(tree, u)
+        if pxOpt && (*pxOpt).op() && (*pxOpt).operand() {
+            var ok = (*(*pxOpt).op()).kind()
+            if ok == SyntaxKind.Minus || ok == SyntaxKind.Plus || ok == SyntaxKind.LNot || ok == SyntaxKind.BNot {
+                return isPureDefaultExpr(tree, (*(*pxOpt).operand()).rawIndex())
+            }
+        }
+    }
+    return false
 }
 
 // 5. prefer-expr-if: `var x[: T]; if cond { x = a } else { x = b }` -> `var x[: T] = if cond { a } else { b }`
@@ -1464,31 +1601,36 @@ func checkPreferExprIf(
                 var s2 = stmts.[<i32>(si + 1)]
                 if tree.kind(s1) == SyntaxKind.VarDecl && tree.kind(s2) == SyntaxKind.IfStmt {
                     var vdOpt = VarDecl.cast(tree, s1)
-                    if vdOpt && !(*vdOpt).isConst() && !(*vdOpt).isComptime() &&
-                       !(*vdOpt).init() && (*vdOpt).names() {
+                    if vdOpt && !(*vdOpt).isConst() && !(*vdOpt).isComptime() && (*vdOpt).names() {
+                        var hasInit = !!(*vdOpt).init()
+                        var pureInit = !hasInit || isPureDefaultExpr(tree, (*(*vdOpt).init()).rawIndex())
                         var ids = (*(*vdOpt).names()).idents()
-                        if ids.size() == 1 {
+                        if ids.size() == 1 && pureInit {
                             var vName = ids.[0].text()
                             var ifOpt = IfStmt.cast(tree, s2)
                             if ifOpt && (*ifOpt).cond() && (*ifOpt).thenBranch() && (*ifOpt).elseBranch() {
+                                var condRaw = (*(*ifOpt).cond()).rawIndex()
                                 var tb = (*(*ifOpt).thenBranch()).rawIndex()
                                 var eb = (*(*ifOpt).elseBranch()).rawIndex()
-                                if tree.kind(tb) == SyntaxKind.BlockStmt && tree.kind(eb) == SyntaxKind.BlockStmt {
+                                if tree.kind(tb) == SyntaxKind.BlockStmt && tree.kind(eb) == SyntaxKind.BlockStmt &&
+                                   !subtreeHasIdentText(tree, condRaw, vName) {
                                     var rhsA = extractSingleAssignTo(tree, tb, vName)
                                     var rhsB = extractSingleAssignTo(tree, eb, vName)
                                     var end2 = tree.element(s2).subtreeEnd
                                     if rhsA != NO_ELEMENT && rhsB != NO_ELEMENT &&
+                                       !subtreeHasIdentText(tree, rhsA, vName) &&
+                                       !subtreeHasIdentText(tree, rhsB, vName) &&
                                        !spanContainsComment(tree, s1, end2 > 0 ? end2 - 1 : s2) {
                                         var sp1 = trimmedNodeSpan(tree, s1)
                                         var sp2 = trimmedNodeSpan(tree, s2)
-                                        var condTxt = trimmedTextOf(tree, unwrapParenIdx(tree, (*(*ifOpt).cond()).rawIndex()))
+                                        var src = tree.text()
+                                        var condTxt = trimmedTextOf(tree, unwrapParenIdx(tree, condRaw))
                                         var aTxt = trimmedTextOf(tree, rhsA)
                                         var bTxt = trimmedTextOf(tree, rhsB)
-                                        var declHead = trimmedTextOf(tree, s1)
-                                        // Strip trailing semicolon from `var x: T;` if present
-                                        if declHead.endswith(";".s) {
-                                            declHead = declHead.substr(0, <i64>(declHead.size() - 1)).trim()
-                                        }
+                                        var declEnd = (*vdOpt).typeNode()
+                                            ? trimmedNodeSpan(tree, (*(*vdOpt).typeNode()).rawIndex()).1
+                                            : ids.[0].span().end
+                                        var declHead = src.substr(<u64>sp1.0, <i64>(declEnd - sp1.0))
                                         var fix = String(declHead)
                                         fix << " = if " << condTxt << " { " << aTxt << " } else { " << bTxt << " }"
                                         emitDiag(
@@ -1567,13 +1709,17 @@ func checkPreferExprIf(
                                             rhsIdx = (*(*axOpt).rhs()).rawIndex()
                                         }
                                     }
-                                    if rhsIdx == NO_ELEMENT { allAssign = false; break }
+                                    if rhsIdx == NO_ELEMENT || subtreeHasIdentText(tree, rhsIdx, vName) {
+                                        allAssign = false
+                                        break
+                                    }
                                     armPats.push(tree.text().substr(<u64>patStart, <i64>(patEnd - patStart)))
                                     armVals.push(trimmedTextOf(tree, rhsIdx))
                                 }
                                 cc = tree.nextSibling(cc)
                             }
-                            if allAssign && armPats.size() >= 2 && scrutIdx != NO_ELEMENT {
+                            if allAssign && armPats.size() >= 2 && scrutIdx != NO_ELEMENT &&
+                               !subtreeHasIdentText(tree, scrutIdx, vName) {
                                 var isMatch = tree.kind(s2) == SyntaxKind.MatchStmt
                                 var kw = isMatch ? "match".s : "switch".s
                                 var sp1 = trimmedNodeSpan(tree, s1)
@@ -1581,7 +1727,9 @@ func checkPreferExprIf(
                                 var end2 = tree.element(s2).subtreeEnd
                                 var noComments = !spanContainsComment(tree, s1, end2 > 0 ? end2 - 1 : s2)
                                 var hasInit = !!(*vdOpt).init()
-                                var canFix = noComments && (isMatch || hasDefault || hasInit)
+                                var pureInit = !hasInit || isPureDefaultExpr(tree, (*(*vdOpt).init()).rawIndex())
+                                // Only rewrite if pure default (when init exists) and either exhaustive/default or pure fallback init
+                                var canFix = noComments && pureInit && (hasDefault || hasInit || isMatch)
                                 if canFix {
                                     // Compute leading indentation of `s1`'s line
                                     var src = tree.text()
@@ -1613,7 +1761,7 @@ func checkPreferExprIf(
                                         f"initialize `{vName}` directly with a `{kw}` expression (`var {vName} = {kw} ...`) instead of assigning in every arm",
                                         true, sp1.0, sp2.1, &&fix
                                     )
-                                } else {
+                                } else if pureInit {
                                     emitDiag(
                                         out, filePath, li, sp1.0, sp2.1,
                                         "prefer-expr-if".s, sev,
@@ -1891,6 +2039,46 @@ func parseSimpleMemberVarDecl(tree: SyntaxTree, stIdx: u32): MemberVarInfo {
     return info
 }
 
+func collectImportedNamespaces(tree: SyntaxTree): HashSet[strview] {
+    var ns = HashSet[strview]()
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.ImportDecl {
+            var impOpt = ImportDecl.cast(tree, i)
+            if impOpt {
+                var imp = *impOpt
+                if imp.alias() {
+                    ns.insert((*imp.alias()).text())
+                } else if !imp.entities() && imp.path() {
+                    // Bare import `"path/to/foo.cxy"` binds namespace `foo`
+                    var raw = (*imp.path()).text()
+                    if raw.size() >= 2 && raw.[0] == '"' && raw.[raw.size() - 1] == '"' {
+                        var inner = raw.substr(1, <i64>(raw.size() - 2))
+                        var start = 0.u64
+                        var p = 0.u64
+                        while p < inner.size() {
+                            if inner.[p] == '/' { start = p + 1 }
+                            p += 1
+                        }
+                        var end = inner.size()
+                        if end > start + 4 && inner.substr(end - 4, 4) == ".cxy".s {
+                            end -= 4
+                        }
+                        if end > start {
+                            ns.insert(inner.substr(start, <i64>(end - start)))
+                        }
+                    }
+                }
+            }
+            i = tree.element(i).subtreeEnd
+            continue
+        }
+        i += 1
+    }
+    return &&ns
+}
+
 func checkPreferDestructuring(
     tree: SyntaxTree,
     filePath: strview,
@@ -1898,6 +2086,7 @@ func checkPreferDestructuring(
     sev: LintSeverity,
     out: &Vector[LintDiagnostic]
 ): void {
+    var importedNs = collectImportedNamespaces(tree)
     var n = tree.size()
     var i = 0.u32
     while i < n {
@@ -1958,7 +2147,9 @@ func checkPreferDestructuring(
                             continue
                         }
                     }
-                } else if !first.isTupleIdx && first.varName == first.memberName {
+                } else if !first.isTupleIdx && first.varName == first.memberName &&
+                          !importedNs.contains(baseTxt) &&
+                          !(baseTxt.[0] >= 'A' && baseTxt.[0] <= 'Z') {
                     var fields = Vector[strview]()
                     fields.push(first.varName)
                     var endRun = si
@@ -2565,6 +2756,121 @@ func checkPreferInferredType(
 
 // ====================================================================== Entry point
 
+// 13. prefer-diverging-catch: `expr catch { return ... }` -> `expr catch return ...`
+func checkPreferDivergingCatch(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.CatchExpr {
+            var ceOpt = CatchExpr.cast(tree, i)
+            if ceOpt && !(*ceOpt).isDiscard() && !(*ceOpt).isMatch() && !(*ceOpt).binding() &&
+               (*ceOpt).handlerStmt() {
+                var hIdx = (*(*ceOpt).handlerStmt()).rawIndex()
+                if tree.kind(hIdx) == SyntaxKind.BlockStmt {
+                    var blkOpt = BlockStmt.cast(tree, hIdx)
+                    if blkOpt {
+                        var stmts = (*blkOpt).stmts()
+                        if stmts.size() == 1 {
+                            var stIdx = stmts.[0].rawIndex()
+                            var sk = tree.kind(stIdx)
+                            if sk == SyntaxKind.ReturnStmt || sk == SyntaxKind.BreakStmt ||
+                               sk == SyntaxKind.ContinueStmt || sk == SyntaxKind.RaiseStmt {
+                                var hEnd = tree.element(hIdx).subtreeEnd
+                                if !spanContainsComment(tree, hIdx, hEnd > 0 ? hEnd - 1 : hIdx) {
+                                    var hSp = trimmedNodeSpan(tree, hIdx)
+                                    var stTxt = trimmedTextOf(tree, stIdx)
+                                    if stTxt.endswith(";".s) {
+                                        stTxt = stTxt.substr(0, <i64>(stTxt.size() - 1)).trim()
+                                    }
+                                    if !stTxt.empty() && !stTxt.contains("\n".s) {
+                                        emitDiag(
+                                            out, filePath, li, hSp.0, hSp.1,
+                                            "prefer-diverging-catch".s, sev,
+                                            f"simplify `catch {{ {stTxt} }}` to diverging `catch {stTxt}`",
+                                            true, hSp.0, hSp.1, String(stTxt)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// 14. redundant-yield: trailing `yield expr` as the final statement of an expression `if`/`switch`/`match` block arm
+func checkRedundantYield(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    out: &Vector[LintDiagnostic]
+): void {
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.BlockStmt {
+            var par = tree.parent(i)
+            var isExprArmBlock = false
+            if par != NO_ELEMENT {
+                var pk = tree.kind(par)
+                if pk == SyntaxKind.IfStmt {
+                    isExprArmBlock = isControlFlowExprPosition(tree, par)
+                } else if pk == SyntaxKind.CaseClause {
+                    var swp = tree.parent(par)
+                    if swp != NO_ELEMENT &&
+                       (tree.kind(swp) == SyntaxKind.SwitchStmt || tree.kind(swp) == SyntaxKind.MatchStmt) {
+                        isExprArmBlock = isControlFlowExprPosition(tree, swp)
+                    }
+                }
+            }
+            if isExprArmBlock {
+                var lastStmt = NO_ELEMENT
+                var ch = tree.firstChild(i)
+                while ch != NO_ELEMENT {
+                    if isNode(tree.kind(ch)) { lastStmt = ch }
+                    ch = tree.nextSibling(ch)
+                }
+                if lastStmt != NO_ELEMENT && tree.kind(lastStmt) == SyntaxKind.YieldStmt {
+                    var kwIdx = NO_ELEMENT
+                    var exprIdx = NO_ELEMENT
+                    var yc = tree.firstChild(lastStmt)
+                    while yc != NO_ELEMENT {
+                        var yk = tree.kind(yc)
+                        if yk == SyntaxKind.KwYield { kwIdx = yc }
+                        else if isNode(yk) { exprIdx = yc }
+                        yc = tree.nextSibling(yc)
+                    }
+                    var yEnd = tree.element(lastStmt).subtreeEnd
+                    if kwIdx != NO_ELEMENT && exprIdx != NO_ELEMENT &&
+                       !spanContainsComment(tree, lastStmt, yEnd > 0 ? yEnd - 1 : lastStmt) {
+                        var ySp = trimmedNodeSpan(tree, lastStmt)
+                        var eTxt = trimmedTextOf(tree, exprIdx)
+                        if !eTxt.empty() {
+                            emitDiag(
+                                out, filePath, li, ySp.0, ySp.1,
+                                "redundant-yield".s, sev,
+                                f"trailing `yield` is unnecessary in an expression block arm; write `{eTxt}` directly",
+                                true, ySp.0, ySp.1, String(eTxt)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
 pub func runBuiltinCstRules(
     tree: SyntaxTree,
     filePath: strview,
@@ -2637,5 +2943,11 @@ pub func runBuiltinCstRules(
     }
     if cfg.preferInferredType != LintSeverity.Off {
         checkPreferInferredType(tree, filePath, li, cfg.preferInferredType, out)
+    }
+    if cfg.preferDivergingCatch != LintSeverity.Off {
+        checkPreferDivergingCatch(tree, filePath, li, cfg.preferDivergingCatch, out)
+    }
+    if cfg.redundantYield != LintSeverity.Off {
+        checkRedundantYield(tree, filePath, li, cfg.redundantYield, out)
     }
 }

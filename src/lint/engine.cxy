@@ -1,6 +1,6 @@
 module lint_engine
 
-// Core execution engine for `cxy lint` (`docs/lint-fmt.md` §2):
+// Core execution engine for `cxy lint` (`docs/internals/lint-fmt.md` §2):
 // - Compiles declarative YAML rules (patterns, kind filters, regexes)
 // - Runs fast CST-only checks and lazily invokes `CompilerDb` only when an active
 //   rule uses semantic predicates (`type`, `type-kind`, `has-member`, `is-*`)
@@ -21,8 +21,8 @@ import { SyntaxKind, isTrivia, mangleOpName } from "@cxy-core/src/syntax/kinds.c
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
 import {
-    ImportDecl, BinaryExpr, CallExpr, Expr, IfStmt, BlockStmt, ExprStmt,
-    AssignExpr, PrefixExpr, ParenExpr, VarDecl, PathExpr
+    ImportDecl, BinaryExpr, CallExpr, Expr, IfStmt, WhileStmt, BlockStmt, ExprStmt,
+    AssignExpr, PrefixExpr, ParenExpr, VarDecl, PathExpr, TernaryExpr, MemberExpr, Literal
 } from "@cxy-core/src/syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { Durability } from "../engine/query.cxy"
@@ -153,10 +153,17 @@ struct SemanticFileCtx {
     resolutions = HashMap[u32, DefId]()
 }
 
-func buildSemanticCtx(db: CompilerDb, filePath: strview, sourceText: strview): SemanticFileCtx {
+func buildSemanticCtx(db: CompilerDb, filePath: strview, sourceText: strview, rawTreeSize: u32): SemanticFileCtx {
     var ctx = SemanticFileCtx{db: db}
     var fid = db.vfs.setFileText(db.rt, filePath, String(sourceText), Durability.High)
     ctx.fileId = fid
+
+    // Guard against CST index divergence when parse plugins (e.g. `cxyml`) or `include`
+    // expanded the file inside `db.parse(fid)`.
+    var dbTree = db.parse(fid) catch { return &&ctx }
+    if dbTree.size() != rawTreeSize || dbTree.hasSourceMap() {
+        return &&ctx
+    }
 
     var it = db.items(fid) catch { return &&ctx }
     var _sc = db.scope(fid) catch { return &&ctx }
@@ -764,7 +771,8 @@ func checkEnumCasePattern(
         }
     } else if k == SyntaxKind.BinaryExpr {
         var bxOpt = BinaryExpr.cast(tree, patIdx)
-        if bxOpt && (*bxOpt).op() && (*(*bxOpt).op()).kind() == SyntaxKind.DotDot {
+        if bxOpt && (*bxOpt).op() &&
+           ((*(*bxOpt).op()).kind() == SyntaxKind.DotDot || (*(*bxOpt).op()).kind() == SyntaxKind.DotDotEqual) {
             if (*bxOpt).lhs() {
                 checkEnumCasePattern(tree, (*(*bxOpt).lhs()).rawIndex(), enumName, filePath, li, sev, out)
             }
@@ -923,6 +931,22 @@ func exprNeedsParensInShl(tree: SyntaxTree, idx: u32): bool {
     return false
 }
 
+func unescapeFStringBraces(raw: strview): String {
+    var out = String("")
+    var i = 0.u64
+    while i < raw.size() {
+        var c = raw.[i]
+        if (c == '{' || c == '}') && i + 1 < raw.size() && raw.[i + 1] == c {
+            out << c
+            i += 2
+        } else {
+            out << c
+            i += 1
+        }
+    }
+    return &&out
+}
+
 func formatFStringAsStreamChain(tree: SyntaxTree, fstrIdx: u32): String {
     var src = tree.text()
     var parts = Vector[String]()
@@ -932,8 +956,9 @@ func formatFStringAsStreamChain(tree: SyntaxTree, fstrIdx: u32): String {
         if ck == SyntaxKind.FStringText {
             var raw = tree.textOf(c)
             if !raw.empty() {
+                var unesc = unescapeFStringBraces(raw)
                 var lit = String("\"")
-                lit << raw
+                lit << unesc.view()
                 lit << "\""
                 parts.push(&&lit)
             }
@@ -1019,12 +1044,14 @@ func checkAvoidTempStringStream(
                 var rk = tree.kind(rhsIdx)
                 if rk == SyntaxKind.FStringExpr {
                     var sp = trimmedNodeSpan(tree, rhsIdx)
-                    var chain = formatFStringAsStreamChain(tree, rhsIdx)
+                    var rawF = sp.1 > sp.0 ? tree.text().substr(<u64>sp.0, <i64>(sp.1 - sp.0)) : "".s
+                    var isMultiline = rawF.startswith("f\"\"\"".s) || rawF.contains("\n".s)
+                    var chain = isMultiline ? String("") : formatFStringAsStreamChain(tree, rhsIdx)
                     emitSemDiag(
                         out, filePath, li, sp.0, sp.1,
                         "avoid-temp-string-stream".s, sev,
                         String("avoid allocating a temporary `String` via `f\"...\"` inside `<<`; stream parts directly with `<<`"),
-                        true, sp.0, sp.1, &&chain
+                        !isMultiline, sp.0, sp.1, &&chain
                     )
                 } else if rk == SyntaxKind.CallExpr {
                     var rhsTy = lookupCapturedType(sem, tree, rhsIdx)
@@ -1190,6 +1217,20 @@ func scanOptionalIfBody(
                     }
                 }
             }
+        } else if k == SyntaxKind.MemberExpr {
+            var meOpt = MemberExpr.cast(tree, i)
+            if meOpt && (*meOpt).op() && (*(*meOpt).op()).kind() == SyntaxKind.BAndDot && (*meOpt).base() {
+                var bIdx = unwrapSemParen(tree, (*(*meOpt).base()).rawIndex())
+                if tree.kind(bIdx) == SyntaxKind.PathExpr {
+                    var peOpt = PathExpr.cast(tree, bIdx)
+                    if peOpt {
+                        var segs = (*peOpt).segments()
+                        if segs.size() == 1 && segs.[0].name() && (*segs.[0].name()).text() == varName {
+                            hasDeref = true
+                        }
+                    }
+                }
+            }
         } else if k == SyntaxKind.AssignExpr {
             var axOpt = AssignExpr.cast(tree, i)
             if axOpt && (*axOpt).lhs() {
@@ -1340,6 +1381,457 @@ func checkPreferIfLet(
     }
 }
 
+func isOptionalExpr(sem: &const SemanticFileCtx, tree: SyntaxTree, exprIdx: u32): bool {
+    var ty = lookupCapturedType(sem, tree, exprIdx)
+    if ty == NO_TYPE || ty == sem.db.types.tError { return false }
+    return sem.db.types.get(sem.db.types.stripRef(ty)).kind == TypeKind.Optional
+}
+
+func isNullLiteralExpr(tree: SyntaxTree, exprIdx: u32): bool {
+    var u = unwrapSemParen(tree, exprIdx)
+    if u == NO_ELEMENT { return false }
+    if tree.kind(u) == SyntaxKind.Literal {
+        var litOpt = Literal.cast(tree, u)
+        if litOpt && (*litOpt).token() && (*(*litOpt).token()).kind() == SyntaxKind.KwNull {
+            return true
+        }
+    }
+    return tree.kind(u) == SyntaxKind.KwNull
+}
+
+func unwrapSemDeref(tree: SyntaxTree, exprIdx: u32): u32 {
+    var u = unwrapSemParen(tree, exprIdx)
+    if u != NO_ELEMENT && tree.kind(u) == SyntaxKind.PrefixExpr {
+        var pxOpt = PrefixExpr.cast(tree, u)
+        if pxOpt && (*pxOpt).op() && (*(*pxOpt).op()).kind() == SyntaxKind.Mult && (*pxOpt).operand() {
+            return unwrapSemParen(tree, (*(*pxOpt).operand()).rawIndex())
+        }
+    }
+    return NO_ELEMENT
+}
+
+// Extracts (optIdx, isNegated) from `opt`, `!!opt`, `opt != null`, `null != opt`, `opt == null`, `null == opt`, `!opt`.
+func extractOptTest(tree: SyntaxTree, condIdx: u32): (u32, bool) {
+    var u = unwrapSemParen(tree, condIdx)
+    if u == NO_ELEMENT { return (NO_ELEMENT, false) }
+    var k = tree.kind(u)
+    if k == SyntaxKind.PrefixExpr {
+        var pxOpt = PrefixExpr.cast(tree, u)
+        if pxOpt && (*pxOpt).op() && (*(*pxOpt).op()).kind() == SyntaxKind.LNot && (*pxOpt).operand() {
+            var inner = unwrapSemParen(tree, (*(*pxOpt).operand()).rawIndex())
+            if inner != NO_ELEMENT && tree.kind(inner) == SyntaxKind.PrefixExpr {
+                var px2 = PrefixExpr.cast(tree, inner)
+                if px2 && (*px2).op() && (*(*px2).op()).kind() == SyntaxKind.LNot && (*px2).operand() {
+                    return (unwrapSemParen(tree, (*(*px2).operand()).rawIndex()), false)
+                }
+            }
+            return (inner, true)
+        }
+    }
+    if k == SyntaxKind.BinaryExpr {
+        var bxOpt = BinaryExpr.cast(tree, u)
+        if bxOpt && (*bxOpt).op() && (*bxOpt).lhs() && (*bxOpt).rhs() {
+            var ok = (*(*bxOpt).op()).kind()
+            if ok == SyntaxKind.NotEqual || ok == SyntaxKind.Equal {
+                var l = unwrapSemParen(tree, (*(*bxOpt).lhs()).rawIndex())
+                var r = unwrapSemParen(tree, (*(*bxOpt).rhs()).rawIndex())
+                if isNullLiteralExpr(tree, r) && !isNullLiteralExpr(tree, l) {
+                    return (l, ok == SyntaxKind.Equal)
+                }
+                if isNullLiteralExpr(tree, l) && !isNullLiteralExpr(tree, r) {
+                    return (r, ok == SyntaxKind.Equal)
+                }
+            }
+        }
+    }
+    return (u, false)
+}
+
+func semSpanHasComment(tree: SyntaxTree, rootIdx: u32): bool {
+    var end = tree.element(rootIdx).subtreeEnd
+    var i = rootIdx
+    while i < end {
+        var k = tree.kind(i)
+        if k == SyntaxKind.LineComment || k == SyntaxKind.BlockComment {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// 5. prefer-coalesce: `opt ? *opt : def` / `opt != null ? *opt : def` / `opt == null ? def : *opt` -> `opt ?? def`
+func checkPreferCoalesce(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    sem: &const SemanticFileCtx,
+    out: &Vector[LintDiagnostic]
+): void {
+    if !sem.available || sem.db == null { return }
+    var src = tree.text()
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.TernaryExpr {
+            var txOpt = TernaryExpr.cast(tree, i)
+            if txOpt && (*txOpt).cond() && (*txOpt).thenExpr() && (*txOpt).elseExpr() {
+                var optTest = extractOptTest(tree, (*(*txOpt).cond()).rawIndex())
+                var optIdx = optTest.0
+                var isNeg = optTest.1
+                if optIdx != NO_ELEMENT && isOptionalExpr(sem, tree, optIdx) {
+                    var valBranch = isNeg ? (*(*txOpt).elseExpr()).rawIndex() : (*(*txOpt).thenExpr()).rawIndex()
+                    var defBranch = isNeg ? (*(*txOpt).thenExpr()).rawIndex() : (*(*txOpt).elseExpr()).rawIndex()
+                    var derefTarget = unwrapSemDeref(tree, valBranch)
+                    if derefTarget != NO_ELEMENT && !isNullLiteralExpr(tree, defBranch) &&
+                       subtreesTokenEqual(tree, optIdx, derefTarget) && !semSpanHasComment(tree, i) {
+                        var sp = trimmedNodeSpan(tree, i)
+                        var optSp = trimmedNodeSpan(tree, optIdx)
+                        var defSp = trimmedNodeSpan(tree, defBranch)
+                        var optTxt = src.substr(<u64>optSp.0, <i64>(optSp.1 - optSp.0))
+                        var defTxt = src.substr(<u64>defSp.0, <i64>(defSp.1 - defSp.0))
+                        if !optTxt.empty() && !defTxt.empty() {
+                            var needsParens = tree.kind(unwrapSemParen(tree, defBranch)) == SyntaxKind.TernaryExpr
+                            var fix = needsParens ? f"{optTxt} ?? ({defTxt})" : f"{optTxt} ?? {defTxt}"
+                            emitSemDiag(
+                                out, filePath, li, sp.0, sp.1,
+                                "prefer-coalesce".s, sev,
+                                f"use null-coalescing `{fix}` instead of ternary unwrap",
+                                true, sp.0, sp.1, &&fix
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// Extracts the optional target expression from `(*opt).member` or `opt&.member` and returns (optTarget, suffixStartOffset).
+func extractOptionalMemberAccess(tree: SyntaxTree, exprIdx: u32, optIdx: u32): u32 {
+    var u = unwrapSemParen(tree, exprIdx)
+    if u == NO_ELEMENT { return 0 }
+    var target = u
+    if tree.kind(u) == SyntaxKind.CallExpr {
+        var ceOpt = CallExpr.cast(tree, u)
+        if ceOpt && (*ceOpt).callee() {
+            target = unwrapSemParen(tree, (*(*ceOpt).callee()).rawIndex())
+        }
+    }
+    if target == NO_ELEMENT || tree.kind(target) != SyntaxKind.MemberExpr { return 0 }
+    var meOpt = MemberExpr.cast(tree, target)
+    if !meOpt || !(*meOpt).base() || !(*meOpt).op() { return 0 }
+    var opTok = *(*meOpt).op()
+    var ok = opTok.kind()
+    var baseIdx = (*(*meOpt).base()).rawIndex()
+    if ok == SyntaxKind.BAndDot {
+        if subtreesTokenEqual(tree, optIdx, unwrapSemParen(tree, baseIdx)) {
+            return opTok.span().end
+        }
+    } else if ok == SyntaxKind.Dot {
+        var dTarget = unwrapSemDeref(tree, baseIdx)
+        if dTarget != NO_ELEMENT && subtreesTokenEqual(tree, optIdx, dTarget) {
+            return opTok.span().end
+        }
+    }
+    return 0
+}
+
+// 6. prefer-optional-chain: `opt ? (*opt).m : null` / `opt ? opt&.m() : null` -> `opt?.m` / `opt?.m()`
+func checkPreferOptionalChain(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    sem: &const SemanticFileCtx,
+    out: &Vector[LintDiagnostic]
+): void {
+    if !sem.available || sem.db == null { return }
+    var src = tree.text()
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.TernaryExpr {
+            var txOpt = TernaryExpr.cast(tree, i)
+            if txOpt && (*txOpt).cond() && (*txOpt).thenExpr() && (*txOpt).elseExpr() {
+                var optTest = extractOptTest(tree, (*(*txOpt).cond()).rawIndex())
+                var optIdx = optTest.0
+                var isNeg = optTest.1
+                if optIdx != NO_ELEMENT && isOptionalExpr(sem, tree, optIdx) {
+                    var valBranch = isNeg ? (*(*txOpt).elseExpr()).rawIndex() : (*(*txOpt).thenExpr()).rawIndex()
+                    var nullBranch = isNeg ? (*(*txOpt).thenExpr()).rawIndex() : (*(*txOpt).elseExpr()).rawIndex()
+                    if isNullLiteralExpr(tree, nullBranch) && !semSpanHasComment(tree, i) {
+                        var suffixStart = extractOptionalMemberAccess(tree, valBranch, optIdx)
+                        var valSp = trimmedNodeSpan(tree, valBranch)
+                        if suffixStart > 0 && suffixStart < valSp.1 {
+                            var sp = trimmedNodeSpan(tree, i)
+                            var optSp = trimmedNodeSpan(tree, optIdx)
+                            var optTxt = src.substr(<u64>optSp.0, <i64>(optSp.1 - optSp.0))
+                            var tailTxt = src.substr(<u64>suffixStart, <i64>(valSp.1 - suffixStart))
+                            if !optTxt.empty() && !tailTxt.empty() {
+                                var fix = f"{optTxt}?.{tailTxt}"
+                                emitSemDiag(
+                                    out, filePath, li, sp.0, sp.1,
+                                    "prefer-optional-chain".s, sev,
+                                    f"use optional chaining `{fix}` instead of null-checking ternary",
+                                    true, sp.0, sp.1, &&fix
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+func isInBooleanCondContext(tree: SyntaxTree, idx: u32): bool {
+    var cur = idx
+    var depth = 0.i32
+    while cur != NO_ELEMENT && depth < 8 {
+        var par = tree.parent(cur)
+        if par == NO_ELEMENT { return false }
+        var pk = tree.kind(par)
+        if pk == SyntaxKind.ParenExpr {
+            cur = par
+            depth += 1
+            continue
+        }
+        if pk == SyntaxKind.IfStmt {
+            var ifOpt = IfStmt.cast(tree, par)
+            return ifOpt && (*ifOpt).cond() && (*(*ifOpt).cond()).rawIndex() == cur
+        }
+        if pk == SyntaxKind.WhileStmt {
+            var whOpt = WhileStmt.cast(tree, par)
+            return whOpt && (*whOpt).cond() && (*(*whOpt).cond()).rawIndex() == cur
+        }
+        if pk == SyntaxKind.BinaryExpr {
+            var bxOpt = BinaryExpr.cast(tree, par)
+            if bxOpt && (*bxOpt).op() {
+                var ok = (*(*bxOpt).op()).kind()
+                if ok == SyntaxKind.LAnd || ok == SyntaxKind.LOr {
+                    cur = par
+                    depth += 1
+                    continue
+                }
+            }
+            return false
+        }
+        return false
+    }
+    return false
+}
+
+// 7. prefer-optional-truthy: `if opt != null` -> `if opt`, `if opt == null` -> `if !opt`
+func checkPreferOptionalTruthy(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    sem: &const SemanticFileCtx,
+    out: &Vector[LintDiagnostic]
+): void {
+    if !sem.available || sem.db == null { return }
+    var src = tree.text()
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.BinaryExpr && isInBooleanCondContext(tree, i) {
+            var bxOpt = BinaryExpr.cast(tree, i)
+            if bxOpt && (*bxOpt).op() && (*bxOpt).lhs() && (*bxOpt).rhs() {
+                var ok = (*(*bxOpt).op()).kind()
+                if ok == SyntaxKind.NotEqual || ok == SyntaxKind.Equal {
+                    var l = unwrapSemParen(tree, (*(*bxOpt).lhs()).rawIndex())
+                    var r = unwrapSemParen(tree, (*(*bxOpt).rhs()).rawIndex())
+                    var optIdx = NO_ELEMENT
+                    if isNullLiteralExpr(tree, r) && !isNullLiteralExpr(tree, l) { optIdx = l }
+                    else if isNullLiteralExpr(tree, l) && !isNullLiteralExpr(tree, r) { optIdx = r }
+                    if optIdx != NO_ELEMENT && isOptionalExpr(sem, tree, optIdx) && !semSpanHasComment(tree, i) {
+                        var sp = trimmedNodeSpan(tree, i)
+                        var optSp = trimmedNodeSpan(tree, optIdx)
+                        var optTxt = src.substr(<u64>optSp.0, <i64>(optSp.1 - optSp.0))
+                        if !optTxt.empty() {
+                            var isEq = ok == SyntaxKind.Equal
+                            var okKind = tree.kind(optIdx)
+                            var needsParens = isEq &&
+                                (okKind == SyntaxKind.BinaryExpr || okKind == SyntaxKind.TernaryExpr ||
+                                 okKind == SyntaxKind.CastExpr || okKind == SyntaxKind.AssignExpr)
+                            var fix = isEq
+                                ? (needsParens ? f"!({optTxt})" : f"!{optTxt}")
+                                : String(optTxt)
+                            emitSemDiag(
+                                out, filePath, li, sp.0, sp.1,
+                                "prefer-optional-truthy".s, sev,
+                                f"use optional truthiness `{fix}` instead of comparing against `null`",
+                                true, sp.0, sp.1, &&fix
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// 8. prefer-diverging-coalesce:
+//    `var opt = expr; if !opt { return ... }; var x = *opt` (with `opt` unused afterward)
+//    -> `var x = expr ?? return ...`
+func checkPreferDivergingCoalesce(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    sem: &const SemanticFileCtx,
+    out: &Vector[LintDiagnostic]
+): void {
+    if !sem.available || sem.db == null { return }
+    var src = tree.text()
+    var n = tree.size()
+    var bi = 0.u32
+    while bi < n {
+        if tree.kind(bi) == SyntaxKind.BlockStmt {
+            var blkOpt = BlockStmt.cast(tree, bi)
+            if blkOpt {
+                var stmts = (*blkOpt).stmts()
+                var si = 0.u64
+                while si + 2 < stmts.size() {
+                    var s0 = stmts.[<i32>si].rawIndex()
+                    var s1 = stmts.[<i32>(si + 1)].rawIndex()
+                    var s2 = stmts.[<i32>(si + 2)].rawIndex()
+                    if tree.kind(s0) == SyntaxKind.VarDecl &&
+                       tree.kind(s1) == SyntaxKind.IfStmt &&
+                       tree.kind(s2) == SyntaxKind.VarDecl {
+                        var vd0 = VarDecl.cast(tree, s0)
+                        var if1 = IfStmt.cast(tree, s1)
+                        var vd2 = VarDecl.cast(tree, s2)
+                        if vd0 && if1 && vd2 &&
+                           (*vd0).names() && (*vd0).init() && !(*vd0).attrs() &&
+                           !(*if1).isComptime() && (*if1).cond() && (*if1).thenBranch() && !(*if1).elseBranch() && !(*if1).attrs() &&
+                           (*vd2).names() && (*vd2).init() && !(*vd2).attrs() {
+                            var ids0 = (*(*vd0).names()).idents()
+                            var ids2 = (*(*vd2).names()).idents()
+                            if ids0.size() == 1 && ids2.size() == 1 {
+                                var optName = ids0.[0].text()
+                                var optTest = extractOptTest(tree, (*(*if1).cond()).rawIndex())
+                                // Must be negated (`!opt` or `opt == null`)
+                                if optTest.0 != NO_ELEMENT && optTest.1 && tree.kind(optTest.0) == SyntaxKind.PathExpr {
+                                    var peOpt = PathExpr.cast(tree, optTest.0)
+                                    if peOpt && (*peOpt).segments().size() == 1 && (*peOpt).segments().[0].name() &&
+                                       (*(*peOpt).segments().[0].name()).text() == optName &&
+                                       isOptionalExpr(sem, tree, optTest.0) {
+                                        // Check `s2` is `var/const x = *opt`
+                                        var dTarget = unwrapSemDeref(tree, (*(*vd2).init()).rawIndex())
+                                        if dTarget != NO_ELEMENT && tree.kind(dTarget) == SyntaxKind.PathExpr {
+                                            var dpe = PathExpr.cast(tree, dTarget)
+                                            if dpe && (*dpe).segments().size() == 1 && (*dpe).segments().[0].name() &&
+                                               (*(*dpe).segments().[0].name()).text() == optName {
+                                                // Extract single diverging statement from `if1.thenBranch`
+                                                var tbIdx = (*(*if1).thenBranch()).rawIndex()
+                                                var divIdx = NO_ELEMENT
+                                                if tree.kind(tbIdx) == SyntaxKind.BlockStmt {
+                                                    var tbo = BlockStmt.cast(tree, tbIdx)
+                                                    if tbo && (*tbo).stmts().size() == 1 {
+                                                        divIdx = (*tbo).stmts().[0].rawIndex()
+                                                    }
+                                                } else {
+                                                    divIdx = tbIdx
+                                                }
+                                                var dk = divIdx != NO_ELEMENT ? tree.kind(divIdx) : SyntaxKind.Eof
+                                                if dk == SyntaxKind.ReturnStmt || dk == SyntaxKind.BreakStmt ||
+                                                   dk == SyntaxKind.ContinueStmt || dk == SyntaxKind.RaiseStmt {
+                                                    // Ensure `optName` is unused in statements after `s2`
+                                                    var usedAfter = false
+                                                    var sj = si + 3
+                                                    while sj < stmts.size() {
+                                                        var sk = stmts.[<i32>sj].rawIndex()
+                                                        if subtreeMentionsIdent(tree, sk, tree.element(sk).subtreeEnd, optName) {
+                                                            usedAfter = true
+                                                            break
+                                                        }
+                                                        sj += 1
+                                                    }
+                                                    if !usedAfter && !semSpanHasComment(tree, s0) &&
+                                                       !semSpanHasComment(tree, s1) && !semSpanHasComment(tree, s2) {
+                                                        var sp0 = trimmedNodeSpan(tree, s0)
+                                                        var sp2 = trimmedNodeSpan(tree, s2)
+                                                        var initSp = trimmedNodeSpan(tree, (*(*vd0).init()).rawIndex())
+                                                        var divSp = trimmedNodeSpan(tree, divIdx)
+                                                        var initTxt = src.substr(<u64>initSp.0, <i64>(initSp.1 - initSp.0))
+                                                        var divTxt = src.substr(<u64>divSp.0, <i64>(divSp.1 - divSp.0)).trim()
+                                                        if divTxt.endswith(";".s) {
+                                                            divTxt = divTxt.substr(0, <i64>(divTxt.size() - 1)).trim()
+                                                        }
+                                                        var declEnd = (*vd2).typeNode()
+                                                            ? trimmedNodeSpan(tree, (*(*vd2).typeNode()).rawIndex()).1
+                                                            : ids2.[0].span().end
+                                                        var declHead = src.substr(<u64>sp2.0, <i64>(declEnd - sp2.0))
+                                                        if !initTxt.empty() && !divTxt.empty() && !divTxt.contains("\n".s) {
+                                                            var fix = f"{declHead} = {initTxt} ?? {divTxt}"
+                                                            emitSemDiag(
+                                                                out, filePath, li, sp0.0, sp2.1,
+                                                                "prefer-diverging-coalesce".s, sev,
+                                                                f"use diverging coalesce `{fix}` instead of null guard + deref",
+                                                                true, sp0.0, sp2.1, &&fix
+                                                            )
+                                                            si += 3
+                                                            continue
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    si += 1
+                }
+            }
+        }
+        bi += 1
+    }
+}
+
+// Filters out CST `prefer-destructuring` diagnostics when semantics reveal the target is a raw pointer or non-Nominal type.
+func isStructDestructuringSafe(tree: SyntaxTree, sem: &const SemanticFileCtx, diagStart: u32): bool {
+    if !sem.available || sem.db == null { return true }
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        if tree.kind(i) == SyntaxKind.VarDecl && trimmedNodeSpan(tree, i).0 == diagStart {
+            var vdOpt = VarDecl.cast(tree, i)
+            if vdOpt && (*vdOpt).init() {
+                var initIdx = unwrapSemParen(tree, (*(*vdOpt).init()).rawIndex())
+                var baseIdx = NO_ELEMENT
+                if tree.kind(initIdx) == SyntaxKind.MemberExpr {
+                    var meOpt = MemberExpr.cast(tree, initIdx)
+                    if meOpt && (*meOpt).base() { baseIdx = (*(*meOpt).base()).rawIndex() }
+                } else if tree.kind(initIdx) == SyntaxKind.PathExpr {
+                    var peOpt = PathExpr.cast(tree, initIdx)
+                    if peOpt && (*peOpt).segments().size() == 2 {
+                        baseIdx = (*peOpt).segments().[0].rawIndex()
+                    }
+                }
+                if baseIdx != NO_ELEMENT {
+                    var ty = lookupCapturedType(sem, tree, baseIdx)
+                    if ty != NO_TYPE && ty != sem.db.types.tError {
+                        var kind = sem.db.types.get(sem.db.types.stripRef(ty)).kind
+                        return kind == TypeKind.Nominal || kind == TypeKind.AnonStruct
+                    }
+                }
+            }
+            break
+        }
+        i += 1
+    }
+    return true
+}
+
 func runBuiltinSemanticRules(
     tree: SyntaxTree,
     filePath: strview,
@@ -1359,6 +1851,18 @@ func runBuiltinSemanticRules(
     }
     if cfg.builtin.preferIfLet != LintSeverity.Off {
         checkPreferIfLet(tree, filePath, li, cfg.builtin.preferIfLet, sem, out)
+    }
+    if cfg.builtin.preferCoalesce != LintSeverity.Off {
+        checkPreferCoalesce(tree, filePath, li, cfg.builtin.preferCoalesce, sem, out)
+    }
+    if cfg.builtin.preferOptionalChain != LintSeverity.Off {
+        checkPreferOptionalChain(tree, filePath, li, cfg.builtin.preferOptionalChain, sem, out)
+    }
+    if cfg.builtin.preferOptionalTruthy != LintSeverity.Off {
+        checkPreferOptionalTruthy(tree, filePath, li, cfg.builtin.preferOptionalTruthy, sem, out)
+    }
+    if cfg.builtin.preferDivergingCoalesce != LintSeverity.Off {
+        checkPreferDivergingCoalesce(tree, filePath, li, cfg.builtin.preferDivergingCoalesce, sem, out)
     }
 }
 
@@ -1405,7 +1909,7 @@ pub func lintSourceText(
     var needSem = forceTypeAware || configNeedsSemantics(cfg)
     var sem = SemanticFileCtx{}
     if needSem && db != null {
-        sem = buildSemanticCtx(db, filePath, sourceText)
+        sem = buildSemanticCtx(db, filePath, sourceText, tree.size())
         runBuiltinSemanticRules(tree, filePath, &li, cfg, &sem, &rawDiags)
     }
 
@@ -1422,9 +1926,14 @@ pub func lintSourceText(
         }
     }
 
-    // Apply inline suppressions & sort by (start, ruleId)
+    // Apply inline suppressions & semantic safety filters, then sort by (start, ruleId)
     var kept = Vector[LintDiagnostic]()
     for (const d, _: rawDiags) {
+        if sem.available && d.ruleId.view() == "prefer-destructuring".s &&
+           d.message.view().contains("struct destructuring".s) &&
+           !isStructDestructuringSafe(tree, &sem, d.start) {
+            continue
+        }
         if !isSuppressed(&sups, d.line, d.ruleId.view()) {
             kept.push(cloneDiag(&d))
         }
