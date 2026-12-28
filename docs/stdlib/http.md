@@ -375,6 +375,62 @@ func main(): !void {
 
 `Compress` automatically skips `HEAD`, `1xx`/`204`/`304`, `text/event-stream` (SSE), `SendFile`, `Cache-Control: no-transform`, non-compressible MIME types (images, video, archives), and already-encoded responses. When compressing, it merges `Vary: Accept-Encoding` (preserving `Vary: Origin` from `Cors`), updates strong `ETag`s with a `-gzip`/`-deflate` suffix, and drops the compressed payload if it does not shrink the body.
 
-### Static File Compression (`stdlib/fserver.cxy`)
+---
 
-`FileServer` lazily caches gzip-compressed representations of compressible MIME types (`text/*`, JS, CSS, JSON, HTML, SVG, XML, WASM) whose size falls within `[compressMin, compressMax]` (defaults: `2048` bytes to `16 MiB`, level `6`). Compressed static responses emit representation-specific ETags (`"<mtime>-<len>-gzip"`), handle `If-None-Match` (`304 Not Modified`) and `HEAD`, merge `Vary: Accept-Encoding`, and serve byte-`Range` requests uncompressed.
+## Static File Server (`stdlib/fserver.cxy`)
+
+`FileServer` mounts a static directory onto an `http.Server` (or sub-endpoint) with MIME type mapping, path-traversal/symlink-escape containment (`realpath`), in-memory/`mmap`/`SendFile` LRU caching, `ETag`/`Last-Modified` (`304 Not Modified`), RFC 9110 byte-`Range` (`206 Partial Content` / `416`), and lazy cached gzip compression.
+
+```cxy
+import { Server, Config as HttpConfig, Address } from "stdlib/http.cxy"
+import { FileServer, Config as FsConfig } from "stdlib/fserver.cxy"
+
+func main(): !void {
+    var server = Server[](HttpConfig{ address: Address("0.0.0.0", 8080) })
+
+    var fs = FileServer(&server, FsConfig{
+        root: "./public".S,
+        route: "/static".S,
+        enableSendFile: false,
+        maxCacheEntries: 1024`u64,
+        maxCacheBytes: 134217728`u64
+    })
+    fs.alias("/", "/index.html")
+    fs.mime(".webp", "image/webp", { allowCaching: true, allowCompress: false })
+    fs.updateMime(".css", { cacheExpires: 3600`i64 })
+
+    server.start()
+}
+```
+
+### `fserver.Config` Options
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `root` | `String` | `"./www/"` | Filesystem root resolved via `realpath` at construction time (fails closed if invalid) |
+| `route` | `String` | `"/www"` | Route prefix registered on the endpoint (`CXY_FILE_SERVER_ROUTE!`) for `GET`, `HEAD`, `OPTIONS` |
+| `enableSendFile` | `bool` | `false` | Serve via `SendFile` using cached FDs instead of buffering/`mmap` in memory |
+| `mappedMin` | `u64` | `2048` | Minimum file size (bytes) at which `readFile()` uses `mmap` instead of `malloc` + `read` |
+| `compressMin` | `u64` | `2048` | Minimum file size (bytes) eligible for lazy cached gzip compression |
+| `compressMax` | `u64` | `16777216` (16 MiB) | Maximum file size (bytes) eligible for cached gzip compression (`0` = unlimited) |
+| `compressLevel` | `i32` | `6` (`LEVEL_DEFAULT`) | Gzip compression level (`0..9`) |
+| `allowRange` | `bool` | `true` | Globally enable/disable HTTP `Range` requests across MIME types |
+| `cacheExpires` | `i64` | `86400` | Default cache lifetime in seconds (set per-MIME `cacheExpires` via `updateMime` to emit `Cache-Control: public, max-age=...`) |
+| `maxCacheEntries` | `u64` | `1024` | LRU cache entry limit (`0` = unlimited) |
+| `maxCacheBytes` | `u64` | `134217728` (128 MiB) | LRU total cached payload byte limit (`0` = unlimited) |
+
+### `FileServer` API Summary
+
+| Method | Signature | Description |
+| :--- | :--- | :--- |
+| `FileServer(...)` | `func init[Endpoint](ep: &Endpoint, config: Config = Config{})` | Pre-registers common web MIME types, resolves `config.root`, and mounts `GET`/`HEAD`/`OPTIONS` under `config.route`. |
+| `alias` | `func alias(src: String, dst: String): void` | Maps a virtual path (e.g. `"/"`) to a file path containing an extension (e.g. `"/index.html"`). |
+| `mime` | `func mime[T](ext: String, mm: string, config: T)` | Registers MIME type `mm` for case-insensitive extension `ext` (if absent) and applies `MimeConfig` fields (`allowCompress`, `allowCaching`, `allowRange`, `cacheExpires`). |
+| `updateMime` | `func updateMime[T](ext: String, config: T): void` | Updates `MimeConfig` fields on an already-registered extension (clamping `allowRange` to `config.allowRange`). |
+| `fileExists` | `func fileExists(rel: &const String): String?` | Resolves `rel` under `root` via `realpath` and verifies it is a regular file strictly inside `root`. |
+| `loadFile` | `func loadFile(path: String): CachedFile` | Loads or refreshes an immutable refcounted `CachedFile` snapshot (concurrency-safe for in-flight responses; thread-safe under `-D__CXY_THREADS_ENABLED__`). |
+| `head` | `func head(req: &const Request, resp: &Response, path: String, ext: String)` | Handles `HEAD` validation, caching, and headers without attaching a body. |
+| `prepareResponse` | `func prepareResponse(req: &const Request, resp: &Response, cf: CachedFile, mm: &const MimeType, gzBody: String = null): Status` | Attaches a byte-range slice, cached gzip body, `SendFile`, or `OwnedChunk` payload. |
+| `cacheControl` | `func cacheControl(_: &const Request, resp: &Response, cf: &const CachedFile, mm: &const MimeType, useGzip: bool = false): void` | Emits `Last-Modified`, representation-specific `ETag`, and optional `Cache-Control`. |
+
+`FileServer` lazily caches gzip-compressed representations of compressible MIME types (`text/*`, JS, CSS, JSON, HTML, SVG, XML, WASM) whose size falls within `[compressMin, compressMax]`. Compressed static responses emit representation-specific ETags (`"<mtime>-<len>-gzip"`), handle `If-None-Match` (`304 Not Modified`) and `HEAD`, merge `Vary: Accept-Encoding`, and serve byte-`Range` requests uncompressed.

@@ -50,7 +50,10 @@ cxy goto-def src/main.cxy 42 15
   buffers without waiting for a disk save.
 - **Real-time diagnostics** (`textDocument/publishDiagnostics`) — reports
   syntax, name-resolution, and type errors and warnings as you open, edit, and
-  save files.
+  save files. Diagnostics inside plugin expansions and on post-splice lines are
+  mapped cleanly back through plugin source maps to original source locations
+  (anchoring external template errors at the host callsite with the template
+  path prefixed).
 - **Hover information** (`textDocument/hover`) — displays Markdown tooltips with
   inferred expression types, full declaration signatures (including generic
   parameters, return types, and `!` exception markers), and leading `///` or
@@ -61,6 +64,13 @@ cxy goto-def src/main.cxy 42 15
 - **Find references** (`textDocument/references`) — finds all references to a
   local variable within the current file, or to a named declaration across files
   loaded in the server session (honoring `includeDeclaration`).
+- **Document highlights** (`textDocument/documentHighlight`,
+  `documentHighlightProvider`) — highlights all read and write occurrences of
+  the symbol under the cursor within the active document.
+- **Symbol rename** (`textDocument/prepareRename` and `textDocument/rename`,
+  `renameProvider`) — validates that the cursor is on a renameable identifier
+  and renames local bindings within the file or named declarations across all
+  loaded workspace files.
 - **Code completion** (`textDocument/completion`) — triggers automatically on
   `.` and `:` (and on manual invoke):
   - Member completion after `.`, `?.`, and `&.` (automatically unwrapping
@@ -74,6 +84,12 @@ cxy goto-def src/main.cxy 42 15
 - **Document formatting** (`textDocument/formatting`) — formats the active
   buffer using `cxy fmt` and automatically picks up your project's `.cxy.yaml`
   `fmt:` settings.
+
+> **Plugin source-map support:** All position-based LSP requests (hover,
+> go-to-definition, references, highlights, rename, and completion) translate
+> editor cursor offsets cleanly through plugin source maps, keeping navigation
+> accurate both inside plugin-mapped expressions and on lines after plugin
+> expansions.
 
 ---
 

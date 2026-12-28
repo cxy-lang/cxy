@@ -43,7 +43,9 @@ pub struct Rect {
 Key rules for structs:
 
 - **Default field values** let callers omit fields when constructing a literal:
-  `Rect{ w: 10 }` sets `h` to `0`, and `Rect{}` uses all defaults.
+  `Rect{ w: 10 }` sets `h` to `0`, and `Rect{}` uses all defaults. `const`
+  field defaults infer their types automatically from their initializer
+  (including local or imported `const` identifiers, e.g. `const maxSize = DEFAULT_MAX`).
 - **Member visibility**: fields and methods inside a `struct` are public by
   default. Mark module-private members with `- `, `@private`, or a leading
   underscore (`_count`).
@@ -236,13 +238,19 @@ const { line, col } = pos            // line == 12, col == 4
 var { line: row, col: _ } = pos      // mutable `row`, discard `col`
 ```
 
-Destructuring also respects ownership rules:
+Destructuring also respects ownership rules and works seamlessly with type
+inference and properties:
 
 - `const { a, b } = val` borrows `@nocopy` fields as `&const` without moving or
   copying them.
 - `var { name } = makeRecord()` (from a temporary) or `var { name } = &&rec`
   (explicit move) moves the selected fields out and runs destructors on any
   unselected owned fields automatically.
+- **`auto` type inference** works in both tuple (`var (a, b) = pair`) and struct
+  (`const { line, col } = getPos()`) destructuring, including when the
+  right-hand side's type is inferred from generic context.
+- **`@property` getters** work in struct destructuring just like stored fields
+  (`const { area } = rect`).
 - Destructuring works on `class` instances as well (`const { tag, weight } = node`).
 
 ---
@@ -295,6 +303,7 @@ Rules for `@property`:
   the property with a module-private backing field such as `- _w`.
 - Always access properties **without `()`** (`r.area`, not `r.area()`), unless
   the getter itself returns a callable function or functor.
+- `@property` getters also work in struct destructuring (`const { area } = r`).
 
 ### Compound assignment and optional chaining
 
@@ -722,7 +731,9 @@ Additional `match` features for payload enums:
 - **Named field binding** binds named payloads in any order:
   `Event.Error(code: c, msg: m) => ...`.
 - **Multiple unit variants** share one arm: `.North, .South => ...`.
-- **Multi-statement arms** use `{ ...; yield value }`.
+- **Multi-statement arms** use the final non-assignment expression as an
+  **implicit tail expression** (explicit `yield` remains optional, e.g. for
+  early exits from a block).
 - **Borrow vs. move ownership**:
   - `match ev { ... }` borrows `@nocopy` payloads as `&const` with zero hidden
     clones.
@@ -794,7 +805,7 @@ func describeScalar(v: JsonScalar): String => match v {
     i64 as n => f"int:{n}"
     f64 as f => {
         var rounded = <i64>f
-        yield f"float:~{rounded}"
+        f"float:~{rounded}"
     }
     string as s => f"str:{s}"
     bool as b => f"bool:{b}"
@@ -912,7 +923,10 @@ right-hand side **lazily** (only when the left-hand side is `null`):
 ### Scoped optional bindings (`if var`, `if const`, `while var`)
 
 Bind an optional directly in an `if` or `while` header so the binding exists
-only when a value is present and goes out of scope immediately afterward:
+only when a value is present and goes out of scope immediately afterward. Note
+that for an optional `T?`, `if var`, `if const`, and `while var` **keep the
+binding as `T?`** — they do **not** auto-unwrap it — so read the inner value
+with `*x` or borrow members in place with `x&.field` / `x&.method()`:
 
 ```cxy
 if var cfg = loadConfig(path) {
@@ -924,7 +938,7 @@ if const n = parsePort(raw) {
 }
 
 while var msg = queue.pop() {
-    handle(&msg)
+    handle(*msg)        // or `msg&.process()` to borrow in place
 }
 ```
 

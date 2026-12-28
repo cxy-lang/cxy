@@ -73,9 +73,9 @@ func main(): !void {
 | `sock.wait` | `func wait(timeout: u64, state: State)` | Suspends the current coroutine until `State.AE_READABLE` or `State.AE_WRITABLE`. |
 | `sock.isConnected` | `const func isConnected(): bool` | Non-blocking `MSG_PEEK \| MSG_DONTWAIT` probe returning `false` on EOF or error. |
 | `sock.address()` / `sock.raw()` | `const func address()` / `const func raw()` | Borrowed `&Address` and raw `i32` descriptor (`-1` when closed). |
-| `sock.close()` / `!!sock` | `func close(): void` / `const func !!()` | Idempotent close; truthy while non-null and open. |
+| `sock.close()` / `!!sock` | `virtual func close(): void` / `const func !!()` | Idempotent virtual close; truthy while non-null and open. |
 | `SocketOutputStream` | `SocketOutputStream(sock: Socket, timeout: u64 = 0)` | Unbuffered `OutputStream` taking ownership of `sock` (`&&sock`); supports `<<` and `sendFile`. |
-| `BufferedSocketOutputStream` | `BufferedSocketOutputStream(sock: &Socket, timeout: u64 = 0)` | Buffered `OutputStream` borrowing `&Socket` (must not outlive `sock`); flushes automatically on drop or `sync()`, and supports `sendFile`. |
+| `BufferedSocketOutputStream` | `@scoped BufferedSocketOutputStream(sock: &Socket, timeout: u64 = 0)` | Scoped buffered `OutputStream` borrowing `&Socket` (cannot outlive `sock`); flushes automatically on drop or `sync()`, and supports `sendFile`. |
 
 ```cxy
 import { BufferedSocketOutputStream } from "stdlib/net.cxy"

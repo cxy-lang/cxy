@@ -94,6 +94,21 @@ these global flags:
 - **C interop (repeatable):** `--c-header-dir <dir>`, `--c-lib-dir <dir>`,
   `--c-lib <name>`, `--c-define <MACRO[=VAL]>`, `--cflags <flag>`.
 
+#### Sharded parallel C builds
+
+For larger programs, `cxy build` automatically splits generated C code into
+multiple translation units and compiles them in parallel with per-shard `.o`
+caching under `<out>.shards/` so unchanged shards are skipped on rebuild:
+
+- **Automatic threshold:** programs with **400 or more reachable functions**
+  auto-shard into 8 parallel C shards; smaller programs compile as a single unit.
+- **Manual override:** set `CXY_C_SHARDS=<N>` (`1`..`64`) to force a specific
+  shard count (use `CXY_C_SHARDS=1` to disable sharding).
+
+```bash
+CXY_C_SHARDS=8 cxy build app.cxy -o app
+```
+
 ## Fast Type-Checking (`cxy check-types`)
 
 When you want fast feedback on types and syntax across one or more files
@@ -144,16 +159,20 @@ cxy test -j 0 src/math.cxy src/parser.cxy
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-j`, `--parallel <N>` | `1` | Run multiple test files in parallel (`0` uses half of available CPU cores, which is also the cap) |
+| `--reporter <name>` | `default` | Test output reporter: `default`, `tap` (live), `ndjson` (live), `json`, or `junit` |
+| `--runner <module>` | `stdlib/test-runner.cxy` | Custom test runner Cxy module exporting `pub func runTests` (can extend `BaseTestReporter` from `stdlib/test-runner.cxy`) |
 | `--build-dir <dir>` | `/tmp` | Directory for temporary test binaries |
 | `--keep` | `false` | Keep the compiled test binary and generated C file after running |
 
 Inside a package with a `Cxyfile.yaml`, `cxy package test` discovers all tests
 automatically and adds project-level options such as `--filter <substring>`,
-`--rerun-failed`, `--affected`, `--since <git-ref>`, and `--list`:
+`--rerun-failed`, `--affected`, `--since <git-ref>`, `--list`, `--reporter`,
+and `--runner`:
 
 ```bash
 cxy package test                        # run all discovered tests
 cxy package test --filter parser -j 0   # run matching test files in parallel
+cxy package test --reporter=junit       # emit JUnit XML for CI
 cxy package test --rerun-failed         # re-run only tests that failed last time
 ```
 

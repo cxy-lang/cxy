@@ -146,6 +146,8 @@ func main(): !void {
 
 All process-spawning functions isolate the child in its own process group (`pgid == pid`) and close inherited parent descriptors `>= 3` before `exec`.
 
+When running foreground shell commands or scripts via `execute` / `sh!`, `stdlib/os.cxy` also intercepts `SIGINT`, `SIGTERM`, and `SIGHUP` while waiting and forwards them to the child's entire process group (`kill(-pid, sig)`). After the direct child exits due to a forwarded or terminating signal, it waits for any remaining processes in the group to exit (escalating to `SIGKILL` after 2 seconds) and restores the parent's original signal handlers so Ctrl-C / termination never leaves orphaned background grandchildren behind.
+
 ### Spawning Functions
 
 | Function | Signature | Description |

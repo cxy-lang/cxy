@@ -212,7 +212,7 @@ var msg = match result {
 **Semantics**:
 - Allowed anywhere an expression is expected (`var x = switch ...`, `return match ...`, function arguments).
 - **Must be exhaustive** (compile error, not warning, in expression position — every path must yield a value or diverge via `return`/`raise`/`break`/`continue`).
-- Branch body: single expression `=> expr`, or block `=> { ...; yield expr }` (explicit `yield`, consistent with Cxy's existing `catch { ...; yield val }` blocks and avoiding semicolon-sensitivity in a semicolon-optional language).
+- Branch body: single expression `=> expr`, or block `=> { ...; expr }` using an implicit tail expression (`2d9b569`); explicit `yield expr` remains optional for backwards compatibility and consistency with `catch` blocks.
 - Common result type inferred from `expected` or unified across non-diverging branches.
 
 ---
@@ -527,14 +527,14 @@ var html = f"""
 1. **Expression `if`**:
    ```cxy
    var level = if score >= 90 {
-       yield "A"
+       "A"
    } else if score >= 80 {
-       yield "B"
+       "B"
    } else {
-       yield "C"
+       "C"
    }
    ```
-   - Single-statement/expression or `{ ...; yield val }` blocks, requires an `else` branch in expression position, unifies branch types identically to expression `switch`/`match`.
+   - Single-statement/expression or `{ ...; expr }` blocks with implicit tail expressions (`2d9b569`; explicit `yield val` is optional), requires an `else` branch in expression position, unifies branch types identically to expression `switch`/`match`.
 2. **Optional indexing (`arr?.[i]`, `map?.[key]`)**:
    - Grammar: `?.[` (`OptionalDotLBracket` or `OptionalDot` + `LBracket`) parallel to `?.` and `.[i]`.
    - Evaluates receiver once; if `null`, evaluates to `null` (of type `Elem?`); otherwise indexes and wraps result in `Optional`.
@@ -648,7 +648,7 @@ Extends Cxy's comptime reflection (`#T`, `T.members`, `has_member!`, `base_of!`,
 1. **Range inclusivity (`..` vs `..=`)**: Keep `..` half-open `[a, b)` in expressions/loops (matching Cxy `for`, Rust, Swift, Zig) and add `..=` for inclusive `[a, b]` (`'0'..='9'`). Existing `switch` `case a..b =>` stays inclusive for backwards compatibility and also accepts `a..=b`.
 2. **`x in container` generality**: Support both compile-time tuple/range membership (`k in (.A, .B)`, `x in 0..n`) and extensible container membership via operator overload `` `in` `` (`op__in`) on `HashSet`, `HashMap`, `Vector`, `strview`, etc. (`!in` automatically negates).
 3. **Error-defer spelling**: `defer! stmt` / `defer! { ... }` (mirrors `!T` throwing syntax, zero new keywords).
-4. **Expression `switch`/`match` block yield**: Explicit `yield expr` inside `{ ... }` blocks (consistent with `catch { ...; yield val }` and avoids semicolon-significant tail expressions); single-expression arms use `=> expr`.
+4. **Expression `if`/`switch`/`match` block tail expressions**: Block arms in expression `if`, `switch`, and `match` evaluate their final expression implicitly (`{ ...; expr }`, implemented in `2d9b569`), while explicit `yield expr` remains optionally accepted; single-expression arms use `=> expr`.
 5. **Struct punning move syntax**: Support `Foo{ &&x, y }` alongside `Foo{ x, y }` (explicit ownership, matches Cxy's `&&` move convention).
 6. **Typed `catch match` dispatch**: `is-a` semantics with compile-time error on shadowed/duplicate arms (`BaseErr` before `SubErr`), lowered to O(1) `switch (ex->__vptr->__tid)` for leaf `exception`/`@final` arms with `__cxy_isa` fallback for non-final base classes.
 7. **Named payload enums vs new keyword**: Extend `enum` directly (zero new keywords, 100% backwards-compatible plain integer `enum`s, `: u8` sets tag width on payload enums, keeps `A | B` anonymous unions untouched).

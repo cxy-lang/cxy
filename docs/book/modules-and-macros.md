@@ -124,9 +124,11 @@ import test "stdlib/testing.cxy"
 import test { sampleUser } from "./fixtures.cxy"
 ```
 
-> **Watch out:** Some standard library modules — notably `stdlib/coro.cxy` —
-> install built-in runtime overrides such as `sleepAsync`, `timeout`, and
-> `timestamp`. Always import them with a **bare import**
+> **Watch out:** Named imports are checked against the target module's public
+> exports: importing an unknown or non-`pub` symbol is a compile error
+> (**`E0403`**). In particular, some standard library modules — notably
+> `stdlib/coro.cxy` — install built-in runtime overrides such as `sleepAsync`,
+> `timeout`, and `timestamp`. Always import them with a **bare import**
 > (`import "stdlib/coro.cxy"`), not `import { sleepAsync } from "stdlib/coro.cxy"`.
 
 ### How import paths resolve
@@ -361,9 +363,10 @@ pub func doubleIt(x: i32): i32 => x * 2
 | `@distinct` | `type` alias | Creates a zero-cost nominal newtype distinct from its underlying type |
 | `@override` | Class methods | Explicitly marks a method as overriding a `virtual` base method |
 | `@final` | Classes, methods | Prevents subclassing a class or overriding a virtual method |
-| `@nocopy` | Structs | Forbids implicit copying; requires explicit moves (`&&`) or borrows (`&`) |
+| `@nocopy` | Structs, classes | Forbids implicit copying; requires explicit moves (`&&`) or borrows (`&`) |
 | `@copy` | Expressions (`@copy x`) | Explicitly clones an owning value (or copies out of a `&T` reference) |
-| `@weak` | Class fields | Stores a non-owning weak reference to break reference cycles |
+| `@scoped` | Structs, classes | Marks a borrowing view/wrapper holding `&T` fields so the compiler forbids it from escaping its lexical scope (`W0713` / `E0713`) |
+| `@weak` | Class fields | Stores a non-owning weak reference to break reference cycles (`E0712`) |
 | `@poco` | Structs | Marks a plain-old-data struct (no custom lifecycle hooks) |
 | `@explicit` | Constructors | Disallows implicit conversion through a single-argument constructor |
 
@@ -594,11 +597,35 @@ cxy test -D __CXY_THREADS_ENABLED__ stdlib/parallel.spec.cxy
 
 # Keep the compiled test binary for debugging
 cxy test --keep --build-dir .cxy/build src/parser.cxy
+
+# Stream live TAP or NDJSON output, or emit aggregated JSON / JUnit XML
+cxy test --reporter=tap src/parser.cxy
+cxy test --reporter=ndjson src/parser.cxy
+cxy test --reporter=junit src/parser.cxy
+
+# Use a custom test runner module (defaults to stdlib/test-runner.cxy)
+cxy test --runner=./tools/my-runner.cxy src/parser.cxy
 ```
 
+#### Pluggable test runner & live reporters
+
+By default, `cxy test` and `cxy package test` compile tests against
+`stdlib/test-runner.cxy`, which supports five built-in reporters via
+`--reporter=<name>`:
+
+- `default` — human-readable colored output.
+- `tap` — Test Anything Protocol (streamed live per test case).
+- `ndjson` — newline-delimited JSON events (streamed live per test case).
+- `json` — single aggregated JSON report at the end of the run.
+- `junit` — JUnit XML report for CI dashboards.
+
+Pass `--runner=<module>` to swap in your own Cxy runner module exporting
+`pub func runTests` (or import `TestReporter` / `BaseTestReporter` from
+`stdlib/test-runner.cxy` to build a custom reporter).
+
 In a project with a `Cxyfile.yaml`, use `cxy package test` to run configured
-test suites with filtering, parallelism, and incremental affected-test
-selection:
+test suites with filtering, parallelism, reporters, and incremental
+affected-test selection:
 
 ```bash
 # Run all tests declared under `tests:` in Cxyfile.yaml

@@ -29,19 +29,20 @@ headers (`if ok { return 1 }`) are the idiomatic Cxy style preferred by
 ### Expression `if`
 
 `if` can produce a value directly when every path provides one and an `else`
-branch is present. Inside block branches, use `yield` to produce the branch
-value (or exit the enclosing function/block with `return`, `raise`, `todo!()`,
-or `unreachable!()`):
+branch is present. Inside block branches, the final non-assignment expression is
+an **implicit tail expression** (explicit `yield` remains optional, e.g. for
+early exits within a block), or a branch may diverge with `return`, `raise`,
+`todo!()`, or `unreachable!()`:
 
 ```cxy
 var grade = if score >= 90 {
-    yield "A"
+    "A"
 } else if score >= 80 {
-    yield "B"
+    "B"
 } else if score < 0 {
     unreachable!("negative score")
 } else {
-    yield "C"
+    "C"
 }
 ```
 
@@ -82,17 +83,18 @@ if const port = parsePort(text) {
 }
 ```
 
-- For an optional `T?`, read the value with `*x` or borrow a field/method in
-  place with `x&.field` / `x&.method()` (avoiding copies).
+- For an optional `T?`, `if var` and `if const` **keep the binding as `T?`**
+  (they do **not** auto-unwrap). Read the value with `*x` or borrow a
+  field/method in place with `x&.field` / `x&.method()` (avoiding copies).
 - For a nullable class handle, use `x` directly inside the branch.
 
 `if var` works in expression `if` too:
 
 ```cxy
 var timeout = if const ms = parseTimeout(arg) {
-    yield *ms
+    *ms
 } else {
-    yield 3000
+    3000
 }
 ```
 
@@ -147,7 +149,8 @@ while {
 
 `while var` (and `while const`) repeats as long as an optional or nullable
 expression produces a non-null value — a natural fit for queues, channels, and
-custom pull functions:
+custom pull functions. As with `if var`, an optional `T?` stays wrapped as `T?`
+(not auto-unwrapped), so access it via `*msg` or `msg&.member`:
 
 ```cxy
 while var msg = ch.receive(1000) {
@@ -248,8 +251,10 @@ switch code {
 Use `switch` in any expression position to compute a value cleanly. An
 expression `switch` **must be exhaustive** (covering every enum variant, both
 `true` and `false` for `bool`, or ending with `... =>`). Single-expression arms
-return their value directly; multi-statement arms use `{ ...; yield val }` or
-diverge (`return`, `raise`, `todo!()`, `unreachable!()`):
+return their value directly; in multi-statement block arms, the final
+non-assignment expression is an **implicit tail expression** (explicit `yield`
+remains optional, e.g. for early exits), or the arm may diverge (`return`,
+`raise`, `todo!()`, `unreachable!()`):
 
 ```cxy
 enum Severity { Off, Info, Warn, Err }
@@ -265,7 +270,7 @@ func scoreName(name: string): i32 => switch name {
     "a" => 1
     "b" => {
         println("matched b")
-        yield 2
+        2
     }
     ... => 0
 }
@@ -276,8 +281,9 @@ func scoreName(name: string): i32 => switch name {
 While `switch` tests concrete values, `match` discriminates **tagged types**:
 anonymous tagged unions (`A | B`) and named payload `enum` algebraic data types
 (ADTs). Like `switch`, `match` works as both a statement and an exhaustive
-expression, uses `=>` arms with optional `case`, and supports `{ ...; yield val }`
-or diverging expressions in multi-statement arms.
+expression, uses `=>` arms with optional `case`, and treats the final
+non-assignment expression in multi-statement block arms as an implicit tail
+expression (with optional `yield` for early exits, or diverging expressions).
 
 ### Matching Anonymous Tagged Unions (`A | B`)
 

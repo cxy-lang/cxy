@@ -20,7 +20,7 @@ lint:
   builtin:
     unused-import: warn
     empty-block: warn
-    redundant-return: off
+    redundant-else-return: off
     max-func-lines: { severity: warn, max: 120 }
     max-params: { severity: warn, max: 7 }
     naming-convention:
@@ -109,7 +109,7 @@ Standalone rule files passed via `--rules <file.yaml>` or `extends:` may either 
       not-matches: "^_"          # negated regex on $X source text
       kind: Ident                # CST SyntaxKind of $X
       type: "String"             # resolved Cxy type name (exact or regex)
-      type-kind: Optional        # Primitive|Pointer|Reference|Slice|Array|Tuple|Optional|Result|Union|Nominal|Func|Enum
+      type-kind: Optional        # Primitive|Pointer|Reference|Optional|Result|Slice|Array|Tuple|Union|Weak|Nominal|Func|Iterator|AnonStruct (enums are Nominal)
       has-member: "&."           # type defines member or operator (e.g. "&.", "empty", "view")
       is-class: true             # bool
       is-struct: true            # bool
@@ -129,44 +129,50 @@ Patterns are valid Cxy snippets extended with metavariables:
 - **Repeated metavariables**: if `$X` appears multiple times (e.g. `$X == $X`), every occurrence must match structurally identical non-trivia tokens.
 - **Parsing**: metavariables are rewritten to sentinel identifiers (`__cxy_mv_one_NAME`, `__cxy_mv_many_NAME`) before parsing with `@cxy-core`'s real parser (trying expression, statement, item, and type wrappers in order). Trivia (whitespace, comments) is ignored during matching, while matched spans preserve exact source offsets.
 
-### 2.4 Built-in Rules
+### 2.4 Built-in Rules (35 total; 26 in `--preset sugar`)
 
-| Rule ID | Default (`recommended`) | Kind | Description |
-|---|---|---|---|
-| `unused-import` | `warn` | CST | Imported symbol in `import { A, B } from "..."` never referenced in the file (auto-fixable) |
-| `empty-block` | `warn` | CST | Empty `{}` block on `if`/`else`/`while`/`for`/`catch` without a comment inside |
-| `self-comparison` | `warn` | CST | Binary comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) with identical LHS and RHS |
-| `redundant-else-return` | `info` | CST | `else` branch immediately after an `if` block that always terminates (`return`/`break`/`continue`/`raise`) |
-| `max-func-lines` | `off` (opt-in) | CST | Function body exceeds configured line limit (`max`, default 120) |
-| `max-params` | `off` (opt-in) | CST | Function declares more than `max` parameters (default 7) |
-| `naming-convention` | `off` (opt-in) | CST | Enforce regex conventions on `files`, `types`, `funcs`, `consts` |
-| `require-pub-doc` | `off` (opt-in) | CST | Public top-level declarations must have a `///` doc comment |
-| `unnecessary-control-parens` | `off` (`strict`: `warn`) | CST | Unnecessary outer parens on braced `if`/`while`/`for`/`switch`/`match` headers (auto-fixable) |
-| `redundant-case-keyword` | `off` (`strict`: `warn`) | CST | Redundant `case` keyword in `switch`/`match` branches (auto-fixable) |
-| `no-catch-reformat-reraise` | `warn` | CST | Catch block that constructs and re-raises a new exception instead of letting the error propagate or using bare `raise` |
-| `prefer-optional-borrow` | `off` (`strict`/`sugar`: `warn`) | Semantic | `(*x).m` on an `Optional`/`Ptr` type with `&.` → fix `x&.m` |
-| `redundant-ptr-deref` | `off` (`strict`/`sugar`: `warn`) | Semantic | `(*x).m` on a raw pointer `^T` → fix `x.m` |
-| `prefer-enum-shorthand` | `off` (`strict`/`sugar`: `warn`) | Semantic | `Enum.Variant` inside an enum `switch` or payload-enum `match` case → fix `.Variant` |
-| `avoid-temp-string-stream` | `off` (`strict`/`sugar`: `warn`) | Semantic | `os << f"..."` (auto-fixable to `os << ...`) or `os << localHelper(...)` allocating a temporary `String` just to stream into `<<` |
-| `prefer-field-punning` | `info` (`strict`/`sugar`: `warn`) | CST | Struct literal `S{ x: x, y: &&y }` → fix `S{ x, &&y }` |
-| `redundant-double-bang` | `info` (`strict`/`sugar`: `warn`) | CST | Redundant `!!x` in boolean conditions (`if`, `while`, `?:`, `&&`, `\|\|`) → fix `x` |
-| `prefer-in-operator` | `info` (`strict`/`sugar`: `warn`) | CST | Bounds checks (`x >= a && x <= b` → `x in a..=b`) and 3+ equality/inequality chains (`x == a \|\| x == b \|\| x == c` → `x in (a, b, c)`) |
-| `prefer-discard-var` | `info` (`strict`/`sugar`: `warn`) | CST | Unused `@unused var _x = expr` → fix `var _ = expr` |
-| `prefer-optional-index` | `info` (`strict`/`sugar`: `warn`) | CST | Ternary `opt ? (*opt).[i] : null` → fix `opt?.[i]` |
-| `prefer-is-variant` | `info` (`strict`/`sugar`: `warn`) | CST | Boolean 2-arm `match`/`switch` on `.Variant` → fix `x is .Variant` |
-| `prefer-expr-if` | `off` (`strict`/`sugar`: `warn`) | CST | `var x: T; if c { x = a } else { x = b }` → fix `var x: T = if c { a } else { b }` |
-| `prefer-destructuring` | `off` (`strict`/`sugar`: `warn`) | CST | Sequential `var a = t.0; var b = t.1` → `var (a, b) = t`, or `var x = s.x; var y = s.y` → `var { x, y } = s` |
-| `prefer-catch-match` | `off` (`strict`/`sugar`: `warn`) | CST | Manual `match ex!` / `if ex! is Err` inside `catch { ... }` → suggest typed `catch match { ... }` |
-| `prefer-err-defer` | `off` (`strict`/`sugar`: `warn`) | CST | `catch { cleanup(); raise }` purely cleaning up on error → suggest `defer!` |
-| `prefer-string-suffix` | `info` (`strict`/`sugar`: `warn`) | CST | `String("...")` → `"..." .S` and `strview("...")` → `"..." .s` (auto-fixable) |
-| `prefer-inferred-type` | `off` (`strict`/`sugar`: `warn`) | CST | Redundant explicit type on fields and `var`/`const` with unambiguous defaults (`maxRequests: u64 = 100` → `maxRequests = 100.u64`, `name: String = "x".S` → `name = "x".S`, `s: strview = "hi"` → `s = "hi".s`) |
-| `prefer-coalesce-assign` | `off` (`strict`/`sugar`: `warn`) | Semantic | `if !opt { opt = rhs }` or `if opt == null { opt = rhs }` on `Optional` → fix `opt ??= rhs` |
-| `prefer-if-let` | `off` (`strict`/`sugar`: `warn`) | Semantic | `var x = expr; if x { ... *x ... }` (when `x` is unused after the `if`) → suggest `if var x = expr` to scope `x` to the `if` |
+| Rule ID | Default (`recommended`) | Kind | Auto-fix | Description |
+|---|---|---|---|---|
+| `unused-import` | `warn` (`strict`: `error`) | CST | Yes | Imported symbol in `import { A, B } from "..."` never referenced in the file; supports partial-list `--fix` (removing unused entries from `import { A, B }`) and skips files using parse plugins (`import plugin` / `PluginActionExpr`) or `include` to avoid false positives |
+| `empty-block` | `warn` | CST | — | Empty `{}` block on `if`/`else`/`while`/`for`/`catch` without a comment inside |
+| `self-comparison` | `warn` (`strict`: `error`) | CST | — | Binary comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) with identical LHS and RHS |
+| `redundant-else-return` | `info` (`strict`: `warn`) | CST | — | `else` branch immediately after an `if` block that always terminates (`return`/`break`/`continue`/`raise`) |
+| `max-func-lines` | `off` (`strict`: `warn`) | CST | — | Function body exceeds configured line limit (`max`, default 120) |
+| `max-params` | `off` (`strict`: `warn`) | CST | — | Function declares more than `max` parameters (default 7) |
+| `naming-convention` | `off` (opt-in) | CST | — | Enforce regex conventions on `files`, `types`, `funcs`, `consts` |
+| `require-pub-doc` | `off` (`strict`: `warn`) | CST | — | Public top-level declarations must have a `///` doc comment |
+| `unnecessary-control-parens` | `off` (`sugar`/`strict`: `warn`) | CST | Yes | Unnecessary outer parens on braced `if`/`while`/`for`/`switch`/`match` headers |
+| `redundant-case-keyword` | `off` (`sugar`/`strict`: `warn`) | CST | Yes | Redundant `case` keyword in `switch`/`match` branches |
+| `no-catch-reformat-reraise` | `warn` | CST | — | Catch block that constructs and re-raises a new exception instead of letting the error propagate or using bare `raise` |
+| `prefer-optional-borrow` | `off` (`sugar`/`strict`: `warn`) | Semantic | Yes | `(*x).m` on an `Optional`/`Ptr` type with `&.` → fix `x&.m` |
+| `redundant-ptr-deref` | `off` (`sugar`/`strict`: `warn`) | Semantic | Yes | `(*x).m` on a raw pointer `^T` → fix `x.m` |
+| `prefer-enum-shorthand` | `off` (`sugar`/`strict`: `warn`) | Semantic | Yes | `Enum.Variant` inside an enum `switch` or payload-enum `match` case → fix `.Variant` |
+| `avoid-temp-string-stream` | `off` (`sugar`/`strict`: `warn`) | Semantic | Partial | `os << f"..."` (auto-fixable to `os << ...`) or `os << localHelper(...)` allocating a temporary `String` just to stream into `<<` |
+| `prefer-field-punning` | `info` (`sugar`/`strict`: `warn`) | CST | Yes | Struct literal `S{ x: x, y: &&y }` → fix `S{ x, &&y }` |
+| `redundant-double-bang` | `info` (`sugar`/`strict`: `warn`) | CST | Yes | Redundant `!!x` in boolean conditions (`if`, `while`, `?:`, `&&`, `\|\|`) → fix `x` |
+| `prefer-in-operator` | `info` (`sugar`/`strict`: `warn`) | CST | Yes | Bounds checks (`x >= a && x <= b` → `x in a..=b`) and 3+ equality/inequality chains (`x == a \|\| x == b \|\| x == c` → `x in (a, b, c)`) |
+| `prefer-discard-var` | `info` (`sugar`/`strict`: `warn`) | CST | Yes | Unused `@unused var _x = expr` → fix `var _ = expr` |
+| `prefer-optional-index` | `info` (`sugar`/`strict`: `warn`) | CST | Yes | Ternary `opt ? (*opt).[i] : null` → fix `opt?.[i]` |
+| `prefer-is-variant` | `info` (`sugar`/`strict`: `warn`) | CST | Yes | Boolean 2-arm `match`/`switch` on `.Variant` → fix `x is .Variant` |
+| `prefer-expr-if` | `off` (`sugar`/`strict`: `warn`) | CST | Yes | `var x: T; if/switch/match ... { x = ... }` → expression `if`, `switch`, or `match` form using implicit tail expressions (no `yield`) |
+| `prefer-destructuring` | `off` (`sugar`/`strict`: `warn`) | CST | Yes | Sequential `var a = t.0; var b = t.1` → `var (a, b) = t`, or `var x = s.x; var y = s.y` → `var { x, y } = s` |
+| `prefer-catch-match` | `off` (`sugar`/`strict`: `warn`) | CST | — | Manual `match ex!` / `if ex! is Err` inside `catch { ... }` → suggest typed `catch match { ... }` |
+| `prefer-err-defer` | `off` (`sugar`/`strict`: `warn`) | CST | — | `catch { cleanup(); raise }` purely cleaning up on error → suggest `defer!` |
+| `prefer-string-suffix` | `info` (`sugar`/`strict`: `warn`) | CST | Yes | `String("...")` → `"..." .S` and `strview("...")` → `"..." .s` |
+| `prefer-inferred-type` | `off` (`sugar`/`strict`: `warn`) | CST | Yes | Redundant explicit type on fields and `var`/`const` with unambiguous defaults (`maxRequests: u64 = 100` → `maxRequests = 100.u64`, `name: String = "x".S` → `name = "x".S`, `s: strview = "hi"` → `s = "hi".s`) |
+| `prefer-diverging-catch` | `info` (`sugar`/`strict`: `warn`) | CST | Yes | `expr catch { return ... }` (and `break`/`continue`/`raise`) → fix `expr catch return ...` |
+| `redundant-yield` | `off` (`sugar`/`strict`: `warn`) | CST | Yes | Strip trailing `yield` in expression `if`/`switch`/`match` block arms |
+| `prefer-coalesce-assign` | `off` (`sugar`/`strict`: `warn`) | Semantic | Yes | `if !opt { opt = rhs }` or `if opt == null { opt = rhs }` on `Optional` → fix `opt ??= rhs` |
+| `prefer-if-let` | `off` (`sugar`/`strict`: `warn`) | Semantic | Yes | Adjacent `var x = expr; if x { ... }` (when optional `x` is unused after the `if`, handling `*x` and `x&.` borrows) → fix `if var x = expr { ... }` without flagging standalone `if opt` |
+| `prefer-coalesce` | `off` (`sugar`/`strict`: `warn`) | Semantic | Yes | `opt ? *opt : def` / `opt != null ? *opt : def` on `Optional` → fix `opt ?? def` |
+| `prefer-optional-chain` | `off` (`sugar`/`strict`: `warn`) | Semantic | Yes | `opt ? (*opt).m : null` / `opt ? opt&.m : null` on `Optional` → fix `opt?.m` |
+| `prefer-optional-truthy` | `off` (`sugar`/`strict`: `warn`) | Semantic | Yes | `if opt != null` → fix `if opt`, `if opt == null` → fix `if !opt` on `Optional` |
+| `prefer-diverging-coalesce` | `off` (`sugar`/`strict`: `warn`) | Semantic | Yes | `var o = e; if !o { return ... }; var x = *o` → fix `var x = e ?? return ...` |
 
 **Presets**:
 - `recommended`: core bug/hygiene rules + zero-noise CST sugar hints (`info`), stays CST-only (no typecheck overhead).
-- `sugar`: enables all syntactic sugar & style modernization rules (CST + semantic) at `warn` — ideal for migrating a codebase with `cxy lint --preset sugar --fix`.
-- `strict`: enables all built-in rules (hygiene, metrics, pub docs, style, and all sugar rules).
+- `sugar`: enables all 26 syntactic sugar & style modernization rules (CST + semantic, including `unnecessary-control-parens` and `redundant-case-keyword`) at `warn` — ideal for migrating a codebase with `cxy lint --preset sugar --fix`.
+- `strict`: enables all built-in rules (hygiene, metrics, pub docs, style, and all sugar rules, except opt-in `naming-convention`).
 - `minimal` / `none`: minimal or empty rule baseline.
 
 ### 2.5 Inline Suppressions & Auto-Fix
@@ -174,7 +180,7 @@ Patterns are valid Cxy snippets extended with metavariables:
 - Next-line suppression: `// cxy-lint: ignore <rule-id>[, <rule-id>...]` (or `// cxy-lint: ignore` for all rules on the next line).
 - Trailing-line suppression: `code() // cxy-lint: ignore <rule-id>`.
 - File-wide suppression: `// cxy-lint: ignore-file <rule-id>` near the top of the file.
-- `--fix`: collects non-overlapping `(start, end, replacement)` edits per file, applies them back-to-front, and re-runs up to 3 passes (stopping when fixed or no edits apply).
+- `--fix`: collects `(start, end, replacement)` edits per file, sorts them ascending by `start` and applies non-overlapping edits left-to-right (skipping overlaps), and re-runs up to 3 passes (stopping when fixed or no edits apply).
 
 ### 2.6 CLI (`cxy lint`)
 
@@ -184,17 +190,17 @@ Detached command (`root.addDetachedCommand`):
 cxy lint [flags] [paths...]
 
 Flags:
-  --config <path>      Path to .cxy.yaml config file
-  --rules <path>       Additional YAML rule file (repeatable)
-  --preset <name>      Built-in preset (recommended | strict | sugar | minimal | none)
-  --fix                Apply safe auto-fixes in place
-  --type-aware         Force semantic typechecking even if no rule requires it
-  --format <fmt>       Output format: text (default) | json
-  --deny-warnings      Exit with code 1 on warnings as well as errors
-  --stdlib <dir>       Cxy stdlib directory (for type-aware rules)
-  --packages <dir>     Installed packages directory (default .cxy/packages)
-  -D, --define <name>  Compiler definition for `#if defined` branches (repeatable)
-  --no-color           Disable ANSI colors
+  -c, --config <path>      Path to .cxy.yaml config file
+  -r, --rules <path>       Additional YAML rule file (repeatable)
+  --preset <name>          Built-in preset (recommended | strict | sugar | minimal | none)
+  --fix                    Apply safe auto-fixes in place
+  --type-aware             Force semantic typechecking even if no rule requires it
+  -f, --format <fmt>       Output format: text (default) | json
+  --deny-warnings          Exit with code 1 on warnings as well as errors
+  --stdlib <dir>           Cxy stdlib directory (for type-aware rules)
+  --packages <dir>         Installed packages directory (default .cxy/packages)
+  -D, --define <name>      Compiler definition for `#if defined` branches (repeatable)
+  --no-color               Disable ANSI colors
 ```
 
 Exit codes: `0` clean, `1` errors found (or warnings with `--deny-warnings`), `2` configuration/usage error.
@@ -250,10 +256,11 @@ Detached command (`root.addDetachedCommand`):
 cxy fmt [flags] [paths...]
 
 Flags:
-  --config <path>      Path to .cxy.yaml config file
+  -c, --config <path>  Path to .cxy.yaml config file
   --check              Check formatting without modifying files (exit 1 if unformatted)
   --diff               Print unified diff for files that would change
   --stdin              Read source from stdin and write formatted code to stdout
   --max-width <n>      Override max line width
   --indent <n>         Override indent width
+  --no-color           Disable ANSI colors
 ```

@@ -77,7 +77,14 @@ func average(total: i32, count: i32): !i32 {
 ```
 
 Calling a `!T` function inside a non-throwing function without handling it is a
-compile error.
+compile error. In particular, an uncaught throwing expression cannot be used
+directly as an `if` or `while` condition inside a non-throwing function — handle
+it with `catch` (for example, `if isReady() catch false { ... }`) or mark the
+enclosing function `!T`.
+
+Throwing (`func(...) -> !R`) and non-throwing (`func(...) -> R`) function and
+closure types are also strictly distinct: assigning or passing one where the
+other is expected is rejected with a type mismatch error (`E0501`).
 
 ### Re-raising (`raise`)
 
@@ -328,4 +335,6 @@ AgeError("Carter is under age") at:
 ```
 
 Build with `-g` (`cxy build -g`) to ensure full source file and line
-information in stack traces.
+information in stack traces. When `raise` is expanded from inside a macro (such
+as `ok!` or a custom assertion macro), the stack trace points directly to the
+**macro callsite** rather than the macro definition.

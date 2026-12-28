@@ -134,7 +134,7 @@ func main(): !void {
 | `ConditionVariable` | `wait(mutex: &Mutex)`, `waitTimeout(mutex: &Mutex, ms: i64): bool`, `notify()`, `notifyAll()` | Always re-check your predicate in a `while` loop after `wait()`. |
 | `WaitGroup` | `add(n: i32)`, `done()`, `wait()` | Call `add(n)` before spawning tasks; `wait()` suspends until count hits `0`. |
 | `Semaphore` | `Semaphore(initial: i32)`, `acquire()`, `tryAcquire(): bool`, `release()` | Counting semaphore limiting concurrent access. |
-| `SharedChannel[T]` | `SharedChannel[T](capacity: i32 = 1)`, `send(x: T, dd: i64 = 0): bool`, `receive(dd: i64 = 0): T?` | Bounded cross-thread channel (`dd` = timeout in ms, `0` = wait forever). |
+| `SharedChannel[T]` | `SharedChannel[T](capacity: i32 = 1)`, `send(x: T, dd: i64 = 0): bool`, `receive(dd: i64 = 0): T?` | Bounded cross-thread channel (`dd` = timeout in ms, `0` = wait forever). Both `send` and `receive` wake immediately on `Task.cancel()`, returning `false` and `null` respectively. |
 
 ---
 

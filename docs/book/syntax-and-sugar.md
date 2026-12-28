@@ -69,8 +69,10 @@ if const n = parsePort(text) {
 }
 ```
 
-- For an optional `T?`, `*x` reads the unwrapped value and `x&.field` /
-  `x&.method()` borrows a member in place without copying.
+- For an optional `T?`, `if var`, `if const`, and `while var` **keep the binding
+  as `T?`** — they do **not** auto-unwrap it. Use `*x` to read the unwrapped
+  value and `x&.field` / `x&.method()` to borrow a member in place without
+  copying.
 - For nullable class handles or references, use `x` directly inside the branch.
 
 `while var` repeats as long as the expression produces a non-null value, which
@@ -82,16 +84,18 @@ while var msg = ch.receive(1000) {
 }
 ```
 
-`if` can also be used as an expression when an `else` branch is present, using
-`yield` inside blocks:
+`if` can also be used as an expression when an `else` branch is present. The
+final non-assignment expression in a block arm is an **implicit tail
+expression**, while explicit `yield` remains optional (for example, for early
+exits from a block):
 
 ```cxy
 var grade = if score >= 90 {
-    yield "A"
+    "A"
 } else if score >= 80 {
-    yield "B"
+    "B"
 } else {
-    yield "C"
+    "C"
 }
 ```
 
@@ -221,7 +225,8 @@ Rules to know:
 - A property with only a getter is read-only (assigning to it is a compile
   error).
 - Properties work with `const` receivers, optional chaining (`maybeR?.area`),
-  compound assignment (`+=`, `??=`), interfaces, and `virtual` / `@override`.
+  compound assignment (`+=`, `??=`), struct destructuring (`const { area } = r`),
+  interfaces, and `virtual` / `@override`.
 - Always access a property without `()` (`r.area`, not `r.area()`), unless the
   property itself returns a callable function or functor.
 
@@ -343,14 +348,18 @@ short-lived callbacks. Ensure the closure does not outlive any borrowed target.
 
 A few more shorthand forms you will see throughout idiomatic Cxy code:
 
-- **Struct field punning & update:** `Point{ x, y }`, `Diag{ file, &&msg }`,
-  and `FmtConfig{ ...defaultCfg, maxWidth: 80 }`.
-- **Destructuring:** `const { line, col } = pos` and `var (a, b) = pair`.
+- **Struct field punning, inferred `const` defaults & update:** `Point{ x, y }`,
+  `Diag{ file, &&msg }`, inferred types on `const` field defaults, and
+  `FmtConfig{ ...defaultCfg, maxWidth: 80 }`.
+- **Destructuring:** `const { line, col } = pos`, `const { area } = rect`
+  (works with `@property` getters), and `var (a, b) = pair`, with `auto` types
+  inferred automatically from the right-hand side.
 - **Named call arguments:** `makeClient(url, followRedirects: true)` (positional
   arguments come first; named arguments can appear in any order and skip
   defaulted parameters).
 - **Expression `switch` and `match`:** exhaustive `var label = switch sev { .Off => "off", ... => "on" }`
-  (use `{ ...; yield val }` for multi-statement arms).
+  (multi-statement block arms use the final non-assignment expression as an
+  implicit tail expression, with optional `yield` for early exits).
 - **Block `catch` and typed `catch match`:** wrap multiple throwing calls in one
   `{ ... } catch { ... }` block, or dispatch by exception type with
   `catch match { IoError as ex => ... }`.

@@ -292,6 +292,13 @@ cxy package test --since main
 
 # Preview which tests would run without executing them
 cxy package test --affected --list
+
+# Emit structured test reports (default | tap | ndjson | json | junit)
+cxy package test --reporter=junit
+cxy package test --reporter=tap
+
+# Run tests with a custom runner module (exporting `pub func runTests`)
+cxy package test --runner=tests/custom_runner.cxy
 ```
 
 ### `scripts:`
@@ -404,13 +411,17 @@ scripts:
     command: cxy run {{CXY_PACKAGE_DIR}}/tools/gen.cxy -- {{CXY_PROJECT_DIR}}/schema.yaml
 ```
 
-A project that depends on `schema-tools` runs it with `@<dep>:<script>`:
+A project that depends on `schema-tools` runs it with either `@<dep>:<script>` or `@<dep> <script>`:
 
 ```bash
 cxy package run @schema-tools:generate -- --strict
+cxy package run @schema-tools generate -- --strict
+cxy package run @schema-tools --list
 ```
 
 Exported scripts execute with the consumer project root as their working directory, while `CXY_PACKAGE_DIR` points to the dependency's directory and `BUILD_DIR` points to an isolated `.cxy/build/deps/<dep>` folder.
+
+**Signal forwarding:** `cxy package run` launches script commands in their own process group, forwards `SIGINT`, `SIGTERM`, and `SIGHUP` to the entire child process group, and waits for the child process to exit cleanly before returning so background workers or servers are never orphaned.
 
 ### `install:` and `install-dev:` Hooks
 
@@ -523,31 +534,57 @@ export { Value } from "./src/value.cxy"
 
 ---
 
-## Lockfiles and `.cxy/` Directory Layout
+## Lockfiles, Updating, Publishing, and `.cxy/` Layout
 
 ### `Cxyfile.lock`
 
-Running `cxy package install` generates `Cxyfile.lock` at the root of your project, recording each resolved dependency's source, version, tag, and Git commit hash:
+Running `cxy package install` generates `Cxyfile.lock` at the root of your project using the Stage 0 lockfile schema (`dependencies:` and `devDependencies:` arrays), recording each resolved dependency's `repository:` or `path:`, resolved `version:`, `tag:`, Git `commit:` hash, and `git archive` SHA-256 `checksum:`:
 
 ```yaml
-version: 1
-packages:
+dependencies:
   - name: cxy-http
-    source: https://github.com/cxy-lang/cxy-http.git
-    version: "^1.2.0"
+    repository: https://github.com/cxy-lang/cxy-http.git
+    version: 1.2.4
     tag: v1.2.4
     commit: 8a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b
+    checksum: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
   - name: cxy-core
-    source: /Users/dev/workspace/cxy-core
+    path: ../cxy-core
+    version: 0.2.0
+devDependencies:
+  - name: bench-kit
+    repository: https://github.com/cxy-lang/bench-kit.git
+    version: 0.3.1
+    tag: v0.3.1
+    commit: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+    checksum: 4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a
 ```
 
 Commit `Cxyfile.lock` to version control for applications so teammates and CI pipelines get identical dependency versions.
 
 Useful install flags for lockfiles and CI:
 
-- `cxy package install --frozen-lockfile` — fail if `Cxyfile.lock` is missing (ideal for CI).
+- `cxy package install --frozen-lockfile` — fail if `Cxyfile.lock` is missing **or** out of sync with `Cxyfile.yaml` (ideal for CI).
+- `cxy package install --verify` — verify installed dependency checkouts under `.cxy/packages/` against `Cxyfile.lock` (checking both Git `commit` and `git archive` SHA-256 `checksum`).
 - `cxy package install --clean` — remove cached dependency checkouts and reinstall from scratch.
 - `cxy package install --offline` — install using only already-cached packages without network access.
+
+### Updating Dependencies (`cxy package update`)
+
+`cxy package update [pkgs...]` upgrades direct dependencies (matching their version constraints, or ignoring constraints with `--latest`) and automatically:
+
+1. Resolves and installs any newly added or updated **transitive dependencies**.
+2. Syncs `Cxyfile.lock` with the updated commits, versions, and SHA-256 checksums.
+3. Re-runs `install:` hooks across installed dependencies (honoring `--build-dir`) so updated packages rebuild their plugins and scripts while **preserving all existing compiler/linker flags** from unchanged packages in `.cxy/build/.install.yaml`.
+
+### Publishing Packages (`cxy package publish`)
+
+After authenticating with `cxy package login` (or setting `CXY_API_KEY`), publish a package with `cxy package publish`:
+
+- Pass `--bump <major|minor|patch>` to bump `package.version` in `Cxyfile.yaml` in place and create the release commit before tagging.
+- **Working tree checks:** without `--bump`, publishing aborts if the Git working tree has uncommitted changes. With `--bump`, Cxy warns and prompts for confirmation before including uncommitted changes in the version-bump commit.
+- Creates the annotated Git tag (`v<version>` by default, overridable with `--tag` / `-m`), pushes **both the current branch and the tag** to `origin`, computes a `git archive` SHA-256 checksum for the tagged commit, and registers the release with the package registry.
+- Use `--dry-run` to preview the version, tag, repository, and registry target without modifying Git or uploading.
 
 ### Project Directory Layout
 
@@ -586,6 +623,7 @@ These flags work with any `cxy package` subcommand:
 | --- | --- |
 | `--cxyfile <path>` | Path to `Cxyfile.yaml` or its directory (default: searches upward from cwd) |
 | `--packages-dir <dir>` | Directory for installed dependencies (default: `.cxy/packages`) |
+| `--plugin-alias <old=new>` | Redirect a compiler plugin name (repeatable; e.g. `--plugin-alias cxyml=cxyml2`) |
 | `-q`, `--quiet` | Suppress non-error output |
 | `-v`, `--verbose` | Enable verbose output (and export `VERBOSE=1` / `CXY_VERBOSE=1` to scripts) |
 
@@ -596,11 +634,11 @@ These flags work with any `cxy package` subcommand:
 | `cxy package create [name]` | Scaffold a new library or binary package | `-n/--name`, `--bin`, `-d/--dir`, `-a/--author`, `--description`, `-l/--license`, `--version` |
 | `cxy package add [repo\|name]` | Add a dependency to `Cxyfile.yaml` and install it | `-n/--name`, `--version`, `-t/--tag`, `-b/--branch`, `-p/--path`, `--dev`, `--no-install`, `--registry` |
 | `cxy package remove <pkgs...>` | Remove one or more dependencies from `Cxyfile.yaml` | — |
-| `cxy package update [pkgs...]` | Update installed dependencies to newer matching versions | `--latest`, `--dry-run`, `--dev` |
-| `cxy package install` | Install dependencies, write `Cxyfile.lock`, and run `install:` hooks | `--dev`, `--clean`, `--offline`, `--frozen-lockfile`, `--build-dir` |
+| `cxy package update [pkgs...]` | Update dependencies, sync transitive deps & lockfile, and preserve `.install.yaml` flags | `--latest`, `--dry-run`, `--dev`, `--build-dir` |
+| `cxy package install` | Install dependencies, write `Cxyfile.lock`, and run `install:` hooks | `--dev`, `--clean`, `--offline`, `--frozen-lockfile`, `--verify`, `--build-dir` |
 | `cxy package build [target]` | Compile one or all build targets | `-g/--debug`, `--release`, `--all`, `--list`, `--clean`, `--build-dir` |
-| `cxy package test [files...]` | Discover and run package tests | `-j/--parallel`, `--filter`, `--rerun-failed`, `--affected`, `--since <ref>`, `--list`, `--keep`, `--build-dir` |
-| `cxy package run [script] [args...]` | Run a local script or exported `@dep:script` | `--list`, `--no-cache`, `--build-dir` |
+| `cxy package test [files...]` | Discover and run package tests | `-j/--parallel`, `--filter`, `--rerun-failed`, `--affected`, `--since <ref>`, `--list`, `--keep`, `--reporter=<default\|tap\|ndjson\|json\|junit>`, `--runner=<module>`, `--build-dir` |
+| `cxy package run [script] [args...]` | Run a local script or exported `@dep:script` / `@dep script` | `--list`, `--no-cache`, `--build-dir` |
 | `cxy package clean` | Remove build artifacts and/or installed package cache | `--build`, `--cache`, `--all`, `-f/--force`, `--build-dir` |
 | `cxy package info [package]` | Inspect the current package or a remote registry package | `--json`, `--registry` |
 | `cxy package list [query]` | Search the package registry, or list workspace dependencies | `--local`, `--limit`, `--offset`, `--sort <relevance\|downloads\|updated\|name>`, `--json`, `--registry` |

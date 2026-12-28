@@ -120,7 +120,7 @@ func streamDownload(sess: &Session): !void {
 
 ### Automatic Compression & Decompression
 
-`Session` automatically advertises `Accept-Encoding: gzip, deflate` (unless you set `Accept-Encoding` manually) and transparently inflates `gzip`, `x-gzip`, and `deflate` responses in a single streaming pass—working identically for buffered `resp.body()` and streaming `WriterFn` callbacks without double buffering.
+`Session` automatically advertises `Accept-Encoding: gzip, deflate` and transparently inflates `gzip`, `x-gzip`, and `deflate` responses in a single streaming pass—working identically for buffered `resp.body()` and streaming `WriterFn` callbacks without double buffering. It skips sending `Accept-Encoding` when you set `Accept-Encoding` or `Range` manually, when `req.rawBody(true)` / `sess.autoDecompress(false)` is active, on `HEAD` and `CONNECT` requests, on protocol upgrades (`Upgrade` / `Connection: Upgrade`), and on Server-Sent Events (`Accept: text/event-stream`).
 
 ```cxy
 import { Session, Request } from "stdlib/fetch.cxy"
@@ -272,12 +272,14 @@ func main(): !void {
 | Symbol / Method | Signature | Description |
 |---|---|---|
 | `Opcode` | `enum Opcode : u8 { Continuation, Text, Binary, Close, Ping, Pong }` | RFC 6455 frame opcodes. |
-| `wssUpgrade` | `func wssUpgrade[Application, Context](req: &const Request, resp: &Response, app: &Application, ctx: Context): bool` | Upgrades an HTTP request to WebSocket. Responds `400 Bad Request` if `Sec-WebSocket-Key` is missing. `app` must outlive the connection. |
-| `wsConnect` | `func wsConnect[Application](url: strview, app: &Application): !WebSocketClient` | Connects to `ws://` or `wss://` and validates `Sec-WebSocket-Accept`. Returns `null` if `onOpen`/`onConnect` rejects. |
-| `WebSocket[Context]` | `send(msg)`, `sendBinary(data, size)`, `ping(data)`, `pong(data)`, `close(code = 1000, reason = "")`, `context()`, `socket()`, `isClosed()` | Server-side connection handle (`send` accepts `strview`, `String`, or `string`). |
+| `wssUpgrade` | `func wssUpgrade[Application, Context](req: &const Request, resp: &Response, app: &Application, ctx: Context): bool` | Upgrades an HTTP request to WebSocket via a `@scoped` `WebSocketConnection` adapter. Validates RFC 6455 headers (`400 Bad Request` on failure). Moves `ctx` into `WebSocket[Context]` (`&&`); `app` must outlive the connection. |
+| `wsConnect` | `func wsConnect[Application](url: strview, app: &Application): !WebSocketClient` | Connects to `ws://` or `wss://` (backed by a `@scoped` `WebSocketStream[Application]`) and validates `Sec-WebSocket-Accept`. Returns `null` if `onOpen`/`onConnect` rejects. |
+| `WebSocket[Context]` | `init(sock: Socket, context: Context, isClient: bool = false)`, `send(msg)`, `sendBinary(data, size)`, `ping(data)`, `pong(data)`, `close(code = 1000, reason = "")`, `context(): &Context`, `socket()`, `isClosed()` | Server-side connection handle owning both its `Socket` and `Context` (moved via `&&` into `init`). `ws.context()` returns `&Context`, allowing `@weak WebSocket[This]` back-references from `Context` without reference cycles. `send` accepts `strview`, `String`, or `string`. |
 | `WebSocketClient` | `send(msg)`, `sendBinary(data, size)`, `ping(data)`, `pong(data)`, `close(code = 1000, reason = "")`, `listen()`, `socket()`, `isClosed()` | Client-side connection handle (always masks outgoing frames per RFC 6455). |
 | `computeAcceptHeader` | `func computeAcceptHeader(key: strview): String` | Computes `Base64(SHA1(key + GUID))`. |
 | `WebSocketError` | `exception WebSocketError(msg: String)` | Raised on handshake or frame send failures. |
+
+> **Lifetime & `@scoped` note:** `WebSocketConnection` (server upgrade adapter) and `WebSocketStream` (client stream returned by `wsConnect`) are `@scoped` because they borrow `&Application`. Because `WebSocket[Context]` owns its `Context` by move (`&&`), if your `Context` needs a handle back to the socket, store `@weak WebSocket[MyContext]` to avoid reference cycles.
 
 **Compile-time `Application` hooks:**
 - **Server (`wssUpgrade`):** `onOpen(&WebSocket[Context]) -> bool`, `onConnect(&WebSocket[Context]) -> bool`, `onMessage(&WebSocket[Context], strview)`, `onBinary(&WebSocket[Context], ^const void, u64)`, `onClose(&WebSocket[Context], u16, strview)`.
@@ -385,7 +387,7 @@ func main(): !void {
 |---|---|---|
 | `SseEvent` | `SseEvent(data: String = null, event: String = null, id: String = null, retry: u32 = 0)` | SSE wire payload; splits multi-line `data` across multiple `data:` lines. `retry` is in ms (`0` omits `retry:`). |
 | `SseServer[App, Ctx]` | `SseServer(app: App)` / `upgrade(req, resp): bool` | HTTP `Upgrade` handler (`App` must define `createContext(): Ctx`). Optional hooks: `onOpen`, `onConnect`, `onStream`, `onClose`. |
-| `SseConnection[Ctx]` | `send(data)`, `emit(event, data, id = "".s)`, `sendEvent(&ev)`, `comment(text)`, `close()`, `isClosed()`, `context()`, `socket()` | Server-side stream handle. Use `sendEvent` for multi-line `data` or `retry`; `send`/`emit` write single-line `data:`. |
+| `SseConnection[Ctx]` | `@scoped` — `send(data)`, `emit(event, data, id = "".s)`, `sendEvent(&ev)`, `comment(text)`, `close()`, `isClosed()`, `context()`, `socket()` | Scoped server-side stream handle borrowing `&Ctx` (cannot escape the connection lifecycle). All send helpers safely split multi-line `data`; use `sendEvent` when setting `retry`. |
 | `SseStream[App]` | `@static func connect(url: strview, app: App): !SseStream[App]`, `listen(): void` | SSE HTTP/HTTPS client. Optional hooks on `App`: `headers()`, `onOpen`, `onEvent`, `onMessage`, `onComment`, `onClose`. |
 | `SseClient` | `socket()`, `isClosed()`, `lastEventId()`, `close()` | Client handle passed to `SseStream` callbacks; tracks the latest `id:` received. |
 | `SseError` | `exception SseError(msg: String)` | Raised on non-200 SSE responses or socket write failures. |

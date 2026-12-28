@@ -196,7 +196,7 @@ or editor integrations:
       "endCol": 19,
       "severity": "warn",
       "rule": "unused-import",
-      "message": "Imported symbol `HashMap` is never used",
+      "message": "unused import `HashMap`",
       "fix": ""
     }
   ]
@@ -219,11 +219,13 @@ or editor integrations:
 
 ### Built-in rules reference
 
+`cxy lint` ships with **35 built-in rules** (**26** enabled by `--preset sugar`).
+
 #### Hygiene and correctness
 
 | Rule ID | `recommended` | `strict` | Auto-fix | Description |
 |---|---|---|---|---|
-| `unused-import` | `warn` | `error` | Yes | Flags imported symbols in `import { A, B } from "..."` that are never referenced. |
+| `unused-import` | `warn` | `error` | Yes | Flags imported symbols in `import { A, B } from "..."` that are never referenced. Supports partial-list auto-fix (removing only unused entries from `import { A, B }`) and skips files using parse plugins (`import plugin` / `PluginActionExpr`) or `include` to avoid false positives. |
 | `empty-block` | `warn` | `warn` | — | Flags empty `{}` blocks on `if`, `else`, `while`, `for`, or `catch` with no comment inside. |
 | `self-comparison` | `warn` | `error` | — | Flags comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) with identical left and right operands. |
 | `redundant-else-return` | `info` | `warn` | — | Flags an `else` branch immediately after an `if` block that always terminates (`return`, `break`, `continue`, `raise`). |
@@ -231,14 +233,14 @@ or editor integrations:
 
 #### Style, documentation, and metrics
 
-| Rule ID | `recommended` | `strict` | Auto-fix | Description |
-|---|---|---|---|---|
-| `unnecessary-control-parens` | `off` | `warn` | Yes | Flags unnecessary outer parens on braced `if`/`while`/`for`/`switch`/`match` headers. |
-| `redundant-case-keyword` | `off` | `warn` | Yes | Flags redundant `case` keywords in `switch`/`match` arms. |
-| `require-pub-doc` | `off` | `warn` | — | Requires a `///` doc comment on public top-level declarations. |
-| `max-func-lines` | `off` | `warn` (`120`) | — | Flags functions whose body exceeds `max` lines (default `120`). |
-| `max-params` | `off` | `warn` (`7`) | — | Flags functions declaring more than `max` parameters (default `7`). |
-| `naming-convention` | `off` | `off` | — | Enforces regex patterns for `files`, `types`, `funcs`, and `consts`. |
+| Rule ID | `recommended` | `sugar` | `strict` | Auto-fix | Description |
+|---|---|---|---|---|---|
+| `unnecessary-control-parens` | `off` | `warn` | `warn` | Yes | Flags unnecessary outer parens on braced `if`/`while`/`for`/`switch`/`match` headers. |
+| `redundant-case-keyword` | `off` | `warn` | `warn` | Yes | Flags redundant `case` keywords in `switch`/`match` arms. |
+| `require-pub-doc` | `off` | `off` | `warn` | — | Requires a `///` doc comment on public top-level declarations. |
+| `max-func-lines` | `off` | `off` | `warn` (`120`) | — | Flags functions whose body exceeds `max` lines (default `120`). |
+| `max-params` | `off` | `off` | `warn` (`7`) | — | Flags functions declaring more than `max` parameters (default `7`). |
+| `naming-convention` | `off` | `off` | `off` | — | Enforces regex patterns for `files`, `types`, `funcs`, and `consts`. |
 
 #### Syntactic sugar modernization (syntax-only)
 
@@ -251,7 +253,9 @@ or editor integrations:
 | `prefer-optional-index` | `info` | `warn` | Yes | Rewrites `opt ? (*opt).[i] : null` to `opt?.[i]`. |
 | `prefer-is-variant` | `info` | `warn` | Yes | Rewrites boolean 2-arm `match`/`switch` on `.Variant` to `x is .Variant`. |
 | `prefer-string-suffix` | `info` | `warn` | Yes | Rewrites `String("...")` to `"..." .S` and `strview("...")` to `"..." .s`. |
-| `prefer-expr-if` | `off` | `warn` | Yes | Suggests `var x: T = if c { a } else { b }` instead of declaring `x` and assigning in both branches. |
+| `prefer-diverging-catch` | `info` | `warn` | Yes | Rewrites `expr catch { return ... }` (and `break`/`continue`/`raise`) to `expr catch return ...`. |
+| `redundant-yield` | `off` | `warn` | Yes | Strips redundant trailing `yield` in expression `if`, `switch`, and `match` block arms. |
+| `prefer-expr-if` | `off` | `warn` | Yes | Rewrites `var x: T; if/switch/match ... { x = ... }` into expression `if`, `switch`, or `match` form (using implicit tail expressions, no `yield`). |
 | `prefer-destructuring` | `off` | `warn` | Yes | Suggests `var (a, b) = t` or `var { x, y } = s` instead of sequential field/tuple bindings. |
 | `prefer-catch-match` | `off` | `warn` | — | Suggests typed `catch match { ... }` instead of manually matching `ex!` inside `catch`. |
 | `prefer-err-defer` | `off` | `warn` | — | Suggests `defer!` for `catch { cleanup(); raise }` blocks that only clean up on error. |
@@ -266,7 +270,11 @@ or editor integrations:
 | `prefer-enum-shorthand` | `off` | `warn` | Yes | Rewrites `Enum.Variant` inside an enum `switch` or payload-enum `match` arm to `.Variant`. |
 | `avoid-temp-string-stream` | `off` | `warn` | Partial | Flags `os << f"..."` (auto-fixable) and temporary `String` allocations created solely to stream into `<<`. |
 | `prefer-coalesce-assign` | `off` | `warn` | Yes | Rewrites `if !opt { opt = rhs }` or `if opt == null { opt = rhs }` on optionals to `opt ??= rhs`. |
-| `prefer-if-let` | `off` | `warn` | yes | Suggests `if var x = expr` when `var x = expr; if x { ... }` only uses optional `x` inside the `if` branch (`x` remains `T?` and is still dereferenced as `*x` or `x&`). |
+| `prefer-if-let` | `off` | `warn` | Yes | Rewrites adjacent `var x = expr; if x { ... }` (when optional `x` is only used inside the `if`, handling `*x` and `x&.` borrows) to `if var x = expr { ... }` without flagging standalone `if opt` (`x` remains `T?`). |
+| `prefer-coalesce` | `off` | `warn` | Yes | Rewrites `opt ? *opt : def` and `opt != null ? *opt : def` (or inverted `== null`) on optionals to `opt ?? def`. |
+| `prefer-optional-chain` | `off` | `warn` | Yes | Rewrites `opt ? (*opt).m : null` and `opt ? opt&.m : null` on optionals to `opt?.m`. |
+| `prefer-optional-truthy` | `off` | `warn` | Yes | Simplifies `if opt != null` to `if opt` and `if opt == null` to `if !opt` on optionals. |
+| `prefer-diverging-coalesce` | `off` | `warn` | Yes | Rewrites `var o = e; if !o { return ... }; var x = *o` (and `break`/`continue`/`raise`) to `var x = e ?? return ...`. |
 
 ---
 

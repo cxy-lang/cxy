@@ -47,13 +47,15 @@ cli.addCommand(serverCmd)
 
 The action is a lambda function that receives the command object and returns an exit code. Inside this function, you can access all the parsed flags and arguments to implement your command's behavior.
 
+Each subcommand links back to its parent via `Command.parent: @weak This`, preventing strong reference cycles in command trees. Call `cmd.parent.upgrade()` whenever you need to inspect or traverse parent commands.
+
 ## Working with Flags
 
 Flags (also called options) are how users customize the behavior of your commands. The args library supports boolean flags, string flags, integer flags, repeatable list flags, key-value map flags, and interactive/secret flags.
 
 Boolean flags can be specified in multiple ways. When you create a flag like `args.Flag("verbose", 'v', "Enable verbose output", false)`, users can activate it with `--verbose`, `-v`, `--verbose=true`, or combine multiple short flags like `-vd` for both verbose and debug.
 
-String and integer flags require values and support standard Unix conventions: `--config=file.json`, `--config file.json`, or `-c file.json`. The library validates input types automatically.
+String and integer flags require values and support standard Unix conventions: `--config=file.json`, `--config file.json`, `-c file.json`, and attached short-flag values such as `-O3`, `-DFOO`, `-j4`, or `-c=file.json` (any remainder after a non-boolean short flag is consumed as its value). The library validates input types automatically.
 
 ### Repeatable (List) Flags
 
@@ -209,6 +211,34 @@ The help system works in multiple ways. Users can use `--help` or `-h` on any co
 
 When a command has no action defined, executing it automatically shows help instead of failing. This makes exploration intuitive - users can type partial commands to see what's available.
 
+## Shell Completion
+
+`Command` can generate completion scripts for **bash**, **zsh**, and **fish** directly from your registered subcommands, flags, and positional arguments.
+
+The easiest way to expose completions is `Command.addCompletionCommand(useRoot: bool = false): !void`, which adds a `completion <shell>` subcommand that prints the script to `stdout`:
+
+```cxy
+var cli = args.RootCommand("myapp", "My awesome application")
+// ... register subcommands and flags ...
+cli.addCompletionCommand()
+```
+
+Users can then enable completions with:
+
+```sh
+source <(myapp completion bash)
+source <(myapp completion zsh)
+myapp completion fish | source
+```
+
+When adding `completion` to a nested or detached command group, pass `addCompletionCommand(true)` so it walks up `Command.parent` (`@weak This`) to emit completions for the top-level root binary.
+
+You can also render scripts programmatically with:
+- `cmd.generateCompletion(shell: strview, os: &OutputStream, progName: strview = "".s): !void` (`"bash"`, `"zsh"`, or `"fish"`; raises `ParseError` for unknown shells)
+- `cmd.generateBashCompletion(os: &OutputStream, progName: strview = "".s): void`
+- `cmd.generateZshCompletion(os: &OutputStream, progName: strview = "".s): void`
+- `cmd.generateFishCompletion(os: &OutputStream, progName: strview = "".s): void`
+
 ## Practical Example
 
 Here's a more complete example showing how these concepts work together:
@@ -335,7 +365,7 @@ The following features are shipped or planned:
 - [ ] **Examples section**: Show usage examples in help
 
 ### Shell Integration
-- [ ] **Shell completion**: Bash/zsh completion generation
+- [x] **Shell completion**: Bash, zsh, and fish completion generation (`Command.addCompletionCommand`)
 - [ ] **Colored output**: Terminal color support
 
 Despite these future plans, the current library provides everything needed to build sophisticated command-line applications with clean, maintainable code.

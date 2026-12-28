@@ -211,6 +211,18 @@ Inside your callbacks, you work with three main types imported from `@cxy-core`:
   - Constructs syntax trees directly (`startSourceFile()`, `startCall()`, `u64Lit(...)`, `stringLit(...)`, `startArrayExpr()`, `startFuncDecl(...)`, `finishNode()`, etc.) with zero re-lexing or re-parsing overhead.
   - Supports grafting existing user syntax nodes verbatim via `cst.graftInto(b, nodeIdx)`.
 
+### ABI v4 Source-Origin Mapping
+
+Plugin ABI v4 (`CXY_PLUGIN_API_VERSION = 4`, backward-compatible down to `CXY_PLUGIN_API_VERSION_MIN = 2`) lets Parse-phase plugins attach fine-grained source-origin records to emitted syntax trees so compiler diagnostics and LSP navigation point straight back to the user's original source rather than generated expansion offsets.
+
+- **Recording origins in a plugin:**
+  - When splicing user-authored expressions or subtrees into an emitted `AstBuilder` tree (for example, expressions parsed out of a DSL string or an external template file), call `AstBuilder.graftSubtreeAt(tree, root, origStart, origEnd, file, isOneToOne)` to record a `CxyPluginOrigin` mapping for the grafted element range (`file` empty for the host `.cxy` file, or the path to an external template file such as `.cxyml`; `isOneToOne = true` when byte offsets correspond 1:1 to original characters).
+  - The SDK forwards the collected `CxyPluginOrigin` array to the compiler via `host.emitTreeOrigins` when emitting the tree.
+- **How diagnostics and spans map back:**
+  - **Exact inner expressions (`isOneToOne = true`)** map 1:1 to their exact byte/line/column span in the original host `.cxy` file or external template file.
+  - **Post-splice lines** in the host `.cxy` file remain completely unshifted regardless of how many lines the plugin expanded into.
+  - **Synthetic glue code** emitted by the plugin falls back to the plugin callsite span in the host file and prints a concise trailing note (`note: in plugin expansion: <line>`) showing the offending expanded line.
+
 ### Minimal Complete Plugin Example
 
 Below is a complete compile-time `hash` plugin that computes a 64-bit FNV-1a hash of a string literal during compilation and replaces the call with a `u64` constant.

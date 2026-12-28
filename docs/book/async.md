@@ -191,8 +191,9 @@ the task's own code returns and cleans up. Always follow `cancel()` with `join()
 when the task uses memory you are about to free.
 
 A cancel interrupts these waits immediately: `sleepAsync`, `timeout`,
-`fdWaitRead/Write`, `Channel.send/receive` and `Task.park`. The wait returns early
-and the code after it should check for cancellation:
+`fdWaitRead/Write`, `Channel.send/receive`, `SharedChannel.send/receive`, and
+`Task.park`. The wait returns early and the code after it should check for
+cancellation:
 
 ```cxy
 @task
@@ -206,8 +207,8 @@ func reader(fd: i32): void {
 ```
 
 Waits on `CoWaitGroup`, `Semaphore`, `Mutex`, `ConditionVariable`, `WaitGroup`,
-`SharedChannel` and `join()` itself are not interrupted: the flag is set and the
-task notices at its next interruptible wait or when it checks `cancelled()`.
+and `join()` itself are not interrupted: the flag is set and the task notices at
+its next interruptible wait or when it checks `cancelled()`.
 
 A long loop that never waits should call `task.yld()` and stop when it returns
 `false`.

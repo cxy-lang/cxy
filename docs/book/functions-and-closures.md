@@ -135,6 +135,12 @@ pub type Predicate = func(i32) -> bool
 pub type OnRequest = func(code: i32) -> !void
 ```
 
+Throwing (`func(...) -> !R`) and non-throwing (`func(...) -> R`) function types
+have distinct ABIs and are **strictly non-interchangeable**: assigning or
+passing a throwing function/closure where a non-throwing `func(...) -> R` is
+expected — or passing a non-throwing function/closure where a throwing
+`func(...) -> !R` is expected — is rejected at compile time (`E0501`).
+
 ### Closure Syntax and Contextual Type Inference
 
 Closures use `(params) => expr` for single expressions or
@@ -195,8 +201,18 @@ var total = applyTwice(5, |&bias|(x) => {
 ```
 
 Borrowed captures (`|&x|`, `|&this|`, `|self: &pool|`) avoid extra copies and
-prevent reference cycles in classes. Make sure a closure that borrows locals
-does not outlive the scope of the variables it borrows.
+prevent reference cycles in classes. The compiler enforces capture safety at
+compile time:
+
+- **`E0710`**: An escaping closure (for example, one returned from a function or
+  stored out of scope), `async` block, or `launch` block cannot capture a
+  `&local` reference, locally-borrowed `strview`, or struct `&this` pointer that
+  could dangle after the enclosing scope exits. Capture an owned copy or move
+  (`|&&x|`) instead.
+- **`E0711`**: Storing a closure on a field of `this` (`this.cb = () => this.onTick()`)
+  when that closure strongly captures `this` is rejected because it forms an
+  uncollectible reference cycle. Capture a `@weak` alias of `this` (upgraded
+  inside the closure) or `|&this|` when `this` strictly outlives the closure.
 
 ## Operator Overloading
 

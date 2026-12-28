@@ -195,13 +195,13 @@ var s = f()                   // fine: s owns it
 var v = s.view()
 ```
 
-## Borrows can dangle
+## Borrows can dangle (and `@scoped` types)
 
-A `&T` carries no count, so nothing stops its owner from going away while the
-borrow is still in use. The compiler does not prove that this cannot happen, it is
-your responsibility:
+A `&T` carries no reference count, so nothing at runtime stops its owner from
+being reassigned, moved, or destroyed while a plain borrow is still in use:
 
 ```cxy
+@scoped
 class View {
     src: &Node
     func `init`(n: &Node) { this.src = n }
@@ -212,37 +212,61 @@ func main() {
     var n = Node(1)
     var v = View(&n)
     println(v.read())         // 1
-    n = Node(2)               // the first node is destroyed here
-    println(v.read())         // the borrow is dangling
+    n = Node(2)               // warning W0707: `n` reassigned while `v` borrows it
+    println(v.read())         // dangling borrow
 }
 ```
+
+Any `struct` or `class` that stores a `&T` field should be annotated **`@scoped`**
+(omitting `@scoped` emits warning `W0713`). Marking a type `@scoped` tells the
+compiler to enforce statically that instances never escape their owner's lexical
+scope (`E0713`): a `@scoped` value cannot be stored inside a non-`@scoped` type,
+a container (`Vector`, `HashMap`), a global variable, an `async`/`launch` block,
+or returned while borrowing a local variable.
 
 Rules of thumb:
 
 - A `&T` is valid until its owner is reassigned, moved, cleared or destroyed.
 - To keep a value across an operation that might do that, take an owner:
   `var f = @copy c.first()`.
-- A `&T` field means "the target outlives me". Use a weak reference when that
-  cannot be guaranteed.
-- Never store a borrow of a local variable in an object that lives longer than the
-  variable.
+- Annotate borrowing wrapper/view types with `@scoped` so the compiler prevents
+  them from escaping. Use a weak reference (`@weak T`) when a target's lifetime
+  cannot be guaranteed to outlive the holder.
+- Never store a borrow of a local variable in an object or container that lives
+  longer than the variable (flagged by `W0714` and `E0709`/`E0710`).
 
-Debug builds (`-g`, which `cxy dev` and `--memory-trace` use) catch many of these:
-using a `&T` that was read from a field, or returned by a call, after its object
-was destroyed stops the program with a message that names the line:
+Debug builds (`-g`, which `cxy dev` and `--memory-trace` use) also run runtime
+liveness checks (`__mm_check_live`): using a `&T` after its object was destroyed
+— including a *zombie* object that has entered destruction (`__MM_F_DYING`)
+while weak references remain — stops the program immediately with a message that
+names the line:
 
 ```
 panic: borrowed reference used after its owner was destroyed
   @ dangling.cxy:8:0
 ```
 
-Release builds do not check, so the rule above is what keeps you safe there. The
-memory trace (see below) can list the dangling borrows of a running program.
+Release builds omit `__mm_check_live`, so compile-time borrow checks and the
+rules above are what keep you safe there. The memory trace (see below) can also
+list dangling borrows in a running program.
 
 ## Cycles and weak references
 
-Counting has one weakness: two objects that own each other are never released,
-because each one keeps the other's count above zero.
+Reference counting has one weakness: two objects that own each other are never
+released, because each one keeps the other's count above zero.
+
+The compiler catches the common structural cycle patterns **at compile time**:
+
+- **Mutual strong class field cycles** (`class A` holding a strong `B` field and
+  `class B` holding a strong `A` field) and **unchecked `&This` back-references**
+  are rejected with hard error **`E0712`**.
+- **Closure `this` cycles** — assigning a closure that strongly captures `this`
+  to a field on `this` (`this.cb = () => this.onTick()`) — are rejected with
+  hard error **`E0711`**.
+
+Self-referential links on the same class (such as `next: Node` in a linked list
+or graph) remain legal so trees and lists work, though linking two instances to
+each other at runtime will still form a cycle:
 
 ```cxy
 func leakCycle() {
@@ -250,11 +274,12 @@ func leakCycle() {
     var b = Node(2)
     a.next = @copy b
     b.next = @copy a
-}                             // both objects are leaked
+}                             // both objects are leaked at runtime
 ```
 
-The fix is a **weak reference**, which points at an object without keeping it
-alive. It is written `Weak[T]`, or `@weak T`, and `T` must be a class:
+The fix for both compile-time (`E0712`/`E0711`) and runtime cycles is a **weak
+reference**, which points at an object without keeping it alive. It is written
+`Weak[T]`, or `@weak T`, and `T` must be a class:
 
 ```cxy
 class Parent {
@@ -264,7 +289,7 @@ class Parent {
 }
 
 class Child {
-    parent: @weak Parent                       // does not keep the parent alive
+    parent: @weak Parent                       // breaks the cycle (avoids E0712)
     func `init`(p: &Parent) { this.parent = Weak[Parent](p) }
     func `deinit`() { println("child gone") }
 }
@@ -272,8 +297,7 @@ class Child {
 func main() {
     var p = Parent()
     p.child = Child(p)
-    var up = p.child.parent.upgrade()          // Parent?
-    if up {
+    if const up = p.child.parent.upgrade() {   // Parent?
         println("the parent is still alive")
     }
 }
@@ -289,11 +313,13 @@ func main() {
 When the last owner of an object goes away the object is destroyed, `deinit` runs
 and its fields are released, even if weak references are left. Only the object's
 memory block stays around until the last weak reference is gone (the trace calls
-such a block a *zombie*). `upgrade()` on it gives an empty optional.
+such a block a *zombie*). `upgrade()` on it gives an empty optional, and in debug
+builds `__mm_check_live` rejects any remaining `&T` borrow pointing at a
+`__MM_F_DYING` zombie object immediately.
 
-Use a weak reference for parent pointers, observers and caches, anywhere the
-relation is "I know about you, but you don't depend on me". `Weak[T]` works in
-every build, also with `--without-builtins`.
+Use a weak reference for parent pointers, observers, stored callbacks capturing
+`this`, and caches — anywhere the relation is "I know about you, but you don't
+depend on me". `Weak[T]` works in every build, also with `--without-builtins`.
 
 ## Types that must not be copied
 
@@ -317,6 +343,35 @@ peek(&c)                      // fine: a borrow
 
 A struct or class that contains a `@nocopy` value is `@nocopy` too, and so are the
 classes that inherit from one.
+
+## Constructor first-init safety
+
+Inside ``func `init`(...)``, fields without a default initializer start
+uninitialized. The compiler tracks non-defaulted RAII fields (such as `String`,
+class handles, or structs with a `deinit`) across straight-line code and
+`if`/`else` branches so that the **first assignment** to each field initializes
+it directly without running a destructor on uninitialized memory:
+
+```cxy
+struct Entry {
+    name: String
+    tag: String
+
+    func `init`(name: String, urgent: bool) {
+        this.name = &&name               // direct init (no drop of uninit memory)
+        if urgent {
+            this.tag = "urgent".S        // direct init
+        } else {
+            this.tag = "normal".S        // direct init
+        }
+        this.tag = "final".S             // subsequent assign: drops previous `tag`
+    }
+}
+```
+
+Subsequent assignments to an already-initialized field (as well as assignments
+after a loop or a method call that passes `this`) drop the previous value
+normally before storing the new one.
 
 ## Ownership and lifetime ergonomics
 
@@ -352,7 +407,7 @@ func openConfig(path: strview): !File {
 
 ### Scoped optional binding: `if var` and `if const`
 
-When unwrapping an optional (such as `Weak[T].upgrade()` or a map lookup),
+When checking an optional (such as `Weak[T].upgrade()` or a map lookup),
 binding it in the `if` header limits the owner's lifetime to the `if` block:
 
 ```cxy
@@ -361,8 +416,10 @@ if const up = p.child.parent.upgrade() {
 }                                 // the upgraded owner is released right here
 ```
 
-Inside the branch, `*up` accesses the wrapped value and `up&.field` / `up&.method()`
-borrows it in place without taking another owner.
+Note that `if var x = opt` and `if const x = opt` keep `x` as `T?` — they do
+**not** auto-unwrap the optional. Inside the branch, use `*x` to read the
+wrapped value or `x&.field` / `x&.method()` to borrow it in place without
+taking another owner. (For nullable class handles, use `x` directly.)
 
 ### Controlling captures in closures and threads
 
@@ -405,48 +462,62 @@ fields as usual.
 
 ## What the compiler checks
 
-The compiler can verify your ownership at compile time. The checks are warnings
-that are off by default, switch them on with `--warnings=Ownership`:
+Ownership and borrow analysis is **always on** in `cxy` — no special compiler
+flag is needed. Run `cxy ai explain <code>` at any time for a summary and fix
+example for any diagnostic code.
 
-```
-cxy build --warnings=Ownership app.cxy
-```
+### Compile-time ownership errors
 
-```
-warning[UseAfterMove]: `a` is used after it was moved or dropped (in main)
-  in move.cxy:9:13
-  |
-9 |    println(a.id)
-  |            ^
-note: moved here
-  in move.cxy:8:10
-  |
-8 |    take(&&a)
-  |         ^^^
-```
+These always stop the build:
 
-The name in the brackets is what you pass to `--warnings` to turn one off
-(`--warnings='Ownership|~DanglingBorrow'`), and to `--warning-as-error` to make it
-fail the build.
-
-Warnings about your code:
-
-| Warning | What it means |
+| Code | What it catches |
 | --- | --- |
-| `UseAfterMove` | a variable is used after `&&x` gave it away, or after it was dropped |
-| `MoveOfReference` | `&&r` on a reference: you cannot give away what you do not own, write `@copy r` |
-| `ReturnedBorrow` | a borrow of a local variable is returned, but the local dies at the end of the function |
-| `DanglingBorrow` | a reference is read after its owner was moved or dropped |
-| `MovedGlobal` | a function moves a global out and does not put a value back before it returns |
-| `OwnerLeak` | an owner is still held when the function exits and nothing releases it |
+| `E0704` | Copying a `@nocopy` value (use `&&x` or `&x`), mutating through a `const` receiver, or assigning `&T` to an owned `T` without `@copy` |
+| `E0709` | Returning a borrow (`&T`), `strview`, or stack-array slice pointing into a local variable that dies on function return |
+| `E0710` | Escaping borrow (`&local`, locally-borrowed `strview`, or struct `&this`) captured by `async`, `launch`, or an escaping/returned closure |
+| `E0711` | Closure stored on a field of `this` that strongly captures `this` (reference cycle; capture a `@weak` alias or `|&this|` instead) |
+| `E0712` | Mutual strong class field cycle (`class A <-> class B`) or unchecked `&This` back-reference on a class (use `@weak` to break the cycle) |
+| `E0713` | `@scoped` value escaping its lexical scope (stored in a non-`@scoped` type, container, global, `async`/`launch`, or returned while borrowing a local) |
 
-The remaining warnings (`DoubleDrop`, `DropFlagMismatch`, `UnclearedMove`,
-`OverwrittenOwner`, `RedeclaredOwner`, `TemporaryOwnership`) check the code the
-compiler generated itself. If one appears it is most likely a compiler bug, please
-report it with the program that triggered it.
+### Always-on borrow & lifetime warnings
 
-The ownership **errors** need no switch: copying a reference into an owner without
-`@copy`, and copying a `@nocopy` type, always stop the build.
+These are reported automatically during type-checking (use `--warning-as-error`
+to treat them as errors in CI):
+
+| Code | What it catches |
+| --- | --- |
+| `W0704` | View (`.view()`, `.str()`, `.s()`) or `for` iterator outliving a temporary `String` or collection (bind the temporary to a `var` first) |
+| `W0705` | Assigning over a `String` while a `strview` on the RHS still points into its old buffer (build into a new `var`, then move with `&&`) |
+| `W0707` | Mutating, reassigning, or moving (`&&`) a local while a borrow, `strview`, or `for`-loop reference into it is still live. Analysis is **NLL-aware** (non-lexical last-use tracking), understands **disjoint struct fields** (mutating `p.b` while borrowing `p.a` is allowed), and understands mutually exclusive `if`/`else` branches |
+| `W0708` | Conflicting borrows of the same local in a single call where at least one access is mutable (e.g. `s.append(s.view())` or `swap(&a, &a)`) |
+| `W0713` | A `struct` or `class` holds a `&T` reference field without being annotated `@scoped` |
+| `W0714` | Locally-borrowed `strview`, `&T`, or slice stored into a longer-lived container, struct field, or global |
+
+## Signal crash handler and RC memory introspection
+
+Cxy binaries install an **async-signal-safe crash handler** for `SIGSEGV`,
+`SIGBUS`, `SIGABRT`, `SIGFPE`, and `SIGILL`. The handler runs on a static
+**64 KiB alternate signal stack (`sigaltstack`)**, performs zero heap or stdio
+allocations inside signal context, and cleanly diagnoses even stack overflows
+without double-faulting.
+
+When a fatal signal occurs, the handler prints:
+
+- The signal name, faulting address, and a **Cxy stack trace**.
+- **RC heap and quarantine introspection** via non-faulting kernel memory reads,
+  identifying whether the faulting address belongs to a live reference-counted
+  object, a recently freed/quarantined object, or a dangling borrow.
+
+After printing the report, it restores `SIG_DFL` and re-raises the original
+signal so exit codes (`128 + sig`), debuggers, and OS crash reports remain
+intact.
+
+Environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `CXY_CRASH_HANDLER=0` | Disable signal crash handler installation |
+| `CXY_CRASH_SYMBOLIZE=1` | Also invoke `atos` / `addr2line` to resolve exact intra-function source line numbers |
 
 ## Finding leaks and memory problems
 
@@ -993,6 +1064,8 @@ or `holders` line.
 | run cleanup on scope exit / error | `defer close(fd)`, `defer! rollback()` |
 | move or borrow into a closure | `\|&&x\|`, `\|&this\|`, `\|alias: &obj\|` |
 | forbid copies of a type | `@nocopy` |
-| have the compiler check my ownership | `--warnings=Ownership` |
+| mark a borrowing wrapper/view type | `@scoped` (enforced by `W0713` / `E0713`) |
+| check ownership & borrows at compile time | always on (`E0704`, `E0709`–`E0713`, `W0704`–`W0714`) |
+| symbolize / disable crash handler | `CXY_CRASH_SYMBOLIZE=1` / `CXY_CRASH_HANDLER=0` |
 | find a leak | `--memory-trace`, then `cxy utils mem` |
 | ask whether the memory looks normal | `cxy utils mem analyze`, run the work, `cxy utils mem analyze` |
