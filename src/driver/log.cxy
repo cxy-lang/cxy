@@ -4,14 +4,20 @@ module driver_log
 // (matches `cxy/src/cxy/core/log.c`, `core/format.h`, `driver/driver.c`, and `driver/stats.c`).
 
 import { Vector } from "stdlib/vector.cxy"
-import { getenv } from "stdlib/os.cxy"
+import { getenv, readAll } from "stdlib/os.cxy"
 import { selfMemory, SelfMemory } from "stdlib/sysinfo.cxy"
-import { HashSet } from "stdlib/hash.cxy"
+import { HashSet, HashMap } from "stdlib/hash.cxy"
 import "stdlib/coro.cxy"
 import "unistd.h" as unistd
 import { Severity, Diagnostic, Diagnostics } from "@cxy-core/src/base/diagnostics.cxy"
 import { TextRange, LineCol, LineIndex, textRange } from "@cxy-core/src/base/text.cxy"
+import { SyntaxTree } from "@cxy-core/src/syntax/tree.cxy"
 import { DriverOptions, DumpStatsMode, isAiMode } from "./options.cxy"
+import test { Interner } from "@cxy-core/src/base/interner.cxy"
+import test { SyntaxKind, isTrivia } from "@cxy-core/src/syntax/kinds.cxy"
+import test { NO_ELEMENT, TreeSplice, spliceSyntaxTree } from "@cxy-core/src/syntax/tree.cxy"
+import test { AstBuilder } from "@cxy-core/src/syntax/builder.cxy"
+import test { parse, parseExpressionText } from "@cxy-core/src/syntax/grammar.cxy"
 
 pub struct StageStat {
     name: String = String("")
@@ -502,15 +508,91 @@ pub class ConsoleLogger {
         os << "\n"
     }
 
+    @private
+    func emitOneMappedDiagnostic(
+        os: &OutputStream,
+        path: strview,
+        genSrc: strview,
+        genLines: LineIndex,
+        origSrc: strview,
+        origLines: LineIndex,
+        tree: SyntaxTree,
+        extCache: &HashMap[String, String],
+        d: &const Diagnostic,
+        sev: Severity,
+        isAi: bool
+    ): void {
+        if tree == null || !tree.hasSourceMap() {
+            if isAi {
+                formatAiDiagnostic(os, path, genSrc, &genLines, d, sev)
+            } else {
+                formatDiagnostic(os, path, genSrc, genLines, d, sev)
+            }
+            return
+        }
+
+        var mapped = tree.mapSpan(d.span)
+        var md = Diagnostic{
+            severity: d.severity,
+            span: mapped.span,
+            message: String(d.message.view()),
+            code: d.code
+        }
+        if mapped.file.empty() {
+            if isAi {
+                formatAiDiagnostic(os, path, origSrc, &origLines, &md, sev)
+            } else {
+                formatDiagnostic(os, path, origSrc, origLines, &md, sev)
+            }
+        } else {
+            var extKey = String(mapped.file.view())
+            var extOpt = extCache.get(extKey)
+            var extSrcStr = String("")
+            if extOpt {
+                extSrcStr = String(extOpt&.view())
+            } else {
+                var loaded = readAll(extKey.str()) catch String("")
+                extCache.insert(String(mapped.file.view()), String(loaded.view()))
+                extSrcStr = &&loaded
+            }
+            var extView = extSrcStr.view()
+            var extLines = LineIndex(extView)
+            if isAi {
+                formatAiDiagnostic(os, mapped.file.view(), extView, &extLines, &md, sev)
+            } else {
+                formatDiagnostic(os, mapped.file.view(), extView, extLines, &md, sev)
+            }
+        }
+
+        // For non-exact synthetic expansion glue (when the primary span fell back to the
+        // plugin callsite), append a concise note showing the expanded line that failed.
+        if !isAi && mapped.inExpansion && !mapped.isExact && !genSrc.empty() {
+            var gPos = genLines.lineCol(d.span.start)
+            var gRng = genLines.lineRange(gPos.line)
+            var gLine = genSrc.substr(gRng.start, <i64>(gRng.end - gRng.start)).trim()
+            if !gLine.empty() {
+                emitSevStyle(os, Severity.Note)
+                os << "note"
+                emitReset(os)
+                os << ": in plugin expansion: " << gLine << "\n"
+            }
+        }
+    }
+
     func emitDiagnostics(
         os: &OutputStream,
         path: strview,
         src: strview,
-        diags: Diagnostics
+        diags: Diagnostics,
+        tree: SyntaxTree = null
     ): (i64, i64) {
         if diags.empty() { return (0.i64, 0.i64) }
         clearProgressLine(os)
         var lines = LineIndex(src)
+        var hasMap = tree != null && tree.hasSourceMap()
+        var origSrc = hasMap ? tree.origText() : src
+        var origLines = hasMap ? LineIndex(origSrc) : lines
+        var extCache = HashMap[String, String]()
         var emittedErrs = 0.i64
         var emittedWarns = 0.i64
 
@@ -546,7 +628,7 @@ pub class ConsoleLogger {
                         warningCount += 1
                         emittedWarns += 1
                     }
-                    formatAiDiagnostic(os, path, src, &lines, d, sev)
+                    emitOneMappedDiagnostic(os, path, src, lines, origSrc, origLines, tree, &extCache, d, sev, true)
                     i += 1
                 }
                 pass += 1
@@ -585,7 +667,7 @@ pub class ConsoleLogger {
                 os << "\n"
             }
 
-            formatDiagnostic(os, path, src, lines, d, sev)
+            emitOneMappedDiagnostic(os, path, src, lines, origSrc, origLines, tree, &extCache, d, sev, false)
             i += 1
         }
         return (emittedErrs, emittedWarns)
@@ -830,4 +912,91 @@ test "ConsoleLogger aiMode formats compact errors-first diagnostics, caps with '
     okLg.aiMode = true
     okLg.printSummary(&okOut, true)
     ok!(okOut.view() == "build: ok\n".s)
+}
+
+test "ConsoleLogger maps plugin-spliced spans back to original lines and emits expansion note for glue" {
+    var interner = Interner()
+    var origSrc = "func view() {\n    cxyml::render(\"{{ Missing() }}\")\n    var tail = UnknownAfter\n}\n".s
+    var origTree = parse(String(origSrc), interner)
+
+    // Find the ExprStmt `cxyml::render("{{ Missing() }}")`
+    var callIdx = NO_ELEMENT
+    var ci = 0.u32
+    while ci < origTree.size() {
+        if origTree.kind(ci) == SyntaxKind.ExprStmt &&
+           origTree.textOf(ci).contains("cxyml::render".s) {
+            callIdx = ci
+            break
+        }
+        ci += 1
+    }
+    ok!(callIdx != NO_ELEMENT)
+
+    var missPos = origSrc.find("Missing()".s)
+    ok!(!!missPos)
+    var missStart = <u32>(*missPos)
+    var missEnd = missStart + 9.u32
+
+    // Build a multi-line replacement block with synthetic glue + grafted `Missing()` expression
+    var exprTree = parseExpressionText(String("Missing()"), interner)
+    var exprRoot = exprTree.firstChild(0)
+    while exprRoot != NO_ELEMENT && isTrivia(exprTree.kind(exprRoot)) {
+        exprRoot = exprTree.nextSibling(exprRoot)
+    }
+    ok!(exprRoot != NO_ELEMENT)
+
+    var b = AstBuilder(interner)
+    b.startSourceFile()
+    b.startBlockStmt()
+    b.ws("\n        ".s)
+    b.startVarDecl("_g0".s)
+    b.intLit(1)
+    b.finishVarDecl()
+    b.ws("\n        ".s)
+    b.startVarDecl("_g1".s)
+    b.graftSubtreeAt(exprTree, exprRoot, missStart, missEnd, "".s, true)
+    b.finishVarDecl()
+    b.ws("\n        ".s)
+    b.startVarDecl("_g2".s)
+    b.intLit(2)
+    b.finishVarDecl()
+    b.ws("\n    ".s)
+    b.finishBlockStmt()
+    b.finishNode()
+    var repTree = b.toTree()
+
+    var splices = Vector[TreeSplice]()
+    splices.push(TreeSplice{
+        targetIdx: callIdx,
+        replTree: repTree,
+        replRoot: repTree.firstChild(0)
+    })
+    var spliced = spliceSyntaxTree(origTree, &splices)
+    var genText = spliced.text()
+
+    // Locate `Missing` (inside grafted expr), `_g0` (synthetic glue), and `UnknownAfter` (post-splice)
+    var genMiss = genText.find("Missing".s)
+    var genGlue = genText.find("_g0".s)
+    var genTail = genText.find("UnknownAfter".s)
+    ok!(!!genMiss && !!genGlue && !!genTail)
+
+    var diags = Diagnostics()
+    diags.error(textRange(<u32>(*genMiss), <u32>(*genMiss) + 7), String("undefined identifier 'Missing'"))
+    diags.error(textRange(<u32>(*genGlue), <u32>(*genGlue) + 3), String("synthetic glue error"))
+    diags.error(textRange(<u32>(*genTail), <u32>(*genTail) + 12), String("undefined identifier 'UnknownAfter'"))
+
+    var lg = ConsoleLogger(false, false, 10, DumpStatsMode.None)
+    var out = String("")
+    var counts = lg.emitDiagnostics(&out, "page.cxy".s, genText, diags, spliced)
+    ok!(counts.0 == 3 && counts.1 == 0)
+    var ov = out.view()
+    // 1. Inner 1:1 expression points directly to line 2, col 23 (`Missing`) in original source
+    ok!(ov.contains("  in page.cxy:2:23 (to 2:30)\n".s))
+    ok!(ov.contains("2 |    cxyml::render(\"{{ Missing() }}\")\n".s))
+    // 2. Synthetic glue falls back to callsite (line 2) AND prints `note: in plugin expansion:`
+    ok!(ov.contains("error: synthetic glue error\n".s))
+    ok!(ov.contains("note: in plugin expansion:".s))
+    // 3. Post-splice code points to original line 3 (not shifted by multi-line expansion)
+    ok!(ov.contains("  in page.cxy:3:16 (to 3:28)\n".s))
+    ok!(ov.contains("3 |    var tail = UnknownAfter\n".s))
 }
