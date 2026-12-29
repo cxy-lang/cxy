@@ -43,6 +43,7 @@ struct LocalVarMeta {
     isStructThis: bool = false
     isClassThis: bool = false
     declStart: u32 = 0
+    scopeDepth: u32 = 0
     isWeak: bool = false
 }
 
@@ -93,6 +94,8 @@ class LocalBorrowChecker {
 
     - _locals = HashMap[Name, LocalVarMeta]();
     - _borrows = HashMap[Name, BorrowBinding]();
+    - _scopedCache = HashMap[DefId, bool]();
+    - _scopeDepth: u32 = 0;
     - _usePositions = HashMap[Name, Vector[u32]]();
     - _rebindPositions = HashMap[Name, Vector[u32]]();
     - _loopUses = HashMap[Name, Vector[LoopUseSpan]]();
@@ -126,7 +129,7 @@ class LocalBorrowChecker {
         if ownerDef != NO_DEF {
             var tdOpt = sigs.getTypeDef(ownerDef)
             if tdOpt {
-                _ownerIsScoped = (*tdOpt).isScoped
+                _ownerIsScoped = isDefScoped(ownerDef)
                 for (const f, _: (*tdOpt).fields) {
                     if !f.isStatic { _ownerFieldNames.insert(f.name, true) }
                 }
@@ -146,6 +149,35 @@ class LocalBorrowChecker {
         return _lookupExtTypeDef(id)
     }
 
+    - func isDefScoped(defId: DefId, depth: u32 = 0): bool {
+        var cached = _scopedCache.[defId]
+        if cached { return *cached }
+        var td = lookupTypeDefSig(defId)
+        if !td { return false }
+        if (*td).isScoped {
+            _scopedCache.insert(defId, true)
+            return true
+        }
+        if depth > 4 { return false }
+        // Guard against recursive type definitions
+        _scopedCache.insert(defId, false)
+        var res = false
+        if (*td).baseType != NO_TYPE && isScopedType((*td).baseType, depth + 1) {
+            res = true
+        }
+        if !res {
+            for (const f, _: (*td).fields) {
+                if f.isStatic { continue }
+                if typeContainsReference(f.typeId, _types) || isScopedType(f.typeId, depth + 1) {
+                    res = true
+                    break
+                }
+            }
+        }
+        _scopedCache.insert(defId, res)
+        return res
+    }
+
     - func isScopedType(ty: TypeId, depth: u32 = 0): bool {
         if ty == NO_TYPE || depth > 4 { return false }
         var d = _types.get(_types.stripRef(ty))
@@ -160,8 +192,7 @@ class LocalBorrowChecker {
                 return false
             }
             case TypeKind.Nominal => {
-                var td = lookupTypeDefSig(d.defId)
-                return !!td && (*td).isScoped
+                return isDefScoped(d.defId, depth)
             }
             ... => return false
         }
@@ -691,6 +722,14 @@ class LocalBorrowChecker {
         viaVar: Name = 0
     ): void {
         if owner == 0 { return }
+        // Non-buffer RC classes (e.g. Server, Endpoint) do not reallocate on method calls;
+        // only reassigning or moving (`&&`) the owner invalidates borrowed references.
+        if action == "mutate".s || action == "mutably borrow".s {
+            var ownerLoc = _locals.[owner]
+            if ownerLoc && isClassNominal((*ownerLoc).typeId) && !isBufferOrContainerType((*ownerLoc).typeId) {
+                return
+            }
+        }
         for (const _, b: _borrows) {
             if b.owner != owner { continue }
             // Accessing/mutating through borrow `viaVar` itself does not conflict with `viaVar`.
@@ -1121,11 +1160,13 @@ class LocalBorrowChecker {
             case SyntaxKind.BlockStmt => {
                 var savedBorrows = HashMap[Name, BorrowBinding]()
                 for (const bk, bv: _borrows) { savedBorrows.insert(bk, @copy bv) }
+                _scopeDepth += 1
                 var c0 = _tree.firstChild(nodeIdx)
                 while c0 != NO_ELEMENT {
                     walkNode(c0)
                     c0 = _tree.nextSibling(c0)
                 }
+                _scopeDepth -= 1
                 // Remove block-local borrow bindings on scope exit while keeping updates to outer vars
                 var toRemove = Vector[Name]()
                 for (const bk, _: _borrows) {
@@ -1154,6 +1195,7 @@ class LocalBorrowChecker {
                                 isParam: false,
                                 isThis: false,
                                 declStart: vd.span().start,
+                                scopeDepth: _scopeDepth,
                                 isWeak: isWk
                             })
                             if vd.init() {
@@ -1187,7 +1229,8 @@ class LocalBorrowChecker {
                                     typeId: ty,
                                     isParam: false,
                                     isThis: false,
-                                    declStart: vd.span().start
+                                    declStart: vd.span().start,
+                                    scopeDepth: _scopeDepth
                                 })
                             }
                         }
@@ -1250,7 +1293,7 @@ class LocalBorrowChecker {
                         if bTok.text() != "_".s {
                             var nm = _names.intern(bTok.text())
                             var bTy = _body.typeOf(bTok.rawIndex()) ?? NO_TYPE
-                            _locals.insert(nm, LocalVarMeta{name: nm, typeId: bTy, declStart: bTok.span().start})
+                            _locals.insert(nm, LocalVarMeta{name: nm, typeId: bTy, declStart: bTok.span().start, scopeDepth: _scopeDepth + 1})
                         }
                     }
                 }
@@ -1271,7 +1314,34 @@ class LocalBorrowChecker {
                         var rhsUsesSelfView = ax.rhs() && (extractBorrowOrigin(*ax.rhs()).owner == lhsId)
                         checkMutationAgainstActiveBorrows(lhsId, ax.span(), "reassign".s, rhsUsesSelfView)
                         if ax.op() && (*ax.op()).kind() == SyntaxKind.Assign && ax.rhs() {
+                            var rTy0 = _body.typeOf((*ax.rhs()).rawIndex()) ?? NO_TYPE
+                            var lTy0 = _body.typeOf(lhsExpr.rawIndex()) ?? NO_TYPE
                             var orig = extractBorrowOrigin(*ax.rhs())
+                            var isScopedAssign = isScopedType(rTy0) || isScopedType(lTy0)
+                            if orig.owner == 0 && isScopedAssign {
+                                orig = extractLocalBorrowInExpr(*ax.rhs())
+                            }
+                            var lhsLoc = _locals.[lhsId]
+                            if lhsLoc && orig.owner != 0 && orig.ownerIsLocal {
+                                var ownerLoc = _locals.[orig.owner]
+                                if ownerLoc && (*ownerLoc).scopeDepth > (*lhsLoc).scopeDepth {
+                                    var oName = _names.lookup(orig.owner)
+                                    var lName = _names.lookup(lhsId)
+                                    if isScopedAssign {
+                                        _body.diags.error(
+                                            (*ax.rhs()).span(),
+                                            f"cannot assign `@scoped` value borrowing inner-scope local `{oName}` to outer-scope variable `{lName}`",
+                                            "E0713".s
+                                        )
+                                    } else {
+                                        _body.diags.warning(
+                                            (*ax.rhs()).span(),
+                                            f"assigning borrow/view of inner-scope local `{oName}` to outer-scope variable `{lName}` will dangle when `{oName}` drops",
+                                            "W0714".s
+                                        )
+                                    }
+                                }
+                            }
                             if orig.owner != 0 {
                                 _borrows.insert(lhsId, BorrowBinding{
                                     borrowVar: lhsId,
@@ -1572,7 +1642,61 @@ func typeContainsReference(ty: TypeId, types: TypeTable, depth: u32 = 0): bool {
     }
 }
 
-func findScopedTypeInField(
+func isTypeDefEffectivelyScoped(
+    defId: DefId,
+    sigs: ModuleSignatures,
+    types: TypeTable,
+    defs: DefTable,
+    lookupExternalTypeDef: func(defId: DefId) -> TypeDefSig?,
+    depth: u32 = 0
+): bool {
+    if defId == NO_DEF || depth > 4 { return false }
+    var tdOpt = sigs.getTypeDef(defId)
+    if !tdOpt { tdOpt = lookupExternalTypeDef(defId) }
+    if !tdOpt { return false }
+    if (*tdOpt).isScoped { return true }
+    if (*tdOpt).baseType != NO_TYPE && isTypeEffectivelyScoped((*tdOpt).baseType, sigs, types, defs, lookupExternalTypeDef, depth + 1) {
+        return true
+    }
+    for (const f, _: (*tdOpt).fields) {
+        if f.isStatic { continue }
+        if typeContainsReference(f.typeId, types) ||
+           isTypeEffectivelyScoped(f.typeId, sigs, types, defs, lookupExternalTypeDef, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+func isTypeEffectivelyScoped(
+    ty: TypeId,
+    sigs: ModuleSignatures,
+    types: TypeTable,
+    defs: DefTable,
+    lookupExternalTypeDef: func(defId: DefId) -> TypeDefSig?,
+    depth: u32 = 0
+): bool {
+    if ty == NO_TYPE || depth > 4 { return false }
+    var d = types.get(ty)
+    switch (d.kind) {
+        case TypeKind.Reference, TypeKind.Pointer, TypeKind.Weak => return false
+        case TypeKind.Optional, TypeKind.Result, TypeKind.Array, TypeKind.Slice => {
+            return isTypeEffectivelyScoped(d.inner, sigs, types, defs, lookupExternalTypeDef, depth + 1)
+        }
+        case TypeKind.Tuple, TypeKind.Union => {
+            for (const el, _: d.elems) {
+                if isTypeEffectivelyScoped(el, sigs, types, defs, lookupExternalTypeDef, depth + 1) { return true }
+            }
+            return false
+        }
+        case TypeKind.Nominal => {
+            return isTypeDefEffectivelyScoped(d.defId, sigs, types, defs, lookupExternalTypeDef, depth + 1)
+        }
+        ... => return false
+    }
+}
+
+func findScopedTypeInContainerField(
     ty: TypeId,
     sigs: ModuleSignatures,
     types: TypeTable,
@@ -1585,26 +1709,26 @@ func findScopedTypeInField(
     switch (d.kind) {
         case TypeKind.Reference, TypeKind.Pointer, TypeKind.Weak => return NO_DEF
         case TypeKind.Optional, TypeKind.Result, TypeKind.Array, TypeKind.Slice => {
-            return findScopedTypeInField(d.inner, sigs, types, defs, lookupExternalTypeDef, depth + 1)
+            return findScopedTypeInContainerField(d.inner, sigs, types, defs, lookupExternalTypeDef, depth + 1)
         }
         case TypeKind.Tuple, TypeKind.Union => {
             for (const el, _: d.elems) {
-                var hit = findScopedTypeInField(el, sigs, types, defs, lookupExternalTypeDef, depth + 1)
+                var hit = findScopedTypeInContainerField(el, sigs, types, defs, lookupExternalTypeDef, depth + 1)
                 if hit != NO_DEF { return hit }
             }
             return NO_DEF
         }
         case TypeKind.Nominal => {
-            var tdOpt = sigs.getTypeDef(d.defId)
-            if !tdOpt { tdOpt = lookupExternalTypeDef(d.defId) }
-            if tdOpt && (*tdOpt).isScoped { return d.defId }
             var info = defs.info(d.defId)
             if info {
                 var sym = asSym((*info).name)
                 if sym == Sym.Vector || sym == Sym.HashSet || sym == Sym.HashMap {
                     for (const el, _: d.elems) {
-                        var hit = findScopedTypeInField(el, sigs, types, defs, lookupExternalTypeDef, depth + 1)
-                        if hit != NO_DEF { return hit }
+                        var ed = types.get(types.stripRef(el))
+                        if ed.kind == TypeKind.Nominal &&
+                           isTypeDefEffectivelyScoped(ed.defId, sigs, types, defs, lookupExternalTypeDef, depth + 1) {
+                            return ed.defId
+                        }
                     }
                 }
             }
@@ -1697,24 +1821,17 @@ pub func checkModuleCycles(
                 continue
             }
 
-            // 2. Non-`@scoped` type storing a `@scoped` field -> error E0713
-            if !td.isScoped {
-                var scopedDef = findScopedTypeInField(f.typeId, sigs, types, defs, lookupExternalTypeDef)
-                if scopedDef != NO_DEF {
-                    var sInf = defs.info(scopedDef)
-                    var sName = sInf ? names.lookup((*sInf).name) : "scoped".s
-                    diags.error(
-                        fSpan,
-                        f"non-`@scoped` type `{aName}` cannot store `@scoped` field `{names.lookup(f.name)}` (`{sName}`); mark `{aName}` as `@scoped` or use an owned type",
-                        "E0713".s
-                    )
-                } else if typeContainsReference(f.typeId, types) {
-                    diags.warning(
-                        fSpan,
-                        f"type `{aName}` holds reference field `{names.lookup(f.name)}` without `@scoped`; mark `{aName}` as `@scoped` (or use `@weak` / an owned type)",
-                        "W0713".s
-                    )
-                }
+            // 2. Container field storing a scoped type (`Vector[Scoped]`, etc.) -> error E0713
+            // (Direct `&T` or scoped fields automatically make the enclosing type scoped.)
+            var scopedContainerElem = findScopedTypeInContainerField(f.typeId, sigs, types, defs, lookupExternalTypeDef)
+            if scopedContainerElem != NO_DEF {
+                var sInf = defs.info(scopedContainerElem)
+                var sName = sInf ? names.lookup((*sInf).name) : "scoped".s
+                diags.error(
+                    fSpan,
+                    f"field `{aName}.{names.lookup(f.name)}` cannot store scoped type `{sName}` inside a heap container; use an owned or `@weak` type",
+                    "E0713".s
+                )
             }
 
             if td.kind != DefKind.Class { continue }
