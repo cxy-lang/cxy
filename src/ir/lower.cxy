@@ -293,6 +293,7 @@ pub class IrLowerer : LowerCtx {
     ): (IrExprId, TypeId) => emitPropertyGetterCall(recvVal, recvTy, rawGetterDef, span, allowVirtual)
 
     func lowerEntry(entryFile: FileId): !IrModule {
+        mod.disableBoundsChecks = db.defines.contains(db.names.intern("DISABLE_BOUNDS_CHECKS".s))
         var ovVisited = HashMap[u32, bool]()
         var ovBindings = HashMap[Name, ScopeBinding]()
         collectBuiltinOverrides(db, entryFile, &ovVisited, &ovBindings)
@@ -911,9 +912,12 @@ pub class IrLowerer : LowerCtx {
             case TypeKind.Union => {
                 var key = mangleTypeKey(ty)
                 var ufs = Vector[IrField]()
+                // Slot 0 reserved for tag 0 = empty / zero-initialized / moved-from (no dtor/copy!)
+                ufs.push(IrField{name: tupleFieldName(&db.names, 0), typeId: mod.types.tU8, index: 0})
                 var i = 0.u32
                 for (const el, _: d.elems) {
-                    ufs.push(IrField{name: tupleFieldName(&db.names, i), typeId: lowerType(el), index: i})
+                    var slotIdx = i + 1
+                    ufs.push(IrField{name: tupleFieldName(&db.names, slotIdx), typeId: lowerType(el), index: slotIdx})
                     i += 1
                 }
                 var unm = f"__cxy_u_{key.view()}"
@@ -1793,6 +1797,18 @@ pub class IrLowerer : LowerCtx {
             memberName: symName(Sym.Val)
         })
         emitFieldDrop(dfn, dropBB, valE, innerIr)
+        dfn.emitStmt(dropBB, IrStmt{
+            tag: IrStmtTag.Assign,
+            lhs: dfn.emitExpr(IrExpr{
+                tag: IrExprTag.Member,
+                typeId: tagIrD,
+                lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: pSelf}),
+                memberIdx: 0,
+                memberName: symName(Sym.Tag)
+            }),
+            rhs: dfn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: tagIrD, intVal: 0}),
+            isUnmanaged: true
+        })
         dfn.emitStmt(dropBB, IrStmt{tag: IrStmtTag.Branch, target: exitBB})
         dfn.emitStmt(exitBB, IrStmt{tag: IrStmtTag.Return})
     }
@@ -1917,6 +1933,18 @@ pub class IrLowerer : LowerCtx {
                     memberName: fName
                 })
                 emitFieldDrop(dfn, cBB, armE, fTypeId)
+                dfn.emitStmt(cBB, IrStmt{
+                    tag: IrStmtTag.Assign,
+                    lhs: dfn.emitExpr(IrExpr{
+                        tag: IrExprTag.Member,
+                        typeId: tagIrD,
+                        lhs: dfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: selfPtrTy, varId: pSelf}),
+                        memberIdx: 0,
+                        memberName: symName(Sym.Tag)
+                    }),
+                    rhs: dfn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: tagIrD, intVal: 0}),
+                    isUnmanaged: true
+                })
                 dfn.emitStmt(cBB, IrStmt{tag: IrStmtTag.Branch, target: exitBB})
             }
             ai += 1
@@ -2381,6 +2409,37 @@ pub class IrLowerer : LowerCtx {
         fn.isExtern = true
         fn.isHint = true
         fn.addParam(symName(Sym.PtrVar), mod.types.tVoidPtr)
+        return id
+    }
+
+    func ensureBoundsCheckFn(): IrFuncId {
+        var nm = db.names.intern("__cxy_bounds_check".s)
+        var existing = mod.findFunction(nm)
+        if existing { return *existing }
+        var id = mod.addFunction(nm, mod.types.tU64)
+        var fn = mod.getFunction(id)
+        fn.isExtern = true
+        fn.isHint = true
+        fn.addParam(db.names.intern("idx".s), mod.types.tU64)
+        fn.addParam(db.names.intern("len".s), mod.types.tU64)
+        fn.addParam(db.names.intern("file".s), mod.types.tCString)
+        fn.addParam(db.names.intern("line".s), mod.types.tU64)
+        return id
+    }
+
+    func ensureSliceBoundsCheckFn(): IrFuncId {
+        var nm = db.names.intern("__cxy_slice_bounds_check".s)
+        var existing = mod.findFunction(nm)
+        if existing { return *existing }
+        var id = mod.addFunction(nm, mod.types.tVoid)
+        var fn = mod.getFunction(id)
+        fn.isExtern = true
+        fn.isHint = true
+        fn.addParam(db.names.intern("lo".s), mod.types.tU64)
+        fn.addParam(db.names.intern("hi".s), mod.types.tU64)
+        fn.addParam(db.names.intern("len".s), mod.types.tU64)
+        fn.addParam(db.names.intern("file".s), mod.types.tCString)
+        fn.addParam(db.names.intern("line".s), mod.types.tU64)
         return id
     }
 
@@ -4282,10 +4341,11 @@ pub class IrLowerer : LowerCtx {
                 var unIr = lowerType(dstBase)
                 var ud = mod.types.get(unIr)
                 var unionFieldIr = ud.fields.[1].typeId
+                var slotIdx = idx + 1
                 var innerVal = wrapForExpected(val, srcBase, dd.elems.[<i32>idx], false)
                 var uA = b.fn.allocArgs1(innerVal)
-                var uInit = b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: unionFieldIr, memberIdx: idx, args: uA.0, argsLen: uA.1})
-                var sA = b.fn.allocArgs2(b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: <i64>idx}), uInit)
+                var uInit = b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: unionFieldIr, memberIdx: slotIdx, args: uA.0, argsLen: uA.1})
+                var sA = b.fn.allocArgs2(b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: <i64>slotIdx}), uInit)
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: unIr, args: sA.0, argsLen: sA.1})
             }
         }
@@ -4814,6 +4874,55 @@ pub class IrLowerer : LowerCtx {
                     var hiVal = sliceHi
                         ? b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: mod.types.tU64, lhs: lowerExpr(*sliceHi)})
                         : totalLen
+                    if !mod.disableBoundsChecks {
+                        if loVal != NO_IR_ID {
+                            var lTag = b.fn.exprs.[<i32>loVal].tag
+                            if lTag != IrExprTag.VarRef && lTag != IrExprTag.UIntConst && lTag != IrExprTag.IntConst {
+                                var sid = b.scopeId
+                                var lv = b.fn.freshTemp(mod.types.tU64, sid)
+                                b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: lv, scopeId: sid})
+                                b.fn.emitStmt(b.bb, IrStmt{
+                                    tag: IrStmtTag.Assign,
+                                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: mod.types.tU64, varId: lv}),
+                                    rhs: loVal
+                                })
+                                loVal = b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: mod.types.tU64, varId: lv})
+                            }
+                        }
+                        if sliceHi {
+                            var hTag = b.fn.exprs.[<i32>hiVal].tag
+                            if hTag != IrExprTag.VarRef && hTag != IrExprTag.UIntConst && hTag != IrExprTag.IntConst {
+                                var sid = b.scopeId
+                                var hv = b.fn.freshTemp(mod.types.tU64, sid)
+                                b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: hv, scopeId: sid})
+                                b.fn.emitStmt(b.bb, IrStmt{
+                                    tag: IrStmtTag.Assign,
+                                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: mod.types.tU64, varId: hv}),
+                                    rhs: hiVal
+                                })
+                                hiVal = b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: mod.types.tU64, varId: hv})
+                            }
+                        }
+                        var chkLo = loVal != NO_IR_ID ? loVal : b.fn.emitExpr(IrExpr{tag: IrExprTag.UIntConst, typeId: mod.types.tU64, uintVal: 0})
+                        var chkFn = ensureSliceBoundsCheckFn()
+                        var locFile = b.fn.curLocFile != 0 ? db.names.lookup(b.fn.curLocFile) : "".s
+                        var locLine = <u64>b.fn.curLocLine
+                        var cArgs = Vector[IrExprId]()
+                        cArgs.push(chkLo)
+                        cArgs.push(hiVal)
+                        cArgs.push(totalLen)
+                        cArgs.push(b.fn.emitExpr(IrExpr{tag: IrExprTag.StringConst, typeId: mod.types.tCString, strVal: locFile}))
+                        cArgs.push(b.fn.emitExpr(IrExpr{tag: IrExprTag.UIntConst, typeId: mod.types.tU64, uintVal: locLine}))
+                        var ca = b.fn.allocArgs(&cArgs)
+                        var chkCall = b.fn.emitExpr(IrExpr{
+                            tag: IrExprTag.Call,
+                            typeId: mod.types.tVoid,
+                            lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: chkFn}),
+                            args: ca.0,
+                            argsLen: ca.1
+                        })
+                        b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: chkCall})
+                    }
                     var ptrExpr = loVal != NO_IR_ID
                         ? b.binary(IrBinaryOp.Add, baseData, loVal, elemPtrIr)
                         : baseData
@@ -4830,10 +4939,52 @@ pub class IrLowerer : LowerCtx {
                     t = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: lowerType(targetStripTy), lhs: t})
                 }
                 if targetStrip.kind == TypeKind.Slice {
+                    var slVal = t
+                    if !mod.disableBoundsChecks {
+                        var slValIr = b.fn.exprs.[<i32>t].typeId
+                        if b.fn.exprs.[<i32>t].tag != IrExprTag.VarRef {
+                            var sid = b.scopeId
+                            var sv = b.fn.freshTemp(slValIr, sid)
+                            if mod.types.get(slValIr).tag == IrTypeTag.Pointer {
+                                b.fn.vars.[<i32>sv].isRefParam = true
+                            }
+                            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: sv, scopeId: sid})
+                            b.fn.emitStmt(b.bb, IrStmt{
+                                tag: IrStmtTag.Assign,
+                                lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: slValIr, varId: sv}),
+                                rhs: t
+                            })
+                            slVal = b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: slValIr, varId: sv})
+                        }
+                        var slLen = b.fn.emitExpr(IrExpr{
+                            tag: IrExprTag.Member,
+                            typeId: mod.types.tU64,
+                            lhs: slVal,
+                            memberIdx: 1,
+                            memberName: symName(Sym.Len)
+                        })
+                        var idxU64 = b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: mod.types.tU64, lhs: idx})
+                        var bcFn = ensureBoundsCheckFn()
+                        var locFile = b.fn.curLocFile != 0 ? db.names.lookup(b.fn.curLocFile) : "".s
+                        var locLine = <u64>b.fn.curLocLine
+                        var bArgs = Vector[IrExprId]()
+                        bArgs.push(idxU64)
+                        bArgs.push(slLen)
+                        bArgs.push(b.fn.emitExpr(IrExpr{tag: IrExprTag.StringConst, typeId: mod.types.tCString, strVal: locFile}))
+                        bArgs.push(b.fn.emitExpr(IrExpr{tag: IrExprTag.UIntConst, typeId: mod.types.tU64, uintVal: locLine}))
+                        var ba = b.fn.allocArgs(&bArgs)
+                        idx = b.fn.emitExpr(IrExpr{
+                            tag: IrExprTag.Call,
+                            typeId: mod.types.tU64,
+                            lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: bcFn}),
+                            args: ba.0,
+                            argsLen: ba.1
+                        })
+                    }
                     t = b.fn.emitExpr(IrExpr{
                         tag: IrExprTag.Member,
                         typeId: mod.types.pointer(elemIrTy),
-                        lhs: t,
+                        lhs: slVal,
                         memberIdx: 0,
                         memberName: symName(Sym.Data)
                     })
@@ -7050,6 +7201,7 @@ pub class IrLowerer : LowerCtx {
                 if sameCxyType(arm, ty) { break }
                 idx += 1
             }
+            var slotIdx = idx + 1
             var unionFieldIr = mod.types.get(lowerType(db.types.stripRef(srcTy))).fields.[1].typeId
             var valUnion = b.fn.emitExpr(IrExpr{
                 tag: IrExprTag.Member,
@@ -7062,8 +7214,8 @@ pub class IrLowerer : LowerCtx {
                 tag: IrExprTag.Member,
                 typeId: irTy,
                 lhs: valUnion,
-                memberIdx: idx,
-                memberName: tupleFieldName(&db.names, idx)
+                memberIdx: slotIdx,
+                memberName: tupleFieldName(&db.names, slotIdx)
             })
         }
 
@@ -7326,7 +7478,7 @@ pub class IrLowerer : LowerCtx {
                     idx += 1
                 }
                 var tag = b.fn.emitExpr(IrExpr{tag: IrExprTag.Member, typeId: mod.types.tU32, lhs: lVal, memberIdx: 0, memberName: symName(Sym.Tag)})
-                var cIdx = b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: idx})
+                var cIdx = b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: idx + 1})
                 return b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: mod.types.tBool, bop: IrBinaryOp.Eq, lhs: tag, rhs: cIdx})
             }
             if isClassType(lBase) && rBase != NO_TYPE && isClassType(rBase) {

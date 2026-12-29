@@ -224,6 +224,9 @@ extern uint64_t sputu128(uint128_t value, char *buf, uint64_t size);
 extern uint64_t sputi128(int128_t value, char *buf, uint64_t size);
 __attribute__((noreturn)) extern void __cxy_assert_abort(const char *file, uint64_t line, uint64_t column);
 __attribute__((noreturn)) extern void __cxy_panic(const char *file, uint64_t line, uint64_t column, const char *msg);
+__attribute__((noreturn)) extern void __cxy_panic_bounds(uint64_t idx, uint64_t len, const char *file, uint64_t line);
+__attribute__((noreturn)) extern void __cxy_panic_slice_bounds(uint64_t lo, uint64_t hi, uint64_t len, const char *file, uint64_t line);
+__attribute__((noreturn)) extern void __cxy_panic_divzero(const char *file, uint64_t line);
 #else
 #if defined(CXY_SHARD_RT)
 #define __CXY_COLD_LINK __attribute__((noinline, cold))
@@ -324,6 +327,29 @@ __CXY_COLD_LINK __attribute__((noreturn)) void __cxy_panic(const char *file, uin
     __cxy_crash_notify_panic("panic", msg, file, line, column, nullptr);
     abort();
 }
+
+__CXY_COLD_LINK __attribute__((noreturn)) void __cxy_panic_bounds(uint64_t idx, uint64_t len, const char *file, uint64_t line)
+{
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "index out of bounds: index %llu >= len %llu",
+                     (unsigned long long)idx, (unsigned long long)len);
+    if (n < 0) buf[0] = '\0';
+    __cxy_panic(file, line, 0, buf);
+}
+
+__CXY_COLD_LINK __attribute__((noreturn)) void __cxy_panic_slice_bounds(uint64_t lo, uint64_t hi, uint64_t len, const char *file, uint64_t line)
+{
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "slice bounds out of range: [%llu..%llu] for len %llu",
+                     (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)len);
+    if (n < 0) buf[0] = '\0';
+    __cxy_panic(file, line, 0, buf);
+}
+
+__CXY_COLD_LINK __attribute__((noreturn)) void __cxy_panic_divzero(const char *file, uint64_t line)
+{
+    __cxy_panic(file, line, 0, "division by zero");
+}
 #endif
 
 static inline void __cxy_assert(bool cond, const char *file, uint64_t line, uint64_t column)
@@ -332,6 +358,62 @@ static inline void __cxy_assert(bool cond, const char *file, uint64_t line, uint
         __cxy_assert_abort(file, line, column);
     }
 }
+
+static inline void __cxy_check(bool cond, const char *file, uint64_t line, uint64_t column)
+{
+#ifndef CXY_DISABLE_BOUNDS_CHECKS
+    if (__builtin_expect(!cond, 0)) {
+        __cxy_panic(file, line, column, "bounds check failed");
+    }
+#else
+    (void)cond; (void)file; (void)line; (void)column;
+#endif
+}
+
+static inline uint64_t __cxy_bounds_check(uint64_t idx, uint64_t len, const char *file, uint64_t line)
+{
+#ifndef CXY_DISABLE_BOUNDS_CHECKS
+    if (__builtin_expect(idx >= len, 0)) {
+        __cxy_panic_bounds(idx, len, file, line);
+    }
+#else
+    (void)len; (void)file; (void)line;
+#endif
+    return idx;
+}
+
+static inline void __cxy_slice_bounds_check(uint64_t lo, uint64_t hi, uint64_t len, const char *file, uint64_t line)
+{
+#ifndef CXY_DISABLE_BOUNDS_CHECKS
+    if (__builtin_expect(lo > hi || hi > len, 0)) {
+        __cxy_panic_slice_bounds(lo, hi, len, file, line);
+    }
+#else
+    (void)lo; (void)hi; (void)len; (void)file; (void)line;
+#endif
+}
+
+static inline uint8_t __cxy_udiv8(uint8_t a, uint8_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); return (uint8_t)(a / b); }
+static inline uint16_t __cxy_udiv16(uint16_t a, uint16_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); return (uint16_t)(a / b); }
+static inline uint32_t __cxy_udiv32(uint32_t a, uint32_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); return a / b; }
+static inline uint64_t __cxy_udiv64(uint64_t a, uint64_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); return a / b; }
+static inline uint128_t __cxy_udiv128(uint128_t a, uint128_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); return a / b; }
+static inline uint8_t __cxy_umod8(uint8_t a, uint8_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); return (uint8_t)(a % b); }
+static inline uint16_t __cxy_umod16(uint16_t a, uint16_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); return (uint16_t)(a % b); }
+static inline uint32_t __cxy_umod32(uint32_t a, uint32_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); return a % b; }
+static inline uint64_t __cxy_umod64(uint64_t a, uint64_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); return a % b; }
+static inline uint128_t __cxy_umod128(uint128_t a, uint128_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); return a % b; }
+
+static inline int8_t __cxy_sdiv8(int8_t a, int8_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); if (__builtin_expect(a == (-127 - 1) && b == -1, 0)) return a; return (int8_t)(a / b); }
+static inline int16_t __cxy_sdiv16(int16_t a, int16_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); if (__builtin_expect(a == (-32767 - 1) && b == -1, 0)) return a; return (int16_t)(a / b); }
+static inline int32_t __cxy_sdiv32(int32_t a, int32_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); if (__builtin_expect(a == (-2147483647 - 1) && b == -1, 0)) return a; return a / b; }
+static inline int64_t __cxy_sdiv64(int64_t a, int64_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); if (__builtin_expect(a == (-9223372036854775807LL - 1) && b == -1, 0)) return a; return a / b; }
+static inline int128_t __cxy_sdiv128(int128_t a, int128_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); if (__builtin_expect((uint128_t)a == ((uint128_t)1 << 127) && b == -1, 0)) return a; return a / b; }
+static inline int8_t __cxy_smod8(int8_t a, int8_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); if (__builtin_expect(a == (-127 - 1) && b == -1, 0)) return 0; return (int8_t)(a % b); }
+static inline int16_t __cxy_smod16(int16_t a, int16_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); if (__builtin_expect(a == (-32767 - 1) && b == -1, 0)) return 0; return (int16_t)(a % b); }
+static inline int32_t __cxy_smod32(int32_t a, int32_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); if (__builtin_expect(a == (-2147483647 - 1) && b == -1, 0)) return 0; return a % b; }
+static inline int64_t __cxy_smod64(int64_t a, int64_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); if (__builtin_expect(a == (-9223372036854775807LL - 1) && b == -1, 0)) return 0; return a % b; }
+static inline int128_t __cxy_smod128(int128_t a, int128_t b, const char *f, uint64_t l) { if (__builtin_expect(b == 0, 0)) __cxy_panic_divzero(f, l); if (__builtin_expect((uint128_t)a == ((uint128_t)1 << 127) && b == -1, 0)) return 0; return a % b; }
 
 typedef void *sptr;
 typedef void (*sptr_dctor)(sptr);
