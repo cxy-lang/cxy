@@ -15,6 +15,7 @@ module sema_borrow
 //   E0713 - `@scoped` value escapes its scope or is stored in a non-`@scoped` type
 //   W0713 - Type holds a `&T` reference field without being marked `@scoped`
 //   W0714 - Locally-borrowed view/reference stored into a longer-lived container or struct field
+//   E0715 - Use of moved value (`&&x`) before reassignment
 
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
@@ -31,7 +32,7 @@ import {
     MacroCallExpr, FuncDecl, StructExpr
 } from "@cxy-core/src/syntax/ast.cxy"
 import { DefId, NO_DEF, DefKind, DefTable, ItemSpans } from "./items.cxy"
-import { TypeId, NO_TYPE, TypeKind, TypeTable } from "./types.cxy"
+import { TypeId, NO_TYPE, TypeKind, PrimKind, TypeTable } from "./types.cxy"
 import { ModuleSignatures, FuncSig, TypeDefSig, FieldSig } from "./signatures.cxy"
 import { BodyResult } from "./bodies.cxy"
 
@@ -94,6 +95,9 @@ class LocalBorrowChecker {
 
     - _locals = HashMap[Name, LocalVarMeta]();
     - _borrows = HashMap[Name, BorrowBinding]();
+    - _localClosures = HashMap[Name, u32]();
+    - _movedLocals = HashMap[Name, TextRange]();
+    - _moveTrackedCache = HashMap[DefId, bool]();
     - _scopedCache = HashMap[DefId, bool]();
     - _scopeDepth: u32 = 0;
     - _usePositions = HashMap[Name, Vector[u32]]();
@@ -192,7 +196,13 @@ class LocalBorrowChecker {
                 return false
             }
             case TypeKind.Nominal => {
-                return isDefScoped(d.defId, depth)
+                if isDefScoped(d.defId, depth) { return true }
+                if isCollectionContainerType(ty) {
+                    for (const ta, _: d.elems) {
+                        if isScopedType(ta, depth + 1) { return true }
+                    }
+                }
+                return false
             }
             ... => return false
         }
@@ -948,6 +958,161 @@ class LocalBorrowChecker {
         }
     }
 
+    - func resolveClosureExpr(e: Expr): ClosureExpr? {
+        var cur = unwrapParensAndCatch(e)
+        while cur.kind() == SyntaxKind.PrefixExpr {
+            var px = *cur.to[PrefixExpr]()
+            if px.op() && px.operand() && (*px.op()).kind() == SyntaxKind.LAnd {
+                cur = unwrapParensAndCatch(*px.operand())
+                continue
+            }
+            break
+        }
+        if cur.kind() == SyntaxKind.ClosureExpr {
+            return cur.to[ClosureExpr]()
+        }
+        var nm = extractSimpleIdent(cur)
+        if nm != 0 {
+            var clIdxOpt = _localClosures.[nm]
+            if clIdxOpt {
+                return ClosureExpr.cast(_tree, *clIdxOpt)
+            }
+        }
+        return null
+    }
+
+    - func isMoveTrackedType(ty: TypeId, depth: u32 = 0): bool {
+        if ty == NO_TYPE || depth > 5 { return false }
+        var d = _types.get(ty)
+        switch (d.kind) {
+            case TypeKind.Reference, TypeKind.Pointer, TypeKind.Weak, TypeKind.Slice, TypeKind.Func, TypeKind.TypeVar => {
+                return false
+            }
+            case TypeKind.Optional, TypeKind.Result, TypeKind.Array => {
+                return isMoveTrackedType(d.inner, depth + 1)
+            }
+            case TypeKind.Tuple, TypeKind.Union => {
+                for (const m, _: d.elems) {
+                    if isMoveTrackedType(m, depth + 1) { return true }
+                }
+                return false
+            }
+            case TypeKind.Nominal => {
+                var info = _defs.info(d.defId)
+                if !info { return false }
+                if (*info).kind == DefKind.Class || (*info).kind == DefKind.Exception {
+                    return true
+                }
+                if (*info).kind != DefKind.Struct { return false }
+                var cached = _moveTrackedCache.[d.defId]
+                if cached { return *cached }
+                var tdOpt = lookupTypeDefSig(d.defId)
+                if !tdOpt { return false }
+                // Guard against recursive structs
+                _moveTrackedCache.insert(d.defId, false)
+                var res = (*tdOpt).isNoCopy
+                if !res {
+                    var dtorNm = symName(Sym.Destructor)
+                    var opDtorNm = symName(Sym.OpDestructor)
+                    var deinitNm = symName(Sym.Deinit)
+                    var opDeinitNm = symName(Sym.OpDeinit)
+                    for (const mDef, _: (*tdOpt).methods) {
+                        var mi = _defs.info(mDef)
+                        if mi && ((*mi).name == dtorNm || (*mi).name == opDtorNm ||
+                                  (*mi).name == deinitNm || (*mi).name == opDeinitNm) {
+                            res = true
+                            break
+                        }
+                    }
+                }
+                if !res {
+                    for (const f, _: (*tdOpt).fields) {
+                        if f.isStatic { continue }
+                        if isMoveTrackedType(f.typeId, depth + 1) {
+                            res = true
+                            break
+                        }
+                    }
+                }
+                _moveTrackedCache.insert(d.defId, res)
+                return res
+            }
+            ... => return false
+        }
+    }
+
+    - func isMoveTrackedLocal(nm: Name): bool {
+        if nm == 0 || nm == symName(Sym.KwThis) { return false }
+        if _localClosures.[nm] { return true }
+        var loc = _locals.[nm]
+        if !loc || (*loc).isThis { return false }
+        return isMoveTrackedType((*loc).typeId)
+    }
+
+    - func cloneMovedLocals(): HashMap[Name, TextRange] {
+        var out = HashMap[Name, TextRange]()
+        for (const mk, mv: _movedLocals) { out.insert(mk, mv) }
+        return &&out
+    }
+
+    - func restoreMovedLocals(snap: &const HashMap[Name, TextRange]): void {
+        _movedLocals.clear()
+        for (const mk, mv: snap) { _movedLocals.insert(mk, mv) }
+    }
+
+    - func intersectMovedLocals(other: &const HashMap[Name, TextRange]): void {
+        var toRemove = Vector[Name]()
+        for (const mk, _: _movedLocals) {
+            if !other.[mk] { toRemove.push(mk) }
+        }
+        for (const rk, _: toRemove) { _movedLocals.remove(rk) }
+    }
+
+    - func stmtAlwaysTerminates(nodeIdx: u32): bool {
+        if nodeIdx == NO_ELEMENT || _tree.isToken(nodeIdx) { return false }
+        var k = _tree.kind(nodeIdx)
+        if k == SyntaxKind.ReturnStmt || k == SyntaxKind.RaiseStmt ||
+           k == SyntaxKind.BreakStmt || k == SyntaxKind.ContinueStmt {
+            return true
+        }
+        if k == SyntaxKind.BlockStmt {
+            var c = _tree.firstChild(nodeIdx)
+            while c != NO_ELEMENT {
+                if !_tree.isToken(c) && stmtAlwaysTerminates(c) { return true }
+                c = _tree.nextSibling(c)
+            }
+            return false
+        }
+        if k == SyntaxKind.IfStmt {
+            var ifs = *IfStmt.cast(_tree, nodeIdx)
+            if ifs.thenBranch() && ifs.elseBranch() {
+                return stmtAlwaysTerminates((*ifs.thenBranch()).rawIndex()) &&
+                       stmtAlwaysTerminates((*ifs.elseBranch()).rawIndex())
+            }
+            return false
+        }
+        return false
+    }
+
+    - func checkNotMoved(nm: Name, span: TextRange): void {
+        if nm == 0 { return }
+        var mvOpt = _movedLocals.[nm]
+        if mvOpt {
+            _body.diags.error(
+                span,
+                f"use of moved value `{_names.lookup(nm)}` (value was previously moved with `&&`)",
+                "E0715".s
+            )
+        }
+    }
+
+    - func isNullTypeExpr(e: Expr): bool {
+        var ty = _body.typeOf(e.rawIndex()) ?? NO_TYPE
+        if ty == NO_TYPE { return false }
+        var td = _types.get(ty)
+        return td.kind == TypeKind.Primitive && td.prim == PrimKind.Null
+    }
+
     - func isThisFieldTarget(e: Expr): bool {
         var cur = unwrapParensAndCatch(e)
         if cur.kind() == SyntaxKind.MemberExpr {
@@ -1049,13 +1214,29 @@ class LocalBorrowChecker {
                     pIsEscaping = p.isEscaping
                 }
 
-                // Forbid storing a `@scoped` value into a container (`vec.push(scopedVal)`)
+                // Forbid storing a `@scoped` value into a non-local container, or storing a
+                // `@scoped` value borrowing an inner local into an outer local container.
                 if isContainerStore && isScopedType(aTy) {
-                    _body.diags.error(
-                        aExpr.span(),
-                        String("cannot store a `@scoped` value inside a container"),
-                        "E0713".s
-                    )
+                    if recvIsThisField || recvName == 0 || !isLocalNonParam(recvName) {
+                        _body.diags.error(
+                            aExpr.span(),
+                            String("cannot store a `@scoped` value inside a container"),
+                            "E0713".s
+                        )
+                    } else {
+                        var sEscOrig = extractLocalBorrowInExpr(aExpr)
+                        if sEscOrig.owner != 0 && sEscOrig.ownerIsLocal {
+                            var oLocOpt = _locals.[sEscOrig.owner]
+                            var rLocOpt = _locals.[recvName]
+                            if oLocOpt && rLocOpt && (*oLocOpt).declStart > (*rLocOpt).declStart {
+                                _body.diags.error(
+                                    aExpr.span(),
+                                    f"cannot store a `@scoped` value borrowing inner local `{_names.lookup(sEscOrig.owner)}` into outer container `{_names.lookup(recvName)}`",
+                                    "E0713".s
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Check locally-borrowed `strview`/`&T`/`[T]` stored into a longer-lived container (W0714)
@@ -1082,16 +1263,18 @@ class LocalBorrowChecker {
                     }
                 }
 
-                // Check escaping closure passed to @escaping param or stored into `this.field.push(cl)`
+                // Check escaping closure (direct or via local closure var) passed to @escaping param
+                // or stored into `this.field.push(cl)`
                 var aUnwrap = unwrapParensAndCatch(aExpr)
-                if aUnwrap.kind() == SyntaxKind.ClosureExpr {
+                var argClOpt = resolveClosureExpr(aExpr)
+                if argClOpt {
                     var storeOnThis = recvIsThisField && (
                         methodNmStr == "push".s || methodNmStr == "insert".s ||
                         methodNmStr == "set".s || methodNmStr == "add".s ||
                         methodNmStr == "on".s || methodNmStr == "register".s
                     )
                     if pIsEscaping || storeOnThis {
-                        checkEscapingClosure(*aUnwrap.to[ClosureExpr](), "escaping closure".s, storeOnThis)
+                        checkEscapingClosure(*argClOpt, "escaping closure".s, storeOnThis)
                     }
                 }
 
@@ -1160,6 +1343,8 @@ class LocalBorrowChecker {
             case SyntaxKind.BlockStmt => {
                 var savedBorrows = HashMap[Name, BorrowBinding]()
                 for (const bk, bv: _borrows) { savedBorrows.insert(bk, @copy bv) }
+                var savedClosures = HashMap[Name, u32]()
+                for (const ck, cv: _localClosures) { savedClosures.insert(ck, cv) }
                 _scopeDepth += 1
                 var c0 = _tree.firstChild(nodeIdx)
                 while c0 != NO_ELEMENT {
@@ -1167,12 +1352,17 @@ class LocalBorrowChecker {
                     c0 = _tree.nextSibling(c0)
                 }
                 _scopeDepth -= 1
-                // Remove block-local borrow bindings on scope exit while keeping updates to outer vars
+                // Remove block-local borrow & closure bindings on scope exit while keeping updates to outer vars
                 var toRemove = Vector[Name]()
                 for (const bk, _: _borrows) {
                     if !savedBorrows.[bk] { toRemove.push(bk) }
                 }
                 for (const rk, _: toRemove) { _borrows.remove(rk) }
+                var clRemove = Vector[Name]()
+                for (const ck, _: _localClosures) {
+                    if !savedClosures.[ck] { clRemove.push(ck) }
+                }
+                for (const rk, _: clRemove) { _localClosures.remove(rk) }
                 return
             }
 
@@ -1187,6 +1377,7 @@ class LocalBorrowChecker {
                         var idTok = idents.[0]
                         var nm = _names.intern(idTok.text())
                         if idTok.text() != "_".s {
+                            _movedLocals.remove(nm)
                             var ty = _body.typeOf(idTok.rawIndex()) ?? (vd.init() ? (_body.typeOf((*vd.init()).rawIndex()) ?? NO_TYPE) : NO_TYPE)
                             var isWk = ty != NO_TYPE && _types.get(_types.stripRef(ty)).kind == TypeKind.Weak
                             _locals.insert(nm, LocalVarMeta{
@@ -1199,6 +1390,12 @@ class LocalBorrowChecker {
                                 isWeak: isWk
                             })
                             if vd.init() {
+                                var initClOpt = resolveClosureExpr(*vd.init())
+                                if initClOpt {
+                                    _localClosures.insert(nm, (*initClOpt).rawIndex())
+                                } else {
+                                    _localClosures.remove(nm)
+                                }
                                 var orig = extractBorrowOrigin(*vd.init())
                                 if orig.owner == 0 && isScopedType(ty) {
                                     orig = extractLocalBorrowInExpr(*vd.init())
@@ -1217,12 +1414,16 @@ class LocalBorrowChecker {
                                 } else {
                                     _borrows.remove(nm)
                                 }
+                            } else {
+                                _localClosures.remove(nm)
                             }
                         }
                     } else {
                         for (const idTok, _: idents) {
                             if idTok.text() != "_".s {
                                 var nm = _names.intern(idTok.text())
+                                _movedLocals.remove(nm)
+                                _localClosures.remove(nm)
                                 var ty = _body.typeOf(idTok.rawIndex()) ?? NO_TYPE
                                 _locals.insert(nm, LocalVarMeta{
                                     name: nm,
@@ -1242,39 +1443,72 @@ class LocalBorrowChecker {
             case SyntaxKind.IfStmt => {
                 var ifs = *IfStmt.cast(_tree, nodeIdx)
                 if ifs.cond() { walkNode((*ifs.cond()).rawIndex()) }
+                var movedBefore = cloneMovedLocals()
+                var thenTerminates = false
+                var movedAfterThen = HashMap[Name, TextRange]()
                 if ifs.thenBranch() {
+                    var tbIdx = (*ifs.thenBranch()).rawIndex()
                     if ifs.elseBranch() {
                         _excludedUseRanges.push((*ifs.elseBranch()).span())
-                        walkNode((*ifs.thenBranch()).rawIndex())
+                        walkNode(tbIdx)
                         _excludedUseRanges.pop()
                     } else {
-                        walkNode((*ifs.thenBranch()).rawIndex())
+                        walkNode(tbIdx)
                     }
+                    thenTerminates = stmtAlwaysTerminates(tbIdx)
+                    movedAfterThen = cloneMovedLocals()
                 }
                 if ifs.elseBranch() {
-                    walkNode((*ifs.elseBranch()).rawIndex())
+                    var ebIdx = (*ifs.elseBranch()).rawIndex()
+                    restoreMovedLocals(&movedBefore)
+                    walkNode(ebIdx)
+                    var elseTerminates = stmtAlwaysTerminates(ebIdx)
+                    if thenTerminates && !elseTerminates {
+                        // Keep moved state from else branch
+                    } else if !thenTerminates && elseTerminates {
+                        restoreMovedLocals(&movedAfterThen)
+                    } else if thenTerminates && elseTerminates {
+                        restoreMovedLocals(&movedBefore)
+                    } else {
+                        intersectMovedLocals(&movedAfterThen)
+                    }
+                } else {
+                    restoreMovedLocals(&movedBefore)
                 }
+                return
+            }
+
+            case SyntaxKind.WhileStmt => {
+                var ws = *WhileStmt.cast(_tree, nodeIdx)
+                if ws.cond() { walkNode((*ws.cond()).rawIndex()) }
+                var movedBefore = cloneMovedLocals()
+                if ws.body() { walkNode((*ws.body()).rawIndex()) }
+                restoreMovedLocals(&movedBefore)
                 return
             }
 
             case SyntaxKind.ForStmt => {
                 var fs = *ForStmt.cast(_tree, nodeIdx)
                 if fs.iter() { walkNode((*fs.iter()).rawIndex()) }
+                var movedBefore = cloneMovedLocals()
                 var loopBorrowVar: Name = 0
                 if fs.iter() && fs.binding() {
                     var iterRoot = extractSimpleIdent(*fs.iter())
                     var iterTy = _body.typeOf((*fs.iter()).rawIndex()) ?? NO_TYPE
                     var names = (*fs.binding()).names()
-                    if iterRoot != 0 && isBufferOrContainerType(iterTy) && !names.empty() {
+                    if isBufferOrContainerType(iterTy) && !names.empty() {
                         var bTok = names.[0]
                         if bTok.text() != "_".s {
                             loopBorrowVar = _names.intern(bTok.text())
-                            var orig = originFromIdent(iterRoot, false)
-                            if orig.owner == 0 {
+                            var orig = iterRoot != 0 ? originFromIdent(iterRoot, false) : BorrowOrigin{}
+                            if orig.owner == 0 && iterRoot != 0 {
                                 var iterLoc = _locals.[iterRoot]
                                 if iterLoc && ((*iterLoc).isParam || (*iterLoc).isThis) {
                                     orig = BorrowOrigin{owner: iterRoot, ownerIsLocal: false, isMut: false}
                                 }
+                            }
+                            if orig.owner == 0 && isThisFieldTarget(*fs.iter()) {
+                                orig = BorrowOrigin{owner: symName(Sym.KwThis), ownerIsLocal: false, isMut: false}
                             }
                             if orig.owner != 0 {
                                 _borrows.insert(loopBorrowVar, BorrowBinding{
@@ -1300,20 +1534,160 @@ class LocalBorrowChecker {
                 if fs.cond() { walkNode((*fs.cond()).rawIndex()) }
                 if fs.body() { walkNode((*fs.body()).rawIndex()) }
                 if loopBorrowVar != 0 { _borrows.remove(loopBorrowVar) }
+                restoreMovedLocals(&movedBefore)
                 return
+            }
+
+            case SyntaxKind.SwitchStmt => {
+                var sw = *SwitchStmt.cast(_tree, nodeIdx)
+                if sw.cond() { walkNode((*sw.cond()).rawIndex()) }
+                var movedBefore = cloneMovedLocals()
+                for (const cs, _: sw.cases()) {
+                    restoreMovedLocals(&movedBefore)
+                    walkNode(cs.rawIndex())
+                }
+                restoreMovedLocals(&movedBefore)
+                return
+            }
+
+            case SyntaxKind.MatchStmt => {
+                var ms = *MatchStmt.cast(_tree, nodeIdx)
+                if ms.cond() { walkNode((*ms.cond()).rawIndex()) }
+                var movedBefore = cloneMovedLocals()
+                for (const cs, _: ms.cases()) {
+                    restoreMovedLocals(&movedBefore)
+                    walkNode(cs.rawIndex())
+                }
+                restoreMovedLocals(&movedBefore)
+                return
+            }
+
+            case SyntaxKind.DeferStmt => {
+                var movedBefore = cloneMovedLocals()
+                var cd = _tree.firstChild(nodeIdx)
+                while cd != NO_ELEMENT {
+                    walkNode(cd)
+                    cd = _tree.nextSibling(cd)
+                }
+                restoreMovedLocals(&movedBefore)
+                return
+            }
+
+            case SyntaxKind.TernaryExpr => {
+                var tx = *TernaryExpr.cast(_tree, nodeIdx)
+                if tx.cond() { walkNode((*tx.cond()).rawIndex()) }
+                var movedBefore = cloneMovedLocals()
+                var movedAfterThen = HashMap[Name, TextRange]()
+                if tx.thenExpr() {
+                    walkNode((*tx.thenExpr()).rawIndex())
+                    movedAfterThen = cloneMovedLocals()
+                }
+                restoreMovedLocals(&movedBefore)
+                if tx.elseExpr() {
+                    walkNode((*tx.elseExpr()).rawIndex())
+                    intersectMovedLocals(&movedAfterThen)
+                } else {
+                    restoreMovedLocals(&movedBefore)
+                }
+                return
+            }
+
+            case SyntaxKind.CatchExpr => {
+                var cx = *CatchExpr.cast(_tree, nodeIdx)
+                var exprIdx = NO_ELEMENT
+                if cx.expr() {
+                    exprIdx = (*cx.expr()).rawIndex()
+                    walkNode(exprIdx)
+                }
+                var movedBefore = cloneMovedLocals()
+                var cc = _tree.firstChild(nodeIdx)
+                while cc != NO_ELEMENT {
+                    if cc != exprIdx {
+                        walkNode(cc)
+                    }
+                    cc = _tree.nextSibling(cc)
+                }
+                restoreMovedLocals(&movedBefore)
+                return
+            }
+
+            case SyntaxKind.StructExpr => {
+                var sx = *StructExpr.cast(_tree, nodeIdx)
+                for (const fi, _: sx.fields()) {
+                    if fi.value() {
+                        walkNode((*fi.value()).rawIndex())
+                    } else if fi.name() {
+                        var nm = _names.intern((*fi.name()).text())
+                        if _locals.[nm] {
+                            checkNotMoved(nm, fi.span())
+                            if fi.isMove() {
+                                checkMutationAgainstActiveBorrows(nm, fi.span(), "move (`&&`)".s)
+                                if isMoveTrackedLocal(nm) {
+                                    _movedLocals.insert(nm, fi.span())
+                                }
+                            }
+                        }
+                    }
+                }
+                for (const sp, _: sx.spreads()) {
+                    walkNode(sp.rawIndex())
+                }
+                return
+            }
+
+            case SyntaxKind.MacroCallExpr => {
+                var mc = *MacroCallExpr.cast(_tree, nodeIdx)
+                if mc.callee() && (*mc.callee()).kind() == SyntaxKind.PathExpr {
+                    var segs = (*(*mc.callee()).to[PathExpr]()).segments()
+                    if segs.size() == 1 && segs.[0].name() {
+                        var mtxt = (*segs.[0].name()).text()
+                        if mtxt == "sizeof".s || mtxt == "typeof".s || mtxt == "len".s {
+                            return
+                        }
+                    }
+                }
             }
 
             case SyntaxKind.AssignExpr => {
                 var ax = *AssignExpr.cast(_tree, nodeIdx)
+                var isPlainAssign = !!ax.op() && (*ax.op()).kind() == SyntaxKind.Assign
+                var lhsPreId: Name = 0
+                if ax.lhs() {
+                    lhsPreId = extractSimpleIdent(*ax.lhs())
+                    if lhsPreId != 0 && !isPlainAssign {
+                        checkNotMoved(lhsPreId, (*ax.lhs()).span())
+                    } else if lhsPreId == 0 {
+                        // Complex LHS (e.g. `commands.[cmd.name] = &&cmd`, `a.f = &&a`):
+                        // evaluate LHS subexpressions BEFORE RHS moves.
+                        var lhsExpr0 = *ax.lhs()
+                        var rf0 = extractRootAndField(lhsExpr0)
+                        if rf0.0 != 0 && rf0.0 != symName(Sym.KwThis) {
+                            var lhsOrig0 = originFromIdent(rf0.0, true, rf0.1)
+                            if lhsOrig0.owner != 0 {
+                                checkMutationAgainstActiveBorrows(lhsOrig0.owner, ax.span(), "mutate".s, false, lhsOrig0.field, rf0.0)
+                            }
+                        }
+                        walkNode(lhsExpr0.rawIndex())
+                    }
+                }
                 if ax.rhs() { walkNode((*ax.rhs()).rawIndex()) }
                 if ax.lhs() {
                     var lhsExpr = *ax.lhs()
-                    var lhsId = extractSimpleIdent(lhsExpr)
+                    var lhsId = lhsPreId
                     if lhsId != 0 {
+                        if isPlainAssign {
+                            _movedLocals.remove(lhsId)
+                        }
                         // Avoid duplicating W0705 when rhs directly uses a view of lhsId
                         var rhsUsesSelfView = ax.rhs() && (extractBorrowOrigin(*ax.rhs()).owner == lhsId)
                         checkMutationAgainstActiveBorrows(lhsId, ax.span(), "reassign".s, rhsUsesSelfView)
-                        if ax.op() && (*ax.op()).kind() == SyntaxKind.Assign && ax.rhs() {
+                        if isPlainAssign && ax.rhs() {
+                            var rhsClOpt = resolveClosureExpr(*ax.rhs())
+                            if rhsClOpt {
+                                _localClosures.insert(lhsId, (*rhsClOpt).rawIndex())
+                            } else {
+                                _localClosures.remove(lhsId)
+                            }
                             var rTy0 = _body.typeOf((*ax.rhs()).rawIndex()) ?? NO_TYPE
                             var lTy0 = _body.typeOf(lhsExpr.rawIndex()) ?? NO_TYPE
                             var orig = extractBorrowOrigin(*ax.rhs())
@@ -1357,15 +1731,6 @@ class LocalBorrowChecker {
                                 _borrows.remove(lhsId)
                             }
                         }
-                    } else {
-                        var rf = extractRootAndField(lhsExpr)
-                        if rf.0 != 0 && rf.0 != symName(Sym.KwThis) {
-                            var lhsOrig = originFromIdent(rf.0, true, rf.1)
-                            if lhsOrig.owner != 0 {
-                                checkMutationAgainstActiveBorrows(lhsOrig.owner, ax.span(), "mutate".s, false, lhsOrig.field, rf.0)
-                            }
-                        }
-                        walkNode(lhsExpr.rawIndex())
                     }
 
                     // Check `this.field = closureExpr` strong-capture cycle (E0711),
@@ -1373,7 +1738,6 @@ class LocalBorrowChecker {
                     // and local-borrow escape into longer-lived field/global (W0714).
                     if ax.rhs() {
                         var rExpr = *ax.rhs()
-                        var rUnwrap = unwrapParensAndCatch(rExpr)
                         var rTy = _body.typeOf(rExpr.rawIndex()) ?? NO_TYPE
                         var lTy = _body.typeOf(lhsExpr.rawIndex()) ?? NO_TYPE
                         var targetIsRawPtr = lTy != NO_TYPE && _types.get(_types.stripRef(lTy)).kind == TypeKind.Pointer
@@ -1394,8 +1758,11 @@ class LocalBorrowChecker {
                                 "E0713".s
                             )
                         }
-                        if isThisFieldTarget(lhsExpr) && rUnwrap.kind() == SyntaxKind.ClosureExpr {
-                            checkEscapingClosure(*rUnwrap.to[ClosureExpr](), "escaping closure".s, true)
+                        if isThisFieldTarget(lhsExpr) {
+                            var rhsClOpt = resolveClosureExpr(rExpr)
+                            if rhsClOpt {
+                                checkEscapingClosure(*rhsClOpt, "escaping closure".s, true)
+                            }
                         }
                         if (isThisFieldTarget(lhsExpr) || targetIsGlobal) && !targetIsScopedOwner {
                             var escOrig = extractLocalBorrowInExpr(rExpr)
@@ -1415,33 +1782,70 @@ class LocalBorrowChecker {
             case SyntaxKind.PrefixExpr => {
                 var px = *PrefixExpr.cast(_tree, nodeIdx)
                 if px.op() && px.operand() && (*px.op()).kind() == SyntaxKind.LAnd {
+                    walkNode((*px.operand()).rawIndex())
                     var movedId = extractSimpleIdent(*px.operand())
                     if movedId != 0 {
                         checkMutationAgainstActiveBorrows(movedId, px.span(), "move (`&&`)".s)
+                        if isMoveTrackedLocal(movedId) {
+                            _movedLocals.insert(movedId, px.span())
+                        }
+                    }
+                    return
+                }
+            }
+
+            case SyntaxKind.PathExpr => {
+                var pe = *PathExpr.cast(_tree, nodeIdx)
+                var segs = pe.segments()
+                if segs.size() >= 1 && segs.[0].name() {
+                    var tok0 = *segs.[0].name()
+                    if tok0.kind() != SyntaxKind.KwThis && tok0.kind() != SyntaxKind.KwSuper {
+                        var nm = _names.intern(tok0.text())
+                        if _locals.[nm] {
+                            checkNotMoved(nm, pe.span())
+                        }
                     }
                 }
+                return
             }
 
             case SyntaxKind.BinaryExpr => {
                 var bx = *BinaryExpr.cast(_tree, nodeIdx)
-                if bx.lhs() && bx.rhs() && bx.op() && (*bx.op()).kind() == SyntaxKind.Shl {
-                    var lhsExpr = *bx.lhs()
-                    var rhsExpr = *bx.rhs()
-                    var lhsTy = _body.typeOf(lhsExpr.rawIndex()) ?? NO_TYPE
-                    if lhsTy != NO_TYPE && isBufferOrContainerType(lhsTy) {
-                        var lrf = extractRootAndField(lhsExpr)
-                        if lrf.0 != 0 {
-                            var lOrig = originFromIdent(lrf.0, true, lrf.1)
-                            if lOrig.owner != 0 {
-                                checkMutationAgainstActiveBorrows(lOrig.owner, bx.span(), "mutate".s, false, lOrig.field, lrf.0)
-                                var rOrig = extractBorrowOrigin(rhsExpr)
-                                if rOrig.owner == lOrig.owner && fieldsConflict(lOrig.field, rOrig.field) {
-                                    var oStr = _names.lookup(lOrig.owner)
-                                    _body.diags.warning(
-                                        bx.span(),
-                                        f"conflicting borrows of `{oStr}` in `<<`: appending a view of `{oStr}` into itself may invalidate its buffer",
-                                        "W0708".s
-                                    )
+                if bx.lhs() && bx.rhs() && bx.op() {
+                    var opK = (*bx.op()).kind()
+                    if opK == SyntaxKind.LAnd || opK == SyntaxKind.LOr {
+                        walkNode((*bx.lhs()).rawIndex())
+                        var movedBefore = cloneMovedLocals()
+                        walkNode((*bx.rhs()).rawIndex())
+                        restoreMovedLocals(&movedBefore)
+                        return
+                    }
+                    if opK == SyntaxKind.Equal || opK == SyntaxKind.NotEqual {
+                        // Allow explicit `x == null` / `x != null` checks after move (e.g. unit tests verifying move semantics)
+                        if (isNullTypeExpr(*bx.rhs()) && extractSimpleIdent(*bx.lhs()) != 0) ||
+                           (isNullTypeExpr(*bx.lhs()) && extractSimpleIdent(*bx.rhs()) != 0) {
+                            return
+                        }
+                    }
+                    if opK == SyntaxKind.Shl {
+                        var lhsExpr = *bx.lhs()
+                        var rhsExpr = *bx.rhs()
+                        var lhsTy = _body.typeOf(lhsExpr.rawIndex()) ?? NO_TYPE
+                        if lhsTy != NO_TYPE && isBufferOrContainerType(lhsTy) {
+                            var lrf = extractRootAndField(lhsExpr)
+                            if lrf.0 != 0 {
+                                var lOrig = originFromIdent(lrf.0, true, lrf.1)
+                                if lOrig.owner != 0 {
+                                    checkMutationAgainstActiveBorrows(lOrig.owner, bx.span(), "mutate".s, false, lOrig.field, lrf.0)
+                                    var rOrig = extractBorrowOrigin(rhsExpr)
+                                    if rOrig.owner == lOrig.owner && fieldsConflict(lOrig.field, rOrig.field) {
+                                        var oStr = _names.lookup(lOrig.owner)
+                                        _body.diags.warning(
+                                            bx.span(),
+                                            f"conflicting borrows of `{oStr}` in `<<`: appending a view of `{oStr}` into itself may invalidate its buffer",
+                                            "W0708".s
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1462,9 +1866,9 @@ class LocalBorrowChecker {
                     _curTerminatorEnd = rs.span().end
                     walkNode(rExpr.rawIndex())
                     _curTerminatorEnd = prevTerm
-                    var rUnwrap = unwrapParensAndCatch(rExpr)
-                    if rUnwrap.kind() == SyntaxKind.ClosureExpr {
-                        checkEscapingClosure(*rUnwrap.to[ClosureExpr](), "returned closure".s, false)
+                    var retClOpt = resolveClosureExpr(rExpr)
+                    if retClOpt {
+                        checkEscapingClosure(*retClOpt, "returned closure".s, false)
                     }
                     var rTy = _body.typeOf(rExpr.rawIndex()) ?? NO_TYPE
                     if isScopedType(rTy) {
@@ -1595,9 +1999,9 @@ class LocalBorrowChecker {
             var eIdx = eNode.rawIndex()
             scanUses(eIdx, 0, 0)
             walkNode(eIdx)
-            var rUnwrap = unwrapParensAndCatch(eNode)
-            if rUnwrap.kind() == SyntaxKind.ClosureExpr {
-                checkEscapingClosure(*rUnwrap.to[ClosureExpr](), "returned closure".s, false)
+            var exprClOpt = resolveClosureExpr(eNode)
+            if exprClOpt {
+                checkEscapingClosure(*exprClOpt, "returned closure".s, false)
             }
         }
     }
@@ -1836,9 +2240,10 @@ pub func checkModuleCycles(
 
             if td.kind != DefKind.Class { continue }
 
-            // 3. Mutual strong reference cycle `class A <-> class B` -> error E0712
+            // 3. Strong reference cycle `A -> B -> ... -> A` (2-hop and N-hop BFS up to depth 8) -> error E0712
             var targets = Vector[DefId]()
             collectStrongClassTargets(f.typeId, types, defs, &targets)
+            var aInfo = defs.info(defId)
             for (const bDef, _: targets) {
                 if bDef == NO_DEF || bDef == defId || reportedPeers.[bDef] { continue }
                 var bTdOpt = sigs.getTypeDef(bDef)
@@ -1846,33 +2251,109 @@ pub func checkModuleCycles(
                     bTdOpt = lookupExternalTypeDef(bDef)
                 }
                 if !bTdOpt || (*bTdOpt).kind != DefKind.Class { continue }
-                // Only report once when both A and B are in the same file (lower DefId reports),
-                // or always when B is in another file.
-                var bInfo = defs.info(bDef)
-                var aInfo = defs.info(defId)
-                if aInfo && bInfo && (*aInfo).file == (*bInfo).file && defId > bDef { continue }
 
+                // BFS from bDef searching for a strong-ownership path back to defId (max 8 hops)
+                var qDef = Vector[DefId]()
+                var qDepth = Vector[u32]()
+                var qParent = Vector[i32]()
+                var qInField = Vector[Name]()
+                var visited = HashMap[DefId, bool]()
+                qDef.push(bDef)
+                qDepth.push(1.u32)
+                qParent.push(-1.i32)
+                qInField.push(f.name)
+                visited.insert(bDef, true)
+
+                var foundIdx = -1.i32
                 var backField: Name = 0
-                for (const bf, _: (*bTdOpt).fields) {
-                    if bf.isStatic { continue }
-                    var backTargets = Vector[DefId]()
-                    collectStrongClassTargets(bf.typeId, types, defs, &backTargets)
-                    for (const t, _: backTargets) {
-                        if t == defId {
-                            backField = bf.name
-                            break
+                var head = 0.u64
+                while head < qDef.size() && foundIdx < 0 {
+                    var curDef = qDef.[<i32>head]
+                    var curDepth = qDepth.[<i32>head]
+                    var curTdOpt = sigs.getTypeDef(curDef)
+                    if !curTdOpt {
+                        curTdOpt = lookupExternalTypeDef(curDef)
+                    }
+                    if curTdOpt && (*curTdOpt).kind == DefKind.Class {
+                        for (const bf, _: (*curTdOpt).fields) {
+                            if bf.isStatic { continue }
+                            var nextTargets = Vector[DefId]()
+                            collectStrongClassTargets(bf.typeId, types, defs, &nextTargets)
+                            for (const t, _: nextTargets) {
+                                if t == NO_DEF || t == curDef { continue }
+                                if t == defId {
+                                    foundIdx = <i32>head
+                                    backField = bf.name
+                                    break
+                                }
+                                if curDepth < 8.u32 && !visited.[t] {
+                                    visited.insert(t, true)
+                                    qDef.push(t)
+                                    qDepth.push(curDepth + 1.u32)
+                                    qParent.push(<i32>head)
+                                    qInField.push(bf.name)
+                                }
+                            }
+                            if foundIdx >= 0 { break }
                         }
                     }
-                    if backField != 0 { break }
+                    head += 1
                 }
-                if backField != 0 {
-                    reportedPeers.insert(bDef, true)
-                    var bName = names.lookup((*bTdOpt).name)
-                    diags.error(
-                        fSpan,
-                        f"strong reference cycle between `{aName}.{names.lookup(f.name)}` and `{bName}.{names.lookup(backField)}`; mark one back-reference `@weak` to prevent memory leaks",
-                        "E0712".s
-                    )
+
+                if foundIdx >= 0 {
+                    // Reconstruct cycle nodes (excluding start defId): [bDef, ..., qDef[foundIdx]]
+                    var revNodes = Vector[DefId]()
+                    var revEdges = Vector[Name]()
+                    var cur = foundIdx
+                    while cur >= 0 {
+                        revNodes.push(qDef.[cur])
+                        revEdges.push(qInField.[cur])
+                        cur = qParent.[cur]
+                    }
+                    // Deduplicate: report only at the lowest same-file DefId in the cycle
+                    var shouldReport = true
+                    if aInfo {
+                        var ri = 0.u64
+                        while ri < revNodes.size() {
+                            var nDef = revNodes.[<i32>ri]
+                            var nInfo = defs.info(nDef)
+                            if nInfo && (*nInfo).file == (*aInfo).file && defId > nDef {
+                                shouldReport = false
+                                break
+                            }
+                            ri += 1
+                        }
+                    }
+                    if shouldReport {
+                        reportedPeers.insert(bDef, true)
+                        if revNodes.size() == 1 {
+                            var bName = names.lookup((*bTdOpt).name)
+                            diags.error(
+                                fSpan,
+                                f"strong reference cycle between `{aName}.{names.lookup(f.name)}` and `{bName}.{names.lookup(backField)}`; mark one back-reference `@weak` to prevent memory leaks",
+                                "E0712".s
+                            )
+                        } else {
+                            var chain = String()
+                            chain << aName << "." << names.lookup(f.name)
+                            var k = revNodes.size()
+                            while k > 0 {
+                                k -= 1
+                                var nd = revNodes.[<i32>k]
+                                var nTd = sigs.getTypeDef(nd)
+                                if !nTd { nTd = lookupExternalTypeDef(nd) }
+                                var nNm = nTd ? names.lookup((*nTd).name) : "Class".s
+                                var outField = k > 0 ? revEdges.[<i32>(k - 1)] : backField
+                                chain << " -> " << nNm << "." << names.lookup(outField)
+                            }
+                            chain << " -> " << aName
+                            diags.error(
+                                fSpan,
+                                f"strong reference cycle `{chain.view()}`; mark one back-reference `@weak` to prevent memory leaks",
+                                "E0712".s
+                            )
+                        }
+                    }
                 }
             }
         }

@@ -1159,8 +1159,11 @@ func resumeCoroutine(cr: ^Coroutine, res: i32) {
     __get_scheduler().resume(cr, res)
 }
 
+/// Raised by `Task[T].join()` when a non-void task was cancelled before producing a value.
+pub exception TaskCancelled(msg: string = "task cancelled") => msg
+
 /// Handle to a background coroutine started with `@async` on a `@task` function, resolving to a value of type `T` or an exception.
-/// Wait for completion with `join()`, cancel cooperatively with `cancel()`, or park/wake with `park()`/`wake()`.
+/// Wait for completion with `join()` or `wait()`, cancel cooperatively with `cancel()`, or park/wake with `park()`/`wake()`.
 /// Thread-safe when compiled with threads enabled.
 @nodiscard
 pub class Task[T] {
@@ -1174,6 +1177,7 @@ pub class Task[T] {
     _error: Exception = null
     #if (#T != #void) {
         _value: T? = null
+        _hasValue = false
     }
     // Guards the fields above and the joiners against other threads. Never held
     // while suspending.
@@ -1323,7 +1327,9 @@ pub class Task[T] {
         return res
     }
 
-    - func wait() {
+    /// Waits for the background task to finish without consuming its result or rethrowing its exception.
+    /// Must be called from a coroutine; safe to call on cancelled or already-completed tasks.
+    func wait(): void {
         lock()
         if (_done) {
             unlock()
@@ -1334,27 +1340,41 @@ pub class Task[T] {
         suspend()
     }
 
-    #if (#T != #void) {
-        /// Waits for the background task to finish and moves out its result `T`; rethrows any exception raised by the task.
-        /// Must be called from a coroutine; note: moves `_value` out on the first call, so do not call `join()` twice on a non-void task.
-        func join(): !T {
-            this.wait()
-            if (this._error != null)
-                raise this._error
-            return &&*this._value
+    /// Waits for the background task to finish and moves out its result `T` (or returns `void`);
+    /// rethrows any exception raised by the task, or raises `TaskCancelled` / `InvalidOperationError`
+    /// if a non-void task produced no value (for example, cancelled before completing or joined twice).
+    /// Must be called from a coroutine.
+    func join(): !T {
+        this.wait()
+        if (this._error != null)
+            raise this._error
+        #if (#T != #void) {
+            if (!this._hasValue) {
+                if (this.cancelled())
+                    raise TaskCancelled()
+                raise InvalidOperationError("task produced no value".S)
+            }
+            this._hasValue = false
+            #if (T.isOptional || T.isClass) {
+                if (!this._value)
+                    return null
+                return &&*this._value
+            } else {
+                if (!this._value) {
+                    if (this.cancelled())
+                        raise TaskCancelled()
+                    raise InvalidOperationError("task produced no value".S)
+                }
+                return &&*this._value
+            }
         }
+    }
 
+    #if (#T != #void) {
         // Records the value, the spawn macro calls _finish() afterwards
         func _set(value: T) {
             this._value = &&value
-        }
-    } else {
-        /// Waits for the background task to finish and rethrows any exception it raised.
-        /// Must be called from a coroutine; safe to call multiple times on `Task[void]`.
-        func join(): !void {
-            this.wait()
-            if (this._error != null)
-                raise this._error
+            this._hasValue = true
         }
     }
 
@@ -2444,5 +2464,71 @@ test "Channel send/receive with multiple coroutines and timeout" {
         ok!(ch.send(42, 50))
         var popped2 = ch.receive(50)
         ok!(!!popped2 && *popped2 == 42)
+    }
+
+    @task
+    func _sleepOptValueTask(): i32? {
+        sleepAsync(60000)
+        if wasCancelled() { return null }
+        return 77
+    }
+
+    @task
+    func _sleepClassValueTask(): String {
+        sleepAsync(60000)
+        if wasCancelled() { return null }
+        return String("ok")
+    }
+
+    @task
+    func _sleepThrowingValueTask(): !i32 {
+        sleepAsync(60000)
+        if wasCancelled() { raise TaskCancelled() }
+        return 99
+    }
+
+    @task
+    func _quickValueTask(): i32 {
+        yld()
+        return 123
+    }
+
+    test "Task[T].join and wait handle cancellation, null T?/Class results, and double join without panicking" {
+        // 1. Cancelled optional-value task returning null does not panic on join()
+        var t1 = @async _sleepOptValueTask()
+        yld()
+        t1.cancel()
+        var r1 = t1.join() catch -1
+        ok!(!r1)
+
+        // 2. Cancelled class-value task returning null does not panic on join()
+        var t2 = @async _sleepClassValueTask()
+        yld()
+        t2.cancel()
+        var r2 = t2.join() catch String("err")
+        ok!(r2 == null)
+
+        // 3. Cancelled throwing value task raises instead of panicking; join() catch discard works
+        var t3 = @async _sleepThrowingValueTask()
+        yld()
+        t3.cancel()
+        var caughtCancel = false
+        t3.join() catch { caughtCancel = true; yield 0 }
+        ok!(caughtCancel)
+
+        // 4. Public wait() lets callers wait on a cancelled value task without calling join()
+        var t4 = @async _sleepOptValueTask()
+        yld()
+        t4.cancel()
+        t4.wait()
+        ok!(t4.done())
+
+        // 5. Double join() on a non-void task raises InvalidOperationError instead of panicking
+        var t5 = @async _quickValueTask()
+        var first = t5.join() catch -1
+        ok!(first == 123)
+        var doubleJoinFailed = false
+        t5.join() catch { doubleJoinFailed = true; yield -1 }
+        ok!(doubleJoinFailed)
     }
 }

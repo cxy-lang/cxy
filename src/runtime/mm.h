@@ -307,8 +307,24 @@ static inline void __mm_free_block(__ObjHeader *h)
     free(raw);
 }
 
+// Live RC object counter for per-test leak detection (`cxy test --check-leaks`)
+#if defined(CXY_SHARDED) && !defined(CXY_SHARD_RT)
+extern int64_t __cxy_mm_live_count;
+#elif defined(CXY_SHARD_RT)
+int64_t __cxy_mm_live_count = 0;
+#else
+static int64_t __cxy_mm_live_count = 0;
+#endif
+
+static inline uint64_t __cxy_mm_live_objects(void)
+{
+    int64_t v = __atomic_load_n(&__cxy_mm_live_count, __ATOMIC_ACQUIRE);
+    return v > 0 ? (uint64_t)v : 0ULL;
+}
+
 static inline void __mm_destroy(__ObjHeader *h, void *obj)
 {
+    __atomic_fetch_sub(&__cxy_mm_live_count, 1, __ATOMIC_RELEASE);
     uint32_t wf = __atomic_fetch_or(&h->weakFlags, __MM_F_DYING, __ATOMIC_RELEASE);
     if (wf & __MM_F_LEGACY) {
         if (h->legacyDtor != nullptr)
@@ -353,6 +369,7 @@ static inline void *__mm_alloc_block_raw(uint64_t size, uint32_t flags)
     __atomic_store_n(&h->weakFlags, __MM_CANARY | flags | __MM_WEAK_ONE, __ATOMIC_RELAXED);
     __atomic_store_n(&h->strong, 1, __ATOMIC_RELAXED);
     h->type = nullptr;
+    __atomic_fetch_add(&__cxy_mm_live_count, 1, __ATOMIC_RELAXED);
     return (char *)h + sizeof(__ObjHeader);
 }
 
@@ -418,6 +435,7 @@ static inline void *__mm_alloc_block_aligned_raw(uint64_t size, uint32_t align, 
     __atomic_store_n(&h->weakFlags, __MM_CANARY | flags | __MM_WEAK_ONE, __ATOMIC_RELAXED);
     __atomic_store_n(&h->strong, 1, __ATOMIC_RELAXED);
     h->type = nullptr;
+    __atomic_fetch_add(&__cxy_mm_live_count, 1, __ATOMIC_RELAXED);
     return (char *)h + sizeof(__ObjHeader);
 }
 

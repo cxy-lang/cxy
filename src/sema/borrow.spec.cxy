@@ -356,15 +356,41 @@ class BadHolder {
 }
 """), "E0713".s) catch false)
 
-    // 3. Storing a scoped value in a Vector -> E0713
+    // 3a. Local non-escaping Vector[ScopedView] borrowing param is allowed (e.g. Kanban.render)
+    ok!(!(hasDiagCode(String("""
+import { Vector } from "stdlib/vector.cxy"
+struct ScopedView {
+    buf: &String
+}
+func goodLocalVec(s: &String): void {
+    var vec = Vector[ScopedView]()
+    vec.push(ScopedView{buf: s})
+}
+"""), "E0713".s) catch true))
+
+    // 3b. Storing a scoped value into a non-local container param -> E0713
     ok!(hasDiagCode(String("""
 import { Vector } from "stdlib/vector.cxy"
 struct ScopedView {
     buf: &String
 }
-func badPush(s: &String): void {
+func badParamPush(out: &Vector[ScopedView], s: &String): void {
+    out.push(ScopedView{buf: s})
+}
+"""), "E0713".s) catch false)
+
+    // 3c. Storing a scoped value borrowing inner local into outer local Vector -> E0713
+    ok!(hasDiagCode(String("""
+import { Vector } from "stdlib/vector.cxy"
+struct ScopedView {
+    buf: &String
+}
+func badInnerPush(): void {
     var vec = Vector[ScopedView]()
-    vec.push(ScopedView{buf: s})
+    {
+        var tmp = String("inner")
+        vec.push(ScopedView{buf: &tmp})
+    }
 }
 """), "E0713".s) catch false)
 
@@ -498,4 +524,159 @@ func main(): i32 {
     // Case 1: defH=b drops 99, then |, then x drops h(1) and defH(2)
     // Case 2: h=b drops 3, then |, then y drops h(4) and defH(99)
     ok!(out == "drop(99);|drop(1);drop(2);/drop(3);|drop(4);drop(99);\n")
+}
+
+test "E0710 & E0711: indirect closure variable escape and this-cycle tracking" {
+    // 1. Local closure variable capturing &local passed to @escaping param -> E0710
+    ok!(hasDiagCode(String("""
+func register(@escaping cb: func() -> void): void {}
+func bad(): void {
+    var x = 42
+    var cb = |&x|() => { println(x) }
+    register(&&cb)
+}
+"""), "E0710".s) catch false)
+
+    // 2. Local closure variable capturing &local returned -> E0710
+    ok!(hasDiagCode(String("""
+func bad(): func() -> i32 {
+    var x = 42
+    var cb = |&x|(): i32 => x
+    return &&cb
+}
+"""), "E0710".s) catch false)
+
+    // 3. Local closure variable capturing `this` stored on `this.cb` -> E0711
+    ok!(hasDiagCode(String("""
+class Widget {
+    count: i32 = 0
+    cb: func() -> void
+    func `init`() {}
+    func wire(): void {
+        var handler = ||() => { this.count += 1 }
+        this.cb = &&handler
+    }
+}
+"""), "E0711".s) catch false)
+
+    // 4. Local closure variable with @weak alias stored on `this.cb` -> OK
+    ok!(!(hasDiagCode(String("""
+class Widget {
+    count: i32 = 0
+    cb: func() -> void
+    func `init`() {}
+    func wire(): void {
+        var w: @weak Widget = this
+        var handler = |w|() => {
+            if var s = w.upgrade() { s.count += 1 }
+        }
+        this.cb = &&handler
+    }
+}
+"""), "E0711".s) catch true))
+}
+
+test "E0712: N-node strong reference cycle BFS (A -> B -> C -> A)" {
+    // 1. 3-node strong cycle -> E0712
+    ok!(hasDiagCode(String("""
+class C { a: A }
+class B { c: C }
+class A { b: B }
+"""), "E0712".s) catch false)
+
+    // 2. Breaking the 3-node cycle with @weak -> OK
+    ok!(!(hasDiagCode(String("""
+class C { a: @weak A }
+class B { c: C }
+class A { b: B }
+"""), "E0712".s) catch true))
+}
+
+test "E0715: compile-time use-after-move detection with zero false positives" {
+    // 1. Direct use after `&&a` -> E0715
+    ok!(hasDiagCode(String("""
+class Box {
+    v: i32 = 0
+    func `init`(v: i32) { this.v = v }
+}
+func consume(b: Box): void {}
+func bad(): void {
+    var a = Box(1)
+    consume(&&a)
+    println(a.v)
+}
+"""), "E0715".s) catch false)
+
+    // 2. Double move `&&a; &&a` -> E0715
+    ok!(hasDiagCode(String("""
+class Box {
+    v: i32 = 0
+    func `init`(v: i32) { this.v = v }
+}
+func bad(): void {
+    var a = Box(1)
+    var b = &&a
+    var c = &&a
+}
+"""), "E0715".s) catch false)
+
+    // 3. Struct move-punning `{ &&a }` followed by use -> E0715
+    ok!(hasDiagCode(String("""
+struct Wrap { s: String }
+func bad(): void {
+    var s = String("hi")
+    var w = Wrap{ &&s }
+    println(s)
+}
+"""), "E0715".s) catch false)
+
+    // 4. Reassignment after move restores liveness -> OK
+    ok!(!(hasDiagCode(String("""
+class Box {
+    v: i32 = 0
+    func `init`(v: i32) { this.v = v }
+}
+func consume(b: Box): void {}
+func good(): void {
+    var a = Box(1)
+    consume(&&a)
+    a = Box(2)
+    println(a.v)
+}
+"""), "E0715".s) catch true))
+
+    // 5. Self-reassignment `a = transform(&&a)`, `a = &&a`, and complex LHS `map.[k.name] = &&k` -> OK
+    ok!(!(hasDiagCode(String("""
+import { HashMap } from "stdlib/hash.cxy"
+class Item {
+    name: String
+    func `init`(name: String) { this.name = &&name }
+}
+func transform(x: Item): Item => &&x
+func good(): void {
+    var a = Item(String("one"))
+    a = transform(&&a)
+    a = &&a
+    println(a.name)
+    var m = HashMap[String, Item]()
+    m.[a.name] = &&a
+}
+"""), "E0715".s) catch true))
+
+    // 6. Conditional move with early return does not poison post-if code -> OK
+    ok!(!(hasDiagCode(String("""
+class Box {
+    v: i32 = 0
+    func `init`(v: i32) { this.v = v }
+}
+func consume(b: Box): void {}
+func good(cond: bool): void {
+    var a = Box(1)
+    if cond {
+        consume(&&a)
+        return
+    }
+    println(a.v)
+}
+"""), "E0715".s) catch true))
 }

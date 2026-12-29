@@ -116,6 +116,7 @@ extern void *__mm_weak_retain(void *obj);
 extern void __mm_weak_release(void *obj);
 extern void *__mm_upgrade(void *obj);
 extern void *__mm_check_live(void *obj, const char *file, uint64_t line);
+extern uint64_t __cxy_mm_live_objects(void);
 
 #ifndef NDEBUG
 #define __mm_ref(p, file, line) ((__typeof__(p))__mm_check_live((p), (file), (line)))

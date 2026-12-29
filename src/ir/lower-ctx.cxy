@@ -17,7 +17,7 @@ import { ModuleScope, ScopeBinding } from "../sema/scope.cxy"
 import { TypeId, NO_TYPE, PrimKind, TypeKind, cloneTypeIds } from "../sema/types.cxy"
 import { ModuleSignatures, TypeDefSig, FuncSig } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
-import { IrTypeId, NO_IR_TYPE, IrTypeTable } from "./types.cxy"
+import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeTable } from "./types.cxy"
 import {
     IrExprId, IrVarId, IrBlockId, IrFuncId, IrGlobalId, NO_IR_ID,
     IrExprTag, IrExpr, IrStmtTag, IrStmt, IrModule
@@ -956,5 +956,106 @@ pub class LowerCtx {
             }
         }
         return objVar
+    }
+
+    func ensureOptUnwrapCheckFn(): IrFuncId {
+        var nm = db.names.intern("__cxy_opt_unwrap_check".s)
+        var existing = mod.findFunction(nm)
+        if existing { return *existing }
+        var id = mod.addFunction(nm, mod.types.tVoid)
+        var fn = mod.getFunction(id)
+        fn.isExtern = true
+        fn.isHint = true
+        fn.addParam(db.names.intern("tag".s), mod.types.tU32)
+        fn.addParam(db.names.intern("file".s), mod.types.tCString)
+        fn.addParam(db.names.intern("line".s), mod.types.tU64)
+        return id
+    }
+
+    func ensureUnionCastCheckFn(): IrFuncId {
+        var nm = db.names.intern("__cxy_union_cast_check".s)
+        var existing = mod.findFunction(nm)
+        if existing { return *existing }
+        var id = mod.addFunction(nm, mod.types.tVoid)
+        var fn = mod.getFunction(id)
+        fn.isExtern = true
+        fn.isHint = true
+        fn.addParam(db.names.intern("actualTag".s), mod.types.tU32)
+        fn.addParam(db.names.intern("expectedTag".s), mod.types.tU32)
+        fn.addParam(db.names.intern("file".s), mod.types.tCString)
+        fn.addParam(db.names.intern("line".s), mod.types.tU64)
+        return id
+    }
+
+    // Spill an optional/union expression once without breaking lvalue assignment or double-evaluating calls.
+    func spillTaggedExprOnce(expr: IrExprId): IrExprId {
+        if expr == NO_IR_ID || <u64>expr >= b.fn.exprs.size() { return expr }
+        var oe = &b.fn.exprs.[<i32>expr]
+        if oe.tag == IrExprTag.VarRef { return expr }
+        var eIr = oe.typeId
+        var isLval = oe.tag == IrExprTag.GlobalRef || oe.tag == IrExprTag.Member ||
+                     oe.tag == IrExprTag.Index || oe.tag == IrExprTag.Deref
+        var sid = b.scopeId
+        if isLval && mod.types.get(eIr).tag != IrTypeTag.Pointer {
+            var ptrIr = mod.types.pointer(eIr)
+            var pv = b.fn.freshTemp(ptrIr, sid)
+            b.fn.vars.[<i32>pv].isRefParam = true
+            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: pv, scopeId: sid})
+            b.fn.emitStmt(b.bb, IrStmt{
+                tag: IrStmtTag.Assign,
+                lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ptrIr, varId: pv}),
+                rhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: ptrIr, lhs: expr})
+            })
+            return b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ptrIr, varId: pv})
+        }
+        var tv = b.fn.freshTemp(eIr, sid)
+        if mod.types.get(eIr).tag == IrTypeTag.Pointer {
+            b.fn.vars.[<i32>tv].isRefParam = true
+        }
+        b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: tv, scopeId: sid})
+        b.fn.emitStmt(b.bb, IrStmt{
+            tag: IrStmtTag.Assign,
+            lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: eIr, varId: tv}),
+            rhs: expr
+        })
+        return b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: eIr, varId: tv})
+    }
+
+    // Checks `opt.tag != 0` (unless DISABLE_BOUNDS_CHECKS) and returns `opt.val` (preserving lvalue-ness).
+    func emitCheckedOptUnwrap(optExpr: IrExprId, innerIr: IrTypeId): IrExprId {
+        var base = optExpr
+        if !mod.disableBoundsChecks {
+            base = spillTaggedExprOnce(optExpr)
+            var tagE = b.fn.emitExpr(IrExpr{
+                tag: IrExprTag.Member,
+                typeId: mod.types.tU32,
+                lhs: base,
+                memberIdx: 0,
+                memberName: symName(Sym.Tag)
+            })
+            var chkFn = ensureOptUnwrapCheckFn()
+            var locFile = b.fn.curLocFile != 0 ? db.names.lookup(b.fn.curLocFile) : "".s
+            var locLine = <u64>b.fn.curLocLine
+            var cArgs = b.fn.allocArgs3(
+                tagE,
+                b.fn.emitExpr(IrExpr{tag: IrExprTag.StringConst, typeId: mod.types.tCString, strVal: locFile}),
+                b.fn.emitExpr(IrExpr{tag: IrExprTag.UIntConst, typeId: mod.types.tU64, uintVal: locLine})
+            )
+            var chkCall = b.fn.emitExpr(IrExpr{
+                tag: IrExprTag.Call,
+                typeId: mod.types.tVoid,
+                lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: chkFn}),
+                args: cArgs.0,
+                argsLen: cArgs.1
+            })
+            b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: chkCall})
+        }
+        return b.fn.emitExpr(IrExpr{
+            tag: IrExprTag.Member,
+            typeId: innerIr,
+            lhs: base,
+            memberIdx: 1,
+            memberName: symName(Sym.Val)
+        })
     }
 }

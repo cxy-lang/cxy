@@ -228,6 +228,8 @@ __attribute__((noreturn)) extern void __cxy_panic(const char *file, uint64_t lin
 __attribute__((noreturn)) extern void __cxy_panic_bounds(uint64_t idx, uint64_t len, const char *file, uint64_t line);
 __attribute__((noreturn)) extern void __cxy_panic_slice_bounds(uint64_t lo, uint64_t hi, uint64_t len, const char *file, uint64_t line);
 __attribute__((noreturn)) extern void __cxy_panic_divzero(const char *file, uint64_t line);
+__attribute__((noreturn)) extern void __cxy_panic_null_unwrap(const char *file, uint64_t line);
+__attribute__((noreturn)) extern void __cxy_panic_union_cast(uint32_t actualTag, uint32_t expectedTag, const char *file, uint64_t line);
 #else
 #if defined(CXY_SHARD_RT)
 #define __CXY_COLD_LINK __attribute__((noinline, cold))
@@ -351,6 +353,20 @@ __CXY_COLD_LINK __attribute__((noreturn)) void __cxy_panic_divzero(const char *f
 {
     __cxy_panic(file, line, 0, "division by zero");
 }
+
+__CXY_COLD_LINK __attribute__((noreturn)) void __cxy_panic_null_unwrap(const char *file, uint64_t line)
+{
+    __cxy_panic(file, line, 0, "attempted to unwrap null optional");
+}
+
+__CXY_COLD_LINK __attribute__((noreturn)) void __cxy_panic_union_cast(uint32_t actualTag, uint32_t expectedTag, const char *file, uint64_t line)
+{
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "invalid tagged-union cast: active tag %u != expected tag %u",
+                     (unsigned)actualTag, (unsigned)expectedTag);
+    if (n < 0) buf[0] = '\0';
+    __cxy_panic(file, line, 0, buf);
+}
 #endif
 
 static inline void __cxy_assert(bool cond, const char *file, uint64_t line, uint64_t column)
@@ -391,6 +407,28 @@ static inline void __cxy_slice_bounds_check(uint64_t lo, uint64_t hi, uint64_t l
     }
 #else
     (void)lo; (void)hi; (void)len; (void)file; (void)line;
+#endif
+}
+
+static inline void __cxy_opt_unwrap_check(uint32_t tag, const char *file, uint64_t line)
+{
+#ifndef CXY_DISABLE_BOUNDS_CHECKS
+    if (__builtin_expect(tag == 0, 0)) {
+        __cxy_panic_null_unwrap(file, line);
+    }
+#else
+    (void)tag; (void)file; (void)line;
+#endif
+}
+
+static inline void __cxy_union_cast_check(uint32_t actualTag, uint32_t expectedTag, const char *file, uint64_t line)
+{
+#ifndef CXY_DISABLE_BOUNDS_CHECKS
+    if (__builtin_expect(actualTag != expectedTag, 0)) {
+        __cxy_panic_union_cast(actualTag, expectedTag, file, line);
+    }
+#else
+    (void)actualTag; (void)expectedTag; (void)file; (void)line;
 #endif
 }
 
