@@ -369,6 +369,14 @@ __attribute__((noinline, cold)) static void rt_mm_fault(__ObjHeader *h, int kind
 
 /* ----------------------------------------------------- freeing */
 
+static inline void *rt_block_raw_ptr(__ObjHeader *h, uint32_t wf)
+{
+    void *base = (char *)h - __MM_PREFIX;
+    if (!(wf & __MM_F_LEGACY) && h->type != NULL && h->type->align > 16)
+        return ((void **)base)[-1];
+    return base;
+}
+
 #if !defined(NDEBUG)
 #if defined(__APPLE__)
 extern unsigned long malloc_size(const void *ptr);
@@ -396,11 +404,12 @@ static unsigned __mm_quarantine_pos = 0;
 
 static inline void rt_poison_payload(__ObjHeader *h)
 {
-    void *base = (char *)h - __MM_PREFIX;
-    unsigned long total = __MM_BLOCK_SIZE(base);
-    unsigned long used = __MM_PREFIX + sizeof(__ObjHeader);
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    void *raw = rt_block_raw_ptr(h, wf);
+    unsigned long total = __MM_BLOCK_SIZE(raw);
+    unsigned long used = (unsigned long)((char *)h + sizeof(__ObjHeader) - (char *)raw);
     if (total > used)
-        memset((char *)base + used, 0xDD, total - used);
+        memset((char *)raw + used, 0xDD, total - used);
 }
 #endif
 
@@ -419,19 +428,23 @@ __attribute__((constructor)) static void __cxy_rt_crash_register(void)
 static void rt_mm_free_block(__ObjHeader *h)
 {
     rt_trace_free(h);
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
     void *base = (char *)h - __MM_PREFIX;
+    void *raw = rt_block_raw_ptr(h, wf);
 #if !defined(NDEBUG)
     rt_poison_payload(h);
     __atomic_store_n(&h->weakFlags, __MM_DEAD, __ATOMIC_RELAXED);
 #if !defined(__MM_ASAN)
-    unsigned slot = __atomic_fetch_add(&__mm_quarantine_pos, 1, __ATOMIC_RELAXED) %
-                    __MM_QUARANTINE_SLOTS;
-    base = __atomic_exchange_n(&__mm_quarantine[slot], base, __ATOMIC_ACQ_REL);
-    if (base == NULL)
-        return;
+    if (raw == base) {
+        unsigned slot = __atomic_fetch_add(&__mm_quarantine_pos, 1, __ATOMIC_RELAXED) %
+                        __MM_QUARANTINE_SLOTS;
+        raw = __atomic_exchange_n(&__mm_quarantine[slot], base, __ATOMIC_ACQ_REL);
+        if (raw == NULL)
+            return;
+    }
 #endif
 #endif
-    free(base);
+    free(raw);
 }
 
 static void rt_mm_destroy(__ObjHeader *h, void *obj)
@@ -502,11 +515,41 @@ __attribute__((noinline, cold, noreturn)) static void rt_panic_oom(const char *n
     abort();
 }
 
+static inline void *rt_alloc_block_aligned_raw(uint64_t size, uint32_t align, uint32_t flags)
+{
+    if (align <= 16)
+        return rt_alloc_block_raw(size, flags);
+    size_t a = (size_t)align;
+    if ((a & (a - 1)) != 0) {
+        size_t p = 32;
+        while (p < a && p < ((size_t)1 << 20))
+            p <<= 1;
+        a = p;
+    }
+    const size_t overhead = (size_t)__MM_PREFIX + sizeof(__ObjHeader);
+    size_t rem = overhead % a;
+    size_t frontPad = (rem == 0) ? a : (a - rem);
+    if (frontPad < sizeof(void *))
+        frontPad += a;
+    if (size > (uint64_t)(SIZE_MAX - overhead - frontPad))
+        return NULL;
+    void *raw = NULL;
+    if (posix_memalign(&raw, a, frontPad + overhead + (size_t)size) != 0 || raw == NULL)
+        return NULL;
+    char *base = (char *)raw + frontPad;
+    ((void **)base)[-1] = raw;
+    __ObjHeader *h = (__ObjHeader *)(base + __MM_PREFIX);
+    __atomic_store_n(&h->weakFlags, __MM_CANARY | flags | __MM_WEAK_ONE, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->strong, 1, __ATOMIC_RELAXED);
+    h->type = NULL;
+    return (char *)h + sizeof(__ObjHeader);
+}
+
 CXY_RT_EXPORT void *__mm_alloc(const __TypeInfo *type, const __Site *site)
 {
     if (type == NULL)
         return NULL;
-    void *obj = rt_alloc_block_raw(type->size, 0);
+    void *obj = rt_alloc_block_aligned_raw(type->size, type->align, 0);
     if (__builtin_expect(obj == NULL, 0))
         rt_panic_oom(type->name, type->size);
     if (type->size > 0)

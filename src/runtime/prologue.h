@@ -37,6 +37,7 @@ extern void *calloc(unsigned long n, unsigned long size);
 extern void *realloc(void *ptr, unsigned long size);
 extern void *alloca(unsigned long size);
 extern void free(void *ptr);
+extern int posix_memalign(void **memptr, unsigned long alignment, unsigned long size);
 extern void abort(void);
 extern void exit(int status);
 extern int printf(const char *format, ...);

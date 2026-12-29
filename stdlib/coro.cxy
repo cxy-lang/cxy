@@ -20,6 +20,7 @@ import { List } from "./list.cxy"
 import { CircularBuffer } from "./buffer.cxy"
 
 @__cc "native/evloop/ae.c"
+@__cc "native/coro_asan.c"
 
 type Stack = ^void
 
@@ -449,6 +450,10 @@ pub struct Coroutine {
     interruptible = Atomic[bool](false)
     /* Set when owning task cancellation has been requested */
     cancelled = Atomic[bool](false)
+    /* ASan fiber-switch stack metadata (compiled to no-ops outside ASan builds) */
+    asanFakeStack: ^void = null
+    stackBottom: ^const void = null
+    stackBytes: u64 = 0
     #if (defined __CXY_THREADS_ENABLED__) {
         tid: u64 = 0;
     }
@@ -500,6 +505,9 @@ func stackAlign(size: u64, align: u64) =>
 
 var stackSize = stackAlign(CORO_STACK_SIZE!, SysConfPageSize);
 
+extern func __cxy_asan_start_switch(fakeSave: ^^void, bottom: ^const void, size: u64): void
+extern func __cxy_asan_finish_switch(fakeSave: ^void, bottomOld: ^^const void, sizeOld: ^u64): void
+
 var __cxy_coro_sched_id_gen = Atomic[i32]();
 
 struct CachedStack {
@@ -531,6 +539,8 @@ class CoroutineScheduler {
     - stacks = List[CachedStack]{};
     /* Stack of a just-exited coroutine, freed once we switch onto another stack */
     - pendingFreeStack: ^void = null;
+    /* Coroutine that initiated the current spawn (used by ASan fiber-switch finish) */
+    - spawnPrev: ^Coroutine = null;
     /* Coroutine ID generator */
     - idGenerator: i32 = 1;
     /* Counter used in rescheduling coroutines */
@@ -676,10 +686,11 @@ class CoroutineScheduler {
             counter = 0
         }
 
+        var prev = running
         if (running != null) {
             __TRACE_CORO!("suspend", running, file!, line!)
             if (__cxy_coro_setjmp!(ptrof this.running.ctx)) {
-                flushDeferredStack()
+                finishResume()
                 return running.result.load(MemoryOrder.Acquire)
             }
         }
@@ -704,6 +715,8 @@ class CoroutineScheduler {
                 coro.ready.store(false, MemoryOrder.Release)
                 __TRACE_CORO!("switch", coro, file!, line!)
                 running = coro
+                var savePtr: ^^void = prev != null ? ptrof prev.asanFakeStack : null
+                __cxy_asan_start_switch(savePtr, coro.stackBottom, coro.stackBytes)
                 __cxy_coro_longjmp!(ptrof coro.ctx)
             }
 
@@ -825,6 +838,23 @@ class CoroutineScheduler {
         suspend()
     }
 
+    func finishResume(): void {
+        if (running != null) {
+            __cxy_asan_finish_switch(running.asanFakeStack, null, null)
+        }
+        flushDeferredStack()
+    }
+
+    func finishSpawn(): void {
+        var prev = spawnPrev
+        spawnPrev = null
+        if (prev != null && prev.stackBottom == null) {
+            __cxy_asan_finish_switch(null, ptrof prev.stackBottom, ptrof prev.stackBytes)
+        } else {
+            __cxy_asan_finish_switch(null, null, null)
+        }
+    }
+
     func prologue(name: string, file: string, line: u64) {
         var stack = allocStack();
         var cr = ptroff!((stack !: ^Coroutine) + (-1));
@@ -837,6 +867,9 @@ class CoroutineScheduler {
         cr.task = null
         cr.interruptible.store(false, MemoryOrder.Relaxed)
         cr.cancelled.store(false, MemoryOrder.Relaxed)
+        cr.asanFakeStack = null
+        cr.stackBottom = ((stack !: ^u8) + (-stackSize) + SysConfPageSize) !: ^const void
+        cr.stackBytes = stackSize - SysConfPageSize
         cr.name = name
         cr.file = file
         cr.line = line
@@ -844,8 +877,12 @@ class CoroutineScheduler {
             cr.tid = threadId;
         }
         __TRACE_CORO!("spawn", cr, file, line)
-        resume(running, 0)
+        var prev = running
+        spawnPrev = prev
+        resume(prev, 0)
         running = cr
+        var savePtr: ^^void = prev != null ? ptrof prev.asanFakeStack : null
+        __cxy_asan_start_switch(savePtr, cr.stackBottom, cr.stackBytes)
         return cr
     }
 
@@ -1058,14 +1095,25 @@ pub func __coro_exit(): void {
     __get_scheduler().epilogue()
 }
 
+pub func __coro_finish_spawn(): void {
+    __get_scheduler().finishSpawn()
+}
+
+pub func __coro_finish_resume(): void {
+    __get_scheduler().finishResume()
+}
+
 macro __async(CALL, NAME) {
     // Only create the scheduler when it's needed
     var __sched = module.__get_scheduler();
     if (__cxy_coro_setjmp!(ptrof __sched.running.ctx) == 0) {
         var cr = __sched.prologue(NAME!, file!, line!);
         __cxy_coro_setsp!(cr !: ^void)
+        module.__coro_finish_spawn()
         CALL!
         module.__coro_exit()
+    } else {
+        module.__coro_finish_resume()
     }
 }
 
@@ -1375,8 +1423,11 @@ macro __task_spawn(R, BODY, NAME) =({
         var cr = __sched.prologue(NAME!, file!, line!)
         __task._attach(cr)
         __cxy_coro_setsp!(cr !: ^void)
+        module.__coro_finish_spawn()
         BODY!
         module.__task_done[R!]()
+    } else {
+        module.__coro_finish_resume()
     }
     &&__task
 })

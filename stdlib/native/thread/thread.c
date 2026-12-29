@@ -4,6 +4,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#endif
 
 typedef struct __cxy_thread_closure {
     void *env;
@@ -103,11 +106,34 @@ static void __cxy_cl_free_ptr(void *ptr) { free(ptr); }
 #endif
 
 static int __cxy_thread_entry(void *arg) {
+#if !defined(_WIN32)
+    /* Install a per-thread 64 KiB alternate signal stack so stack overflows
+     * on worker threads still invoke Cxy's crash handler safely. */
+    void *altMem = malloc(65536);
+    int hasAlt = 0;
+    if (altMem != NULL) {
+        stack_t ss;
+        ss.ss_sp = altMem;
+        ss.ss_size = 65536;
+        ss.ss_flags = 0;
+        if (sigaltstack(&ss, NULL) == 0)
+            hasAlt = 1;
+    }
+#endif
     __cxy_thread_closure *cl = (__cxy_thread_closure *)arg;
     int res = cl->fn ? cl->fn(cl->env) : 0;
     if (cl->dtor) cl->dtor(cl->env);
     __cxy_cl_free_ptr(arg);
     if (__cxy_run_thread_finis) __cxy_run_thread_finis();
+#if !defined(_WIN32)
+    if (hasAlt) {
+        stack_t dis;
+        memset(&dis, 0, sizeof(dis));
+        dis.ss_flags = SS_DISABLE;
+        (void)sigaltstack(&dis, NULL);
+    }
+    free(altMem);
+#endif
     return res;
 }
 

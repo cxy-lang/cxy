@@ -1062,6 +1062,10 @@ static void __cxy_crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
         _exit(128 + sig);
     }
 
+    /* Async-signal-safe watchdog: guarantee termination even if a crash occurred
+     * while holding an internal loader/unwind lock. */
+    (void)alarm(5);
+
     const void *faultPc = NULL;
     uintptr_t sp = 0;
     cr_extract_pc_sp(ucontext, &faultPc, &sp);
@@ -1113,7 +1117,8 @@ static void __cxy_crash_signal_handler(int sig, siginfo_t *info, void *ucontext)
     cr_puts(&b, "================================================================================\n");
     cr_flush(&b);
 
-    /* Restore default disposition and re-raise so exit status (128+sig) & debuggers work. */
+    /* Cancel watchdog, restore default disposition and re-raise so exit status (128+sig) & debuggers work. */
+    (void)alarm(0);
     signal(sig, SIG_DFL);
     raise(sig);
     _exit(128 + sig);

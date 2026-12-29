@@ -1255,9 +1255,9 @@ pub class IrLowerer : LowerCtx {
                         vtArgs.push(mod.emitGlobalExpr(IrExpr{tag: IrExprTag.NullConst, typeId: s.fnPtrIr}))
                     } else {
                         var implIr = enqueueFunc(s.implDef, cloneTypeIds(&s.ownerArgs))
-                        var fRef = mod.emitGlobalExpr(IrExpr{tag: IrExprTag.FuncRef, typeId: s.fnPtrIr, funcId: implIr})
-                        var fCast = mod.emitGlobalExpr(IrExpr{tag: IrExprTag.Cast, typeId: s.fnPtrIr, lhs: fRef})
-                        vtArgs.push(fCast)
+                        var slotFnIr = synthesizeVtableThunk(implIr, s.fnPtrIr)
+                        var fRef = mod.emitGlobalExpr(IrExpr{tag: IrExprTag.FuncRef, typeId: s.fnPtrIr, funcId: slotFnIr})
+                        vtArgs.push(fRef)
                     }
                 }
                 var vtA = mod.allocGlobalArgs(&vtArgs)
@@ -1298,6 +1298,91 @@ pub class IrLowerer : LowerCtx {
             }
         }
         return outTy
+    }
+
+    @private
+    func synthesizeVtableThunk(implIr: IrFuncId, fnPtrIr: IrTypeId): IrFuncId {
+        var ptrD = mod.types.get(fnPtrIr)
+        if ptrD.tag != IrTypeTag.Pointer || ptrD.inner == NO_IR_TYPE { return implIr }
+        var ft = mod.types.get(ptrD.inner)
+        if ft.tag != IrTypeTag.Func { return implIr }
+
+        // Snapshot impl signature before calling mod.addFunction (which may reallocate mod.funcs)
+        var implFn = mod.getFunction(implIr)
+        var implName = implFn.name
+        var implRet = implFn.retType
+        var implParamCount = implFn.paramCount
+        var implParamTypes = Vector[IrTypeId]()
+        var pi = 0.u32
+        while pi < implParamCount && <u64>pi < implFn.vars.size() {
+            implParamTypes.push(implFn.vars.[<i32>pi].typeId)
+            pi += 1
+        }
+
+        // If signatures already match identically, no thunk is needed
+        var exactMatch = implRet == ft.inner && <u64>implParamCount == ft.params.size()
+        if exactMatch {
+            var ci = 0.u64
+            while ci < ft.params.size() {
+                if implParamTypes.[<i32>ci] != ft.params.[<i32>ci] {
+                    exactMatch = false
+                    break
+                }
+                ci += 1
+            }
+        }
+        if exactMatch { return implIr }
+
+        var cacheKey = (<u64>implIr << 32) | <u64>fnPtrIr
+        var cached = vtableThunkCache.[cacheKey]
+        if cached { return *cached }
+
+        var thunkName = f"__vt_thunk_{db.names.lookup(implName)}_{fnPtrIr}"
+        var thunkId = mod.addFunction(db.names.intern(thunkName.view()), ft.inner)
+        vtableThunkCache.insert(cacheKey, thunkId)
+
+        var tfn = mod.getFunction(thunkId)
+        tfn.isGlue = true
+        var entryBB = tfn.addBlock(BlockLabel.Entry)
+        tfn.entryBlock = entryBB
+        tfn.exitBlock = entryBB
+
+        var callArgs = Vector[IrExprId]()
+        var ai = 0.u64
+        while ai < ft.params.size() {
+            var slotParamTy = ft.params.[<i32>ai]
+            var pNm = db.names.intern(f"__p{ai}".view())
+            var pv = tfn.addParam(pNm, slotParamTy)
+            tfn.vars.[<i32>pv].isRefParam = true
+            var argExpr = tfn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: slotParamTy, varId: pv})
+            var expTy = ai < implParamTypes.size() ? implParamTypes.[<i32>ai] : slotParamTy
+            if expTy != slotParamTy {
+                argExpr = tfn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: expTy, lhs: argExpr})
+            }
+            if ai > 0 && mod.types.isDestructible(expTy) {
+                argExpr = tfn.emitExpr(IrExpr{tag: IrExprTag.Move, typeId: expTy, lhs: argExpr})
+            }
+            callArgs.push(argExpr)
+            ai += 1
+        }
+        var cA = tfn.allocArgs(&callArgs)
+        var callExpr = tfn.emitExpr(IrExpr{
+            tag: IrExprTag.Call,
+            typeId: implRet,
+            lhs: tfn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: implIr}),
+            args: cA.0,
+            argsLen: cA.1
+        })
+        if ft.inner == mod.types.tVoid {
+            tfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.Eval, lhs: callExpr})
+            tfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.Return})
+        } else {
+            var retExpr = implRet != ft.inner
+                ? tfn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: ft.inner, lhs: callExpr})
+                : callExpr
+            tfn.emitStmt(entryBB, IrStmt{tag: IrStmtTag.Return, retVal: retExpr})
+        }
+        return thunkId
     }
 
     @private

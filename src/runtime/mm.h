@@ -262,16 +262,25 @@ __attribute__((constructor)) static void __cxy_mm_crash_register(void)
 }
 #endif
 
+static inline void *__mm_block_raw_ptr(__ObjHeader *h, uint32_t wf)
+{
+    void *base = (char *)h - __MM_PREFIX;
+    if (!(wf & __MM_F_LEGACY) && h->type != nullptr && h->type->align > 16)
+        return ((void **)base)[-1];
+    return base;
+}
+
 #if !defined(NDEBUG)
 // What is left of a destroyed object must not be read: a zombie block waits for its
 // weak references, a freed one for the quarantine
 static inline void __mm_poison_payload(__ObjHeader *h)
 {
-    void *base = (char *)h - __MM_PREFIX;
-    unsigned long total = __MM_BLOCK_SIZE(base);
-    unsigned long used = __MM_PREFIX + sizeof(__ObjHeader);
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
+    void *raw = __mm_block_raw_ptr(h, wf);
+    unsigned long total = __MM_BLOCK_SIZE(raw);
+    unsigned long used = (unsigned long)((char *)h + sizeof(__ObjHeader) - (char *)raw);
     if (total > used)
-        memset((char *)base + used, 0xDD, total - used);
+        memset((char *)raw + used, 0xDD, total - used);
 }
 #endif
 
@@ -279,19 +288,23 @@ static inline void __mm_poison_payload(__ObjHeader *h)
 static inline void __mm_free_block(__ObjHeader *h)
 {
     __mm_trace_free(h);
+    uint32_t wf = __atomic_load_n(&h->weakFlags, __ATOMIC_RELAXED);
     void *base = (char *)h - __MM_PREFIX;
+    void *raw = __mm_block_raw_ptr(h, wf);
 #if !defined(NDEBUG)
     __mm_poison_payload(h);
     __atomic_store_n(&h->weakFlags, __MM_DEAD, __ATOMIC_RELAXED);
 #if !defined(__MM_ASAN)
-    unsigned slot = __atomic_fetch_add(&__mm_quarantine_pos, 1, __ATOMIC_RELAXED) %
-                    __MM_QUARANTINE_SLOTS;
-    base = __atomic_exchange_n(&__mm_quarantine[slot], base, __ATOMIC_ACQ_REL);
-    if (base == nullptr)
-        return;
+    if (raw == base) {
+        unsigned slot = __atomic_fetch_add(&__mm_quarantine_pos, 1, __ATOMIC_RELAXED) %
+                        __MM_QUARANTINE_SLOTS;
+        raw = __atomic_exchange_n(&__mm_quarantine[slot], base, __ATOMIC_ACQ_REL);
+        if (raw == nullptr)
+            return;
+    }
 #endif
 #endif
-    free(base);
+    free(raw);
 }
 
 static inline void __mm_destroy(__ObjHeader *h, void *obj)
@@ -378,12 +391,42 @@ __attribute__((noinline, cold, noreturn)) static void __cxy_panic_oom(const char
 }
 #endif
 
+static inline void *__mm_alloc_block_aligned_raw(uint64_t size, uint32_t align, uint32_t flags)
+{
+    if (align <= 16)
+        return __mm_alloc_block_raw(size, flags);
+    uint64_t a = (uint64_t)align;
+    if ((a & (a - 1)) != 0) {
+        uint64_t p = 32;
+        while (p < a && p < (1ULL << 20))
+            p <<= 1;
+        a = p;
+    }
+    const uint64_t overhead = (uint64_t)__MM_PREFIX + (uint64_t)sizeof(__ObjHeader);
+    uint64_t rem = overhead % a;
+    uint64_t frontPad = (rem == 0) ? a : (a - rem);
+    if (frontPad < sizeof(void *))
+        frontPad += a;
+    if (size > (uint64_t)(~(unsigned long)0) - overhead - frontPad)
+        return nullptr;
+    void *raw = nullptr;
+    if (posix_memalign(&raw, (unsigned long)a, (unsigned long)(frontPad + overhead + size)) != 0 || raw == nullptr)
+        return nullptr;
+    char *base = (char *)raw + frontPad;
+    ((void **)base)[-1] = raw;
+    __ObjHeader *h = (__ObjHeader *)(base + __MM_PREFIX);
+    __atomic_store_n(&h->weakFlags, __MM_CANARY | flags | __MM_WEAK_ONE, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->strong, 1, __ATOMIC_RELAXED);
+    h->type = nullptr;
+    return (char *)h + sizeof(__ObjHeader);
+}
+
 // Typed allocation: strong = 1, payload zeroed. `site` is used by trace builds.
 static inline void *__mm_alloc(const __TypeInfo *type, const __Site *site)
 {
     if (type == nullptr)
         return nullptr;
-    void *obj = __mm_alloc_block_raw(type->size, 0);
+    void *obj = __mm_alloc_block_aligned_raw(type->size, type->align, 0);
     if (unlikely(obj == nullptr))
         __cxy_panic_oom(type->name, type->size);
     if (type->size > 0)
