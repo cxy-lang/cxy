@@ -3165,6 +3165,8 @@ func lowerPayloadEnumMatchImpl(
     var tmpV = ctx.b.fn.freshTemp(tmpIr, tmpSid)
     if tmpIr != scrutValIr || scrutIsLval || ctx.mod.types.get(tmpIr).tag == IrTypeTag.Pointer {
         ctx.b.fn.vars.[<i32>tmpV].isRefParam = true
+    } else if pushedScrutScope {
+        ctx.b.fn.vars.[<i32>tmpV].isScopeOwned = true
     }
     ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: tmpV, scopeId: tmpSid})
     ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
@@ -3569,30 +3571,64 @@ func lowerMatchStmtImpl(ctx: &LowerCtx, ms: MatchStmt, outVar: IrVarId, outTy: T
         lowerPayloadEnumMatchImpl(ctx, ms, scrutBaseTy, sbD.defId, &sbD.elems, outVar, outTy)
         return
     }
+    var scrutExprNode = *ms.cond()
     var scrutIr = ctx.lowerTypeHook(scrutTy)
     var scrutBaseIr = ctx.lowerTypeHook(scrutBaseTy)
-    var scrutVal = ctx.lowerExprHook(*ms.cond(), false)
 
-    ctx.b.fn.nextScopeId += 1
-    var sid = ctx.b.fn.nextScopeId
+    // Determine whether the AST scrutinee is a true lvalue (not a rvalue call/expr temp!)
+    var effScrut = scrutExprNode
+    while effScrut.kind() == SyntaxKind.ParenExpr && (*effScrut.to[ParenExpr]()).expr() {
+        effScrut = *(*effScrut.to[ParenExpr]()).expr()
+    }
+    var astIsLval = effScrut.kind() == SyntaxKind.PathExpr ||
+                    effScrut.kind() == SyntaxKind.MemberExpr ||
+                    effScrut.kind() == SyntaxKind.IndexExpr ||
+                    (effScrut.kind() == SyntaxKind.PrefixExpr &&
+                     (*effScrut.to[PrefixExpr]()).op() &&
+                     (*(*effScrut.to[PrefixExpr]()).op()).kind() == SyntaxKind.Mult)
+
+    var pushedScrutScope = false
+    var matchSid = 0.u32
+    if !astIsLval {
+        ctx.b.fn.nextScopeId += 1
+        matchSid = ctx.b.fn.nextScopeId
+        ctx.pushScope(matchSid)
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeEnter, scopeId: matchSid})
+        pushedScrutScope = true
+    }
+
+    var scrutVal = ctx.lowerExprHook(scrutExprNode, false)
+    var scrutValIr = ctx.b.exprType(scrutVal)
+    if scrutValIr == NO_IR_TYPE { scrutValIr = scrutIr }
+
     var scrutIsLval = false
-    if scrutVal != NO_IR_ID && <u64>scrutVal < ctx.b.fn.exprs.size() {
+    if astIsLval && scrutVal != NO_IR_ID && <u64>scrutVal < ctx.b.fn.exprs.size() {
         var st = ctx.b.fn.exprs.[<i32>scrutVal].tag
         if st == IrExprTag.VarRef || st == IrExprTag.GlobalRef || st == IrExprTag.Member || st == IrExprTag.Index || st == IrExprTag.Deref {
             scrutIsLval = true
         }
     }
-    var tmpIr = scrutIr
+    var tmpIr = scrutValIr
     var tmpRhs = scrutVal
-    if scrutIsLval && ctx.mod.types.get(scrutIr).tag != IrTypeTag.Pointer {
-        tmpIr = ctx.mod.types.pointer(scrutIr)
+    if scrutIsLval && ctx.mod.types.get(scrutValIr).tag != IrTypeTag.Pointer {
+        tmpIr = ctx.mod.types.pointer(scrutValIr)
         tmpRhs = ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: tmpIr, lhs: scrutVal})
+    } else if !scrutIsLval && ctx.mod.types.get(scrutValIr).tag != IrTypeTag.Pointer {
+        if scrutVal != NO_IR_ID && <u64>scrutVal < ctx.b.fn.exprs.size() &&
+           ctx.b.fn.exprs.[<i32>scrutVal].tag == IrExprTag.VarRef &&
+           (ctx.mod.types.isDestructible(scrutValIr) || ctx.mod.types.needsCopy(scrutValIr)) {
+            tmpRhs = ctx.b.move(scrutVal, scrutValIr)
+        }
     }
-    var tmpV = ctx.b.fn.freshTemp(tmpIr, sid)
-    if tmpIr != scrutIr {
+
+    var tmpSid = pushedScrutScope ? matchSid : ctx.b.scopeId
+    var tmpV = ctx.b.fn.freshTemp(tmpIr, tmpSid)
+    if tmpIr != scrutValIr || scrutIsLval || ctx.mod.types.get(tmpIr).tag == IrTypeTag.Pointer {
         ctx.b.fn.vars.[<i32>tmpV].isRefParam = true
+    } else if pushedScrutScope {
+        ctx.b.fn.vars.[<i32>tmpV].isScopeOwned = true
     }
-    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: tmpV, scopeId: sid})
+    ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: tmpV, scopeId: tmpSid})
     ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{
         tag: IrStmtTag.Assign,
         lhs: ctx.b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: tmpIr, varId: tmpV}),
@@ -3624,6 +3660,11 @@ func lowerMatchStmtImpl(ctx: &LowerCtx, ms: MatchStmt, outVar: IrVarId, outTy: T
     var mC = ctx.b.fn.allocCases(&mb.cases)
     ctx.b.fn.emitStmt(headerBB, IrStmt{tag: IrStmtTag.Switch, cond: tagVal, cases: mC.0, casesLen: mC.1, target: mb.defaultBB})
     ctx.b.bb = mergeBB
+    if pushedScrutScope {
+        emitScopeDefers(ctx, ctx.scopes.size() - 1)
+        ctx.b.fn.emitStmt(ctx.b.bb, IrStmt{tag: IrStmtTag.ScopeExit, scopeId: matchSid})
+        ctx.popScope()
+    }
 }
 
 func lowerMatchStmt(ctx: &LowerCtx, ms: MatchStmt): void {
