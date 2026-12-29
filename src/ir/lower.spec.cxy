@@ -3241,3 +3241,135 @@ func main(): i32 {
     ok!(res.0 == 0, f"exit={res.0} out={res.1}")
     ok!(res.1 == "true,true,true|alive=0\n", f"got: {res.1}")
 }
+
+test "Phase 1 niche optionals: Class?, Exception?, and &T? lower to 8B nullable pointers with zero glue" {
+    var src = String("""
+import { Vector } from "stdlib/vector.cxy"
+
+var alive: i64 = 0
+
+struct Pt {
+    x: i32 = 0
+    y: i32 = 0
+}
+
+class Box {
+    v: i32 = 0
+    func `init`(v: i32) { this.v = v; alive += 1 }
+    func `deinit`() { alive -= 1 }
+    virtual func getVal(): i32 => v
+}
+
+class SubBox: Box {
+    extra: i32 = 0
+    func `init`(v: i32, e: i32) { super(v); extra = e }
+    func getVal(): i32 => v + extra
+}
+
+func makeOpt(present: bool, n: i32): Box? {
+    if present { return Box(n) }
+    return null
+}
+
+type OptBox = Box?
+
+func fillIfEmpty(slot: &OptBox, n: i32): void {
+    slot ??= Box(n)
+}
+
+func main(): i32 {
+    // 1. Memory layout: Class? and &T? are 8 bytes (pointer niche); ^i32? remains 16 bytes (tagged)
+    var sampleClsOpt: Box? = null
+    var sampleRefOpt: &Pt? = null
+    var sampleClsRefOpt: &Box? = null
+    var sampleRawPtrOpt: ^i32? = null
+    var szCls = sizeof!(sampleClsOpt)
+    var szRef = sizeof!(sampleRefOpt)
+    var szClsRef = sizeof!(sampleClsRefOpt)
+    var szRawPtrOpt = sizeof!(sampleRawPtrOpt)
+
+    // 2. Owned Class? lifecycle, move out of `*opt`, coalesce `??`, `??=`, `?.`, `&.`
+    var checks = 0
+    {
+        var a: Box? = Box(10)
+        if a && (*a).v == 10 && a&.getVal() == 10 { checks += 1 }
+        var b = &&*a
+        if !a && b.v == 10 { checks += 1 }
+
+        var c: Box? = null
+        c ??= Box(20)
+        if (c?.v ?? -1) == 20 && (c?.getVal() ?? -1) == 20 { checks += 1 }
+
+        var nilOpt: Box? = null
+        if (nilOpt?.v ?? -9) == -9 && (nilOpt?.getVal() ?? -8) == -8 { checks += 1 }
+
+        var d = c ?? Box(99)
+        var e = nilOpt ?? Box(77)
+        if d.v == 20 && e.v == 77 { checks += 1 }
+
+        if var m = makeOpt(true, 33) {
+            if (*m).v == 33 { checks += 1 }
+        }
+        if !(makeOpt(false, 0)) { checks += 1 }
+
+        // Subclass upcast SubBox? -> Box? and checked downcast base as &SubBox (&SubBox?)
+        var sub: SubBox? = SubBox(10, 5)
+        var up: Box? = sub
+        if (up?.getVal() ?? -1) == 15 { checks += 1 }
+        var baseObj: Box = SubBox(7, 8)
+        var down = baseObj as &SubBox
+        if down && (*down).extra == 8 { checks += 1 }
+        var plainBase = Box(3)
+        var badDown = plainBase as &SubBox
+        if !badDown { checks += 1 }
+
+        // Reference to niche optional slot (`&Box?` via param + `Vector[Box?]`)
+        var slot: Box? = null
+        fillIfEmpty(&slot, 44)
+        fillIfEmpty(&slot, 55)
+        if slot && (*slot).v == 44 { checks += 1 }
+
+        var vec = Vector[Box?]()
+        vec.push(null)
+        vec.push(Box(61))
+        vec.[0] ??= Box(60)
+        if (vec.[0]?.v ?? 0) == 60 && (vec.[1]?.v ?? 0) == 61 { checks += 1 }
+    }
+
+    // 3. Optional reference `&Pt?` mutates target without copying
+    var pt = Pt{ x: 5, y: 6 }
+    var rp: &Pt? = &pt
+    if rp && (*rp).x == 5 {
+        (*rp).x = 12
+        checks += 1
+    }
+    var noPt: &Pt? = null
+    if !noPt && pt.x == 12 { checks += 1 }
+
+    // 4. Raw pointer optional `^i32?` is NOT niche-optimized: Some(null) != None
+    var pSomeNull: ^i32? = null as ^i32
+    var pNone: ^i32? = null
+    if !!pSomeNull && *pSomeNull == null && !pNone { checks += 1 }
+
+    println(szCls, ",", szRef, ",", szClsRef, ",", szRawPtrOpt, "|checks=", checks, "|alive=", alive)
+    return 0
+}
+""")
+    var db = CompilerDb()
+    db.setStdlibDir(".".s)
+    var fid = db.setFileText("/reg/reg_niche_opt.cxy".s, String(src.view()), Durability.Low)
+    var diags = db.checkFile(fid) catch { ok!(false); return }
+    ok!(diags.empty())
+    var mod = lowerProgram(db, fid)
+    var cSrc = CEmitter(mod).emit()
+    var cv = cSrc.view()
+    // Zero tagged optional structs or dtor/copy glue emitted for Box?, SubBox?, &Pt?, &SubBox?
+    ok!(!cv.contains("struct __cxy_opt_Box".s))
+    ok!(!cv.contains("struct __cxy_opt_SubBox".s))
+    ok!(!cv.contains("struct __cxy_opt_ref_Pt".s))
+    ok!(!cv.contains("__dtor___cxy_opt_Box".s))
+
+    var res = runLoweredCxy(&&src, "/reg/reg_niche_opt_run.cxy".s) catch { ok!(false); return }
+    ok!(res.0 == 0, f"exit={res.0} out={res.1}")
+    ok!(res.1 == "8,8,8,16|checks=15|alive=0\n", f"got: {res.1}")
+}

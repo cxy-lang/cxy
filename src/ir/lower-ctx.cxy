@@ -17,10 +17,10 @@ import { ModuleScope, ScopeBinding } from "../sema/scope.cxy"
 import { TypeId, NO_TYPE, PrimKind, TypeKind, cloneTypeIds } from "../sema/types.cxy"
 import { ModuleSignatures, TypeDefSig, FuncSig } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
-import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeTable } from "./types.cxy"
+import { IrTypeId, NO_IR_TYPE, IrTypeTag, IrTypeCategory, IrTypeTable } from "./types.cxy"
 import {
     IrExprId, IrVarId, IrBlockId, IrFuncId, IrGlobalId, NO_IR_ID,
-    IrExprTag, IrExpr, IrStmtTag, IrStmt, IrModule
+    IrExprTag, IrExpr, IrBinaryOp, IrStmtTag, IrStmt, IrModule
 } from "./ir.cxy"
 import { IrBuilder } from "./builder.cxy"
 
@@ -1021,23 +1021,183 @@ pub class LowerCtx {
         return b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: eIr, varId: tv})
     }
 
-    // Checks `opt.tag != 0` (unless DISABLE_BOUNDS_CHECKS) and returns `opt.val` (preserving lvalue-ness).
-    func emitCheckedOptUnwrap(optExpr: IrExprId, innerIr: IrTypeId): IrExprId {
-        var base = optExpr
-        if !mod.disableBoundsChecks {
-            base = spillTaggedExprOnce(optExpr)
+    // True when `ty` (stripped of ref) is `Class?`, `Exception?`, or `&T?`, which lower directly
+    // to an 8-byte nullable pointer using `nullptr` as the `None` niche.
+    func isNicheOptionalCxy(ty: TypeId): bool {
+        if ty == NO_TYPE { return false }
+        var d = db.types.get(db.types.stripRef(ty))
+        if d.kind != TypeKind.Optional { return false }
+        var inner = d.inner
+        if db.types.get(inner).kind == TypeKind.Reference { return true }
+        return isClassType(inner)
+    }
+
+    // True when `ir` is a tagged `{ u32 tag; Inner val; }` optional struct or a pointer to one.
+    func isTaggedOptionalIr(ir: IrTypeId): bool {
+        if ir == NO_IR_TYPE { return false }
+        var d = mod.types.get(ir)
+        if d.category == IrTypeCategory.Optional { return true }
+        if d.tag == IrTypeTag.Pointer && d.inner != NO_IR_TYPE {
+            return mod.types.get(d.inner).category == IrTypeCategory.Optional
+        }
+        return false
+    }
+
+    func emitOptNone(optIr: IrTypeId): IrExprId {
+        if mod.types.get(optIr).category == IrTypeCategory.Optional {
+            var nA = b.fn.allocArgs1(b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: 0}))
+            return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: optIr, args: nA.0, argsLen: nA.1})
+        }
+        return b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: optIr})
+    }
+
+    func emitOptSome(optIr: IrTypeId, innerVal: IrExprId): IrExprId {
+        if mod.types.get(optIr).category == IrTypeCategory.Optional {
+            var sA = b.fn.allocArgs2(
+                b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: 1}),
+                innerVal
+            )
+            return b.fn.emitExpr(IrExpr{tag: IrExprTag.StructConst, typeId: optIr, args: sA.0, argsLen: sA.1})
+        }
+        if innerVal != NO_IR_ID && b.exprType(innerVal) != optIr {
+            return b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: optIr, lhs: innerVal})
+        }
+        return innerVal
+    }
+
+    func emitOptIsSome(optExpr: IrExprId, optIr: IrTypeId): IrExprId {
+        if isTaggedOptionalIr(optIr) {
             var tagE = b.fn.emitExpr(IrExpr{
                 tag: IrExprTag.Member,
                 typeId: mod.types.tU32,
-                lhs: base,
+                lhs: optExpr,
                 memberIdx: 0,
                 memberName: symName(Sym.Tag)
             })
+            var zero = b.fn.emitExpr(IrExpr{tag: IrExprTag.IntConst, typeId: mod.types.tU32, intVal: 0})
+            return b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: mod.types.tBool, bop: IrBinaryOp.Neq, lhs: tagE, rhs: zero})
+        }
+        var nilVal = b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: optIr})
+        return b.fn.emitExpr(IrExpr{tag: IrExprTag.Binary, typeId: mod.types.tBool, bop: IrBinaryOp.Neq, lhs: optExpr, rhs: nilVal})
+    }
+
+    func emitOptPayloadUnchecked(optExpr: IrExprId, optIr: IrTypeId, innerIr: IrTypeId): IrExprId {
+        if isTaggedOptionalIr(optIr) {
+            return b.fn.emitExpr(IrExpr{
+                tag: IrExprTag.Member,
+                typeId: innerIr,
+                lhs: optExpr,
+                memberIdx: 1,
+                memberName: symName(Sym.Val)
+            })
+        }
+        if optIr != innerIr {
+            return b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: innerIr, lhs: optExpr})
+        }
+        return optExpr
+    }
+
+    // Checks optional presence (unless DISABLE_BOUNDS_CHECKS) and returns the unwrapped payload
+    // (preserving lvalue-ness for both tagged `{ tag, val }` and niche pointer optionals).
+    func emitCheckedOptUnwrap(optExpr: IrExprId, innerIr: IrTypeId): IrExprId {
+        var optIr = optExpr != NO_IR_ID ? b.exprType(optExpr) : NO_IR_TYPE
+        if isTaggedOptionalIr(optIr) {
+            var base = optExpr
+            if !mod.disableBoundsChecks {
+                base = spillTaggedExprOnce(optExpr)
+                var tagE = b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Member,
+                    typeId: mod.types.tU32,
+                    lhs: base,
+                    memberIdx: 0,
+                    memberName: symName(Sym.Tag)
+                })
+                var chkFn = ensureOptUnwrapCheckFn()
+                var locFile = b.fn.curLocFile != 0 ? db.names.lookup(b.fn.curLocFile) : "".s
+                var locLine = <u64>b.fn.curLocLine
+                var cArgs = b.fn.allocArgs3(
+                    tagE,
+                    b.fn.emitExpr(IrExpr{tag: IrExprTag.StringConst, typeId: mod.types.tCString, strVal: locFile}),
+                    b.fn.emitExpr(IrExpr{tag: IrExprTag.UIntConst, typeId: mod.types.tU64, uintVal: locLine})
+                )
+                var chkCall = b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Call,
+                    typeId: mod.types.tVoid,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.FuncRef, funcId: chkFn}),
+                    args: cArgs.0,
+                    argsLen: cArgs.1
+                })
+                b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: chkCall})
+            }
+            return b.fn.emitExpr(IrExpr{
+                tag: IrExprTag.Member,
+                typeId: innerIr,
+                lhs: base,
+                memberIdx: 1,
+                memberName: symName(Sym.Val)
+            })
+        }
+
+        // Niche pointer optional (`Class?`, `Exception?`, `&T?`):
+        // If `optExpr` is a pointer-to-niche (`&(Foo?)` -> `Foo**`), deref once first.
+        var base = optExpr
+        if optIr != NO_IR_TYPE && optIr != innerIr &&
+           mod.types.get(optIr).tag == IrTypeTag.Pointer && mod.types.get(optIr).inner == innerIr {
+            base = b.fn.emitExpr(IrExpr{tag: IrExprTag.Deref, typeId: innerIr, lhs: base})
+            optIr = innerIr
+        }
+        if !mod.disableBoundsChecks {
+            var oe = &b.fn.exprs.[<i32>base]
+            var chkExpr = base
+            if oe.tag == IrExprTag.VarRef {
+                chkExpr = base
+            } else if oe.tag == IrExprTag.GlobalRef || oe.tag == IrExprTag.Member ||
+                      oe.tag == IrExprTag.Index || oe.tag == IrExprTag.Deref {
+                var ptrIr = mod.types.pointer(optIr)
+                var sid = b.scopeId
+                var pv = b.fn.freshTemp(ptrIr, sid)
+                b.fn.vars.[<i32>pv].isRefParam = true
+                b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: pv, scopeId: sid})
+                b.fn.emitStmt(b.bb, IrStmt{
+                    tag: IrStmtTag.Assign,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ptrIr, varId: pv}),
+                    rhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.AddrOf, typeId: ptrIr, lhs: base})
+                })
+                chkExpr = b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Deref,
+                    typeId: optIr,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ptrIr, varId: pv})
+                })
+                base = b.fn.emitExpr(IrExpr{
+                    tag: IrExprTag.Deref,
+                    typeId: optIr,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: ptrIr, varId: pv})
+                })
+            } else {
+                var sid = b.scopeId
+                var tv = b.fn.freshTemp(optIr, sid)
+                b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.VarDecl, varId: tv, scopeId: sid})
+                b.fn.emitStmt(b.bb, IrStmt{
+                    tag: IrStmtTag.Assign,
+                    lhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: optIr, varId: tv}),
+                    rhs: base
+                })
+                chkExpr = b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: optIr, varId: tv})
+                base = b.fn.emitExpr(IrExpr{tag: IrExprTag.VarRef, typeId: optIr, varId: tv})
+            }
+            var isNn = b.fn.emitExpr(IrExpr{
+                tag: IrExprTag.Binary,
+                typeId: mod.types.tBool,
+                bop: IrBinaryOp.Neq,
+                lhs: chkExpr,
+                rhs: b.fn.emitExpr(IrExpr{tag: IrExprTag.NullConst, typeId: optIr})
+            })
+            var tagArg = b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: mod.types.tU32, lhs: isNn})
             var chkFn = ensureOptUnwrapCheckFn()
             var locFile = b.fn.curLocFile != 0 ? db.names.lookup(b.fn.curLocFile) : "".s
             var locLine = <u64>b.fn.curLocLine
             var cArgs = b.fn.allocArgs3(
-                tagE,
+                tagArg,
                 b.fn.emitExpr(IrExpr{tag: IrExprTag.StringConst, typeId: mod.types.tCString, strVal: locFile}),
                 b.fn.emitExpr(IrExpr{tag: IrExprTag.UIntConst, typeId: mod.types.tU64, uintVal: locLine})
             )
@@ -1050,12 +1210,9 @@ pub class LowerCtx {
             })
             b.fn.emitStmt(b.bb, IrStmt{tag: IrStmtTag.Eval, lhs: chkCall})
         }
-        return b.fn.emitExpr(IrExpr{
-            tag: IrExprTag.Member,
-            typeId: innerIr,
-            lhs: base,
-            memberIdx: 1,
-            memberName: symName(Sym.Val)
-        })
+        if optIr != innerIr {
+            return b.fn.emitExpr(IrExpr{tag: IrExprTag.Cast, typeId: innerIr, lhs: base})
+        }
+        return base
     }
 }
