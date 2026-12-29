@@ -16,13 +16,14 @@ import { readAll } from "stdlib/os.cxy"
 import { absolute as pathAbsolute } from "stdlib/path.cxy"
 import { Regex, Options } from "stdlib/regex.cxy"
 import { LineIndex } from "@cxy-core/src/base/text.cxy"
-import { Interner } from "@cxy-core/src/base/interner.cxy"
+import { Interner, Sym, symName } from "@cxy-core/src/base/interner.cxy"
 import { SyntaxKind, isTrivia, mangleOpName } from "@cxy-core/src/syntax/kinds.cxy"
 import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import { parse as parseSource } from "@cxy-core/src/syntax/grammar.cxy"
 import {
     ImportDecl, BinaryExpr, CallExpr, Expr, IfStmt, WhileStmt, BlockStmt, ExprStmt,
-    AssignExpr, PrefixExpr, ParenExpr, VarDecl, PathExpr, TernaryExpr, MemberExpr, Literal
+    AssignExpr, PrefixExpr, ParenExpr, VarDecl, PathExpr, TernaryExpr, MemberExpr, Literal,
+    FieldDecl, Param, ReturnStmt, FuncDecl
 } from "@cxy-core/src/syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { Durability } from "../engine/query.cxy"
@@ -1832,6 +1833,221 @@ func isStructDestructuringSafe(tree: SyntaxTree, sem: &const SemanticFileCtx, di
     return true
 }
 
+func lintClassDefinesTruthy(db: CompilerDb, defId: DefId): bool {
+    var truthyNm = symName(Sym.RawOpTruthy)
+    var cur = defId
+    var depth = 0
+    while cur != NO_DEF && depth < 16 {
+        depth += 1
+        var info = db.defs.info(cur)
+        if !info { break }
+        var sg = db.signatures((*info).file) catch break
+        var tdOpt = sg.getTypeDef(cur)
+        if !tdOpt { break }
+        for (const mDef, _: (*tdOpt).methods) {
+            var mi = db.defs.info(mDef)
+            if mi && (*mi).name == truthyNm { return true }
+        }
+        if (*tdOpt).baseType != NO_TYPE {
+            var bd = db.types.get(db.types.stripRef((*tdOpt).baseType))
+            if bd.kind == TypeKind.Nominal { cur = bd.defId; continue }
+        }
+        break
+    }
+    return false
+}
+
+func lintIsNonOptionalClass(db: CompilerDb, ty: TypeId): (bool, DefId) {
+    if ty == NO_TYPE || ty == db.types.tAuto || ty == db.types.tError { return (false, NO_DEF) }
+    var d = db.types.get(db.types.stripRef(ty))
+    if d.kind != TypeKind.Nominal { return (false, NO_DEF) }
+    var info = db.defs.info(d.defId)
+    if info && ((*info).kind == DefKind.Class || (*info).kind == DefKind.Exception) {
+        return (true, d.defId)
+    }
+    return (false, NO_DEF)
+}
+
+func lintLookupFieldType(db: CompilerDb, fileId: FileId, fieldName: strview): TypeId {
+    var sg = db.signatures(fileId) catch return NO_TYPE
+    var nm = db.names.intern(fieldName)
+    for (const _, td: sg.typeDefs) {
+        for (const f, _: td.fields) {
+            if f.name == nm { return f.typeId }
+        }
+    }
+    return NO_TYPE
+}
+
+// 9. strict-class-null: flags non-optional Class `= null` / `== null` / `return null` and
+//    provides safe `--fix` (`Class` -> `Class?`) for classes that do NOT define `!!`.
+func checkStrictClassNull(
+    tree: SyntaxTree,
+    filePath: strview,
+    li: &const LineIndex,
+    sev: LintSeverity,
+    sem: &const SemanticFileCtx,
+    out: &Vector[LintDiagnostic]
+): void {
+    if !sem.available || sem.db == null { return }
+    var db = sem.db
+    var src = tree.text()
+    var sgOpt = db.signatures(sem.fileId) catch null
+    var n = tree.size()
+    var i = 0.u32
+    while i < n {
+        var k = tree.kind(i)
+        // A. FieldDecl: `field: Class = null`
+        if k == SyntaxKind.FieldDecl {
+            var fdOpt = FieldDecl.cast(tree, i)
+            if fdOpt && (*fdOpt).name() && (*fdOpt).typeNode() && (*fdOpt).init() &&
+               isNullLiteralExpr(tree, (*(*fdOpt).init()).rawIndex()) {
+                var fTy = lintLookupFieldType(db, sem.fileId, (*(*fdOpt).name()).text())
+                var chk = lintIsNonOptionalClass(db, fTy)
+                if chk.0 {
+                    var tyFmt = db.types.format(fTy, db.names, db.defs, true)
+                    var sp = trimmedNodeSpan(tree, i)
+                    var tn = *(*fdOpt).typeNode()
+                    var tnSp = trimmedNodeSpan(tree, tn.rawIndex())
+                    var tnTxt = src.substr(<u64>tnSp.0, <i64>(tnSp.1 - tnSp.0))
+                    var hasTruthy = lintClassDefinesTruthy(db, chk.1)
+                    if !hasTruthy && !tnTxt.empty() && !tnTxt.endswith("?".s) && !semSpanHasComment(tree, tn.rawIndex()) {
+                        var fix = f"{tnTxt}?"
+                        emitSemDiag(
+                            out, filePath, li, sp.0, sp.1,
+                            "strict-class-null".s, sev,
+                            f"non-optional class field `{tyFmt}` initialized with `null`; change type to `{tyFmt}?`",
+                            true, tnSp.0, tnSp.1, &&fix
+                        )
+                    } else {
+                        emitSemDiag(
+                            out, filePath, li, sp.0, sp.1,
+                            "strict-class-null".s, sev,
+                            f"non-optional class field `{tyFmt}` initialized with `null` (defines `!!`); use `{tyFmt}()` to preserve truthiness or `{tyFmt}? = null` and audit `if x` checks",
+                            false, 0, 0, String("")
+                        )
+                    }
+                }
+            }
+        }
+        // B. VarDecl: `var x: Class = null`
+        else if k == SyntaxKind.VarDecl {
+            var vdOpt = VarDecl.cast(tree, i)
+            if vdOpt && (*vdOpt).typeNode() && (*vdOpt).init() &&
+               isNullLiteralExpr(tree, (*(*vdOpt).init()).rawIndex()) {
+                var vTyOpt = sem.exprTypes.[i]
+                var vTy: TypeId = vTyOpt ? *vTyOpt : NO_TYPE
+                if vTy == NO_TYPE && (*vdOpt).names() {
+                    var ids = (*(*vdOpt).names()).idents()
+                    if !ids.empty() {
+                        var t0 = sem.exprTypes.[ids.[0].rawIndex()]
+                        if t0 { vTy = *t0 }
+                    }
+                }
+                var chk = lintIsNonOptionalClass(db, vTy)
+                if chk.0 {
+                    var tyFmt = db.types.format(vTy, db.names, db.defs, true)
+                    var sp = trimmedNodeSpan(tree, i)
+                    var tn = *(*vdOpt).typeNode()
+                    var tnSp = trimmedNodeSpan(tree, tn.rawIndex())
+                    var tnTxt = src.substr(<u64>tnSp.0, <i64>(tnSp.1 - tnSp.0))
+                    var hasTruthy = lintClassDefinesTruthy(db, chk.1)
+                    if !hasTruthy && !tnTxt.empty() && !tnTxt.endswith("?".s) && !semSpanHasComment(tree, tn.rawIndex()) {
+                        var fix = f"{tnTxt}?"
+                        emitSemDiag(
+                            out, filePath, li, sp.0, sp.1,
+                            "strict-class-null".s, sev,
+                            f"non-optional class local `{tyFmt}` initialized with `null`; change type to `{tyFmt}?`",
+                            true, tnSp.0, tnSp.1, &&fix
+                        )
+                    } else {
+                        emitSemDiag(
+                            out, filePath, li, sp.0, sp.1,
+                            "strict-class-null".s, sev,
+                            f"non-optional class local `{tyFmt}` initialized with `null` (defines `!!`); use `{tyFmt}()` to preserve truthiness or `{tyFmt}? = null` and audit `if x` checks",
+                            false, 0, 0, String("")
+                        )
+                    }
+                }
+            }
+        }
+        // C. Param: `param: Class = null`
+        else if k == SyntaxKind.Param {
+            var pOpt = Param.cast(tree, i)
+            if pOpt && (*pOpt).name() && (*pOpt).typeNode() && (*pOpt).defaultExpr() &&
+               isNullLiteralExpr(tree, (*(*pOpt).defaultExpr()).rawIndex()) && sgOpt != null {
+                var pNm = db.names.intern((*(*pOpt).name()).text())
+                var pTy: TypeId = NO_TYPE
+                for (const _, fs: sgOpt.funcs) {
+                    for (const fp, _: fs.params) {
+                        if fp.name == pNm && fp.hasDefault {
+                            pTy = fp.typeId
+                            break
+                        }
+                    }
+                    if pTy != NO_TYPE { break }
+                }
+                var chk = lintIsNonOptionalClass(db, pTy)
+                if chk.0 {
+                    var tyFmt = db.types.format(pTy, db.names, db.defs, true)
+                    var sp = trimmedNodeSpan(tree, i)
+                    var tn = *(*pOpt).typeNode()
+                    var tnSp = trimmedNodeSpan(tree, tn.rawIndex())
+                    var tnTxt = src.substr(<u64>tnSp.0, <i64>(tnSp.1 - tnSp.0))
+                    var hasTruthy = lintClassDefinesTruthy(db, chk.1)
+                    if !hasTruthy && !tnTxt.empty() && !tnTxt.endswith("?".s) && !semSpanHasComment(tree, tn.rawIndex()) {
+                        var fix = f"{tnTxt}?"
+                        emitSemDiag(
+                            out, filePath, li, sp.0, sp.1,
+                            "strict-class-null".s, sev,
+                            f"non-optional class parameter `{tyFmt}` defaults to `null`; change type to `{tyFmt}?`",
+                            true, tnSp.0, tnSp.1, &&fix
+                        )
+                    } else {
+                        emitSemDiag(
+                            out, filePath, li, sp.0, sp.1,
+                            "strict-class-null".s, sev,
+                            f"non-optional class parameter `{tyFmt}` defaults to `null` (defines `!!`); use `{tyFmt}()` or `{tyFmt}? = null` and audit `if x` checks",
+                            false, 0, 0, String("")
+                        )
+                    }
+                }
+            }
+        }
+        // D. BinaryExpr: `x == null` / `x != null` where `x` is a non-optional Class
+        else if k == SyntaxKind.BinaryExpr {
+            var bxOpt = BinaryExpr.cast(tree, i)
+            if bxOpt && (*bxOpt).op() && (*bxOpt).lhs() && (*bxOpt).rhs() {
+                var ok = (*(*bxOpt).op()).kind()
+                if ok == SyntaxKind.Equal || ok == SyntaxKind.NotEqual {
+                    var l = unwrapSemParen(tree, (*(*bxOpt).lhs()).rawIndex())
+                    var r = unwrapSemParen(tree, (*(*bxOpt).rhs()).rawIndex())
+                    var otherIdx = NO_ELEMENT
+                    if isNullLiteralExpr(tree, r) && !isNullLiteralExpr(tree, l) { otherIdx = l }
+                    else if isNullLiteralExpr(tree, l) && !isNullLiteralExpr(tree, r) { otherIdx = r }
+                    if otherIdx != NO_ELEMENT {
+                        var oTyOpt = sem.exprTypes.[otherIdx]
+                        if oTyOpt {
+                            var chk = lintIsNonOptionalClass(db, *oTyOpt)
+                            if chk.0 {
+                                var tyFmt = db.types.format(*oTyOpt, db.names, db.defs, true)
+                                var sp = trimmedNodeSpan(tree, i)
+                                emitSemDiag(
+                                    out, filePath, li, sp.0, sp.1,
+                                    "strict-class-null".s, sev,
+                                    f"comparing non-optional class `{tyFmt}` against `null`; declare it as `{tyFmt}?` and test with `if x` / `!x`",
+                                    false, 0, 0, String("")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
 func runBuiltinSemanticRules(
     tree: SyntaxTree,
     filePath: strview,
@@ -1863,6 +2079,9 @@ func runBuiltinSemanticRules(
     }
     if cfg.builtin.preferDivergingCoalesce != LintSeverity.Off {
         checkPreferDivergingCoalesce(tree, filePath, li, cfg.builtin.preferDivergingCoalesce, sem, out)
+    }
+    if cfg.builtin.strictClassNull != LintSeverity.Off {
+        checkStrictClassNull(tree, filePath, li, cfg.builtin.strictClassNull, sem, out)
     }
 }
 

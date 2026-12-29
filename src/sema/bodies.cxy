@@ -335,6 +335,7 @@ pub class BodyChecker[E] {
     - _lhsPropIsOptChain: bool = false;
     - _loopLabels = Vector[Name](2);
     - _viewSources: HashMap[Name, Name] = null;
+    - _strictNull: bool = false;
 
     func `init`(
         file: FileId,
@@ -350,9 +351,11 @@ pub class BodyChecker[E] {
         defId: DefId,
         defines: HashMap[Name, bool] = null,
         sharedDefines: HashMap[Name, ComptimeVal] = null,
-        needHash: bool = true
+        needHash: bool = true,
+        strictNull: bool = false
     ) {
         _file = file
+        _strictNull = strictNull
         _tree = tree
         _it = it
         _spans = spans
@@ -500,7 +503,17 @@ pub class BodyChecker[E] {
             for (const p, _: (*fn.params()).params()) {
                 if p.defaultExpr() {
                     var expP = pi < sig.params.size() ? sig.params.[<i32>pi].typeId : NO_TYPE
-                    checkExpr(*p.defaultExpr(), expP)
+                    var dExpr = *p.defaultExpr()
+                    var dTy = checkExpr(dExpr, expP)
+                    if _strictNull && _speculativeDepth == 0 && expP != NO_TYPE &&
+                       dTy == _types.tNull && isNonOptionalClassType(expP) {
+                        var tyFmt = _types.format(expP, _names, _defs, true)
+                        _out.diags.error(
+                            dExpr.span(),
+                            f"cannot use `null` as default for non-optional class parameter '{tyFmt}'; use '{tyFmt}?' if nullable",
+                            "E0716".s
+                        )
+                    }
                 }
                 pi += 1
             }
@@ -914,7 +927,16 @@ pub class BodyChecker[E] {
                                 if fs.name == fnm { expected = fs.typeId; break }
                             }
                         }
-                        checkExpr(*fd.init(), expected)
+                        var initTy = checkExpr(*fd.init(), expected)
+                        if _strictNull && _speculativeDepth == 0 && expected != NO_TYPE &&
+                           initTy == _types.tNull && isNonOptionalClassType(expected) {
+                            var tyFmt = _types.format(expected, _names, _defs, true)
+                            _out.diags.error(
+                                (*fd.init()).span(),
+                                f"cannot initialize non-optional class field of type '{tyFmt}' with `null`; use '{tyFmt}?' if nullable",
+                                "E0716".s
+                            )
+                        }
                     }
                 }
             }
@@ -1617,9 +1639,13 @@ pub class BodyChecker[E] {
             }
             if dd.kind == TypeKind.Nominal {
                 var info = _defs.info(dd.defId)
-                if info && ((*info).kind == DefKind.Class || (*info).kind == DefKind.Interface ||
-                            (*info).kind == DefKind.Struct) {
-                    return true
+                if info {
+                    if (*info).kind == DefKind.Class || (*info).kind == DefKind.Exception {
+                        return !_strictNull
+                    }
+                    if (*info).kind == DefKind.Interface || (*info).kind == DefKind.Struct {
+                        return true
+                    }
                 }
             }
         }
@@ -2003,9 +2029,41 @@ pub class BodyChecker[E] {
         return sigOpt && ((*sigOpt).retType == NO_TYPE || (*sigOpt).retType == _types.tAuto)
     }
 
+    - func isNonOptionalClassType(ty: TypeId): bool {
+        if ty == NO_TYPE || ty == _types.tAuto || ty == _types.tError { return false }
+        var base = _types.stripRef(resolveNarrowed(ty))
+        var d = _types.get(base)
+        if d.kind != TypeKind.Nominal { return false }
+        var info = _defs.info(d.defId)
+        return !!info && ((*info).kind == DefKind.Class || (*info).kind == DefKind.Exception)
+    }
+
+    - func checkStrictNullTruthy(span: TextRange, ty: TypeId): void {
+        if !_strictNull || _speculativeDepth > 0 || !isNonOptionalClassType(ty) { return }
+        var base = _types.stripRef(resolveNarrowed(ty))
+        var d = _types.get(base)
+        var truthyCands = findAllMembersInHierarchy(d.defId, symName(Sym.RawOpTruthy))
+        if truthyCands.empty() {
+            var tyFmt = _types.format(base, _names, _defs, true)
+            _out.diags.error(
+                span,
+                f"non-optional class '{tyFmt}' is always non-null and defines no `!!`; declare it as '{tyFmt}?' if nullable",
+                "E0717".s
+            )
+        }
+    }
+
     - func reportTypeMismatch(span: TextRange, expected: TypeId, actual: TypeId, msg: string): void {
         var expStr = _types.format(expected, _names, _defs, true)
         var actStr = _types.format(actual, _names, _defs, true)
+        if _strictNull && actual == _types.tNull && isNonOptionalClassType(expected) {
+            _out.diags.error(
+                span,
+                f"cannot use `null` for non-optional class type '{expStr}'; use '{expStr}?' if nullable",
+                "E0716".s
+            )
+            return
+        }
         var ad = _types.get(actual)
         var ed = _types.get(expected)
         if ad.kind == TypeKind.Reference && ed.kind != TypeKind.Reference && isAssignable(expected, ad.inner) {
@@ -2563,7 +2621,9 @@ pub class BodyChecker[E] {
     }
 
     - func checkCondNotUncaughtResult(condExpr: Expr, condTy: TypeId): void {
-        if _speculativeDepth > 0 || _retIsThrows || condTy == NO_TYPE { return }
+        if _speculativeDepth > 0 || condTy == NO_TYPE { return }
+        checkStrictNullTruthy(condExpr.span(), condTy)
+        if _retIsThrows { return }
         if _types.get(condTy).kind == TypeKind.Result {
             _out.diags.error(
                 condExpr.span(),
@@ -6551,7 +6611,8 @@ pub class BodyChecker[E] {
             return _types.tError
         }
         if op == SyntaxKind.LNot {
-            checkExpr(*p.operand(), NO_TYPE)
+            var opTy = checkExpr(*p.operand(), NO_TYPE)
+            checkStrictNullTruthy(p.span(), opTy)
             return _types.tBool
         }
         if op == SyntaxKind.KwPtrof {
@@ -6985,6 +7046,13 @@ pub class BodyChecker[E] {
                                 b.span(),
                                 String("comparing an optional with `null`; test an optional with `if x` / `!x`"),
                                 "W0706".s
+                            )
+                        } else if _strictNull && isNonOptionalClassType(otherTy) {
+                            var tyFmt = _types.format(otherTy, _names, _defs, true)
+                            _out.diags.error(
+                                b.span(),
+                                f"comparing non-optional class '{tyFmt}' with `null`; declare it as '{tyFmt}?' if nullable",
+                                "E0717".s
                             )
                         }
                     }
