@@ -515,9 +515,14 @@ __attribute__((used)) void __cxy_register_thread_fini(void (*fn)(void))
 // Runs the calling thread's module finalizers in reverse registration order
 __attribute__((used)) void __cxy_run_thread_finis(void)
 {
-    unsigned count = __atomic_load_n(&__cxy_thread_fini_count, __ATOMIC_ACQUIRE);
+    void (*snapshot[__CXY_MAX_THREAD_FINIS])(void);
+    __cxy_fini_lock(&__cxy_thread_fini_lock);
+    unsigned count = __atomic_load_n(&__cxy_thread_fini_count, __ATOMIC_RELAXED);
+    if (count > 0)
+        memcpy(snapshot, __cxy_thread_finis, count * sizeof(snapshot[0]));
+    __cxy_fini_unlock(&__cxy_thread_fini_lock);
     for (unsigned i = count; i > 0; i--)
-        __cxy_thread_finis[i - 1]();
+        snapshot[i - 1]();
 }
 
 static void (*__cxy_process_finis[__CXY_MAX_THREAD_FINIS])(void);

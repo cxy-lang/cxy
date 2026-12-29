@@ -482,6 +482,7 @@ pub struct ShardedEmitResult {
 pub struct CCompileOptions {
     optFlag: String = String("-O2")
     targetCpu: String = String("")
+    sanitize: String = String("")
     debug: bool = false
     noPie: bool = false
     shared: bool = false
@@ -2245,6 +2246,8 @@ pub class CEmitter {
                     os << " = {0}"
                 } else if vd.tag == IrTypeTag.Pointer {
                     os << " = nullptr"
+                } else if vd.tag != IrTypeTag.Void && vd.tag != IrTypeTag.Opaque {
+                    os << " = 0"
                 }
                 os << ";"
             }
@@ -2362,6 +2365,14 @@ pub class CEmitter {
                 var ld = _types.get(lhsExpr.typeId)
                 if ld.tag == IrTypeTag.Array {
                     if rhsExpr.tag == IrExprTag.ArrayConst {
+                        if rhsExpr.argsLen == 0 {
+                            os << "    memset("
+                            emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
+                            os << ", 0, sizeof("
+                            emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
+                            os << "));\n"
+                            return
+                        }
                         var ai = 0.u32
                         while ai < rhsExpr.argsLen {
                             os << "    "
@@ -2373,7 +2384,7 @@ pub class CEmitter {
                         }
                         return
                     }
-                    os << "    memcpy("
+                    os << "    memmove("
                     emitExpr(os, &fn.exprs, &fn.vars, st.lhs)
                     os << ", "
                     emitExpr(os, &fn.exprs, &fn.vars, st.rhs)
@@ -4020,13 +4031,67 @@ struct ShardCompileJob {
     isObjC: bool = false
 }
 
+func normalizeSanitizeList(raw: strview): String {
+    var out = String("")
+    var n = raw.size()
+    var i = 0.u64
+    while i < n {
+        while i < n && (raw.[i] == ',' || raw.[i] == ' ' || raw.[i] == '\t') { i += 1 }
+        var start = i
+        while i < n && raw.[i] != ',' { i += 1 }
+        var end = i
+        while end > start && (raw.[end - 1] == ' ' || raw.[end - 1] == '\t') { end -= 1 }
+        if end > start {
+            var tok = raw.substr(start, <i64>(end - start))
+            var mapped = tok
+            if tok == "asan".s { mapped = "address".s }
+            else if tok == "ubsan".s { mapped = "undefined".s }
+            else if tok == "tsan".s { mapped = "thread".s }
+            else if tok == "lsan".s { mapped = "leak".s }
+            else if tok == "msan".s { mapped = "memory".s }
+            if !out.empty() { out << "," }
+            out << mapped
+        }
+    }
+    return &&out
+}
+
+func pushCompileHardeningFlags(cmd: &Vector[String], isObjC: bool, cOpts: &const CCompileOptions): void {
+    if !isObjC {
+        cmd.push(String("-fwrapv"))
+        cmd.push(String("-fno-strict-aliasing"))
+        cmd.push(String("-fstack-protector-strong"))
+    }
+    if !cOpts.sanitize.empty() {
+        var san = normalizeSanitizeList(cOpts.sanitize.view())
+        if !san.empty() {
+            cmd.push(f"-fsanitize={san.view()}")
+            cmd.push(String("-fno-omit-frame-pointer"))
+        }
+    }
+}
+
+func pushLinkHardeningFlags(cmd: &Vector[String], cOpts: &const CCompileOptions): void {
+    #if !(defined MACOS) {
+        cmd.push(String("-Wl,-z,relro,-z,now"))
+        cmd.push(String("-Wl,-z,noexecstack"))
+    }
+    if !cOpts.sanitize.empty() {
+        var san = normalizeSanitizeList(cOpts.sanitize.view())
+        if !san.empty() {
+            cmd.push(f"-fsanitize={san.view()}")
+        }
+    }
+}
+
 func computeCompileFlagsHash(cc: strview, cOpts: &const CCompileOptions): String {
     var acc = String()
-    acc << "cxy-shard-v1\x01"
+    acc << "cxy-shard-v2\x01"
     acc << cc << "\x01"
     var optArg = cOpts.optFlag.empty() ? "-O2".s : cOpts.optFlag.view()
     acc << optArg << "\x01"
     acc << cOpts.targetCpu.view() << "\x01"
+    acc << cOpts.sanitize.view() << "\x01"
     acc << (cOpts.debug ? "1" : "0")
     acc << (cOpts.memoryTrace ? "1" : "0")
     acc << (cOpts.withoutMm ? "1" : "0")
@@ -4087,6 +4152,7 @@ func spawnShardCompileJob(
         }
     }
     if cOpts.debug { cCmd.push(String("-g")) }
+    pushCompileHardeningFlags(&cCmd, job.isNative && job.isObjC, cOpts)
     if cOpts.shared {
         cCmd.push(String("-fPIC"))
         cCmd.push(String("-fvisibility=hidden"))
@@ -4323,6 +4389,7 @@ pub func compileShardedCToBinary(
     owned.push(String(cc))
     owned.push(String(optArg))
     if cOpts.debug { owned.push(String("-g")) }
+    pushLinkHardeningFlags(&owned, cOpts)
     if cOpts.shared {
         owned.push(String("-shared"))
         owned.push(String("-fPIC"))
@@ -4435,6 +4502,7 @@ pub func compileCFileToBinary(
             }
         }
         if cOpts.debug { cCmd.push(String("-g")) }
+        pushCompileHardeningFlags(&cCmd, src.endswith(".m".s), cOpts)
         if cOpts.shared {
             cCmd.push(String("-fPIC"))
             cCmd.push(String("-fvisibility=hidden"))
@@ -4492,6 +4560,11 @@ pub func compileCFileToBinary(
         }
     }
     if cOpts.debug { owned.push(String("-g")) }
+    pushCompileHardeningFlags(&owned, false, cOpts)
+    #if !(defined MACOS) {
+        owned.push(String("-Wl,-z,relro,-z,now"))
+        owned.push(String("-Wl,-z,noexecstack"))
+    }
     if cOpts.shared {
         owned.push(String("-shared"))
         owned.push(String("-fPIC"))

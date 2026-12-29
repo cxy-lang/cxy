@@ -357,14 +357,12 @@ __attribute__((noinline, cold)) static void rt_mm_fault(__ObjHeader *h, int kind
     if (kind == __MM_FAULT_OVERFLOW)
         msg = "reference count overflow";
 #endif
-#ifndef NDEBUG
     if (kind == __MM_FAULT_UNDERFLOW)
         msg = "reference count underflow (object released too many times)";
     else if (kind == __MM_FAULT_WEAK_UNDERFLOW)
         msg = "weak reference count underflow (weak reference released too many times)";
     else if (kind == __MM_FAULT_RETAIN_DYING)
         msg = "retain of an object that is being destroyed";
-#endif
     if (msg != NULL)
         __cxy_panic_mem((char *)h + sizeof(__ObjHeader), NULL, 0, msg);
 }
@@ -549,7 +547,9 @@ CXY_RT_EXPORT void *__mm_retain(void *obj)
         rt_mm_fault(h, __MM_FAULT_RETAIN_DYING);
 #endif
     uint32_t old = __atomic_fetch_add(&h->strong, 1, __ATOMIC_RELAXED);
-    if (CXY_UNLIKELY(old >= __MM_RC_LIMIT))
+    if (CXY_UNLIKELY(old == 0))
+        rt_mm_fault(h, __MM_FAULT_RETAIN_DYING);
+    else if (CXY_UNLIKELY(old >= __MM_RC_LIMIT))
         rt_mm_fault(h, __MM_FAULT_OVERFLOW);
     return obj;
 }
@@ -783,8 +783,8 @@ CXY_RT_EXPORT void __free_buffer(void *ptr)
 CXY_RT_EXPORT sptr __smart_ptr_alloc(uint64_t size, sptr_dctor dctor)
 {
     void *obj = rt_alloc_block_raw(size, __MM_F_LEGACY);
-    if (obj == NULL)
-        return NULL;
+    if (CXY_UNLIKELY(obj == NULL))
+        rt_panic_oom("<object>", size);
     __MM_HEADER(obj)->legacyDtor = dctor;
     rt_trace_alloc((char *)__MM_HEADER(obj) - __MM_PREFIX, size, NULL);
     return obj;
