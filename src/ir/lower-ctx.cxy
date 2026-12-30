@@ -6,14 +6,15 @@ module ir_lower_ctx
 import { Vector } from "stdlib/vector.cxy"
 import { HashMap } from "stdlib/hash.cxy"
 import { TextRange, LineIndex } from "@cxy-core/src/base/text.cxy"
+import { Diagnostics } from "@cxy-core/src/base/diagnostics.cxy"
 import { Name, Sym, symName } from "@cxy-core/src/base/interner.cxy"
-import { SyntaxTree, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
+import { SyntaxTree, Element, NO_ELEMENT } from "@cxy-core/src/syntax/tree.cxy"
 import { SyntaxNode, Expr, Stmt, BlockStmt, Literal, PathExpr, ImplicitMemberExpr, TypeNode, SourceFile } from "@cxy-core/src/syntax/ast.cxy"
 import { FileId, NO_FILE } from "../engine/vfs.cxy"
 import { ComptimeVal, ComptimeEnv } from "../sema/comptime.cxy"
 import { CompilerDb } from "../engine/db.cxy"
 import { DefId, NO_DEF, DefKind, ItemTree, ItemSpans } from "../sema/items.cxy"
-import { ModuleScope, ScopeBinding } from "../sema/scope.cxy"
+import { ModuleScope, ModuleExports, ScopeBinding } from "../sema/scope.cxy"
 import { TypeId, NO_TYPE, PrimKind, TypeKind, cloneTypeIds } from "../sema/types.cxy"
 import { ModuleSignatures, TypeDefSig, FuncSig } from "../sema/signatures.cxy"
 import { BodyResult } from "../sema/bodies.cxy"
@@ -26,12 +27,12 @@ import { IrBuilder } from "./builder.cxy"
 
 pub class SavedFileCtx {
     file: FileId = NO_FILE;
-    tree: SyntaxTree = null;
-    it: ItemTree = null;
-    spans: ItemSpans = null;
-    scope: ModuleScope = null;
-    sigs: ModuleSignatures = null;
-    body: BodyResult = null;
+    tree: SyntaxTree;
+    it: ItemTree;
+    spans: ItemSpans;
+    scope: ModuleScope;
+    sigs: ModuleSignatures;
+    body: BodyResult;
 
     func `init`(
         file: FileId,
@@ -64,9 +65,9 @@ pub struct LowerWorkItem {
 pub struct DeferEntry {
     expr: Expr
     file: FileId = NO_FILE
-    tree: SyntaxTree = null
-    spans: ItemSpans = null
-    body: BodyResult = null
+    tree: SyntaxTree
+    spans: ItemSpans
+    body: BodyResult
     macroFrames: Vector[MacroFrame] = Vector[MacroFrame]()
     onlyOnError: bool = false
 }
@@ -125,9 +126,9 @@ pub struct MacroArgBinding {
 
 pub class MacroFrame {
     callFile: FileId = NO_FILE;
-    callTree: SyntaxTree = null;
-    callSpans: ItemSpans = null;
-    callBody: BodyResult = null;
+    callTree: SyntaxTree;
+    callSpans: ItemSpans;
+    callBody: BodyResult;
     callSpan: TextRange = TextRange{start: 0, end: 0};
     bindings: Vector[MacroArgBinding] = Vector[MacroArgBinding]();
 
@@ -160,7 +161,7 @@ pub struct DefaultsInitWorkItem {
 // so extracted lowering modules (`lower-*.cxy`) stay concrete and cycle-free.
 pub class LowerCtx {
     db: CompilerDb;
-    mod: IrModule = null;
+    mod: IrModule;
 
     typeCache = Vector[IrTypeId](256);
     funcByMangled = HashMap[Name, IrFuncId]();
@@ -190,15 +191,15 @@ pub class LowerCtx {
     builtinOverrides = HashMap[Name, DefId]();
 
     // Active function lowering state (single source of truth via `b`)
-    b: IrBuilder = null;
+    b: IrBuilder;
     curFile: FileId = NO_FILE;
     curFilePathFile: FileId = NO_FILE;
     curFilePathName: Name = 0;
-    curTree: SyntaxTree = null;
+    curTree: SyntaxTree;
     curIt: ItemTree = ItemTree(NO_FILE);
     curSpans: ItemSpans = ItemSpans();
     curScope: ModuleScope = ModuleScope(NO_FILE);
-    astCallerScope: ModuleScope = null;
+    astCallerScope: ModuleScope? = null;
     astSpliceDepth: u32 = 0;
     curSigs: ModuleSignatures = ModuleSignatures(NO_FILE);
     curBody: BodyResult = BodyResult(NO_DEF, NO_FILE);
@@ -232,9 +233,9 @@ pub class LowerCtx {
     exPushFunc: IrFuncId = NO_IR_ID;
     exClassIr: IrTypeId = NO_IR_TYPE;
     exPushResolved: bool = false;
-    lineIndices = Vector[LineIndex](64);
+    lineIndices = Vector[LineIndex?](64);
     - _lastLineFile: FileId = NO_FILE;
-    - _lastLineIdx: LineIndex = null;
+    - _lastLineIdx: LineIndex? = null;
     pendingStreamCallAst: u32 = NO_ELEMENT;
     pendingStreamArgExpr: IrExprId = NO_IR_ID;
     pendingStreamArgTy: TypeId = NO_TYPE;
@@ -243,6 +244,7 @@ pub class LowerCtx {
         this.db = db
         mod = IrModule(symName(Sym.App), db.names)
         b = IrBuilder(mod.types)
+        curTree = SyntaxTree(String(""), Vector[Element](), Diagnostics())
         ctEnv = ComptimeEnv()
         for (const nm, _: db.defines) {
             ctEnv.setDefine(nm, ComptimeVal.makeBool(true))
@@ -296,12 +298,34 @@ pub class LowerCtx {
     ): IrExprId => NO_IR_ID
     virtual func ensureIteratorMethodsHook(iterTy: TypeId, iterIr: IrTypeId): (IrFuncId, IrFuncId) => (NO_IR_ID, NO_IR_ID)
 
+    // ---- Optional query helpers (strict-null safe)
+
+    func tryParse(file: FileId): SyntaxTree? {
+        return db.parse(file) catch { return null }
+    }
+
+    func tryItems(file: FileId): ItemTree? {
+        return db.items(file) catch { return null }
+    }
+
+    func tryItemSpans(file: FileId): ItemSpans? {
+        return db.itemSpans(file) catch { return null }
+    }
+
+    func tryScope(file: FileId): ModuleScope? {
+        return db.scope(file) catch { return null }
+    }
+
+    func tryExports(file: FileId): ModuleExports? {
+        return db.exports(file) catch { return null }
+    }
+
     // ---- File & Scope context helpers
 
     func scopeGet(nm: Name): ScopeBinding? {
         var r = curScope.get(nm)
-        if !r && astCallerScope != null {
-            r = astCallerScope.get(nm)
+        if !r && astCallerScope {
+            r = (*astCallerScope).get(nm)
         }
         return r
     }
@@ -336,7 +360,7 @@ pub class LowerCtx {
     }
 
     func setCurLoc(span: TextRange): void {
-        if b == null || b.fn == null || curFile == NO_FILE || !macroFrames.empty() { return }
+        if b.fn.id == NO_IR_ID || curFile == NO_FILE || !macroFrames.empty() { return }
         if curFilePathFile != curFile {
             curFilePathFile = curFile
             curFilePathName = db.names.intern(db.vfs.pathOf(curFile))
@@ -839,18 +863,18 @@ pub class LowerCtx {
 
     func resolveLineColCached(file: FileId, offset: u32): (u64, u64) {
         if file == NO_FILE { return (0.u64, 0.u64) }
-        if file == _lastLineFile && _lastLineIdx != null {
-            var lc = _lastLineIdx.lineCol(offset)
+        if file == _lastLineFile && _lastLineIdx {
+            var lc = (*_lastLineIdx).lineCol(offset)
             return (<u64>(lc.line + 1), <u64>(lc.col + 1))
         }
-        if <u64>file < lineIndices.size() && lineIndices.[<i32>file] != null {
-            var li = @copy lineIndices.[<i32>file]
+        if <u64>file < lineIndices.size() && lineIndices.[<i32>file] {
+            var li = @copy *lineIndices.[<i32>file]
             _lastLineFile = file
             _lastLineIdx = @copy li
             var lc = li.lineCol(offset)
             return (<u64>(lc.line + 1), <u64>(lc.col + 1))
         }
-        var trOpt: SyntaxTree? = db.parse(file) catch null
+        var trOpt = tryParse(file)
         var src = trOpt ? (*trOpt).text() : "".s
         var li = LineIndex(src)
         var lc = li.lineCol(offset)
@@ -893,7 +917,7 @@ pub class LowerCtx {
         }
 
         var modName = "".s
-        if traceTree != null {
+        if traceFile != NO_FILE {
             var sfOpt = SourceFile.cast(traceTree, traceTree.root())
             if sfOpt && (*sfOpt).moduleDecl() && (*(*sfOpt).moduleDecl()).name() {
                 modName = (*(*(*sfOpt).moduleDecl()).name()).text()
